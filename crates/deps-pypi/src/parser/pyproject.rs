@@ -9,7 +9,7 @@ use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::{
     BlockedRegistryOccurrence, InvalidDeclarationOccurrence, InvalidDeclarationReason,
-    RejectedRegistryOccurrence,
+    RejectedRegistryOccurrence, RewriteRestriction,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -86,6 +86,37 @@ impl TableDialect {
 }
 
 impl IndexContext<'_> {
+    /// Reads the section `name` of `table` as `shape`, reporting it at its key when it is
+    /// present with another type.
+    pub(super) fn section<'t, 'de, T>(
+        &self,
+        table: &'t Table<'de>,
+        name: &str,
+        shape: impl FnOnce(&'t Value<'de>) -> Option<T>,
+        content: &str,
+        line_table: &LineOffsetTable,
+    ) -> Option<T> {
+        let (key, value) = table.get_key_value(name)?;
+        let section = shape(value);
+        if section.is_none() {
+            self.record_wrong_section(key, content, line_table);
+        }
+        section
+    }
+
+    fn record_wrong_section(
+        &self,
+        key: &toml_span::value::Key<'_>,
+        content: &str,
+        line_table: &LineOffsetTable,
+    ) {
+        self.record_invalid(
+            span_to_range(content, line_table, key.span),
+            &key.name,
+            InvalidDeclarationReason::UnsupportedValue,
+        );
+    }
+
     fn record_invalid(
         &self,
         range: deps_core::position::Range,
@@ -250,7 +281,13 @@ impl PypiParser {
         }
 
         // PEP 735
-        if let Some(dep_groups) = get_table(root_table, "dependency-groups") {
+        if let Some(dep_groups) = ctx.section(
+            root_table,
+            "dependency-groups",
+            Value::as_table,
+            content,
+            &line_table,
+        ) {
             dependencies.extend(self.parse_dependency_groups(
                 dep_groups,
                 content,
@@ -304,7 +341,13 @@ impl PypiParser {
         ctx: &IndexContext<'_>,
         budget: &mut deps_core::DependencyBudget,
     ) -> Vec<PypiDependency> {
-        let Some(requires) = build_system.get("requires").and_then(Value::as_array) else {
+        let Some(requires) = ctx.section(
+            build_system,
+            "requires",
+            Value::as_array,
+            content,
+            line_table,
+        ) else {
             return Vec::new();
         };
 
@@ -328,7 +371,13 @@ impl PypiParser {
         ctx: &IndexContext<'_>,
         budget: &mut deps_core::DependencyBudget,
     ) -> Vec<PypiDependency> {
-        let Some(requirements) = project.get("dependencies").and_then(Value::as_array) else {
+        let Some(requirements) = ctx.section(
+            project,
+            "dependencies",
+            Value::as_array,
+            content,
+            line_table,
+        ) else {
             return Vec::new();
         };
 
@@ -352,26 +401,33 @@ impl PypiParser {
         ctx: &IndexContext<'_>,
         budget: &mut deps_core::DependencyBudget,
     ) -> Vec<PypiDependency> {
-        let Some(groups) = project
-            .get("optional-dependencies")
-            .and_then(Value::as_table)
-        else {
+        let Some(groups) = ctx.section(
+            project,
+            "optional-dependencies",
+            Value::as_table,
+            content,
+            line_table,
+        ) else {
             return Vec::new();
         };
 
         let mut dependencies = Vec::new();
         for (group_key, group_val) in groups {
-            if let Some(values) = group_val.as_array() {
-                let array = RequirementArray {
-                    values,
-                    key: &group_key.name,
-                    section: PypiDependencySection::OptionalDependencies {
-                        group: group_key.name.to_string(),
-                    },
-                };
-                dependencies
-                    .extend(self.parse_requirement_array(&array, content, line_table, ctx, budget));
-            }
+            let Some(values) = group_val.as_array() else {
+                if budget.allow() {
+                    ctx.record_wrong_section(group_key, content, line_table);
+                }
+                continue;
+            };
+            let array = RequirementArray {
+                values,
+                key: &group_key.name,
+                section: PypiDependencySection::OptionalDependencies {
+                    group: group_key.name.to_string(),
+                },
+            };
+            dependencies
+                .extend(self.parse_requirement_array(&array, content, line_table, ctx, budget));
         }
 
         dependencies
@@ -400,17 +456,21 @@ impl PypiParser {
         let mut dependencies = Vec::new();
 
         for (group_key, group_val) in dep_groups {
-            if let Some(values) = group_val.as_array() {
-                let array = RequirementArray {
-                    values,
-                    key: &group_key.name,
-                    section: PypiDependencySection::DependencyGroup {
-                        group: group_key.name.to_string(),
-                    },
-                };
-                dependencies
-                    .extend(self.parse_requirement_array(&array, content, line_table, ctx, budget));
-            }
+            let Some(values) = group_val.as_array() else {
+                if budget.allow() {
+                    ctx.record_wrong_section(group_key, content, line_table);
+                }
+                continue;
+            };
+            let array = RequirementArray {
+                values,
+                key: &group_key.name,
+                section: PypiDependencySection::DependencyGroup {
+                    group: group_key.name.to_string(),
+                },
+            };
+            dependencies
+                .extend(self.parse_requirement_array(&array, content, line_table, ctx, budget));
         }
 
         dependencies
@@ -484,7 +544,9 @@ impl PypiParser {
         ctx: &IndexContext<'_>,
         budget: &mut deps_core::DependencyBudget,
     ) -> Vec<PypiDependency> {
-        let Some(deps_table) = poetry.get("dependencies").and_then(Value::as_table) else {
+        let Some(deps_table) =
+            ctx.section(poetry, "dependencies", Value::as_table, content, line_table)
+        else {
             return Vec::new();
         };
 
@@ -511,16 +573,21 @@ impl PypiParser {
         ctx: &IndexContext<'_>,
         budget: &mut deps_core::DependencyBudget,
     ) -> Vec<PypiDependency> {
-        let Some(groups_table) = poetry.get("group").and_then(Value::as_table) else {
+        let Some(groups_table) = ctx.section(poetry, "group", Value::as_table, content, line_table)
+        else {
             return Vec::new();
         };
 
         let mut dependencies = Vec::new();
         for (group_name_key, group_val) in groups_table {
-            let Some(deps_table) = group_val
-                .as_table()
-                .and_then(|group| group.get("dependencies"))
-                .and_then(Value::as_table)
+            let Some(group) = group_val.as_table() else {
+                if budget.allow() {
+                    ctx.record_wrong_section(group_name_key, content, line_table);
+                }
+                continue;
+            };
+            let Some(deps_table) =
+                ctx.section(group, "dependencies", Value::as_table, content, line_table)
             else {
                 continue;
             };
@@ -542,6 +609,8 @@ impl PypiParser {
     ///
     /// Shared by Poetry's dependency/group tables and Pipfile's `[packages]`/`[dev-packages]`;
     /// `ctx.dialect` selects the key spellings. A malformed entry is logged and skipped.
+    /// Poetry's multiple-constraints form yields one dependency per constraint, each under the
+    /// same name range and restricted from bulk rewrites (#2196).
     pub(super) fn parse_dependency_table<'t>(
         &self,
         entries: impl IntoIterator<Item = (&'t toml_span::value::Key<'t>, &'t Value<'t>)>,
@@ -553,26 +622,42 @@ impl PypiParser {
     ) -> Vec<PypiDependency> {
         let mut dependencies = Vec::new();
         for (name_key, value) in entries {
-            if !budget.allow() {
-                continue;
-            }
             let name = &name_key.name;
-            let position = span_start(content, line_table, name_key.span);
-
-            match self.parse_table_dependency(name, value, Some(position), content, line_table, ctx)
+            let (declarations, rewrite_restriction) = match multiple_constraints(ctx.dialect, value)
             {
-                Ok(mut dep) => {
-                    dep.section = section.clone();
-                    dependencies.push(dep);
+                Some(elements) => (elements, Some(RewriteRestriction::OneOfMultipleConstraints)),
+                None => (std::slice::from_ref(value), None),
+            };
+
+            for declaration in declarations {
+                if !budget.allow() {
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to parse {} dependency '{}': {}",
-                        ctx.dialect.label(),
-                        super::truncate_for_log(name),
-                        e.reason_for_log()
-                    );
-                    if !is_multiple_constraints(ctx.dialect, value) {
+                let position = span_start(content, line_table, name_key.span);
+                match self.parse_table_dependency(
+                    name,
+                    declaration,
+                    Some(position),
+                    content,
+                    line_table,
+                    ctx,
+                ) {
+                    Ok(mut dep) => {
+                        dep.section = section.clone();
+                        if rewrite_restriction.is_some() {
+                            dep.version_range =
+                                constraint_version_range(declaration, content, line_table);
+                            dep.rewrite_restriction = rewrite_restriction;
+                        }
+                        dependencies.push(dep);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to parse {} dependency '{}': {}",
+                            ctx.dialect.label(),
+                            super::truncate_for_log(name),
+                            e.reason_for_log()
+                        );
                         ctx.record_invalid(
                             span_to_range(content, line_table, name_key.span),
                             name,
@@ -673,6 +758,7 @@ impl PypiParser {
                 index_route,
                 native_cooldown: None,
                 uv_index: None,
+                rewrite_restriction: None,
             });
         }
 
@@ -754,6 +840,7 @@ impl PypiParser {
                 index_route,
                 native_cooldown: None,
                 uv_index: None,
+                rewrite_restriction: None,
             });
         }
 
@@ -791,13 +878,30 @@ fn is_include_group(section: &PypiDependencySection, value: &Value<'_>) -> bool 
             .is_some_and(|table| table.contains_key("include-group"))
 }
 
-/// Whether `value` is Poetry's multiple-constraints form (an array of tables), which is valid
-/// even though this parser does not read it.
-fn is_multiple_constraints(dialect: TableDialect, value: &Value<'_>) -> bool {
-    matches!(dialect, TableDialect::Poetry)
-        && value.as_array().is_some_and(|items| {
-            !items.is_empty() && items.iter().all(|item| item.as_table().is_some())
-        })
+/// The constraints of Poetry's multiple-constraints form (a non-empty array of tables, one per
+/// environment), `None` for every other value.
+fn multiple_constraints<'t, 'de>(
+    dialect: TableDialect,
+    value: &'t Value<'de>,
+) -> Option<&'t [Value<'de>]> {
+    if !matches!(dialect, TableDialect::Poetry) {
+        return None;
+    }
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .filter(|items| !items.is_empty() && items.iter().all(|item| item.as_table().is_some()))
+}
+
+/// Span of the `version` string inside one constraint table.
+fn constraint_version_range(
+    constraint: &Value<'_>,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> Option<deps_core::position::Range> {
+    let version = constraint.as_table()?.get("version")?;
+    version.as_str()?;
+    Some(span_to_range(content, line_table, version.span))
 }
 
 /// Parses `content` as TOML under the shared nesting-depth guard.
@@ -1450,6 +1554,83 @@ django = { version = "^4.0", python = "^3.9" }
                     .map(deps_core::VersionReq::as_str),
                 Some("^4.0")
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_poetry_multiple_constraints_yields_one_restricted_dependency_each() {
+        use deps_core::Dependency;
+
+        let toml = r#"
+[tool.poetry.dependencies]
+foo = [
+  { version = "<=1.9", python = "^3.8" },
+  { version = "^2.0", python = ">=3.10" },
+]
+bar = "^1.0"
+"#;
+        let result = PypiParser::new().parse_content(toml, &test_uri()).unwrap();
+
+        let foo: Vec<_> = result
+            .dependencies
+            .iter()
+            .filter(|dep| dep.name == "foo")
+            .collect();
+        let requirements: Vec<_> = foo
+            .iter()
+            .map(|dep| {
+                let range = dep.version_range.expect("each constraint has its span");
+                let line = toml.lines().nth(range.start.line as usize).unwrap();
+                &line[range.start.character as usize..range.end.character as usize]
+            })
+            .collect();
+        assert_eq!(requirements, ["<=1.9", "^2.0"]);
+        assert_eq!(foo[0].name_range, foo[1].name_range);
+        assert!(
+            foo.iter().all(|dep| dep.rewrite_restriction()
+                == Some(RewriteRestriction::OneOfMultipleConstraints))
+        );
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .filter(|dep| dep.name == "bar")
+                .all(|dep| dep.rewrite_restriction().is_none())
+        );
+        assert!(result.invalid_declarations.is_empty());
+    }
+
+    #[test]
+    fn test_wrong_typed_sections_are_reported_at_their_bare_key() {
+        let reported = |toml: &str| {
+            let result = PypiParser::new().parse_content(toml, &test_uri()).unwrap();
+            assert!(result.dependencies.is_empty(), "{toml}");
+            result
+                .invalid_declarations
+                .into_iter()
+                .map(|occurrence| occurrence.key)
+                .collect::<Vec<_>>()
+        };
+
+        for (toml, key) in [
+            ("[build-system]\nrequires = \"setuptools\"\n", "requires"),
+            ("[project]\ndependencies = \"requests\"\n", "dependencies"),
+            (
+                "[project]\noptional-dependencies = 1\n",
+                "optional-dependencies",
+            ),
+            ("[project.optional-dependencies]\ndocs = 1\n", "docs"),
+            ("dependency-groups = []\n", "dependency-groups"),
+            ("[dependency-groups]\ntest = \"pytest\"\n", "test"),
+            ("[tool.poetry]\ndependencies = []\n", "dependencies"),
+            ("[tool.poetry]\ngroup = 1\n", "group"),
+            ("[tool.poetry.group]\ndev = 1\n", "dev"),
+            (
+                "[tool.poetry.group.dev]\ndependencies = 1\n",
+                "dependencies",
+            ),
+        ] {
+            assert_eq!(reported(toml), [key], "{toml}");
         }
     }
 

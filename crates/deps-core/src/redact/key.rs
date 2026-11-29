@@ -3,8 +3,8 @@
 //! error message), unlike [`super::url`]'s URL-specific redaction.
 
 use super::url::{
-    is_authority_bearing_url, redact_userinfo_with_parsed, segment_has_credential_colon,
-    url_for_tracing_with_parsed,
+    is_authority_bearing_url, mask_prefixed_tokens, redact_userinfo_with_parsed,
+    segment_has_credential_colon, url_for_tracing_with_parsed,
 };
 
 /// Redacts a [`crate::ecosystem::BlockedRegistryOccurrence::declaration_key`] value for safe
@@ -53,6 +53,9 @@ use super::url::{
 /// known-realistic and known-adversarial leak shape found so far (#981, #993), but a
 /// sufficiently unusual `key` could in principle still slip past both `is_authority_bearing_url`
 /// and this shape check.
+///
+/// A value carrying no credential shape at all can still be a pasted token; a piece with a known
+/// token prefix and a body mixing upper case, lower case and digits is masked as `***`.
 ///
 /// # Examples
 ///
@@ -116,6 +119,11 @@ pub fn redact_declaration_key(key: &str) -> std::borrow::Cow<'_, str> {
             Some(idx) => std::borrow::Cow::Owned(key[..idx].to_string()),
             None => std::borrow::Cow::Borrowed(key),
         }
+    };
+    // A bare token carries no `@` for the shape gate above to see.
+    let redacted = match mask_prefixed_tokens(&redacted) {
+        std::borrow::Cow::Borrowed(_) => redacted,
+        std::borrow::Cow::Owned(masked) => std::borrow::Cow::Owned(masked),
     };
     // #1469: the credential-shape gate above has no opinion on control characters, so a
     // manifest-controlled `key` with no credential shape at all (e.g. a plain package name
@@ -432,6 +440,57 @@ pub fn is_credential_or_query_bearing(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// A token shaped like a real one, assembled here so no secret scanner sees one in source.
+    fn token(prefix: &str) -> String {
+        format!("{prefix}{}", "Ab1".repeat(8))
+    }
+
+    #[test]
+    fn redact_declaration_key_masks_a_bare_token_in_a_malformed_coordinate() {
+        for prefix in ["ghp_", "github_pat_", "glpat-"] {
+            let secret = token(prefix);
+            for key in [
+                secret.clone(),
+                format!("owner/{secret}"),
+                format!("actions/checkout@{secret}"),
+                format!("gitlab.example.com/group/{secret}"),
+                format!("component: {secret}"),
+            ] {
+                let redacted = redact_declaration_key(&key);
+                assert!(!redacted.contains(&secret), "{prefix}: {redacted}");
+                assert!(redacted.contains("***"), "{prefix}: {redacted}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_declaration_key_leaves_long_names_with_token_like_prefixes_unchanged() {
+        for key in [
+            "sk-video-processing2",
+            "npm_package_manager2",
+            "pypi-server-mirror-v2",
+            "hf_transformers_utils3",
+            "glpat-naming-style-guide1",
+            "SK-VIDEO-PROCESSING2",
+        ] {
+            assert_eq!(redact_declaration_key(key), key);
+        }
+    }
+
+    #[test]
+    fn redact_declaration_key_leaves_ordinary_names_unchanged() {
+        for key in [
+            "actions/checkout@v4",
+            "sk-lang",
+            "npm_thing",
+            "sk-learn-contrib-extension",
+            "Python3WebSpiderTest",
+            "group/project/glpat-docs",
+        ] {
+            assert_eq!(redact_declaration_key(key), key);
+        }
+    }
 
     /// #993 M5 (impl-critic on the first credential-shape fix): the carve-out used to inspect
     /// only the *last* `@` found by the old `find_credential_at`-based scan, so a trailing

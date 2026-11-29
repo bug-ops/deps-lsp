@@ -322,6 +322,7 @@ enum Prerelease {
 pub struct MockVersion {
     version: crate::ConcreteVersion,
     published_at: Option<crate::freshness::PublishTime>,
+    missing_publish_time: Option<crate::MissingPublishTime>,
     removal_status: crate::RemovalStatus,
     prerelease: Prerelease,
     license: Vec<String>,
@@ -336,6 +337,7 @@ impl MockVersion {
         Self {
             version: version.into(),
             published_at: None,
+            missing_publish_time: None,
             removal_status: crate::RemovalStatus::Available,
             prerelease: Prerelease::MarkerDefault,
             license: Vec::new(),
@@ -346,6 +348,13 @@ impl MockVersion {
     #[must_use]
     pub const fn with_published_at(mut self, published_at: crate::freshness::PublishTime) -> Self {
         self.published_at = Some(published_at);
+        self
+    }
+
+    /// Sets [`crate::Version::missing_publish_time`]'s return value.
+    #[must_use]
+    pub const fn with_missing_publish_time(mut self, missing: crate::MissingPublishTime) -> Self {
+        self.missing_publish_time = Some(missing);
         self
     }
 
@@ -399,6 +408,10 @@ impl crate::Version for MockVersion {
 
     fn published_at(&self) -> Option<crate::freshness::PublishTime> {
         self.published_at
+    }
+
+    fn missing_publish_time(&self) -> Option<crate::MissingPublishTime> {
+        self.missing_publish_time
     }
 
     fn license(&self) -> &[String] {

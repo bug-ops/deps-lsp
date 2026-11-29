@@ -2,7 +2,7 @@
 //! every LSP response builder consumes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use super::exemption::OperatorExemptions;
 #[cfg(all(doc, feature = "lsp-responses"))]
@@ -500,6 +500,45 @@ impl<'a> VersionData<'a> {
             suppression: None,
             advisory_exemptions: None,
             now: crate::freshness::PublishTime::now(),
+        }
+    }
+
+    /// This data as the planner sees it when judging held packages' substitutes in `cached`.
+    ///
+    /// `cached` replaces the registry data and [`Self::latest_status`] becomes the verdicts of
+    /// the substitutes ([`Self::fallback_status`]). A document that was checked for its latest
+    /// versions but has no substitute verdicts gets an empty map, so every substitute reads as
+    /// unverified instead of not needing a check.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::VersionData;
+    /// use deps_core::osv::LatestStatusMap;
+    /// use std::collections::HashMap;
+    ///
+    /// let cached = HashMap::new();
+    /// let substitutes = HashMap::new();
+    /// let resolved = HashMap::new();
+    /// let latest_status = LatestStatusMap::new();
+    /// let versions = VersionData::new(&cached, &resolved).with_latest_status(&latest_status);
+    /// let fallback = versions.for_fallback(&substitutes);
+    /// assert!(fallback.latest_status.is_some_and(|status| status.is_empty()));
+    /// ```
+    #[must_use]
+    pub fn for_fallback<'b>(self, cached: &'b CachedVersionsMap) -> VersionData<'b>
+    where
+        'a: 'b,
+    {
+        static NOTHING_VERIFIED: LazyLock<LatestStatusMap> = LazyLock::new(LatestStatusMap::new);
+        let latest_status: Option<&'b LatestStatusMap> = match self.fallback_status {
+            Some(status) => Some(status),
+            None => self.latest_status.map(|_| &*NOTHING_VERIFIED),
+        };
+        VersionData {
+            cached,
+            latest_status,
+            ..self
         }
     }
 

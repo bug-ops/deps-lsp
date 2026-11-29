@@ -308,7 +308,14 @@ run unbounded, regardless of the flag.
 
 A single `check` invocation inspects at most 50,000 files across every walked root; beyond
 that the walk stops and the report is marked truncated rather than silently
-under-reporting. A single manifest file larger than 10 MB is skipped with a warning rather
+under-reporting. A manifest reached by more than one path argument (for example `.` and
+`package.json`) is checked and reported once.
+
+A directory argument inside the working directory looks for Gradle version-catalog declarations
+and checks whether a discovered `deps.toml` is a catalog, up to the working directory, so a catalog
+declared from a sibling directory is recognized. A directory outside it is its own limit.
+
+A single manifest file larger than 10 MB is skipped with a warning rather
 than read in full (the same cap `deps-lsp` applies via `fs_probe::read_to_string_capped` — see
 [Architecture](architecture.md)).
 
@@ -415,16 +422,20 @@ deps-cli update --security-only Cargo.toml
 deps-cli update --config deps.toml Cargo.toml
 ```
 
-`<MANIFEST>` must resolve to exactly one manifest a registered ecosystem recognizes — a
-directory, a shell-glob expansion to more than one path, or an unrecognized file is an
-execution error (exit `2`). `update` never walks a tree the way `check` does, so it has no
+`<MANIFEST>` must resolve to exactly one manifest a registered ecosystem recognizes: a file, or a
+directory that contains exactly one. A directory with none or several, a shell-glob expansion to
+more than one path, or an unrecognized file is an execution error (exit `2`). A directory inside
+the working directory is searched for catalog declarations up to the working directory, as in
+`check`, so `update` can also target a catalog declared from a sibling directory. `update` never walks a tree the way `check` does, so it has no
 `--respect-gitignore`/`--follow-symlinks` flags: an explicitly named path is already an
 explicit choice.
 
 ### Default mode vs. `--security-only`
 
 - **Default mode** targets every dependency `check` would report `outdated`, rewriting its
-  declared requirement to the latest matching version — **unless that version was published
+  declared requirement to the latest matching version (Poetry's
+  [multiple constraints](ecosystems/pypi.md#poetry-multiple-constraints) are reported, never
+  written) — **unless that version was published
   within `freshness.cooldown_secs` of now** (default: 3 days, Dependabot's own default), in
   which case `update` targets the newest already-cooled-down, independently OSV-verified,
   floor-protected fallback candidate instead, when one exists (issue #1528). This is on by
@@ -1023,8 +1034,8 @@ writing.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown (reported as a `skipped` outcome, see above) |
-| `1` | At least one item the run *wanted* to fix but could not — an unsafe/unrecognized span, `requires-lockfile-update`, `unfixable`, or a cooldown-fallback candidate that was itself OSV-flagged/unverified (also under a package manager's release-age window) |
+| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown, including a Go `latest` whose [publish time could not be checked](ecosystems/go.md#when-a-date-cannot-be-checked) (reported as a `skipped` outcome, see above) |
+| `1` | At least one item the run *wanted* to fix but could not — an unsafe/unrecognized span, one of Poetry's multiple constraints, `requires-lockfile-update`, `unfixable`, or a cooldown-fallback candidate that was itself OSV-flagged/unverified (also under a package manager's release-age window) |
 | `2` | Execution error — a failed `--lockfile regenerate` step (report still printed), not a single recognized manifest, a registry required to classify the manifest was unreachable, a write/read failure, a symlinked manifest path (refused before any read, not just before the write), stale content detected before write, or `--security-only` combined with `network.offline`/vulnerability scanning disabled |
 
 An ignore rule, a `--package` exclusion, or a freshness-cooldown pause is something the run

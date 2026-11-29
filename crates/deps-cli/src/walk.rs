@@ -211,6 +211,13 @@ mod outcome {
             self.manifests.push(manifest);
         }
 
+        /// Keeps the first discovery of every manifest, as keyed by `manifest_identity`.
+        pub(super) fn dedup_manifests(&mut self) {
+            let mut seen = std::collections::HashSet::new();
+            self.manifests
+                .retain(|manifest| seen.insert(super::manifest_identity(manifest)));
+        }
+
         /// The single mutation point for `walk_errors` — sanitizes (#1304's chokepoint,
         /// folded in here per #1305) before storing, so every caller in `walk.rs` gets
         /// sanitization for free instead of calling a separate helper at each push site.
@@ -263,6 +270,10 @@ pub enum SymlinkPolicy {
 }
 
 /// Walks every path in `roots`.
+///
+/// A manifest reached by several roots (`.` and `package.json`) is listed once, as first
+/// discovered: two discoveries are the same when they read the same file from the same
+/// canonical location.
 ///
 /// Uses the `ignore` crate, routing every regular file through `registry.for_uri` (FR-002)
 /// unchanged from the LSP's own routing.
@@ -348,6 +359,51 @@ pub fn walk(
     )
 }
 
+/// The upper limit of catalog lookups for a directory root: the working directory when `dir`
+/// lies inside it, else `dir` itself.
+///
+/// Bounding at the working directory lets a directory argument inside it recognize catalogs
+/// declared from sibling directories, which have no common root below it without a `.git`.
+/// Returns `None` for a relative `dir` or one [`ClaimBound::new`] refuses.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::walk::lookup_bound;
+/// use deps_core::ecosystem::ClaimBound;
+///
+/// let workspace = std::env::temp_dir().join("workspace");
+/// let cwd = ClaimBound::new(&workspace);
+///
+/// assert_eq!(lookup_bound(&workspace.join("shared"), cwd.as_ref()), cwd);
+///
+/// let outside = std::env::temp_dir().join("other");
+/// assert_eq!(lookup_bound(&outside, cwd.as_ref()), ClaimBound::new(&outside));
+/// ```
+#[must_use]
+pub fn lookup_bound(dir: &Path, current_dir: Option<&ClaimBound>) -> Option<ClaimBound> {
+    let folded = deps_core::fs_probe::lexically_normalize(dir)?;
+    match current_dir {
+        Some(current) if folded.starts_with(current.dir()) => Some(current.clone()),
+        _ => ClaimBound::new(&folded),
+    }
+}
+
+/// What makes two discoveries one manifest: the file read, and the location that lock files and
+/// configuration are resolved from. A path that cannot be canonicalized is compared as spelled.
+///
+/// The ecosystem is deliberately not part of the key: routing follows the location, so a second
+/// discovery of the same location is a repeat, and the first one wins.
+fn manifest_identity(manifest: &DiscoveredManifest) -> (PathBuf, PathBuf) {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let location = match (manifest.uri_path.parent(), manifest.uri_path.file_name()) {
+        (Some(parent), Some(name)) => canonical(parent).join(name),
+        _ => manifest.uri_path.clone(),
+    };
+    (canonical(&manifest.path), location)
+}
+
 /// [`walk`]'s implementation, parameterized over the walked-entry cap so a test can exercise
 /// truncation against a small fixture instead of needing a real `MAX_WALKED_FILES`-sized tree
 /// (spec 062 review, tester gap 2).
@@ -421,8 +477,8 @@ fn walk_with_limit(
             continue;
         }
 
-        // A walked root caps the catalog lookups of everything found under it.
-        ctx.bound = ClaimBound::new(&absolute_root);
+        // Caps the catalog lookups of everything found under this root.
+        ctx.bound = lookup_bound(&absolute_root, current_dir.as_ref());
 
         // Short-circuit a broken/non-file-target manifest-shaped symlink root via the same
         // `classify_symlink` the walk uses, so it can't both fall through as a directory walk
@@ -523,6 +579,9 @@ fn walk_with_limit(
         }
     }
 
+    // After every root: de-duplicating during the walk would hide a later root's declaring
+    // manifests from `walk_declared_manifests`.
+    ctx.outcome.dedup_manifests();
     ctx.outcome
 }
 
@@ -3298,5 +3357,67 @@ mod tests {
                 .map(|m| &m.display_path)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_walk_overlapping_roots_list_a_manifest_once() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        fs::write(dir.path().join("Cargo.toml"), "[package]\n").expect("write");
+
+        let outcome = walk(
+            &[dir.path().to_path_buf(), dir.path().join("Cargo.toml")],
+            &test_registry(),
+            GitignorePolicy::Ignore,
+            SymlinkPolicy::Skip,
+        );
+
+        assert_eq!(outcome.manifests().len(), 1);
+        assert_eq!(outcome.manifests()[0].display_path, Path::new("Cargo.toml"));
+        assert!(outcome.unrecognized_explicit_paths().is_empty());
+    }
+
+    /// One file read from two locations stays two manifests: lock files and configuration are
+    /// resolved from the location.
+    #[cfg(unix)]
+    #[test]
+    fn test_walk_keeps_a_symlinked_manifest_in_another_directory() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let real = dir.path().join("a").join("Cargo.toml");
+        let link = dir.path().join("b").join("Cargo.toml");
+        fs::create_dir(dir.path().join("a")).expect("mkdir a");
+        fs::create_dir(dir.path().join("b")).expect("mkdir b");
+        fs::write(&real, "[package]\n").expect("write");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+
+        let outcome = walk(
+            &[real, link],
+            &test_registry(),
+            GitignorePolicy::Ignore,
+            SymlinkPolicy::Follow,
+        );
+
+        assert_eq!(outcome.manifests().len(), 2);
+    }
+
+    #[test]
+    fn test_lookup_bound_widens_to_the_current_directory_only_from_inside() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cwd = ClaimBound::new(&dir.path().join("ws"));
+
+        assert_eq!(
+            lookup_bound(&dir.path().join("ws/sub/.."), cwd.as_ref()),
+            cwd
+        );
+        assert_eq!(
+            lookup_bound(&dir.path().join("ws/shared"), cwd.as_ref()),
+            cwd
+        );
+        let outside = dir.path().join("ws-other");
+        assert_eq!(
+            lookup_bound(&outside, cwd.as_ref()),
+            ClaimBound::new(&outside)
+        );
+        assert_eq!(lookup_bound(&outside, None), ClaimBound::new(&outside));
+        assert_eq!(lookup_bound(Path::new("relative"), cwd.as_ref()), None);
     }
 }

@@ -280,14 +280,20 @@ where
     let published_at = versions
         .cached_for(&key)
         .and_then(|cached| cached.published_at_of(&target));
+    let missing = versions
+        .cached_for(&key)
+        .and_then(|cached| cached.missing_publish_time_of(&target));
     let inside_window = crate::native_cooldown::NativeGate::for_dependency(dep, &key, &versions)
         .filter(|gate| gate.excludes(published_at, &target, gate.now()))
         .map(|gate| format!("; inside {}", gate.cooldown()))
         .or_else(|| {
-            let by = freshness_blocker(&versions, &key, &target, published_at, freshness)?;
+            let by = freshness_blocker(&versions, &key, &target, published_at, missing, freshness)?;
             let published_at = match by {
                 CooldownBlocker::Local { published_at } => Some(published_at),
                 CooldownBlocker::Gossip => published_at,
+                CooldownBlocker::PublishTimeUnknown => {
+                    return Some("; publish time could not be checked".to_string());
+                }
             };
             Some(published_at.map_or_else(
                 || "; inside the release cooldown (deps.dev/GOSSIP)".to_string(),
@@ -346,6 +352,7 @@ fn freshness_blocker(
     key: &PackageKey,
     version: &ConcreteVersion,
     published_at: Option<PublishTime>,
+    missing: Option<crate::MissingPublishTime>,
     freshness: crate::freshness::FreshnessSettings,
 ) -> Option<CooldownBlocker> {
     match cooldown_precedence(
@@ -353,6 +360,7 @@ fn freshness_blocker(
         key.normalized(),
         version.as_str(),
         published_at,
+        missing,
         freshness.cooldown()?,
         versions.now,
     ) {
@@ -1156,10 +1164,16 @@ where
 
     // Judged on live publish times so a release newer than the last fetch is covered too.
     let native_gate = crate::native_cooldown::NativeGate::for_dependency(dep, &key, versions);
-    let live_published_at: HashMap<&str, Option<PublishTime>> = registry_versions
-        .iter()
-        .map(|v| (v.version_string().as_str(), v.published_at()))
-        .collect();
+    let live_publish_data: HashMap<&str, (Option<PublishTime>, Option<crate::MissingPublishTime>)> =
+        registry_versions
+            .iter()
+            .map(|v| {
+                (
+                    v.version_string().as_str(),
+                    (v.published_at(), v.missing_publish_time()),
+                )
+            })
+            .collect();
 
     let mut targets = Vec::new();
     for item in display_items {
@@ -1171,19 +1185,32 @@ where
             );
             continue;
         }
-        let published_at = live_published_at
+        let (live_published_at, live_missing) = live_publish_data
             .get(item.version.as_str())
             .copied()
-            .flatten()
-            .or_else(|| {
-                versions
-                    .cached_for(&key)
-                    .and_then(|cached| cached.published_at_of(&item.version))
-            });
+            .unwrap_or_default();
+        let published_at = live_published_at.or_else(|| {
+            versions
+                .cached_for(&key)
+                .and_then(|cached| cached.published_at_of(&item.version))
+        });
+        let missing = live_missing.or_else(|| {
+            versions
+                .cached_for(&key)
+                .and_then(|cached| cached.missing_publish_time_of(&item.version))
+        });
         if native_gate
             .as_ref()
             .is_some_and(|gate| gate.excludes(published_at, &item.version, gate.now()))
-            || freshness_blocker(versions, &key, &item.version, published_at, freshness).is_some()
+            || freshness_blocker(
+                versions,
+                &key,
+                &item.version,
+                published_at,
+                missing,
+                freshness,
+            )
+            .is_some()
         {
             continue;
         }
@@ -2681,8 +2708,8 @@ mod tests {
             crate::EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        let vulnerable_key = keys.get(&deps[0].name_range()).unwrap().clone();
-        let patched_key = keys.get(&deps[1].name_range()).unwrap().clone();
+        let vulnerable_key = keys.get(deps[0]).unwrap().clone();
+        let patched_key = keys.get(deps[1]).unwrap().clone();
         assert_ne!(vulnerable_key, patched_key);
 
         let mut vulnerabilities = crate::osv::VulnerabilityMap::new();
@@ -3359,6 +3386,41 @@ mod tests {
             },
             &content,
             &EnrichingRegistry,
+            &MOCK_FORMATTER,
+        )
+        .await;
+
+        let titles: Vec<&str> = actions.iter().map(|a| a.title.as_str()).collect();
+        assert!(!titles.iter().any(|t| t.contains("2.0.0")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("1.5.0")), "{titles:?}");
+    }
+
+    #[tokio::test]
+    async fn refactor_actions_skip_a_version_whose_publish_time_was_lost() {
+        let (dep, version_range, content) = vulnerable_dep("1.0.0");
+        let parse_result = MockParseResult {
+            deps: vec![dep],
+            uri: crate::test_util::test_uri("/test/Cargo.toml"),
+        };
+        let cached = HashMap::new();
+        let resolved = HashMap::new();
+        let registry = crate::test_util::MockRegistry::new().with_versions(vec![
+            crate::test_util::MockVersion::new("2.0.0")
+                .with_missing_publish_time(crate::MissingPublishTime::LookupCut),
+            crate::test_util::MockVersion::new("1.5.0")
+                .with_published_at(PublishTime::from_unix_secs(1_000)),
+        ]);
+
+        let actions = generate_code_actions(
+            &parse_result,
+            version_range.start,
+            parse_result.uri(),
+            VersionData::new(&cached, &resolved),
+            crate::FreshnessSettings::Enabled {
+                cooldown: crate::CooldownWindow::from_secs(3_600),
+            },
+            &content,
+            &registry,
             &MOCK_FORMATTER,
         )
         .await;
@@ -4813,6 +4875,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );

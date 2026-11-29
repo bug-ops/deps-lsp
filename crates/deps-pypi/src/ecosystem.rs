@@ -28,12 +28,11 @@ use crate::parser::PypiParser;
 use crate::registry::PypiRegistry;
 
 #[cfg(feature = "lsp-responses")]
+use deps_core::fs_probe::{LeadingParent, lexically_fold};
+#[cfg(feature = "lsp-responses")]
 mod lsp;
 #[cfg(feature = "lsp-responses")]
-use lsp::{
-    VERSION_OPERATOR_CHARS, is_absolute_document_link_target, is_safe_document_link_target,
-    lexically_normalize,
-};
+use lsp::{VERSION_OPERATOR_CHARS, is_absolute_document_link_target, is_safe_document_link_target};
 
 /// Which manifest shape a URI's basename identifies, so `parse_manifest` can
 /// dispatch to the right parser method and report the right `file_type` on
@@ -434,8 +433,8 @@ impl TypedEcosystem for PypiEcosystem {
         // No workspace-root discovery exists for pypi today (`ParseResult::workspace_root`
         // is always `None` — see its field doc), so the containment check below is a no-op
         // until that lands; it activates automatically once a root is ever populated. Only
-        // an absolute root is usable: `lexically_normalize` assumes an absolute input (see
-        // its doc), and a relative root (e.g. `".."`) would normalize to `""`, against
+        // an absolute root is usable: `LeadingParent::Clamp` assumes an absolute input,
+        // and a relative root (e.g. `".."`) would normalize to `""`, against
         // which every path spuriously `starts_with` — silently defeating the containment
         // check instead of the intended skip-if-unknown fallback (#937 finding R2).
         //
@@ -449,7 +448,7 @@ impl TypedEcosystem for PypiEcosystem {
             .workspace_root
             .as_deref()
             .filter(|root| root.to_str().is_some_and(is_absolute_document_link_target))
-            .map(lexically_normalize);
+            .map(|root| lexically_fold(root, LeadingParent::Clamp));
 
         result
             .document_links
@@ -482,7 +481,8 @@ impl TypedEcosystem for PypiEcosystem {
                     );
                     return None;
                 }
-                let target_path = lexically_normalize(&base_dir.join(&link.target));
+                let target_path =
+                    lexically_fold(&base_dir.join(&link.target), LeadingParent::Clamp);
                 // `../requirements-base.txt` is a standard, legitimate pip layout
                 // (#937) — only reject once normalization proves the target escaped
                 // the workspace root entirely, not merely for containing `..`.
@@ -1695,7 +1695,7 @@ dependencies = []
 
         #[test]
         fn test_generate_document_links_accepts_path_that_climbs_to_root_then_reenters() {
-            // #937 (impl-critic C2/second pass): discriminates `lexically_normalize`'s
+            // #937 (impl-critic C2/second pass): discriminates the lexical folding's
             // pop-vs-push-back behavior on an unpoppable `..`, which the escape test above
             // does not — both variants reject every input there. Base `/project/sub`, root
             // `/project`, target `../../../project/x.txt`: after climbing past the root, the
@@ -2187,6 +2187,7 @@ dependencies = []
                     index_route: None,
                     native_cooldown: None,
                     uv_index: None,
+                    rewrite_restriction: None,
                 }],
                 workspace_root: None,
                 uri: deps_core::test_util::test_uri("/test/requirements.txt"),

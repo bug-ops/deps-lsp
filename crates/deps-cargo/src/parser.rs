@@ -97,7 +97,8 @@ pub struct CargoParseResult {
     /// (unlike [`Self::blocked_registries`]'s `INFORMATION` — a rejection, not merely a
     /// block), so it never degrades silently to only a `tracing::warn!`.
     pub rejected_registries: Vec<deps_core::RejectedRegistryOccurrence>,
-    /// Dependency entries whose value is neither a version string nor a table (#2181), read by
+    /// Dependency entries whose value is neither a version string nor a table (#2181), and
+    /// dependency sections that are not a table (#2204), read by
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
     /// `Some((kept, total))` once the manifest declared more dependencies than
@@ -303,11 +304,23 @@ pub fn parse_cargo_toml_with_context(
 
     // [target.<cfg-expr-or-triple>.dependencies/.dev-/.build-dependencies] (#392): each
     // [target] entry, keyed by a cfg expression or triple, can carry the same three kinds.
-    if let Some(target_val) = get_val(root_table, "target")
-        && let Some(target_table) = target_val.as_table()
-    {
-        for target_entry in target_table.values() {
-            if let Some(target_spec_table) = target_entry.as_table() {
+    if let Some(target_table) = section_table(
+        root_table,
+        "target",
+        content,
+        &line_table,
+        &mut invalid_declarations,
+        &mut budget,
+    ) {
+        for target_spec in target_table.keys() {
+            if let Some(target_spec_table) = section_table(
+                target_table,
+                &target_spec.name,
+                content,
+                &line_table,
+                &mut invalid_declarations,
+                &mut budget,
+            ) {
                 parse_dependency_kind_tables(
                     target_spec_table,
                     content,
@@ -321,11 +334,21 @@ pub fn parse_cargo_toml_with_context(
     }
 
     // [workspace.dependencies], for a workspace root Cargo.toml.
-    if let Some(workspace_val) = get_val(root_table, "workspace")
-        && let Some(workspace_table) = workspace_val.as_table()
-        && let Some(workspace_deps_val) = get_val(workspace_table, "dependencies")
-        && let Some(workspace_deps) = workspace_deps_val.as_table()
-    {
+    if let Some(workspace_table) = section_table(
+        root_table,
+        "workspace",
+        content,
+        &line_table,
+        &mut invalid_declarations,
+        &mut budget,
+    ) && let Some(workspace_deps) = section_table(
+        workspace_table,
+        "dependencies",
+        content,
+        &line_table,
+        &mut invalid_declarations,
+        &mut budget,
+    ) {
         dependencies.extend(parse_dependencies_section(
             workspace_deps,
             content,
@@ -361,6 +384,27 @@ pub fn parse_cargo_toml_with_context(
 
 fn get_val<'a>(table: &'a Table<'a>, key: &str) -> Option<&'a Value<'a>> {
     table.get(key)
+}
+
+/// The table under `key`; a present value of another type is reported once, at the key.
+fn section_table<'a>(
+    table: &'a Table<'a>,
+    key: &str,
+    content: &str,
+    line_table: &LineOffsetTable,
+    invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
+    budget: &mut deps_core::DependencyBudget,
+) -> Option<&'a Table<'a>> {
+    let (found, value) = table.get_key_value(key)?;
+    let section = value.as_table();
+    if section.is_none() && budget.allow() {
+        invalid.push(deps_core::InvalidDeclarationOccurrence {
+            range: span_to_range(content, line_table, found.span),
+            key: key.to_owned(),
+            reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+        });
+    }
+    section
 }
 
 /// Return type of [`resolve_alternate_registries`]: the newly-resolved indexes to register
@@ -622,43 +666,19 @@ fn parse_dependency_kind_tables(
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: &mut deps_core::DependencyBudget,
 ) {
-    if let Some(deps_val) = get_val(table, "dependencies")
-        && let Some(deps) = deps_val.as_table()
-    {
-        dependencies.extend(parse_dependencies_section(
-            deps,
-            content,
-            line_table,
-            CargoDependencySection::Dependencies,
-            invalid,
-            budget,
-        ));
-    }
-
-    if let Some(dev_deps_val) = get_val(table, "dev-dependencies")
-        && let Some(dev_deps) = dev_deps_val.as_table()
-    {
-        dependencies.extend(parse_dependencies_section(
-            dev_deps,
-            content,
-            line_table,
-            CargoDependencySection::DevDependencies,
-            invalid,
-            budget,
-        ));
-    }
-
-    if let Some(build_deps_val) = get_val(table, "build-dependencies")
-        && let Some(build_deps) = build_deps_val.as_table()
-    {
-        dependencies.extend(parse_dependencies_section(
-            build_deps,
-            content,
-            line_table,
+    for (key, section) in [
+        ("dependencies", CargoDependencySection::Dependencies),
+        ("dev-dependencies", CargoDependencySection::DevDependencies),
+        (
+            "build-dependencies",
             CargoDependencySection::BuildDependencies,
-            invalid,
-            budget,
-        ));
+        ),
+    ] {
+        if let Some(deps) = section_table(table, key, content, line_table, invalid, budget) {
+            dependencies.extend(parse_dependencies_section(
+                deps, content, line_table, section, invalid, budget,
+            ));
+        }
     }
 }
 
@@ -1072,6 +1092,34 @@ mod tests {
         let file_uri = Url::from_file_path(manifest_path).unwrap();
         let path_part = file_uri.as_str().strip_prefix("file://").unwrap();
         format!("{prefix}{path_part}").parse().unwrap()
+    }
+
+    /// #2204: a section that is not a table is reported once, at its bare key.
+    #[test]
+    fn test_wrong_typed_sections_are_reported() {
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                "dependencies = 5\ndev-dependencies = []\n",
+                &["dependencies", "dev-dependencies"],
+            ),
+            (
+                "[target.'cfg(unix)']\nbuild-dependencies = \"x\"\n",
+                &["build-dependencies"],
+            ),
+            ("[workspace]\ndependencies = 1\n", &["dependencies"]),
+            ("target = 1\nworkspace = \"x\"\n", &["target", "workspace"]),
+            ("[target]\n\"cfg(unix)\" = \"oops\"\n", &["cfg(unix)"]),
+        ];
+        for (content, keys) in cases {
+            let result = parse_cargo_toml(content, &test_url()).unwrap();
+            let reported: Vec<&str> = result
+                .invalid_declarations
+                .iter()
+                .map(|occurrence| occurrence.key.as_str())
+                .collect();
+            assert_eq!(reported, keys, "{content}");
+            assert!(result.dependencies.is_empty());
+        }
     }
 
     /// #1240: a duplicate table whose name is credential-shaped must not leak the credential

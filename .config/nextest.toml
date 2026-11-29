@@ -16,6 +16,12 @@ leak-timeout = "1s"
 filter = 'test(redacting_debug_compile_fail)'
 slow-timeout = { period = "60s", terminate-after = 8 }
 
+# #2198: these compare wall-clock ratios, so parallel tests in the same run skew them; each takes
+# every test thread and runs alone. Custom profiles inherit this override.
+[[profile.default.overrides]]
+filter = 'package(deps-core) & test(/^redact::url::tests::.*_is_linear_time$/)'
+threads-required = "num-test-threads"
+
 [profile.ci]
 retries = 2
 fail-fast = true

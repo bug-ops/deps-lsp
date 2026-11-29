@@ -36,14 +36,17 @@ use deps_core::parser::DependencySource;
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
-    ChainNotFound, DepsError, EcosystemId, EgressTier, ErrorOrigin, HttpCache, InvalidPackageName,
-    RegistryEndpoint, Result, is_dot_segment,
+    ChainNotFound, CooldownWindow, DepsError, EcosystemId, EgressTier, ErrorOrigin, FetchDeadline,
+    FreshnessSettings, HttpCache, InvalidPackageName, MissingPublishTime, PublishTime,
+    PublishTimeDemand, RegistryEndpoint, Result, is_dot_segment,
     lsp_helpers::warn_rejected_value,
     not_found_or as core_not_found_or,
     registry::{KeyShape, register_capped},
 };
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 const PROXY_BASE: &str = "https://proxy.golang.org";
 
@@ -79,6 +82,102 @@ enum GoRegistryTier {
     /// direct-VCS resolution mechanism, and `off` disallows downloads outright. The
     /// [`ProxyBypass`] records which of the reasons applies, for the reported not-found.
     Terminal(ProxyBypass),
+}
+
+/// Where the publish-date walk reads `.info` answers from.
+trait InfoSource {
+    /// The already-cached answer for `version`; costs no request.
+    fn cached(&self, version: &str) -> Option<Result<GoVersion>>;
+
+    /// Requests `version`'s answer.
+    fn fetch(&self, version: &str) -> impl Future<Output = Result<GoVersion>> + Send;
+}
+
+/// The `.info` endpoint of one hop for one module. Only for a hop that
+/// [`GoRegistry::dates_versions`]: it reads the baseline cache namespace.
+struct ProxyInfo<'a> {
+    registry: &'a GoRegistry,
+    module_path: &'a str,
+}
+
+impl InfoSource for ProxyInfo<'_> {
+    fn cached(&self, version: &str) -> Option<Result<GoVersion>> {
+        let url = version_url_at(&self.registry.proxy_base, self.module_path, version, "info");
+        let data = self.registry.cache.peek_cached(&url)?;
+        Some(parse_version_info(self.module_path, &data))
+    }
+
+    fn fetch(&self, version: &str) -> impl Future<Output = Result<GoVersion>> + Send {
+        self.registry.get_version_info(self.module_path, version)
+    }
+}
+
+/// Fills `published_at` on the newest stable entries of `versions` (sorted newest first),
+/// stopping at the first one older than `cooldown`, a failed lookup, [`MAX_INFO_REQUESTS`]
+/// requests or `cutoff`; the entries a failure or limit left undated are marked
+/// [`MissingPublishTime::LookupCut`].
+async fn date_newest(
+    source: &(impl InfoSource + Sync),
+    versions: &mut [GoVersion],
+    cooldown: CooldownWindow,
+    cutoff: Instant,
+) {
+    let now = PublishTime::now();
+    let mut requests = 0;
+    let mut stable = versions
+        .iter_mut()
+        .filter(|v| !v.retracted && !deps_core::Version::is_prerelease(*v));
+
+    while let Some(version) = stable.next() {
+        // The `/@latest` fallback entry already carries its date.
+        if version.published_at.is_none() {
+            let number = version.version.as_str();
+            let Some(info) = lookup_info(source, number, &mut requests, cutoff).await else {
+                for undated in std::iter::once(version).chain(stable) {
+                    undated.missing_publish_time = Some(MissingPublishTime::LookupCut);
+                }
+                return;
+            };
+            version.published_at = info.published_at;
+        }
+        match version.published_at {
+            Some(at) if !cooldown.contains(at.age_secs_from(now)) => return,
+            Some(_) => {}
+            None => version.missing_publish_time = Some(MissingPublishTime::LookupCut),
+        }
+    }
+}
+
+/// One `.info` lookup, cached answer first. `None` when it failed or hit the request cap or
+/// `cutoff`, which bound requests only.
+async fn lookup_info(
+    source: &(impl InfoSource + Sync),
+    version: &str,
+    requests: &mut usize,
+    cutoff: Instant,
+) -> Option<GoVersion> {
+    let info = if let Some(info) = source.cached(version) {
+        info
+    } else {
+        if *requests == MAX_INFO_REQUESTS || Instant::now() >= cutoff {
+            return None;
+        }
+        *requests += 1;
+        let Ok(info) = tokio::time::timeout_at(cutoff, source.fetch(version)).await else {
+            tracing::debug!("Go publish-date lookup ran out of time");
+            return None;
+        };
+        info
+    };
+    info.inspect_err(|error| tracing::debug!(%error, "Go publish-date lookup failed"))
+        .ok()
+}
+
+fn boxed(versions: Vec<GoVersion>) -> Vec<Box<dyn deps_core::Version>> {
+    versions
+        .into_iter()
+        .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
+        .collect()
 }
 
 /// Why a [`GoRegistryTier::Terminal`] hop issues no proxy request.
@@ -140,6 +239,13 @@ const MAX_MODULE_PATH_LENGTH: usize = 500;
 
 /// Maximum allowed version string length
 const MAX_VERSION_LENGTH: usize = 128;
+
+/// How long after the start of a fetch publish-date requests stop (`/@v/list` included) when
+/// the caller states no [`FetchDeadline`].
+const UNDEADLINED_LOOKUP_BUDGET: Duration = Duration::from_millis(800);
+
+/// Most `.info` requests one enrichment sends; cached responses do not count.
+const MAX_INFO_REQUESTS: usize = 16;
 
 /// Validates a module path for length and basic format.
 ///
@@ -565,7 +671,12 @@ impl GoRegistry {
     /// silently falling through on transport failure risks resolving a module through a
     /// fallback the user did not intend for the reachability state they are actually in.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(module_path)), level = "debug")]
-    async fn get_versions_chained(&self, module_path: &str) -> Result<Vec<GoVersion>> {
+    async fn get_versions_chained(
+        &self,
+        module_path: &str,
+        freshness: FreshnessSettings,
+        cutoff: Instant,
+    ) -> Result<Vec<GoVersion>> {
         // Hoisted once (code-review S4): the chain-fallback loop below can otherwise redact
         // `module_path` once per hop plus once more per `PackageNotFound` — idempotent
         // (`redact_declaration_key`'s own contract), so reusing the same redacted string is
@@ -590,7 +701,11 @@ impl GoRegistry {
 
         for (hop, next_sep) in hops.iter().zip(next_seps.iter()) {
             match hop.get_versions_with_latest_fallback(module_path).await {
-                Ok(versions) if !versions.is_empty() => return Ok(versions),
+                Ok(mut versions) if !versions.is_empty() => {
+                    hop.date_versions(module_path, &mut versions, freshness, cutoff)
+                        .await;
+                    return Ok(versions);
+                }
                 Ok(empty) => {
                     not_found.record_answered_empty();
                     record_miss(&mut last_miss, Ok(empty));
@@ -673,6 +788,119 @@ impl GoRegistry {
             .map_err(|e| not_found_or(e, module_path))?;
 
         parse_version_list(&data)
+    }
+
+    /// Like [`Self::get_versions`], but also dates the newest stable versions so the release
+    /// cooldown can hold them: `/@v/list` carries no publish dates (#2203).
+    ///
+    /// Only the canonical public proxy is asked, and only while `freshness` is enabled. Walking newest
+    /// first, it reads each `/@v/{version}.info` (cached responses first) until the first
+    /// version older than the cooldown window, a failed lookup, 16 requests, or 800 ms from the
+    /// start of the call (`Registry::get_versions_within` stops at the caller's
+    /// [`FetchDeadline::lookup_cutoff`] instead). Stable versions a failure or limit left undated report
+    /// [`MissingPublishTime::LookupCut`]; `.info` never changes, so later calls get further
+    /// through the cache.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_versions`]; a failed `.info` lookup is not an error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use deps_go::GoRegistry;
+    /// # use deps_core::{FreshnessSettings, HttpCache};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let registry = GoRegistry::new(Arc::new(HttpCache::new()));
+    ///
+    /// let versions = registry
+    ///     .get_versions_with("github.com/gin-gonic/gin", FreshnessSettings::default())
+    ///     .await
+    ///     .unwrap();
+    /// assert!(!versions.is_empty());
+    /// # }
+    /// ```
+    pub async fn get_versions_with(
+        &self,
+        module_path: &str,
+        freshness: FreshnessSettings,
+    ) -> Result<Vec<GoVersion>> {
+        let cutoff = Instant::now() + UNDEADLINED_LOOKUP_BUDGET;
+        self.get_versions_dated(module_path, freshness, cutoff)
+            .await
+    }
+
+    /// [`Self::get_versions_with`] with publish-date requests stopping at `cutoff`.
+    async fn get_versions_dated(
+        &self,
+        module_path: &str,
+        freshness: FreshnessSettings,
+        cutoff: Instant,
+    ) -> Result<Vec<GoVersion>> {
+        let mut versions = self.get_versions(module_path).await?;
+        self.date_versions(module_path, &mut versions, freshness, cutoff)
+            .await;
+        Ok(versions)
+    }
+
+    /// The versions of `name` from wherever `source` routes, dated until `cutoff`.
+    async fn get_versions_routed(
+        &self,
+        name: &deps_core::PackageName,
+        source: &DependencySource,
+        freshness: FreshnessSettings,
+        cutoff: Instant,
+    ) -> Result<Vec<Box<dyn deps_core::Version>>> {
+        let versions = match self.route(source) {
+            GoRoute::Chain(client) => {
+                client
+                    .get_versions_chained(name.as_str(), freshness, cutoff)
+                    .await?
+            }
+            GoRoute::Public => {
+                self.get_versions_dated(name.as_str(), freshness, cutoff)
+                    .await?
+            }
+            GoRoute::Unregistered => {
+                return Err(deps_core::registry::alternate_not_registered(name));
+            }
+        };
+        Ok(boxed(versions))
+    }
+
+    /// Whether this client's hop is the canonical public proxy, the only one asked for publish
+    /// dates: the built-in root, or an operator's own `GOPROXY` entry naming it.
+    fn dates_versions(&self) -> bool {
+        match self.tier {
+            GoRegistryTier::Public => true,
+            GoRegistryTier::Declared(RegistryTrust::Trusted) => self.proxy_base == PROXY_BASE,
+            GoRegistryTier::Declared(RegistryTrust::WorkspaceDeclared)
+            | GoRegistryTier::Terminal(_) => false,
+        }
+    }
+
+    /// Dates `versions` through this hop when it [`Self::dates_versions`] and `freshness` is
+    /// enabled.
+    #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(module_path)), level = "debug")]
+    async fn date_versions(
+        &self,
+        module_path: &str,
+        versions: &mut [GoVersion],
+        freshness: FreshnessSettings,
+        cutoff: Instant,
+    ) {
+        // A zero window (`--cooldown 0`) holds nothing, so no date is worth a request.
+        if let Some(cooldown) = freshness.cooldown().filter(|window| window.contains(0))
+            && self.dates_versions()
+        {
+            let source = ProxyInfo {
+                registry: self,
+                module_path,
+            };
+            date_newest(&source, versions, cooldown, cutoff).await;
+        }
     }
 
     /// Fetches version metadata from the `/@v/{version}.info` endpoint.
@@ -844,8 +1072,6 @@ impl GoRegistry {
     }
 }
 
-deps_core::impl_get_versions_with_passthrough!(GoRegistry, GoVersion);
-
 /// Version info response from proxy.golang.org.
 #[derive(Deserialize)]
 struct VersionInfo {
@@ -877,6 +1103,7 @@ fn parse_version_list(data: &[u8]) -> Result<Vec<GoVersion>> {
                 published_at: None,
                 is_pseudo,
                 retracted: false,
+                missing_publish_time: None,
             };
             (version, sort_key)
         })
@@ -924,6 +1151,7 @@ fn parse_version_info(module_path: &str, data: &[u8]) -> Result<GoVersion> {
         published_at: deps_core::PublishTime::parse_rfc3339(&info.time),
         is_pseudo,
         retracted: false,
+        missing_publish_time: None,
     })
 }
 
@@ -964,21 +1192,22 @@ impl deps_core::Registry for GoRegistry {
         freshness: deps_core::FreshnessSettings,
     ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn deps_core::Version>>>>
     {
-        Box::pin(async move {
-            match self.route(source) {
-                GoRoute::Chain(client) => {
-                    let versions = client.get_versions_chained(name.as_str()).await?;
-                    Ok(versions
-                        .into_iter()
-                        .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
-                        .collect())
-                }
-                GoRoute::Public => {
-                    deps_core::Registry::get_versions_with(self, name, freshness).await
-                }
-                GoRoute::Unregistered => Err(deps_core::registry::alternate_not_registered(name)),
-            }
-        })
+        let cutoff = Instant::now() + UNDEADLINED_LOOKUP_BUDGET;
+        Box::pin(self.get_versions_routed(name, source, freshness, cutoff))
+    }
+
+    /// Go reports no publish-time demand of its own, so `demand` is ignored; publish-date
+    /// requests stop at `deadline`'s lookup cutoff.
+    fn get_versions_within<'a>(
+        &'a self,
+        name: &'a deps_core::PackageName,
+        source: &'a DependencySource,
+        freshness: deps_core::FreshnessSettings,
+        _demand: PublishTimeDemand,
+        deadline: FetchDeadline,
+    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn deps_core::Version>>>>
+    {
+        Box::pin(self.get_versions_routed(name, source, freshness, deadline.lookup_cutoff()))
     }
 
     fn endpoint_for(
@@ -1013,12 +1242,16 @@ impl deps_core::Registry for GoRegistry {
         Box::pin(async move {
             match self.route(source) {
                 GoRoute::Chain(client) => {
-                    let versions: Vec<Box<dyn deps_core::Version>> = client
-                        .get_versions_chained(name.as_str())
-                        .await?
-                        .into_iter()
-                        .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
-                        .collect();
+                    // Undated: selection never reads publish dates.
+                    let versions = boxed(
+                        client
+                            .get_versions_chained(
+                                name.as_str(),
+                                FreshnessSettings::Disabled,
+                                Instant::now(),
+                            )
+                            .await?,
+                    );
                     let idx = deps_core::Registry::select_latest_matching(
                         client.as_ref(),
                         &versions,
@@ -1627,18 +1860,21 @@ mod tests {
                 published_at: None,
                 is_pseudo: true,
                 retracted: false,
+                missing_publish_time: None,
             },
             GoVersion {
                 version: "v1.5.0".into(),
                 published_at: None,
                 is_pseudo: false,
                 retracted: true,
+                missing_publish_time: None,
             },
             GoVersion {
                 version: "v1.0.0".into(),
                 published_at: None,
                 is_pseudo: false,
                 retracted: false,
+                missing_publish_time: None,
             },
         ];
 
@@ -1674,12 +1910,14 @@ mod tests {
                     published_at: None,
                     is_pseudo: false,
                     retracted: true,
+                    missing_publish_time: None,
                 }),
                 Box::new(GoVersion {
                     version: "v1.0.0".into(),
                     published_at: None,
                     is_pseudo: false,
                     retracted: false,
+                    missing_publish_time: None,
                 }),
             ];
             req: "*";
@@ -1706,12 +1944,14 @@ mod tests {
                 published_at: None,
                 is_pseudo: true,
                 retracted: false,
+                missing_publish_time: None,
             }),
             Box::new(GoVersion {
                 version: "v1.0.0-beta.1".into(),
                 published_at: None,
                 is_pseudo: false,
                 retracted: false,
+                missing_publish_time: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -2814,8 +3054,8 @@ mod tests {
     }
 
     /// A plain `DependencySource::Registry` source keeps the existing public-registry path
-    /// unchanged (NFR-005): `get_versions_from` routes it through `Registry::get_versions_with`
-    /// → the inherent `get_versions`, which only ever requests `/@v/list` (the `/@latest` fast
+    /// unchanged (NFR-005): `get_versions_from` routes it through the public root
+    /// → `GoRegistry::get_versions_dated`, which requests only `/@v/list` when it fails (the `/@latest` fast
     /// path belongs to `get_latest_matching`, not this call path — no mock for it here).
     ///
     /// #1034 (impl-critic S1): asserts the mock was actually hit (`assert_async`) and matches
@@ -2913,5 +3153,421 @@ mod tests {
             log.contains(&overflow_key),
             "the opaque hash must survive intact, not collapse to a redacted '***': {log}"
         );
+    }
+
+    const MODULE: &str = "example.com/lib";
+    const RECENT: &str = "2999-01-01T00:00:00Z";
+    const OLD: &str = "2020-01-01T00:00:00Z";
+
+    async fn mock_list(server: &mut mockito::Server, versions: &[String]) {
+        server
+            .mock("GET", "/example.com/lib/@v/list")
+            .with_body(versions.join("\n"))
+            .create_async()
+            .await;
+    }
+
+    async fn mock_info(
+        server: &mut mockito::Server,
+        version: &str,
+        time: &str,
+        hits: usize,
+    ) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                format!("/example.com/lib/@v/{version}.info").as_str(),
+            )
+            .with_body(format!(r#"{{"Version":"{version}","Time":"{time}"}}"#))
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    /// Mocks every `.info` request, expecting `hits` of them in total.
+    async fn mock_any_info(server: &mut mockito::Server, hits: usize) -> mockito::Mock {
+        server
+            .mock("GET", mockito::Matcher::Regex(r"\.info$".into()))
+            .with_body(format!(r#"{{"Version":"v1.0.0","Time":"{RECENT}"}}"#))
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    fn public_registry(server: &mockito::Server) -> GoRegistry {
+        GoRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url())
+    }
+
+    fn dated(versions: &[GoVersion]) -> Vec<&str> {
+        versions
+            .iter()
+            .filter(|v| v.published_at.is_some())
+            .map(|v| v.version.as_str())
+            .collect()
+    }
+
+    fn owned(versions: &[&str]) -> Vec<String> {
+        versions.iter().map(ToString::to_string).collect()
+    }
+
+    fn lookup_cut(versions: &[GoVersion]) -> Vec<&str> {
+        versions
+            .iter()
+            .filter(|v| {
+                deps_core::Version::missing_publish_time(*v) == Some(MissingPublishTime::LookupCut)
+            })
+            .map(|v| v.version.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn test_only_the_canonical_public_proxy_is_dated() {
+        let dates = |url: &str| {
+            trusted_registry(url)
+                .alternate_client("go-proxy:trusted")
+                .unwrap()
+                .dates_versions()
+        };
+        assert!(dates("https://proxy.golang.org"));
+        assert!(dates("https://proxy.golang.org/"));
+        assert!(!dates("https://goproxy.mycorp.example"));
+
+        let cache = Arc::new(HttpCache::new());
+        assert!(GoRegistry::new(Arc::clone(&cache)).dates_versions());
+        let GoProxyHop::Url(declared) = url_hop(PROXY_BASE, &all_policy()) else {
+            panic!("expected a URL hop");
+        };
+        assert!(!GoRegistry::with_base(Arc::clone(&cache), &declared, Vec::new()).dates_versions());
+        assert!(!GoRegistry::terminal(cache, Vec::new(), ProxyBypass::Off).dates_versions());
+    }
+
+    #[tokio::test]
+    async fn test_chain_dates_through_the_answering_hop() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.0.0"])).await;
+        let info = mock_info(&mut server, "v1.0.0", RECENT, 1).await;
+        let chain = GoRegistry::terminal(
+            Arc::new(HttpCache::new()),
+            vec![(
+                ChainSeparator::NotFoundOnly,
+                Arc::new(public_registry(&server)),
+            )],
+            ProxyBypass::Direct,
+        );
+
+        let versions = chain
+            .get_versions_chained(
+                MODULE,
+                FreshnessSettings::default(),
+                Instant::now() + UNDEADLINED_LOOKUP_BUDGET,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(dated(&versions), ["v1.0.0"]);
+        info.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_enrichment_stops_at_first_version_outside_the_window() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.0.0", "v1.1.0", "v1.2.0"])).await;
+        let newest = mock_info(&mut server, "v1.2.0", RECENT, 1).await;
+        let old = mock_info(&mut server, "v1.1.0", OLD, 1).await;
+        let beyond = mock_info(&mut server, "v1.0.0", OLD, 0).await;
+
+        let versions = public_registry(&server)
+            .get_versions_with(MODULE, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        assert_eq!(dated(&versions), ["v1.2.0", "v1.1.0"]);
+        assert!(lookup_cut(&versions).is_empty());
+        assert_eq!(versions.len(), 3);
+        newest.assert_async().await;
+        old.assert_async().await;
+        beyond.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_enrichment_skips_prerelease_and_pseudo_versions() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(
+            &mut server,
+            &owned(&[
+                "v1.0.0",
+                "v1.1.0-rc.1",
+                "v1.2.1-0.20240101000000-abcdefabcdef",
+            ]),
+        )
+        .await;
+        let stable = mock_info(&mut server, "v1.0.0", RECENT, 1).await;
+        let unstable = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"(rc\.1|abcdef)\.info$".into()),
+            )
+            .expect(0)
+            .create_async()
+            .await;
+
+        let versions = public_registry(&server)
+            .get_versions_with(MODULE, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        assert_eq!(dated(&versions), ["v1.0.0"]);
+        stable.assert_async().await;
+        unstable.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_enrichment_request_cap_and_cache_progress() {
+        let mut server = mockito::Server::new_async().await;
+        let list: Vec<String> = (0..20).map(|minor| format!("v1.{minor}.0")).collect();
+        mock_list(&mut server, &list).await;
+        let info = mock_any_info(&mut server, 20).await;
+        let registry = public_registry(&server);
+        let fetch = || registry.get_versions_with(MODULE, FreshnessSettings::default());
+
+        let first = fetch().await.unwrap();
+        assert_eq!(dated(&first).len(), MAX_INFO_REQUESTS);
+        assert_eq!(lookup_cut(&first), ["v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"]);
+        let second = fetch().await.unwrap();
+        assert_eq!(dated(&second).len(), 20);
+        assert!(lookup_cut(&second).is_empty());
+        assert_eq!(dated(&fetch().await.unwrap()).len(), 20);
+        info.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_enrichment_failure_leaves_the_rest_undated() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.0.0", "v1.1.0"])).await;
+        let failing = server
+            .mock("GET", "/example.com/lib/@v/v1.1.0.info")
+            .with_status(500)
+            .create_async()
+            .await;
+        let beyond = mock_info(&mut server, "v1.0.0", RECENT, 0).await;
+
+        let versions = public_registry(&server)
+            .get_versions_with(MODULE, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        assert!(dated(&versions).is_empty());
+        assert_eq!(lookup_cut(&versions), ["v1.1.0", "v1.0.0"]);
+        failing.assert_async().await;
+        beyond.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_enrichment_timeout_leaves_the_rest_undated() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.0.0"])).await;
+        server
+            .mock("GET", "/example.com/lib/@v/v1.0.0.info")
+            .with_chunked_body(|writer| {
+                std::thread::sleep(UNDEADLINED_LOOKUP_BUDGET * 3);
+                writer.write_all(br#"{"Version":"v1.0.0","Time":"2999-01-01T00:00:00Z"}"#)
+            })
+            .create_async()
+            .await;
+
+        let versions = public_registry(&server)
+            .get_versions_with(MODULE, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        assert!(dated(&versions).is_empty());
+        assert_eq!(lookup_cut(&versions), ["v1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn test_no_info_requests_when_freshness_disabled_or_proxy_is_not_canonical() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.0.0"])).await;
+        let info = mock_any_info(&mut server, 0).await;
+
+        let disabled = public_registry(&server)
+            .get_versions_with(MODULE, FreshnessSettings::Disabled)
+            .await
+            .unwrap();
+        let declared = trusted_registry(&server.url())
+            .alternate_client("go-proxy:trusted")
+            .unwrap()
+            .get_versions_with(MODULE, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(WorkspaceRegistryAccess::All);
+        let GoProxyHop::Url(url) = url_hop(&server.url(), &all_policy()) else {
+            panic!("expected a URL hop");
+        };
+        let workspace = GoRegistry::with_base(cache, &url, Vec::new())
+            .get_versions_with(MODULE, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        let zero_window = public_registry(&server)
+            .get_versions_with(
+                MODULE,
+                FreshnessSettings::Enabled {
+                    cooldown: CooldownWindow::from_secs(0),
+                },
+            )
+            .await
+            .unwrap();
+
+        for versions in [disabled, declared, workspace, zero_window] {
+            assert_eq!(versions.len(), 1);
+            assert!(dated(&versions).is_empty());
+            assert!(lookup_cut(&versions).is_empty());
+        }
+        info.assert_async().await;
+    }
+
+    /// An `.info` source with a fixed latency in virtual time; the first `cached` versions
+    /// of a `v1.{minor}.0` list answer without a request.
+    struct FakeInfo {
+        latency: Duration,
+        cached: usize,
+        started: std::sync::Mutex<Vec<Instant>>,
+    }
+
+    impl FakeInfo {
+        fn new(latency_ms: u64, cached: usize) -> Self {
+            Self {
+                latency: Duration::from_millis(latency_ms),
+                cached,
+                started: std::sync::Mutex::default(),
+            }
+        }
+
+        fn requests(&self) -> Vec<Instant> {
+            self.started.lock().unwrap().clone()
+        }
+
+        fn answer(version: &str) -> Result<GoVersion> {
+            parse_version_info(
+                MODULE,
+                format!(r#"{{"Version":"{version}","Time":"{RECENT}"}}"#).as_bytes(),
+            )
+        }
+    }
+
+    impl InfoSource for FakeInfo {
+        fn cached(&self, version: &str) -> Option<Result<GoVersion>> {
+            let minor: usize = version.split('.').nth(1)?.parse().ok()?;
+            (minor < self.cached).then(|| Self::answer(version))
+        }
+
+        async fn fetch(&self, version: &str) -> Result<GoVersion> {
+            self.started.lock().unwrap().push(Instant::now());
+            tokio::time::sleep(self.latency).await;
+            Self::answer(version)
+        }
+    }
+
+    /// `v1.0.0` upwards, listed oldest first so the cached ones are reached first.
+    fn undated_list(len: usize) -> Vec<GoVersion> {
+        let list: Vec<String> = (0..len).map(|minor| format!("v1.{minor}.0")).collect();
+        let mut versions = parse_version_list(list.join("\n").as_bytes()).unwrap();
+        versions.reverse();
+        versions
+    }
+
+    fn deadline_of(secs: u64) -> FetchDeadline {
+        FetchDeadline::starting_now(
+            deps_core::policy_config::FetchTimeout::try_from_secs(secs).unwrap(),
+        )
+    }
+
+    async fn walk(source: &FakeInfo, versions: &mut [GoVersion], cutoff: Instant) {
+        date_newest(source, versions, CooldownWindow::DEFAULT, cutoff).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_no_lookup_starts_after_the_cutoff_of_a_short_deadline() {
+        let started = Instant::now();
+        let deadline = deadline_of(1);
+        let source = FakeInfo::new(300, 0);
+        let mut versions = undated_list(10);
+
+        walk(&source, &mut versions, deadline.lookup_cutoff()).await;
+
+        let cutoff = started + Duration::from_millis(800);
+        assert!(source.requests().iter().all(|at| *at < cutoff));
+        assert_eq!(dated(&versions).len(), 2);
+        assert_eq!(lookup_cut(&versions).len(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_longer_deadline_dates_a_partial_list_before_the_timeout() {
+        let started = Instant::now();
+        let deadline = deadline_of(5);
+        let source = FakeInfo::new(500, 0);
+        let mut versions = undated_list(12);
+
+        walk(&source, &mut versions, deadline.lookup_cutoff()).await;
+
+        assert!(Instant::now() < started + Duration::from_secs(5));
+        let reached = dated(&versions).len();
+        assert!((7..=8).contains(&reached), "{reached}");
+        assert_eq!(lookup_cut(&versions).len(), 12 - reached);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cached_answers_make_no_request_and_do_not_count() {
+        let source = FakeInfo::new(1, 5);
+        let mut versions = undated_list(MAX_INFO_REQUESTS + 8);
+
+        walk(&source, &mut versions, deadline_of(5).lookup_cutoff()).await;
+
+        assert_eq!(source.requests().len(), MAX_INFO_REQUESTS);
+        assert_eq!(dated(&versions).len(), MAX_INFO_REQUESTS + 5);
+
+        let past_cutoff = FakeInfo::new(1, 5);
+        let mut versions = undated_list(8);
+        walk(&past_cutoff, &mut versions, Instant::now()).await;
+
+        assert!(past_cutoff.requests().is_empty());
+        assert_eq!(dated(&versions).len(), 5);
+        assert_eq!(lookup_cut(&versions).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_list_arriving_after_the_cutoff_sends_no_info_request() {
+        use deps_core::Registry;
+
+        let mut server = mockito::Server::new_async().await;
+        let deadline = deadline_of(1);
+        server
+            .mock("GET", "/example.com/lib/@v/list")
+            .with_chunked_body(move |writer| {
+                std::thread::sleep(Duration::from_millis(900));
+                writer.write_all(b"v1.0.0\nv1.1.0\n")
+            })
+            .create_async()
+            .await;
+        let info = mock_any_info(&mut server, 0).await;
+
+        let versions = public_registry(&server)
+            .get_versions_within(
+                &deps_core::PackageName::new(MODULE),
+                &DependencySource::Registry,
+                FreshnessSettings::default(),
+                PublishTimeDemand::NotRequired,
+                deadline,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().all(|v| v.published_at().is_none()
+            && v.missing_publish_time() == Some(MissingPublishTime::LookupCut)));
+        info.assert_async().await;
     }
 }

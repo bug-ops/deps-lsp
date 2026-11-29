@@ -27,8 +27,14 @@ pub struct PinNoun {
 
 /// Manifest edits bringing every safely-editable outdated dependency to `latest`.
 ///
-/// Delegates to [`crate::edit::collect_update_edits`], which classifies every dependency via
-/// [`crate::edit::collect_update_candidates`] and keeps only its
+/// Any non-planned `latest` under a hold with an eligible version is replaced by that version.
+///
+/// `reparse` re-reads an edited scratch copy so a substitute edit is written only when it is
+/// proven to exclude every newer version. Plans exactly as `deps-cli update` does, so the lens,
+/// its command and the CLI write the same edits (CLI-only `--package`/`[update].ignore` filters
+/// and LSP suppression aside).
+///
+/// Classifies every dependency via [`crate::edit::collect_update_candidates`] and keeps only its
 /// [`UpdateCandidate::Planned`](crate::edit::UpdateCandidate::Planned) subset (deduped). A
 /// dependency is included when all of the following hold:
 /// - it declares a `version_range` (a span to rewrite exists);
@@ -157,6 +163,7 @@ pub struct PinNoun {
 ///     VersionData::new(&cached, &resolved),
 ///     deps_core::FreshnessSettings::Disabled,
 ///     &MockFormatter,
+///     &|_: &str| None,
 /// );
 ///
 /// assert_eq!(edits.len(), 1);
@@ -168,6 +175,7 @@ pub fn collect_update_all_edits<P, F>(
     versions: VersionData<'_>,
     freshness: crate::freshness::FreshnessSettings,
     formatter: &F,
+    reparse: &dyn crate::edit::ManifestReparse,
 ) -> Vec<TextEdit>
 where
     P: TypedParseResult,
@@ -176,15 +184,22 @@ where
     let suppression = versions
         .suppression
         .map_or_default(|set| set.resolve(formatter));
-    crate::edit::collect_update_edits(parse_result, content, versions, freshness, formatter)
-        .into_iter()
-        .filter(|planned| {
-            !suppression
-                .for_package(planned.key.normalized())
-                .hides_outdated()
-        })
-        .map(|planned| planned.edit.into())
-        .collect()
+    crate::edit::collect_bulk_updates(
+        parse_result,
+        content,
+        versions,
+        freshness,
+        formatter,
+        reparse,
+    )
+    .into_iter()
+    .filter(|planned| {
+        !suppression
+            .for_package(planned.key.normalized())
+            .hides_outdated()
+    })
+    .map(|planned| planned.edit.into())
+    .collect()
 }
 
 impl From<crate::edit::ManifestEdit> for TextEdit {
@@ -206,108 +221,33 @@ impl crate::edit::EditSpan for TextEdit {
     }
 }
 
-/// Zero or one lens for the document, bound to `command_id`.
+/// Zero or one "Update N outdated" lens for the document, bound to `command_id`.
 ///
-/// Delegates to [`collect_update_all_edits`] for the count in the lens title — the same
-/// call the command handler makes to produce the edits it applies, so `title N == edits
-/// applied` holds by construction rather than by two implementations agreeing. Returns no
-/// lens when there is nothing to update: a permanent line-0 annotation on every
-/// up-to-date manifest would be noise.
+/// The caller takes `count` from the very edits its command applies
+/// ([`collect_update_all_edits`]), so the title and the edits cannot disagree. Returns no lens
+/// when `count` is zero: a permanent line-0 annotation on every up-to-date manifest would be
+/// noise.
 ///
 /// # Examples
 ///
 /// ```
-/// use deps_core::lsp_helpers::{
-///     generate_code_lenses, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-///     OsvNaming, PackageNaming, PackageRendering, RequirementResolution, SourcePolicy,
-///     VersionData,
-/// };
-/// use deps_core::{ConcreteVersion, Dependency, PackageName, ParseResult, TypedParseResult};
-/// use std::collections::HashMap;
+/// use deps_core::lsp_helpers::update_all_lens;
 ///
-/// struct MockFormatter;
-/// impl PackageNaming for MockFormatter {}
-/// impl PackageRendering for MockFormatter {
-///     fn format_version_for_text_edit(&self, version: &ConcreteVersion) -> String {
-///         version.to_string()
-///     }
-///     fn package_url(&self, name: &PackageName) -> String {
-///         format!("https://example.com/{}", name.as_str())
-///     }
-/// }
-/// impl RequirementResolution for MockFormatter {}
-/// impl DiagnosticMessages for MockFormatter {}
-/// impl DiagnosticPolicy for MockFormatter {}
-/// impl SourcePolicy for MockFormatter {}
-/// impl OsvNaming for MockFormatter {}
-/// impl DependencyFormatter for MockFormatter {
-///     type Dep = EmptyDependency;
-/// }
+/// let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
+/// assert!(update_all_lens(0, &uri, "deps-lsp.updateAllOutdated").is_none());
 ///
-/// // An empty parse result yields no outdated dependencies, so no lens is generated.
-/// # struct EmptyDependency;
-/// # deps_core::impl_unprobed_dependency!(EmptyDependency);
-/// # impl Dependency for EmptyDependency {
-/// #     fn name(&self) -> &PackageName { unreachable!() }
-/// #     fn name_range(&self) -> deps_core::position::Range { unreachable!() }
-/// #     fn version_requirement(&self) -> Option<&deps_core::VersionReq> { None }
-/// #     fn version_range(&self) -> Option<deps_core::position::Range> { None }
-/// #     fn source(&self) -> deps_core::parser::DependencySource {
-/// #         deps_core::parser::DependencySource::Registry
-/// #     }
-/// # }
-/// # struct EmptyParseResult { uri: url::Url }
-/// # impl TypedParseResult for EmptyParseResult {
-/// #     type Dep = EmptyDependency;
-/// #     fn own_dependencies(&self) -> &[EmptyDependency] { &[] }
-/// # }
-/// # impl deps_core::ParseResult for EmptyParseResult {
-/// #     fn dependencies(&self) -> Vec<&dyn deps_core::Dependency> { vec![] }
-/// #     fn workspace_root(&self) -> Option<&std::path::Path> { None }
-/// #     fn uri(&self) -> &url::Url { &self.uri }
-/// # }
-/// let parse_result = EmptyParseResult { uri: deps_core::test_util::test_uri("/test/Cargo.toml") };
-/// let cached = HashMap::new();
-/// let resolved = HashMap::new();
-///
-/// let lenses = generate_code_lenses(
-///     &parse_result,
-///     "",
-///     VersionData::new(&cached, &resolved),
-///     deps_core::FreshnessSettings::Disabled,
-///     &MockFormatter,
-///     parse_result.uri(),
-///     "deps-lsp.updateAllOutdated",
-/// );
-///
-/// assert!(lenses.is_empty());
+/// let lens = update_all_lens(1, &uri, "deps-lsp.updateAllOutdated").unwrap();
+/// assert_eq!(lens.command.unwrap().title, "Update 1 outdated dependency");
 /// ```
-pub fn generate_code_lenses<P, F>(
-    parse_result: &P,
-    content: &str,
-    versions: VersionData<'_>,
-    freshness: crate::freshness::FreshnessSettings,
-    formatter: &F,
-    uri: &url::Url,
-    command_id: &str,
-) -> Vec<CodeLens>
-where
-    P: TypedParseResult,
-    F: DependencyFormatter<Dep = P::Dep>,
-{
-    let edits = collect_update_all_edits(parse_result, content, versions, freshness, formatter);
-    if edits.is_empty() {
-        return Vec::new();
-    }
-
-    let count = edits.len();
-    let title = if count == 1 {
-        "Update 1 outdated dependency".to_string()
-    } else {
-        format!("Update {count} outdated dependencies")
+#[must_use]
+pub fn update_all_lens(count: usize, uri: &url::Url, command_id: &str) -> Option<CodeLens> {
+    let title = match count {
+        0 => return None,
+        1 => "Update 1 outdated dependency".to_string(),
+        _ => format!("Update {count} outdated dependencies"),
     };
 
-    vec![CodeLens {
+    Some(CodeLens {
         range: Range::new(Position::new(0, 0), Position::new(0, 0)),
         command: Some(Command {
             title,
@@ -315,7 +255,7 @@ where
             arguments: Some(vec![serde_json::json!({ "uri": uri.as_str() })]),
         }),
         data: None,
-    }]
+    })
 }
 
 /// Zero or one lens for the bulk "Pin N {noun} to commit SHA" command, from an
@@ -511,19 +451,12 @@ mod tests {
                 versions,
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
 
-            let lenses = generate_code_lenses(
-                &pr,
-                content,
-                versions,
-                crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER.for_dependency(),
-                pr.uri(),
-                "deps-lsp.updateAllOutdated",
-            );
-            assert!(lenses.is_empty());
+            let lens = update_all_lens(edits.len(), pr.uri(), "deps-lsp.updateAllOutdated");
+            assert!(lens.is_none());
         }
 
         #[test]
@@ -551,6 +484,7 @@ mod tests {
                 versions,
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(edits.len(), 2);
             assert_eq!(edits[0].range, range(0, 9, 0, 14));
@@ -564,17 +498,9 @@ mod tests {
                 MOCK_FORMATTER.format_version_for_text_edit(&ConcreteVersion::new("1.3.0"))
             );
 
-            let lenses = generate_code_lenses(
-                &pr,
-                content,
-                versions,
-                crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER.for_dependency(),
-                pr.uri(),
-                "deps-lsp.updateAllOutdated",
-            );
-            assert_eq!(lenses.len(), 1);
-            let command = lenses[0].command.as_ref().expect("lens has a command");
+            let lens = update_all_lens(edits.len(), pr.uri(), "deps-lsp.updateAllOutdated")
+                .expect("a lens for two edits");
+            let command = lens.command.as_ref().expect("lens has a command");
             assert_eq!(command.title, "Update 2 outdated dependencies");
             assert_eq!(command.command, "deps-lsp.updateAllOutdated");
         }
@@ -591,18 +517,18 @@ mod tests {
             let resolved = HashMap::new();
             let versions = VersionData::new(&cached, &resolved);
 
-            let lenses = generate_code_lenses(
+            let edits = collect_update_all_edits(
                 &pr,
                 content,
                 versions,
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
-                pr.uri(),
-                "deps-lsp.updateAllOutdated",
+                &|_: &str| None,
             );
-            assert_eq!(lenses.len(), 1);
+            let lens = update_all_lens(edits.len(), pr.uri(), "deps-lsp.updateAllOutdated")
+                .expect("a lens for one edit");
             assert_eq!(
-                lenses[0].command.as_ref().unwrap().title,
+                lens.command.as_ref().unwrap().title,
                 "Update 1 outdated dependency"
             );
         }
@@ -624,6 +550,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
         }
@@ -648,6 +575,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(
                 edits.is_empty(),
@@ -672,6 +600,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
         }
@@ -695,6 +624,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(
                 edits.is_empty(),
@@ -719,6 +649,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
         }
@@ -742,6 +673,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
         }
@@ -765,6 +697,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
         }
@@ -789,6 +722,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &FloorFormatter,
+                &|_: &str| None,
             );
             assert_eq!(edits.len(), 1);
             assert_eq!(edits[0].new_text, "1.0.0-forced");
@@ -857,6 +791,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &NoOpFormatter,
+                &|_: &str| None,
             );
             assert!(edits.is_empty());
         }
@@ -884,6 +819,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(
                 edits.is_empty(),
@@ -914,6 +850,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(edits.len(), 1, "whitespace-only divergence must not skip");
         }
@@ -941,6 +878,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(
                 edits.len(),
@@ -973,6 +911,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(
                 edits.len(),
@@ -1004,6 +943,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(
                 edits.len(),
@@ -1035,6 +975,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(
                 edits.len(),
@@ -1066,6 +1007,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert!(
                 edits.is_empty(),
@@ -1101,6 +1043,7 @@ mod tests {
                 versions,
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             let diagnostics = generate_diagnostics_from_cache(
                 &pr,
@@ -1146,6 +1089,7 @@ mod tests {
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
             );
             assert_eq!(edits.len(), 1, "the overlapping later edit must be dropped");
         }

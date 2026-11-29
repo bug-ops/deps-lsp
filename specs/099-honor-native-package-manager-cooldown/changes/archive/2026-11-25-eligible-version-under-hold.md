@@ -21,7 +21,7 @@ related:
 # Delta: eligible version under a held latest
 
 > [!info] Scope
-> Issues #2190 and #2191. Merged into [[099-honor-native-package-manager-cooldown/spec|spec 099]] at spec sync (2026-11-25); PR pending.
+> Issues #2190 and #2191. Merged into [[099-honor-native-package-manager-cooldown/spec|spec 099]] at spec sync (2026-11-25); PR #2205.
 
 Terminology: `latest` is **held** when a native release-age window (**native hold**) or the freshness cooldown, local or GOSSIP (**freshness hold**), excludes it; the native hold takes precedence in the explanation. The **newest eligible version** is the first version, in the registry's newest-first order, that is older than `latest`, newer than the in-use floor, has a known publish time and is cleared by both the freshness cooldown (when enabled) and the native window.
 

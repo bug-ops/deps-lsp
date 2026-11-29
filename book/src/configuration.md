@@ -391,7 +391,9 @@ An invalid `GITLAB_TOKEN_HOST` disables the token entirely. See
 > per-ecosystem override. Coverage depth varies with what each registry exposes (e.g. Deno's
 > `jsr:` specifiers get full coverage at no extra request cost; Swift, GitHub Actions, and
 > Maven/Gradle have partial coverage since their APIs don't expose per-version publish dates
-> directly). See [Swift/GitHub Actions Release-Freshness Coverage](ecosystems/swift.md#release-freshness-coverage-shared-with-github-actions)
+> directly). Go release dates are
+> [fetched through the public proxy only](ecosystems/go.md#release-dates-and-the-freshness-cooldown).
+> See [Swift/GitHub Actions Release-Freshness Coverage](ecosystems/swift.md#release-freshness-coverage-shared-with-github-actions)
 > and [Maven/Gradle Release-Freshness Coverage](ecosystems/maven-gradle.md#release-freshness-coverage)
 > for per-ecosystem details.
 

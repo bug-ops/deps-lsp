@@ -43,7 +43,7 @@ use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::parser::DependencySource;
 use deps_core::yaml_anchor::{AnchorLimits, ScalarAnchorTable};
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
-use deps_core::{DepsError, Result};
+use deps_core::{DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Result};
 use std::collections::{HashMap, HashSet};
 use url::Url;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
@@ -406,6 +406,10 @@ struct RecordingFrame {
 struct GitlabCiReceiver {
     stack: Stack,
     entries: Vec<RawEntry>,
+    /// The latest literal top-level `include:` key.
+    include_key: Option<MarkedScalar>,
+    /// Where each wrong-shaped `include` value or item sits.
+    misshapen: Vec<MarkedScalar>,
     /// Anchor id -> anchored scalar text plus its own style/tag, built during this same
     /// event-stream pass (spec FR-001). Not scoped to `include:` — an anchor can be defined
     /// anywhere in the document (e.g. at the document root) and aliased later inside
@@ -474,6 +478,8 @@ impl GitlabCiReceiver {
         Self {
             stack: Stack::new(),
             entries: Vec::new(),
+            include_key: None,
+            misshapen: Vec::new(),
             anchors: ScalarAnchorTable::new(AnchorLimits::bounded(
                 MAX_ANCHOR_VALUE_CHARS,
                 MAX_ANCHOR_TABLE_ENTRIES,
@@ -538,6 +544,25 @@ impl GitlabCiReceiver {
         // reliance on the parent's still-live `pending_key`/`role`.
         let role = self.child_role(kind);
         self.stack.push(kind, role, RawEntry::default());
+    }
+
+    /// Reports a non-string scalar as the `include` value or one of its items; strings
+    /// (`local:`/`remote:` shorthand) and nulls are valid.
+    fn check_include_scalar(&mut self, value: &MarkedScalar, tag: Option<&Tag>) {
+        let Some(top) = self.stack.top() else {
+            return;
+        };
+        if !is_plain_non_string(value, tag) {
+            return;
+        }
+        match (*top.role(), *top.pending_key()) {
+            (FrameRole::Root, PendingKey::Include) => {
+                self.misshapen
+                    .push(self.include_key.clone().unwrap_or_else(|| value.clone()));
+            }
+            (FrameRole::IncludeValue, _) => self.misshapen.push(value.clone()),
+            _ => {}
+        }
     }
 
     fn pop_container(&mut self) {
@@ -798,6 +823,10 @@ impl MarkedEventReceiver for GitlabCiReceiver {
                 if anchor_id != 0 {
                     self.anchors.record(anchor_id, &value, (style, tag.clone()));
                 }
+                if self.replay_depth == 0 && self.stack.scalar_position() != ScalarPosition::Key {
+                    let scalar = MarkedScalar::new(value.clone(), style, &marker);
+                    self.check_include_scalar(&scalar, tag.as_ref());
+                }
                 match self.stack.scalar_position() {
                     // A bare scalar sequence item (e.g. `include: - templates/x.yml`, the
                     // `local:` shorthand) carries nothing to record. Critic M4, site 2: but
@@ -812,7 +841,11 @@ impl MarkedEventReceiver for GitlabCiReceiver {
                     }
                     ScalarPosition::Key => {
                         let role = self.stack.top_role_or(FrameRole::Irrelevant);
-                        self.stack.observe_key(key_for(role, &value));
+                        let key = key_for(role, &value);
+                        if key == PendingKey::Include {
+                            self.include_key = Some(MarkedScalar::new(value, style, &marker));
+                        }
+                        self.stack.observe_key(key);
                     }
                     ScalarPosition::Value => {
                         if let Some(top) = self.stack.top_mut()
@@ -976,6 +1009,16 @@ impl MarkedEventReceiver for GitlabCiReceiver {
             Event::Nothing | Event::StreamStart | Event::StreamEnd => {}
         }
     }
+}
+
+/// Whether `value` is a plain YAML boolean or number, which no `include` form accepts.
+fn is_plain_non_string(value: &MarkedScalar, tag: Option<&Tag>) -> bool {
+    let text = value.text();
+    value.is_plain()
+        && tag.is_none()
+        && (matches!(text, "true" | "True" | "TRUE" | "false" | "False" | "FALSE")
+            || (text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+                && text.parse::<f64>().is_ok()))
 }
 
 /// Whether `origin` is already admitted, or can be newly admitted under
@@ -1228,23 +1271,35 @@ fn resolve_component_host(
     }
 }
 
+/// Why a `project:`/`component:` entry produced no dependency.
+#[derive(Clone, Copy)]
+enum Rejection {
+    /// The coordinate itself is invalid and is reported.
+    Malformed,
+    /// A value's source span cannot be located (a folded or escaped scalar), which says nothing
+    /// about the coordinate.
+    Unlocatable,
+}
+
 fn build_project_dependency(
     content: &str,
     line_table: &LineOffsetTable,
     instance_host: &GitlabInstanceHost,
-    project_field: RawField,
+    project_field: &RawField,
     ref_field: Option<RawField>,
-) -> Option<(GitlabCiDependency, Option<(String, GitlabRoute)>)> {
+) -> std::result::Result<(GitlabCiDependency, Option<(String, GitlabRoute)>), Rejection> {
     if !is_valid_gitlab_coordinate(project_field.text()) {
         warn_rejected_value(
             "is_valid_gitlab_coordinate",
             "gitlab-ci project: value",
             project_field.text(),
         );
-        return None;
+        return Err(Rejection::Malformed);
     }
 
-    let (raw_start, raw_end) = project_field.span(content, line_table)?;
+    let (raw_start, raw_end) = project_field
+        .span(content, line_table)
+        .ok_or(Rejection::Unlocatable)?;
     let name_range = byte_span_to_range(content, line_table, raw_start, raw_end);
     let project_is_plain = project_field.is_plain();
     let project_is_alias = project_field.is_alias();
@@ -1262,7 +1317,9 @@ fn build_project_dependency(
         comment_slot,
     ) = match ref_field {
         Some(ref_field) => {
-            let (rs, re) = ref_field.span(content, line_table)?;
+            let (rs, re) = ref_field
+                .span(content, line_table)
+                .ok_or(Rejection::Unlocatable)?;
             let comment_slot = ref_field.comment_slot(content, line_table, re);
             let (pin, range_end) = attach_sha_tail(
                 content,
@@ -1305,7 +1362,7 @@ fn build_project_dependency(
 
     let (source, route) = build_source_and_route(&host, EndpointKind::Tags);
 
-    Some((
+    Ok((
         GitlabCiDependency {
             name: name.into(),
             name_range,
@@ -1319,7 +1376,7 @@ fn build_project_dependency(
             host,
             pin,
             comment_slot,
-            project_path: project_field.into_text(),
+            project_path: project_field.text().to_owned(),
         },
         route,
     ))
@@ -1331,8 +1388,8 @@ fn build_component_dependency(
     policy: &RegistryAccessPolicy,
     instance_host: &GitlabInstanceHost,
     admitted_origins: &mut HashSet<String>,
-    component_field: RawField,
-) -> Option<(GitlabCiDependency, Option<(String, GitlabRoute)>)> {
+    component_field: &RawField,
+) -> std::result::Result<(GitlabCiDependency, Option<(String, GitlabRoute)>), Rejection> {
     let is_alias_occurrence = component_field.is_alias();
     let raw_component = component_field.text();
     let Some((prefix, ref_text)) = raw_component.split_once('@') else {
@@ -1341,7 +1398,7 @@ fn build_component_dependency(
             "gitlab-ci component: value (missing @version)",
             raw_component,
         );
-        return None;
+        return Err(Rejection::Malformed);
     };
     if ref_text.is_empty() {
         warn_rejected_value(
@@ -1349,7 +1406,7 @@ fn build_component_dependency(
             "gitlab-ci component: value (empty version)",
             raw_component,
         );
-        return None;
+        return Err(Rejection::Malformed);
     }
 
     // `<fqdn>/<full-path-to-component-directory>@<version>`: the last path segment before
@@ -1364,10 +1421,10 @@ fn build_component_dependency(
             "gitlab-ci component: value (too few path segments)",
             raw_component,
         );
-        return None;
+        return Err(Rejection::Malformed);
     }
     let [host_expr, project_segments @ .., component_name] = segments.as_slice() else {
-        return None;
+        return Err(Rejection::Malformed);
     };
     let (host_expr, component_name) = (*host_expr, *component_name);
     let project_path = project_segments.join("/");
@@ -1377,10 +1434,12 @@ fn build_component_dependency(
             "gitlab-ci component: value (malformed path)",
             raw_component,
         );
-        return None;
+        return Err(Rejection::Malformed);
     }
 
-    let (raw_start, raw_end) = component_field.span(content, line_table)?;
+    let (raw_start, raw_end) = component_field
+        .span(content, line_table)
+        .ok_or(Rejection::Unlocatable)?;
     // FR-008: at an alias site the document text is the alias token itself (`*x`), not
     // `component@version` — `name_end = raw_start + prefix.len()` would slice into
     // unrelated document text, so both ranges collapse onto the whole alias-token span
@@ -1396,7 +1455,7 @@ fn build_component_dependency(
         let (pin, range_end) = attach_sha_tail(
             content,
             line_table,
-            &component_field,
+            component_field,
             classified_pin,
             raw_end,
         );
@@ -1412,7 +1471,7 @@ fn build_component_dependency(
     let name = host_qualified_name(&host, &project_path, Some(component_name));
     let (source, route) = build_source_and_route(&host, EndpointKind::Releases);
 
-    Some((
+    Ok((
         GitlabCiDependency {
             name: name.into(),
             name_range,
@@ -1432,6 +1491,61 @@ fn build_component_dependency(
     ))
 }
 
+/// One entry's outcome: a dependency, a malformed `project:`/`component:` to report, or
+/// nothing (a deliberately non-pinnable include).
+enum EntryOutcome {
+    Dependency(Box<(GitlabCiDependency, Option<(String, GitlabRoute)>)>),
+    Malformed(InvalidDeclarationOccurrence),
+    Skipped,
+}
+
+/// Whether a rejected `value` is wrong in text no CI/CD variable expansion can repair: always
+/// without a `$`; otherwise only for whitespace, an empty component version, or a component
+/// with no `@` whose last variable is followed by literal text.
+fn defect_is_literal(kind: IncludeKind, value: &str) -> bool {
+    let Some((_, last_reference)) = value.rsplit_once('$') else {
+        return true;
+    };
+    if value.contains(char::is_whitespace) {
+        return true;
+    }
+    match kind {
+        IncludeKind::Project => false,
+        IncludeKind::Component => match value.rsplit_once('@') {
+            Some((_, version)) => version.is_empty(),
+            None => {
+                let literal_tail = match last_reference.strip_prefix('{') {
+                    Some(braced) => braced.split_once('}').map_or("", |(_, tail)| tail),
+                    None => last_reference
+                        .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_'),
+                };
+                !literal_tail.is_empty()
+            }
+        },
+    }
+}
+
+/// Reports `field` as malformed, unless a CI/CD variable GitLab expands before use may make it
+/// valid, which cannot be judged from the manifest.
+fn malformed_field(
+    content: &str,
+    line_table: &LineOffsetTable,
+    kind: IncludeKind,
+    field: &RawField,
+) -> EntryOutcome {
+    if !defect_is_literal(kind, field.text()) {
+        return EntryOutcome::Skipped;
+    }
+    let Some((start, end)) = field.span(content, line_table) else {
+        return EntryOutcome::Skipped;
+    };
+    EntryOutcome::Malformed(InvalidDeclarationOccurrence {
+        range: byte_span_to_range(content, line_table, start, end),
+        key: field.text().to_owned(),
+        reason: InvalidDeclarationReason::MalformedCoordinate,
+    })
+}
+
 fn build_dependency(
     content: &str,
     line_table: &LineOffsetTable,
@@ -1439,33 +1553,42 @@ fn build_dependency(
     instance_host: &GitlabInstanceHost,
     admitted_origins: &mut HashSet<String>,
     entry: RawEntry,
-) -> Option<(GitlabCiDependency, Option<(String, GitlabRoute)>)> {
+) -> EntryOutcome {
     // `template:`/`remote:`/a `local:` key are recognized and skipped gracefully — not
     // version-pinnable (spec FR-003).
     if entry.has_template || entry.has_remote || entry.has_local {
-        return None;
+        return EntryOutcome::Skipped;
     }
-    if let Some(component_field) = entry.component {
-        return build_component_dependency(
+    let built = if let Some(component_field) = entry.component {
+        build_component_dependency(
             content,
             line_table,
             policy,
             instance_host,
             admitted_origins,
-            component_field,
-        );
-    }
-    if let Some(project_field) = entry.project {
-        return build_project_dependency(
+            &component_field,
+        )
+        .map_err(|why| (why, IncludeKind::Component, component_field))
+    } else if let Some(project_field) = entry.project {
+        build_project_dependency(
             content,
             line_table,
             instance_host,
-            project_field,
+            &project_field,
             entry.ref_field,
-        );
+        )
+        .map_err(|why| (why, IncludeKind::Project, project_field))
+    } else {
+        tracing::debug!("gitlab-ci include entry has neither project: nor component:; skipping");
+        return EntryOutcome::Skipped;
+    };
+    match built {
+        Ok(built) => EntryOutcome::Dependency(Box::new(built)),
+        Err((Rejection::Malformed, kind, field)) => {
+            malformed_field(content, line_table, kind, &field)
+        }
+        Err((Rejection::Unlocatable, ..)) => EntryOutcome::Skipped,
     }
-    tracing::debug!("gitlab-ci include entry has neither project: nor component:; skipping");
-    None
 }
 
 /// Parses a `.gitlab-ci.yml`-syntax file and returns every `include:` dependency found,
@@ -1520,6 +1643,24 @@ pub fn parse_gitlab_ci_yaml(
     let mut seen_route_keys = HashSet::new();
     let mut routes = Vec::new();
     let mut dependencies = Vec::new();
+    if !receiver.misshapen.is_empty() {
+        tracing::warn!(
+            count = receiver.misshapen.len(),
+            "skipped `include` values of the wrong YAML shape"
+        );
+    }
+    let mut invalid_budget =
+        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    let mut invalid_declarations: Vec<_> = receiver
+        .misshapen
+        .iter()
+        .filter(|_| invalid_budget.allow())
+        .map(|at| InvalidDeclarationOccurrence {
+            range: at.range(content, &line_table).unwrap_or_default(),
+            key: "include".to_owned(),
+            reason: InvalidDeclarationReason::UnsupportedValue,
+        })
+        .collect();
     // #796: checked before `build_dependency` (the expensive step — policy/host
     // resolution, range computation) rather than after, so an entry beyond the ceiling
     // never reaches it.
@@ -1529,15 +1670,20 @@ pub fn parse_gitlab_ci_yaml(
         if !budget.allow() {
             continue;
         }
-        let Some((dep, route)) = build_dependency(
+        let (dep, route) = match build_dependency(
             content,
             &line_table,
             policy,
             instance_host,
             &mut admitted_origins,
             entry,
-        ) else {
-            continue;
+        ) {
+            EntryOutcome::Dependency(built) => *built,
+            EntryOutcome::Malformed(occurrence) => {
+                invalid_declarations.push(occurrence);
+                continue;
+            }
+            EntryOutcome::Skipped => continue,
         };
         if let Some((key, route_value)) = route
             && seen_route_keys.insert(key.clone())
@@ -1567,6 +1713,12 @@ pub fn parse_gitlab_ci_yaml(
             HostRef::Literal(_) | HostRef::Unresolved(_) | HostRef::CapacityRefused(_) => None,
         })
         .collect();
+    invalid_declarations.sort_by_key(|occurrence| {
+        (
+            occurrence.range.start.line,
+            occurrence.range.start.character,
+        )
+    });
 
     Ok(GitlabCiParseResult {
         dependencies,
@@ -1574,6 +1726,7 @@ pub fn parse_gitlab_ci_yaml(
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
         blocked_registries,
+        invalid_declarations,
     })
 }
 
@@ -1622,6 +1775,123 @@ mod tests {
             line[range.start.character as usize..range.end.character as usize].to_string()
         } else {
             panic!("multi-line ranges not supported by this test helper");
+        }
+    }
+
+    fn invalid_includes(content: &str) -> Vec<deps_core::InvalidDeclarationOccurrence> {
+        let (policy, host) = ctx();
+        parse_gitlab_ci_yaml(content, &test_uri(), &policy, &host)
+            .unwrap()
+            .invalid_declarations
+    }
+
+    #[test]
+    fn test_include_paths_that_start_like_a_number_stay_silent() {
+        for content in [
+            "include: .gitlab/ci.yml\n",
+            "include: 1-templates/ci.yml\n",
+            "include:\n  - .gitlab/ci.yml\n  - +extra.yml\n  - -extra.yml\n  - 2024/ci.yml\n",
+        ] {
+            assert!(invalid_includes(content).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn test_non_string_include_is_reported_at_the_include_key() {
+        let found = invalid_includes("include: 5\n");
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].range,
+            deps_core::position::Range::new(
+                deps_core::position::Position::new(0, 0),
+                deps_core::position::Position::new(0, 7),
+            )
+        );
+    }
+
+    /// A value whose source span cannot be located (folded or escaped scalar) is not a
+    /// malformed coordinate.
+    #[test]
+    fn test_unlocatable_ref_or_component_span_is_not_reported_as_malformed() {
+        for content in [
+            "include:\n  - project: group/proj\n    ref: >-\n      v1.0.0\n",
+            "include:\n  - project: group/proj\n    ref: \"v1\\x2e0.0\"\n",
+            "include:\n  - component: >-\n      gitlab.com/group/proj/comp@1.0.0\n",
+            "include:\n  - component: \"gitlab.com/group/proj/comp@1\\x2e0.0\"\n",
+        ] {
+            let found = invalid_includes(content);
+            assert!(found.is_empty(), "{content}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn test_replayed_alias_does_not_report_a_non_string_include_twice() {
+        let found = invalid_includes(
+            ".tpl: &tpl\n  project: group/project\n  ref: 5\ninclude:\n  - 5\n  - *tpl\n  - <<: *tpl\n",
+        );
+
+        let lines: Vec<_> = found.iter().map(|found| found.range.start.line).collect();
+        assert_eq!(lines, [4], "{found:?}");
+    }
+
+    #[test]
+    fn test_malformed_and_wrong_shaped_includes_are_reported_and_valid_ones_are_not() {
+        let (policy, host) = ctx();
+        let report = |content: &str| {
+            parse_gitlab_ci_yaml(content, &test_uri(), &policy, &host)
+                .unwrap()
+                .invalid_declarations
+                .into_iter()
+                .map(|found| (found.key, found.reason, found.range.start.line))
+                .collect::<Vec<_>>()
+        };
+        let unsupported = InvalidDeclarationReason::UnsupportedValue;
+        let malformed = InvalidDeclarationReason::MalformedCoordinate;
+        let include = |line| ("include".to_owned(), unsupported, line);
+
+        assert_eq!(report("include: 5\n"), [include(0)]);
+        assert_eq!(
+            report("include:\n  - 5\n  - true\n"),
+            [include(1), include(2)]
+        );
+        assert_eq!(
+            report("include:\n  - project: not a project\n  - component: a/b@1\n"),
+            [
+                ("not a project".to_owned(), malformed, 1),
+                ("a/b@1".to_owned(), malformed, 2),
+            ]
+        );
+        for (content, key) in [
+            (
+                "include:\n  - component: $CI_SERVER_FQDN/group/project/comp@\n",
+                "$CI_SERVER_FQDN/group/project/comp@",
+            ),
+            (
+                "include:\n  - component: $CI_SERVER_FQDN/group/project/comp\n",
+                "$CI_SERVER_FQDN/group/project/comp",
+            ),
+            (
+                "include:\n  - project: $GROUP/not a project\n",
+                "$GROUP/not a project",
+            ),
+        ] {
+            assert_eq!(
+                report(content),
+                [(key.to_owned(), malformed, 1)],
+                "{content}"
+            );
+        }
+        for silent in [
+            "include:\n  - component: $FULL_COMPONENT\n",
+            "include:\n  - component: $CI_SERVER_FQDN/${COMPONENT_PATH}\n",
+            "include:\n",
+            "include: ci.yml\n",
+            "include: '5'\n",
+            "include:\n  - local: /ci.yml\n  - remote: https://example.com/ci.yml\n  - template: Auto-DevOps.gitlab-ci.yml\n",
+            "include:\n  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/build@$CI_COMMIT_SHA\n  - project: $GROUP/tpl\n",
+        ] {
+            assert!(report(silent).is_empty(), "{silent}");
         }
     }
 

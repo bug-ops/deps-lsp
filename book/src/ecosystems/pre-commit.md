@@ -39,8 +39,14 @@ optional `.git` suffix or trailing `/` is accepted) and that has a `rev:`. The d
 | `repo: local`, `repo: meta` | skipped silently |
 | another host (`gitlab.com`, `bitbucket.org`, ...) or an SSH form (`git@github.com:o/r`) | skipped, debug log only |
 | a URL with userinfo, a port, a query or a fragment | skipped |
-| missing or non-string `repo:` / `rev:` | skipped with a warn log; the rest of the file still parses |
+| missing, empty or non-string `repo:` | reported with a Warning; the rest of the file still parses |
+| missing, empty or non-string `rev:` on a GitHub repository | reported with a Warning; the rest of the file still parses |
+| a `repos` value or entry of the wrong YAML shape | reported with a Warning |
 | invalid YAML | `parse-error` diagnostic at the document start |
+
+These Warnings are
+[skipped-declaration diagnostics](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations),
+so `deps-cli check` reports them too.
 
 `hooks[].additional_dependencies` pins are not read; they belong to the PyPI/npm ecosystems.
 

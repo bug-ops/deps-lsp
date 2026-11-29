@@ -9,9 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{
-    CodeAction, CodeLens, DocumentLink, InlayHint, Position, TextEdit,
-};
+use tower_lsp_server::ls_types::{CodeAction, DocumentLink, InlayHint, Position, TextEdit};
 
 #[cfg(feature = "lsp-responses")]
 use super::EcosystemConfig;
@@ -118,17 +116,6 @@ pub trait ParsedManifest: ParseResult + crate::sealed::ParsedManifest {
     /// Document links, see [`TypedEcosystem::document_links`].
     #[cfg(feature = "lsp-responses")]
     fn generate_document_links(&self, uri: &url::Url) -> Vec<DocumentLink>;
-
-    /// Code lenses, see [`TypedEcosystem::code_lenses`].
-    #[cfg(feature = "lsp-responses")]
-    fn generate_code_lenses<'a>(
-        &'a self,
-        content: &'a str,
-        versions: VersionData<'a>,
-        freshness: crate::freshness::FreshnessSettings,
-        uri: &'a url::Url,
-        command_id: &'a str,
-    ) -> BoxFuture<'a, Vec<CodeLens>>;
 
     /// Completions at a position, see [`TypedEcosystem::completions`].
     #[cfg(feature = "lsp-responses")]
@@ -351,19 +338,6 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
     }
 
     #[cfg(feature = "lsp-responses")]
-    fn generate_code_lenses<'a>(
-        &'a self,
-        content: &'a str,
-        versions: VersionData<'a>,
-        freshness: crate::freshness::FreshnessSettings,
-        uri: &'a url::Url,
-        command_id: &'a str,
-    ) -> BoxFuture<'a, Vec<CodeLens>> {
-        self.ecosystem
-            .code_lenses(self.view(), content, versions, freshness, uri, command_id)
-    }
-
-    #[cfg(feature = "lsp-responses")]
     fn generate_completions<'a>(
         &'a self,
         position: Position,
@@ -386,12 +360,18 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
         versions: VersionData<'_>,
         freshness: crate::freshness::FreshnessSettings,
     ) -> Vec<TextEdit> {
+        let ecosystem = Arc::clone(&self.ecosystem) as Arc<dyn super::Ecosystem>;
+        let reparse = crate::edit::EcosystemReparse {
+            ecosystem: &ecosystem,
+            uri: self.parsed.uri(),
+        };
         crate::lsp_helpers::collect_update_all_edits(
             &self.view(),
             content,
             versions,
             freshness,
             self.ecosystem.own_formatter(),
+            &reparse,
         )
     }
 
@@ -801,20 +781,6 @@ mod tests {
         }
 
         #[cfg(feature = "lsp-responses")]
-        fn code_lenses<'a>(
-            &'a self,
-            parsed: ParsedView<'a, Self::Parsed>,
-            _content: &'a str,
-            _versions: VersionData<'a>,
-            _freshness: crate::freshness::FreshnessSettings,
-            _uri: &'a url::Url,
-            _command_id: &'a str,
-        ) -> BoxFuture<'a, Vec<CodeLens>> {
-            self.record("code_lenses", parsed);
-            Box::pin(std::future::ready(Vec::new()))
-        }
-
-        #[cfg(feature = "lsp-responses")]
         fn completions<'a>(
             &'a self,
             parsed: ParsedView<'a, Self::Parsed>,
@@ -971,15 +937,6 @@ mod tests {
                 )
                 .await;
             manifest.generate_document_links(&uri);
-            manifest
-                .generate_code_lenses(
-                    "",
-                    versions(),
-                    crate::FreshnessSettings::Disabled,
-                    &uri,
-                    "cmd",
-                )
-                .await;
             manifest.generate_completions(position, "", freshness).await;
             manifest.collect_pin_all_to_sha_edits(versions());
         }
@@ -997,8 +954,6 @@ mod tests {
             "code_actions",
             #[cfg(feature = "lsp-responses")]
             "document_links",
-            #[cfg(feature = "lsp-responses")]
-            "code_lenses",
             #[cfg(feature = "lsp-responses")]
             "completions",
             #[cfg(feature = "lsp-responses")]

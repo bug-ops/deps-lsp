@@ -101,7 +101,8 @@ regex = { workspace = true }
 # detector actually works — mirroring the identical, genuinely-used pattern in deps-engine's
 # and deps-lsp's own `[dev-dependencies]`. Do not remove as "unused" without also removing
 # deps-cli's block from that CI guard.
-deps-core = { workspace = true, features = ["test-util"] }
+# Oracle #2192: `ParsedManifest::collect_update_all_edits` is gated by deps-core's `lsp-responses`.
+deps-core = { workspace = true, features = ["lsp-responses", "test-util"] }
 # `deps_engine::test_util::TestTier3Ecosystem` — a network-free tier-3 `Ecosystem` test
 # double used by `check_integration.rs`'s `tier3_wiring_regression` test (issue #1133 critic
 # S2) to prove `check_manifest` actually reaches `prefetch_tier3_licenses`, so deleting that

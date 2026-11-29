@@ -3,17 +3,19 @@
 //! Ungated (unlike `lsp_helpers::code_lenses`/`lsp_helpers::code_actions`, which require the
 //! `lsp-responses` feature): `deps-cli update` links this module directly,
 //! and CI forbids `tower-lsp-server` from reaching `deps-cli`'s non-dev dependency tree (spec
-//! 064, #1083). [`collect_update_edits`] and [`plan_vulnerability_fix`] are the domain-level
+//! 064, #1083). [`collect_update_candidates`] and [`plan_vulnerability_fix`] are the domain-level
 //! planners `deps-lsp`'s `lsp_helpers::code_lenses::collect_update_all_edits` and
 //! `lsp_helpers::code_actions::build_vulnerability_fix_action` now delegate to as thin
 //! adapters — the extraction shape spec 064 already applied to [`crate::diagnostic::Diagnostic`]
 //! and spec 063 applied to [`crate::Dependency`]/[`crate::lockfile::LockFileCache`].
 
+use crate::lsp_helpers::CooldownFallback;
 use crate::lsp_helpers::{
-    DependencyFormatter, DependencyGate, EcosystemFormatter, LineOffsetTable, PackageVersions,
-    RequirementGate, RequirementStatus, VersionData, is_safe_version_string, literal_span_matches,
-    requirement_is_oversized, requirement_len_exceeds_cap, resolve_in_use_version, slice_for_range,
-    strip_whitespace, warn_rejected_value,
+    DependencyFormatter, DependencyGate, EcosystemFormatter, FallbackEditRejection,
+    FallbackEditVerdict, FormattedDependency, LineOffsetTable, PackageVersions, RequirementGate,
+    RequirementStatus, VersionData, fallback_edit_excludes_newer, is_safe_version_string,
+    literal_span_matches, requirement_is_oversized, requirement_len_exceeds_cap,
+    resolve_in_use_version, slice_for_range, strip_whitespace, warn_rejected_value,
 };
 use crate::{
     ConcreteVersion, Dependency, PackageKey, ParseResult, RemovalStatus, TypedParseResult,
@@ -230,8 +232,8 @@ pub struct ManifestEdit {
 /// instead of a resolved/declared pair that could contradict each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlannedCurrent {
-    /// The in-use version resolved from a lockfile or pin (see [`collect_update_edits`]'s doc
-    /// for exactly how). A caller classifying it via [`classify_update`] gets a real
+    /// The in-use version resolved from a lockfile or pin (see
+    /// [`collect_update_candidates`]). A caller classifying it via [`classify_update`] gets a real
     /// [`UpdateKind`].
     Resolved(ConcreteVersion),
     /// No in-use version resolved, but the manifest's raw requirement text is itself a
@@ -599,139 +601,6 @@ fn parse_leading_dotted_numeric(s: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Default-mode planner: every dependency [`RequirementStatus::Outdated`] would report, as a
-/// [`PlannedUpdate`].
-///
-/// Verbatim move of the logic `lsp_helpers::code_lenses::collect_update_all_edits` used to
-/// implement directly (moved here for #1329/spec 068's `deps_core::edit` extraction; that
-/// function is now a thin adapter over this one — see this crate's `lib.rs` "LSP type
-/// stability" doc section) — the literal-span guard, the `is_safe_version_string` check, the
-/// `requirement_status_for == Outdated` filter, the no-op guard, and overlap dedup are
-/// unchanged. See that function's historical doc (preserved in git history) for the full
-/// per-guard rationale.
-///
-/// [`PlannedUpdate::current`] is the dependency's resolved in-use version
-/// ([`resolve_in_use_version`], **per occurrence**, never the collapsed per-name map — spec
-/// 050's fix), when `versions` carries an [`crate::EcosystemId`]
-/// ([`VersionData::with_ecosystem`]) and resolution succeeds; empty otherwise, which
-/// [`classify_update`] always reports as [`UpdateKind::Unknown`] against any target.
-///
-/// # Examples
-///
-/// ```
-/// use deps_core::edit::collect_update_edits;
-/// use deps_core::lsp_helpers::{
-///     DependencyFormatter, DiagnosticMessages, DiagnosticPolicy, OsvNaming, PackageNaming, PackageRendering,
-///     PackageVersions, RequirementResolution, SourcePolicy, VersionData,
-/// };
-/// use deps_core::{
-/// ConcreteVersion, Dependency, NormalizedName, PackageName, ParseResult, TypedParseResult,
-/// VersionReq,
-/// };
-/// use std::any::Any;
-/// use std::collections::HashMap;
-/// use deps_core::position::{Position, Range};
-///
-/// struct MockFormatter;
-/// impl PackageNaming for MockFormatter {}
-/// impl PackageRendering for MockFormatter {
-///     fn format_version_for_text_edit(&self, version: &ConcreteVersion) -> String {
-///         version.to_string()
-///     }
-///     fn package_url(&self, name: &PackageName) -> String {
-///         format!("https://example.com/{}", name.as_str())
-///     }
-/// }
-/// impl RequirementResolution for MockFormatter {}
-/// impl DiagnosticMessages for MockFormatter {}
-/// impl DiagnosticPolicy for MockFormatter {}
-/// impl SourcePolicy for MockFormatter {}
-/// impl OsvNaming for MockFormatter {}
-/// impl DependencyFormatter for MockFormatter {
-///     type Dep = MockDep;
-/// }
-///
-/// struct MockDep {
-///     name: PackageName,
-///     version_req: VersionReq,
-///     version_range: Range,
-///     name_range: Range,
-/// }
-/// # deps_core::impl_unprobed_dependency!(MockDep);
-/// impl Dependency for MockDep {
-///     fn name(&self) -> &PackageName { &self.name }
-///     fn name_range(&self) -> Range { self.name_range }
-///     fn version_requirement(&self) -> Option<&VersionReq> { Some(&self.version_req) }
-///     fn version_range(&self) -> Option<Range> { Some(self.version_range) }
-///     fn source(&self) -> deps_core::parser::DependencySource {
-///         deps_core::parser::DependencySource::Registry
-///     }
-/// }
-///
-/// struct MockParseResult { deps: Vec<MockDep>, uri: url::Url }
-/// impl ParseResult for MockParseResult {
-///     fn dependencies(&self) -> Vec<&dyn Dependency> {
-///         self.deps.iter().map(|d| d as &dyn Dependency).collect()
-///     }
-///     fn workspace_root(&self) -> Option<&std::path::Path> { None }
-///     fn uri(&self) -> &url::Url { &self.uri }
-/// }
-/// impl TypedParseResult for MockParseResult {
-///     type Dep = MockDep;
-///     fn own_dependencies(&self) -> &[MockDep] { &self.deps }
-/// }
-///
-/// let content = r#"serde = "1.0.0""#;
-/// let parse_result = MockParseResult {
-///     deps: vec![MockDep {
-///         name: PackageName::new("serde"),
-///         version_req: VersionReq::new("1.0.0"),
-///         version_range: Range::new(Position::new(0, 9), Position::new(0, 14)),
-///         name_range: Range::new(Position::new(0, 0), Position::new(0, 5)),
-///     }],
-///     uri: deps_core::test_util::test_uri("/test/Cargo.toml"),
-/// };
-///
-/// let mut cached = HashMap::new();
-/// cached.insert(NormalizedName::for_test("serde"), PackageVersions::latest_only("1.2.0"));
-/// let resolved = HashMap::new();
-///
-/// let planned = collect_update_edits(
-///     &parse_result,
-///     content,
-///     VersionData::new(&cached, &resolved),
-///     deps_core::FreshnessSettings::Disabled,
-///     &MockFormatter,
-/// );
-///
-/// assert_eq!(planned.len(), 1);
-/// assert_eq!(planned[0].edit.new_text, "1.2.0");
-/// assert_eq!(planned[0].key.declared().as_str(), "serde");
-/// ```
-#[must_use]
-pub fn collect_update_edits<P, F>(
-    parse_result: &P,
-    content: &str,
-    versions: VersionData<'_>,
-    freshness: crate::freshness::FreshnessSettings,
-    formatter: &F,
-) -> Vec<PlannedUpdate>
-where
-    P: TypedParseResult,
-    F: DependencyFormatter<Dep = P::Dep>,
-{
-    let planned: Vec<PlannedUpdate> =
-        collect_update_candidates(parse_result, content, versions, freshness, formatter)
-            .into_iter()
-            .filter_map(|candidate| match candidate {
-                UpdateCandidate::Planned(planned) => Some(planned),
-                UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => None,
-            })
-            .collect();
-
-    dedup_overlapping_edits(planned, "collect_update_edits")
-}
-
 /// Why a dependency [`crate::lsp_helpers::RequirementStatus::Outdated`] could not become a
 /// writable [`PlannedUpdate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -758,6 +627,10 @@ pub enum UnplannableReason {
     /// version is never distinguishable from a flagged one at write time, so neither is ever
     /// planned.
     LatestUnverified,
+    /// The dependency's [`Dependency::rewrite_restriction`] is set: one of several constraints
+    /// of one package. The restriction takes precedence over the OSV check, so a flagged
+    /// `latest` on such a declaration is reported under this reason, without its advisory.
+    MultipleConstraints,
 }
 
 /// Which release-age window keeps a `latest` from being written.
@@ -790,8 +663,8 @@ pub enum UpdateCandidate {
     },
     /// The dependency is `Outdated` but no edit could be safely produced — callers that
     /// report per-dependency outcomes (`deps-cli update`) must surface this rather than
-    /// silently dropping the dependency; [`collect_update_edits`] (the LSP-facing planner,
-    /// which only needs the writable subset) drops it instead.
+    /// silently dropping the dependency; the bulk lens, which only needs the writable subset,
+    /// drops it instead.
     Unplannable {
         /// The dependency's declared and normalized names; rendered output uses the declared
         /// one.
@@ -806,10 +679,13 @@ pub enum UpdateCandidate {
 /// Every [`crate::lsp_helpers::RequirementStatus::Outdated`] dependency, classified into
 /// [`UpdateCandidate::Planned`] or [`UpdateCandidate::Unplannable`].
 ///
-/// [`collect_update_edits`] is a thin filter over this function (only the `Planned` subset,
-/// deduped) — this is the richer form `deps-cli update`'s default-mode planner consumes so an
-/// `Unplannable` dependency can be reported to the operator instead of vanishing from the
-/// plan with no signal (spec 068 S4).
+/// `deps-cli update`'s default-mode planner consumes the whole list, so an `Unplannable`
+/// dependency is reported to the operator instead of vanishing from the plan with no signal
+/// (spec 068 S4).
+///
+/// [`PlannedUpdate::current`] is the dependency's resolved in-use version
+/// (per occurrence, never the collapsed per-name map, spec 050) when `versions` carries an
+/// [`crate::EcosystemId`] ([`VersionData::with_ecosystem`]) and resolution succeeds.
 ///
 /// A dependency that never reaches `Outdated` status at all (no `version_range`, unknown to
 /// the registry, no declared requirement, an empty requirement, or genuinely up to date) is
@@ -819,6 +695,9 @@ pub enum UpdateCandidate {
 /// #1370) is checked and skipped the same way, independent of whatever status an ecosystem's
 /// own classification logic reports for it — this is one of the four central edit-planning
 /// gates that predicate consults.
+///
+/// A dependency with a [`Dependency::rewrite_restriction`] is reported as
+/// [`UnplannableReason::MultipleConstraints`] and never planned.
 #[must_use]
 pub fn collect_update_candidates<P, F>(
     parse_result: &P,
@@ -831,57 +710,140 @@ where
     P: TypedParseResult,
     F: DependencyFormatter<Dep = P::Dep>,
 {
-    let deps = parse_result.own_dependencies();
-    let mut candidates: Vec<UpdateCandidate> = Vec::with_capacity(deps.len());
-    // Built once and reused for every dependency below (matches the pre-extraction
-    // `collect_update_all_edits`'s own rationale for doing so).
-    let line_offsets = LineOffsetTable::new(content);
-    // Issue #1517: shared by both the LSP code lens (`collect_update_edits`) and `deps-cli
-    // update`'s default mode planner — the single gate neither can bypass.
-    let vuln_keys = versions.ecosystem.map(|ecosystem| {
-        crate::osv::vulnerability_keys(
-            parse_result,
-            versions.resolved_map(),
-            versions.candidates_map(),
-            formatter,
-            ecosystem,
-        )
-    });
+    let planner = DocumentPlanner::new(parse_result, content, &versions, freshness, formatter);
+    parse_result
+        .own_dependencies()
+        .iter()
+        .filter_map(|dep| planner.plan_dependency(dep, versions))
+        .collect()
+}
 
+/// The non-overlapping edits a bulk writer applies: the planned `latest` of every outdated
+/// dependency, and for any non-planned `latest` under a hold with an eligible version, that
+/// version, planned the same way `deps-cli update` plans it.
+///
+/// A dependency sharing its normalized name and name span with another one gets no substitute:
+/// the two cannot be told apart, so neither is guessed.
+#[cfg(feature = "lsp-responses")]
+pub(crate) fn collect_bulk_updates<P, F>(
+    parse_result: &P,
+    content: &str,
+    versions: VersionData<'_>,
+    freshness: crate::freshness::FreshnessSettings,
+    formatter: &F,
+    reparse: &dyn ManifestReparse,
+) -> Vec<PlannedUpdate>
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+{
+    let planner = DocumentPlanner::new(parse_result, content, &versions, freshness, formatter);
+    let deps = parse_result.own_dependencies();
+    use crate::lsp_helpers::NormalizeName;
+
+    let identity = |dep: &P::Dep| {
+        (
+            formatter.normalize_package_name(dep.name()),
+            dep.name_range(),
+        )
+    };
+    let mut occurrences = std::collections::HashMap::new();
     for dep in deps {
-        let Some(version_range) = dep.version_range() else {
-            continue;
-        };
+        *occurrences.entry(identity(dep)).or_insert(0_usize) += 1;
+    }
+
+    let planned = deps
+        .iter()
+        .filter_map(|dep| match planner.plan_dependency(dep, versions)? {
+            UpdateCandidate::Planned(planned) => Some(planned),
+            UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => {
+                (occurrences.get(&identity(dep)) == Some(&1))
+                    .then(|| planner.plan_substitute(dep, versions, reparse))
+                    .flatten()
+            }
+        })
+        .collect();
+    dedup_overlapping_edits(planned, "collect_update_all_edits")
+}
+
+/// The inputs every dependency of one document is planned with.
+struct DocumentPlanner<'a, F> {
+    content: &'a str,
+    line_offsets: LineOffsetTable,
+    vuln_keys: Option<crate::osv::VulnKeys>,
+    freshness: crate::freshness::FreshnessSettings,
+    formatter: &'a F,
+}
+
+impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
+    fn new<P: TypedParseResult<Dep = F::Dep>>(
+        parse_result: &P,
+        content: &'a str,
+        versions: &VersionData<'_>,
+        freshness: crate::freshness::FreshnessSettings,
+        formatter: &'a F,
+    ) -> Self {
+        // Issue #1517: shared by both the LSP code lens and `deps-cli update`'s default mode
+        // planner — the single gate neither can bypass.
+        let vuln_keys = versions.ecosystem.map(|ecosystem| {
+            crate::osv::vulnerability_keys(
+                parse_result,
+                versions.resolved_map(),
+                versions.candidates_map(),
+                formatter,
+                ecosystem,
+            )
+        });
+        Self {
+            content,
+            line_offsets: LineOffsetTable::new(content),
+            vuln_keys,
+            freshness,
+            formatter,
+        }
+    }
+
+    /// `dep`'s candidate against `versions`, `None` when it is not `Outdated`.
+    fn plan_dependency(&self, dep: &F::Dep, versions: VersionData<'_>) -> Option<UpdateCandidate> {
+        let formatter = self.formatter;
+        let version_range = dep.version_range()?;
 
         let key = PackageKey::new(dep.name(), formatter);
-        let Some(latest) = versions.cached_for(&key).map(|v| &v.latest) else {
-            continue;
-        };
+        let latest = &versions.cached_for(&key)?.latest;
 
-        let Some(version_req) = dep.version_requirement() else {
-            continue;
-        };
+        let version_req = dep.version_requirement()?;
         if version_req.as_str().is_empty() {
             // Defense-in-depth: an empty requirement would trivially satisfy the literal-span
             // guard below (both sides normalize to "") and could anchor an edit on a
             // non-literal span.
-            continue;
+            return None;
         }
         // #1370: central placeholder gate, checked independently of `requirement_status_for`'s
         // own classification — a placeholder is never a rewrite candidate regardless of what
         // status an ecosystem's own (possibly still-buggy) classification logic reports for it,
         // the same defense-in-depth reasoning as the other three central edit-planning gates.
         if requirement_is_placeholder_for(formatter, dep, version_req.as_str()) {
-            continue;
+            return None;
         }
         if formatter.requirement_status_for(dep, version_req, latest) != RequirementStatus::Outdated
         {
-            continue;
+            return None;
         }
 
         // From here, `dep` is a confirmed `Outdated` candidate — every remaining guard below
-        // must surface as `UpdateCandidate::Unplannable`, not a silent `continue`.
+        // must surface as `UpdateCandidate::Unplannable`, not a silent `None`.
         let name_range = dep.name_range();
+        let unplannable = |key, reason| {
+            Some(UpdateCandidate::Unplannable {
+                key,
+                name_range,
+                reason,
+            })
+        };
+
+        if dep.rewrite_restriction().is_some() {
+            return unplannable(key, UnplannableReason::MultipleConstraints);
+        }
 
         if !is_safe_version_string(latest.as_str()) {
             warn_rejected_value(
@@ -889,12 +851,7 @@ where
                 "update edit plan",
                 latest.as_str(),
             );
-            candidates.push(UpdateCandidate::Unplannable {
-                key,
-                name_range,
-                reason: UnplannableReason::UnsafeLatestVersion,
-            });
-            continue;
+            return unplannable(key, UnplannableReason::UnsafeLatestVersion);
         }
 
         // Issue #1517: never plan an edit that writes a flagged/unverified `latest` into the
@@ -906,7 +863,7 @@ where
         match crate::lsp_helpers::latest_verdict(
             versions.latest_status,
             dep,
-            vuln_keys.as_ref(),
+            self.vuln_keys.as_ref(),
             &key,
             latest.as_str(),
             formatter,
@@ -914,67 +871,44 @@ where
             crate::lsp_helpers::LatestVerdict::Verified
             | crate::lsp_helpers::LatestVerdict::NotApplicable => {}
             crate::lsp_helpers::LatestVerdict::Flagged { .. } => {
-                candidates.push(UpdateCandidate::Unplannable {
-                    key,
-                    name_range,
-                    reason: UnplannableReason::LatestFlaggedByOsv,
-                });
-                continue;
+                return unplannable(key, UnplannableReason::LatestFlaggedByOsv);
             }
             crate::lsp_helpers::LatestVerdict::Unverified => {
-                candidates.push(UpdateCandidate::Unplannable {
-                    key,
-                    name_range,
-                    reason: UnplannableReason::LatestUnverified,
-                });
-                continue;
+                return unplannable(key, UnplannableReason::LatestUnverified);
             }
         }
 
         // A held `latest` is reported, never written.
-        if let Some(hold) = latest_hold(dep, &key, &versions, freshness) {
-            candidates.push(UpdateCandidate::Held {
+        if let Some(hold) = latest_hold(dep, &key, &versions, self.freshness) {
+            return Some(UpdateCandidate::Held {
                 current: planned_current(dep, &key, &versions, version_req, formatter),
                 target: latest.clone(),
                 name_range,
                 hold,
                 key,
             });
-            continue;
         }
 
         // Intentionally not calling `dependency_version_range_is_literal` (#919) —
         // empty-requirement semantics differ (edit: nothing to update; completion: everything
         // to offer).
-        let slice = slice_for_range(content, &line_offsets, version_range);
+        let slice = slice_for_range(self.content, &self.line_offsets, version_range);
         let literal_target = dep
             .version_literal()
             .unwrap_or_else(|| version_req.as_str());
         if !literal_span_matches(slice, literal_target) {
-            candidates.push(UpdateCandidate::Unplannable {
-                key,
-                name_range,
-                reason: UnplannableReason::NonLiteralSpan,
-            });
-            continue;
+            return unplannable(key, UnplannableReason::NonLiteralSpan);
         }
 
         // Unreachable after the gate above; fails closed rather than unwrapping.
-        let Some(new_text) = replacement_text(formatter, dep, latest, version_req.as_str()) else {
-            continue;
-        };
+        let new_text = replacement_text(formatter, dep, latest, version_req.as_str())?;
         if strip_whitespace(&new_text) == strip_whitespace(literal_target) {
-            candidates.push(UpdateCandidate::Unplannable {
-                key,
-                name_range,
-                reason: UnplannableReason::NoOpRewrite,
-            });
-            continue;
+            return unplannable(key, UnplannableReason::NoOpRewrite);
         }
 
         let current = planned_current(dep, &key, &versions, version_req, formatter);
 
-        candidates.push(UpdateCandidate::Planned(PlannedUpdate {
+        Some(UpdateCandidate::Planned(PlannedUpdate {
             key,
             name_range,
             current,
@@ -983,10 +917,199 @@ where
                 range: version_range,
                 new_text,
             },
-        }));
+        }))
     }
 
-    candidates
+    /// The edit writing `dep`'s newest eligible version while its `latest` is not written.
+    #[cfg(feature = "lsp-responses")]
+    fn plan_substitute(
+        &self,
+        dep: &F::Dep,
+        versions: VersionData<'_>,
+        reparse: &dyn ManifestReparse,
+    ) -> Option<PlannedUpdate> {
+        use crate::lsp_helpers::{BoundDependency, CooldownDisposition};
+
+        let key = PackageKey::new(dep.name(), self.formatter);
+        let package = versions.cached_for(&key)?;
+        let eligible = match disposition_of(dep, &key, &versions, self.freshness)? {
+            CooldownDisposition::Blocked { newest, .. }
+            | CooldownDisposition::NativeHeld { newest, .. } => newest.candidate()?,
+            CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => return None,
+        };
+        let view = crate::CachedVersionsMap::from([(
+            key.normalized().clone(),
+            package.to_fallback(eligible),
+        )]);
+        let fallback = self.plan_dependency(dep, versions.for_fallback(&view));
+        held_fallback_update(
+            fallback.as_ref(),
+            eligible,
+            &BoundDependency::new(self.formatter, dep),
+            reparse,
+            self.content,
+            &package.available,
+        )
+    }
+}
+
+/// The write of a held or flagged `latest`'s substitute, or `None` when it must not be written.
+///
+/// `fallback` is the candidate planned against the substitute view and `eligible` the version
+/// the dependency's own windows leave eligible. A write requires `fallback` to be
+/// [`UpdateCandidate::Planned`] for exactly `eligible`, and its edit to pass
+/// [`writable_fallback_edit`]; the returned edit is that guarded one.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::PublishTime;
+/// use deps_core::edit::held_fallback_update;
+/// use deps_core::lsp_helpers::{BoundDependency, CooldownFallback};
+/// use deps_core::test_util::{StubDependency, StubFormatter};
+///
+/// let formatter = StubFormatter::DEFAULT;
+/// let dep = StubDependency::new("serde");
+/// let eligible = CooldownFallback::new("1.1.0".into(), PublishTime::from_unix_secs(1_000));
+///
+/// // Nothing was planned for the substitute, so nothing is written.
+/// let write = held_fallback_update(
+///     None,
+///     &eligible,
+///     &BoundDependency::new(&formatter, &dep),
+///     &|_: &str| None,
+///     "",
+///     &[],
+/// );
+/// assert!(write.is_none());
+/// ```
+#[must_use]
+pub fn held_fallback_update(
+    fallback: Option<&UpdateCandidate>,
+    eligible: &CooldownFallback,
+    bound: &dyn FormattedDependency<'_>,
+    reparse: &dyn ManifestReparse,
+    content: &str,
+    available: &[ConcreteVersion],
+) -> Option<PlannedUpdate> {
+    let planned = match fallback? {
+        UpdateCandidate::Planned(planned) => planned,
+        UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => return None,
+    };
+    if planned.target != eligible.version {
+        return None;
+    }
+    let edit = writable_fallback_edit(
+        reparse,
+        content,
+        bound,
+        &planned.edit,
+        &planned.target,
+        available,
+        &planned.key,
+    )?;
+    Some(PlannedUpdate {
+        edit,
+        ..planned.clone()
+    })
+}
+
+/// `candidate` re-rendered so its requirement keeps the floor at the fallback `target`
+/// (a bare partial such as `5` must not become `6`, which admits older `6.x`); `None` for an
+/// unexpanded placeholder.
+fn floor_safe_candidate(
+    dep: &dyn FormattedDependency<'_>,
+    candidate: &ManifestEdit,
+    target: &ConcreteVersion,
+) -> Option<ManifestEdit> {
+    let current = dep.dependency().version_requirement()?;
+    let new_text = dep.floor_safe_replacement_text(target, current.as_str())?;
+    Some(ManifestEdit {
+        range: candidate.range,
+        new_text,
+    })
+}
+
+/// The edit to write for a cooldown/OSV fallback `target`, or `None` when the fail-closed
+/// guard rejects every rendering of it.
+///
+/// The operator-preserving `candidate` goes through
+/// [`fallback_edit_excludes_newer`] first.
+/// Only an `EditedAdmitsNewer` rejection (a caret range that would admit the withheld newer
+/// version) triggers one retry with the ecosystem's exact-pin rendering
+/// (`PackageRendering::format_version_exact_pin`), re-validated by the same guard (#1892).
+///
+/// A returned edit, once reparsed, admits `target` and excludes every newer entry of
+/// `available`; a document that cannot be reparsed yields `None`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::edit::{ManifestEdit, writable_fallback_edit};
+/// use deps_core::lsp_helpers::{BoundDependency, PackageNaming};
+/// use deps_core::position::Range;
+/// use deps_core::test_util::{StubDependency, StubFormatter};
+/// use deps_core::{PackageKey, PackageName};
+///
+/// let formatter = StubFormatter::DEFAULT;
+/// let dep = StubDependency::new("serde");
+/// let candidate = ManifestEdit {
+///     range: Range::default(),
+///     new_text: "1.1.0".to_string(),
+/// };
+///
+/// // A document that cannot be reparsed is never written.
+/// let edit = writable_fallback_edit(
+///     &|_: &str| None,
+///     "",
+///     &BoundDependency::new(&formatter, &dep),
+///     &candidate,
+///     &"1.1.0".into(),
+///     &[],
+///     &PackageKey::new(&PackageName::new("serde"), &formatter),
+/// );
+/// assert!(edit.is_none());
+/// ```
+#[must_use]
+pub fn writable_fallback_edit(
+    reparse: &dyn ManifestReparse,
+    content: &str,
+    bound: &dyn FormattedDependency<'_>,
+    candidate: &ManifestEdit,
+    target: &ConcreteVersion,
+    available: &[ConcreteVersion],
+    package_key: &PackageKey,
+) -> Option<ManifestEdit> {
+    let formatter = bound.formatter();
+    let dep = bound.dependency();
+    let candidate = &floor_safe_candidate(bound, candidate, target)?;
+    let verdict = fallback_edit_excludes_newer(
+        formatter, reparse, content, dep, candidate, target, available,
+    );
+    let reason = match verdict {
+        FallbackEditVerdict::Writable => return Some(candidate.clone()),
+        FallbackEditVerdict::Rejected(reason) => reason,
+    };
+    tracing::debug!(
+        package = ?package_key.normalized(),
+        fallback = %target,
+        ?reason,
+        "fallback edit rejected by fallback_edit_excludes_newer"
+    );
+    if reason != FallbackEditRejection::EditedAdmitsNewer {
+        return None;
+    }
+    let current = dep.version_requirement()?;
+    let exact_text = formatter
+        .format_version_exact_pin_replacing(target, current.as_str())
+        .filter(|text| *text != candidate.new_text)?;
+    let exact = ManifestEdit {
+        range: candidate.range,
+        new_text: exact_text,
+    };
+    let retry =
+        fallback_edit_excludes_newer(formatter, reparse, content, dep, &exact, target, available);
+    matches!(retry, FallbackEditVerdict::Writable).then_some(exact)
 }
 
 /// Which release-age window holds `dep`'s registry `latest`, if any.
@@ -996,22 +1119,32 @@ fn latest_hold(
     versions: &VersionData<'_>,
     freshness: crate::freshness::FreshnessSettings,
 ) -> Option<CooldownHold> {
-    use crate::lsp_helpers::{CooldownDisposition, cooldown_disposition};
+    use crate::lsp_helpers::CooldownDisposition;
 
+    match disposition_of(dep, key, versions, freshness)? {
+        CooldownDisposition::Blocked { .. } => Some(CooldownHold::Freshness),
+        CooldownDisposition::NativeHeld { .. } => Some(CooldownHold::Native),
+        CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => None,
+    }
+}
+
+/// The release-age verdict of `dep`'s registry `latest` under every window in effect.
+fn disposition_of<'a>(
+    dep: &'a dyn Dependency,
+    key: &PackageKey,
+    versions: &VersionData<'a>,
+    freshness: crate::freshness::FreshnessSettings,
+) -> Option<crate::lsp_helpers::CooldownDisposition<'a>> {
     let cached = versions.cached_for(key)?;
     let gate = crate::native_cooldown::NativeGate::for_dependency(dep, key, versions);
-    match cooldown_disposition(
+    Some(crate::lsp_helpers::cooldown_disposition(
         cached,
         key.normalized(),
         freshness,
         versions.gossip_prefetch,
         gate.as_ref(),
         versions.now,
-    ) {
-        CooldownDisposition::Blocked { .. } => Some(CooldownHold::Freshness),
-        CooldownDisposition::NativeHeld { .. } => Some(CooldownHold::Native),
-        CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => None,
-    }
+    ))
 }
 
 /// The in-use version an update of `dep` starts from, per occurrence and never the collapsed
@@ -1089,6 +1222,10 @@ pub enum VulnFixSkip {
     /// [`crate::lsp_helpers::MAX_REQUIREMENT_LEN`] — unmodellable text is never rewritten,
     /// fail-closed and distinct from a placeholder so a caller can report the size cause.
     OversizedRequirement,
+    /// The fix would rewrite a declaration whose [`Dependency::rewrite_restriction`] is set, so a
+    /// bulk writer reports it instead of applying it. [`plan_verified_fix`] and [`plan_vulnerability_fix`] never
+    /// return this: a per-position code action may still apply the fix.
+    MultipleConstraints,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -1931,7 +2068,7 @@ mod tests {
         assert_eq!(apply_edits(&content, &edits), expected);
     }
 
-    // --- collect_update_edits / collect_update_candidates ---
+    // --- collect_update_candidates ---
 
     mod collect_update_tests {
         use super::*;
@@ -1950,6 +2087,86 @@ mod tests {
             }
         }
 
+        /// The writable subset of [`collect_update_candidates`].
+        fn planned_updates(
+            parse_result: &MockParseResult,
+            content: &str,
+            versions: VersionData<'_>,
+        ) -> Vec<PlannedUpdate> {
+            collect_update_candidates(
+                parse_result,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+            )
+            .into_iter()
+            .filter_map(|candidate| match candidate {
+                UpdateCandidate::Planned(planned) => Some(planned),
+                UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => None,
+            })
+            .collect()
+        }
+
+        /// Two declarations sharing a name and a name span cannot be told apart, so neither gets
+        /// a substitute; a single one does.
+        #[cfg(feature = "lsp-responses")]
+        #[test]
+        fn collect_bulk_updates_writes_no_substitute_for_colliding_declarations() {
+            use crate::lsp_helpers::CooldownFallback;
+            use crate::lsp_helpers::test_support::StrictSemverFormatter;
+
+            let now = crate::PublishTime::now();
+            let recent = crate::PublishTime::from_unix_secs(now.as_unix_secs() - 60);
+            let package = PackageVersions::new(
+                "2.0.0".into(),
+                std::sync::Arc::from(vec!["2.0.0".into(), "1.1.0".into(), "0.9.0".into()]),
+            )
+            .with_published_at(recent)
+            .with_cooldown_fallback(CooldownFallback::new(
+                "1.1.0".into(),
+                crate::PublishTime::from_unix_secs(1_000),
+            ));
+            let cached = HashMap::from([(NormalizedName::for_test("serde"), package)]);
+            let resolved = HashMap::new();
+            let reparse = |content: &str| -> Option<Box<dyn ParseResult>> {
+                let deps = content
+                    .lines()
+                    .zip(0..)
+                    .map(|(line, row)| {
+                        let version = line.split('"').nth(1)?;
+                        let end = 9 + u32::try_from(version.len()).ok()?;
+                        Some(dep("serde", version, range(row, 9, row, end)))
+                    })
+                    .collect::<Option<_>>()?;
+                Some(Box::new(parse_result(deps)))
+            };
+            let written = |content: &str, deps: Vec<MockDep>| {
+                collect_bulk_updates(
+                    &parse_result(deps),
+                    content,
+                    VersionData::new(&cached, &resolved),
+                    crate::FreshnessSettings::Enabled {
+                        cooldown: crate::CooldownWindow::DEFAULT,
+                    },
+                    &StrictSemverFormatter,
+                    &reparse,
+                )
+            };
+            let first = || dep("serde", "0.9.0", range(0, 9, 0, 14));
+            let second = dep("serde", "0.9.0", range(1, 9, 1, 14));
+
+            let unique = written("serde = \"0.9.0\"\n", vec![first()]);
+            assert_eq!(unique.len(), 1, "{unique:?}");
+            assert_eq!(unique[0].edit.new_text, "1.1.0");
+
+            let colliding = written(
+                "serde = \"0.9.0\"\nserde = \"0.9.0\"\n",
+                vec![first(), second],
+            );
+            assert!(colliding.is_empty(), "{colliding:?}");
+        }
+
         fn parse_result(deps: Vec<MockDep>) -> MockParseResult {
             MockParseResult {
                 deps,
@@ -1961,7 +2178,7 @@ mod tests {
         /// classify `current` against their own resolved pin, never the collapsed per-name
         /// map.
         #[test]
-        fn test_collect_update_edits_renamed_occurrence_resolves_its_own_pin() {
+        fn test_planned_update_renamed_occurrence_resolves_its_own_pin() {
             let content = "serde = \"0.9\"\nserde = \"1.0\"\n";
             let pr = parse_result(vec![
                 dep("serde", "0.9", range(0, 9, 0, 12)),
@@ -1985,13 +2202,7 @@ mod tests {
                 .with_resolved_version_candidates(&candidates)
                 .with_ecosystem(EcosystemId::Cargo);
 
-            let mut planned = collect_update_edits(
-                &pr,
-                content,
-                versions,
-                crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER,
-            );
+            let mut planned = planned_updates(&pr, content, versions);
             planned.sort_by_key(|p| p.edit.range.start.line);
 
             assert_eq!(planned.len(), 2);
@@ -2035,15 +2246,8 @@ mod tests {
                 }
             );
             assert!(
-                collect_update_edits(
-                    &pr,
-                    content,
-                    versions,
-                    crate::FreshnessSettings::Disabled,
-                    &MOCK_FORMATTER
-                )
-                .is_empty(),
-                "an unplannable candidate must never reach collect_update_edits's writable subset"
+                planned_updates(&pr, content, versions).is_empty(),
+                "an unplannable candidate must never reach the writable subset"
             );
         }
 
@@ -2095,15 +2299,8 @@ mod tests {
                 }
             );
             assert!(
-                collect_update_edits(
-                    &pr,
-                    content,
-                    versions,
-                    crate::FreshnessSettings::Disabled,
-                    &MOCK_FORMATTER
-                )
-                .is_empty(),
-                "a flagged latest must never reach collect_update_edits's writable subset"
+                planned_updates(&pr, content, versions).is_empty(),
+                "a flagged latest must never reach the writable subset"
             );
         }
 

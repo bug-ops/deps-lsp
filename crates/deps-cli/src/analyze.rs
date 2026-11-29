@@ -152,7 +152,7 @@ impl AnalysisScope {
 ///
 /// Built by [`analyze_manifest`]; call [`Self::version_data`] to get the borrowed
 /// [`VersionData`] view [`deps_core::ParsedManifest::generate_diagnostics`] and
-/// [`deps_core::edit::collect_update_edits`]/[`deps_core::edit::plan_vulnerability_fix`] all
+/// [`deps_core::edit::collect_update_candidates`]/[`deps_core::edit::plan_vulnerability_fix`] all
 /// take.
 pub struct ManifestAnalysis {
     /// The parsed manifest.

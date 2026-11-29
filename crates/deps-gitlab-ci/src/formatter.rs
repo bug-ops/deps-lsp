@@ -1990,6 +1990,7 @@ mod tests {
             uri: uri.clone(),
             dependency_truncation: None,
             blocked_registries: Vec::new(),
+            invalid_declarations: Vec::new(),
         };
         let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
         let tags = ["v19.4.1", "v17.0.0"];

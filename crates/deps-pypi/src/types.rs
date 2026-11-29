@@ -68,6 +68,9 @@ pub struct PypiDependency {
     /// The uv index this dependency is pinned to by `[tool.uv.sources]`, by PEP 503-normalized
     /// name; selects an index-level `exclude-newer`. `None` when it is not pinned.
     pub(crate) uv_index: Option<deps_core::native_cooldown::UvIndexLabel>,
+    /// Set for each element of Poetry's multiple-constraints form, which bulk writers must not
+    /// rewrite.
+    pub(crate) rewrite_restriction: Option<deps_core::RewriteRestriction>,
 }
 
 /// How a PyPI index declaration routes a dependency away from the public index.
@@ -412,6 +415,10 @@ impl deps_core::Dependency for PypiDependency {
         self.native_cooldown.as_ref()
     }
 
+    fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+        self.rewrite_restriction
+    }
+
     fn name_range(&self) -> Range {
         self.name_range
     }
@@ -495,6 +502,7 @@ impl deps_core::lsp_helpers::ProbeDependency for PypiDependency {
             index_route: None,
             native_cooldown: None,
             uv_index: None,
+            rewrite_restriction: None,
         }
     }
 
@@ -505,6 +513,7 @@ impl deps_core::lsp_helpers::ProbeDependency for PypiDependency {
                 index_route: Some(route),
                 native_cooldown: None,
                 uv_index: None,
+                rewrite_restriction: None,
                 ..Self::probe(name.clone(), deps_core::parser::DependencySource::Registry)
             })
             .collect()
@@ -535,6 +544,7 @@ mod tests {
             index_route: None,
             native_cooldown: None,
             uv_index: None,
+            rewrite_restriction: None,
         };
 
         assert_eq!(

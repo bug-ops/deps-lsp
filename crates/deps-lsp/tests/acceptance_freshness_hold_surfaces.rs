@@ -364,3 +364,20 @@ async fn held_latest_with_an_eligible_newer_version_names_that_version() {
         "{messages:?}"
     );
 }
+
+// #2192
+#[tokio::test]
+async fn held_latest_with_an_eligible_newer_version_is_counted_by_the_update_lens() {
+    let fx = fixture(
+        "3.7.0",
+        &[("3.9.0", 1), ("3.8.0", 50), ("3.7.0", 100)],
+        None,
+    )
+    .await;
+
+    let lenses = fx.lens_titles().await;
+    assert!(
+        lenses.iter().any(|t| t == "Update 1 outdated dependency"),
+        "{lenses:?}"
+    );
+}

@@ -56,6 +56,7 @@ urlencoding.workspace = true
 criterion = { workspace = true, features = ["html_reports"] }
 deps-core = { workspace = true, features = ["test-util"] }
 mockito.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

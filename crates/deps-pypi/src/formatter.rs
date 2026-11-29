@@ -723,6 +723,7 @@ mod tests {
                 index_route: None,
                 native_cooldown: None,
                 uv_index: None,
+                rewrite_restriction: None,
             }
         }
 
@@ -850,6 +851,7 @@ mod tests {
             index_route: None,
             native_cooldown: None,
             uv_index: None,
+            rewrite_restriction: None,
         };
 
         for (manifest, osv) in [
@@ -916,6 +918,7 @@ mod tests {
             index_route,
             native_cooldown: None,
             uv_index: None,
+            rewrite_restriction: None,
         };
 
         let formatter = PypiFormatter;

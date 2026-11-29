@@ -30,6 +30,17 @@ Pinning](../cross-ecosystem/ci-pinning.md).
 A file that is not valid YAML publishes a `parse-error` diagnostic at the document start, and
 `deps-cli check` prints a `failed to parse` warning for it.
 
+## Malformed Includes
+
+A malformed `project:` or `component:` value (for example a component with no `@version`), and an
+`include` value or item of the wrong YAML shape, get a
+[Warning](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) instead of
+disappearing. `template:`, `remote:` and `local:` includes stay silent.
+
+A value that uses a CI/CD variable (`$...`) is reported only when no variable value could repair
+it: it contains whitespace, or it is a component with an empty version, or a component with no
+`@` whose last variable is followed by literal text.
+
 ## YAML Anchor/Alias Resolution
 
 `.gitlab-ci.yml` supports YAML anchors (`&name`) and aliases (`*name`) for reuse — GitLab's

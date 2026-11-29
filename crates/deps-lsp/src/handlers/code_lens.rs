@@ -6,14 +6,14 @@
 //! not here — it needs the raw `Vec<TextEdit>`, not the wrapped `CodeLens`.
 
 use crate::config::DepsConfig;
-use crate::document::{DocumentState, PrefetchVisibility, ServerState, load_document};
+use crate::document::{PrefetchVisibility, ServerState, SignalsSnapshot, load_document};
 use deps_core::lsp_helpers::SuppressionSet;
 use deps_core::policy_config::OsvChecks;
 use deps_core::{EcosystemId, FreshnessSettings, NetworkMode, ParsedManifest, VersionData};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_lsp_server::Client;
-use tower_lsp_server::ls_types::{CodeLens, CodeLensParams, TextEdit};
+use tower_lsp_server::ls_types::{CodeLens, CodeLensParams, TextEdit, Uri};
 
 /// The `workspace/executeCommand` id bound to the lens produced here.
 pub const COMMAND_ID: &str = "deps-lsp.updateAllOutdated";
@@ -53,22 +53,70 @@ impl UpdateAllPolicy {
     }
 }
 
-/// The edits the "Update N outdated" command applies to `doc`.
-pub(crate) fn update_all_edits(
-    doc: &DocumentState,
-    manifest: &dyn ParsedManifest,
-    policy: &UpdateAllPolicy,
-) -> Vec<TextEdit> {
-    let snapshot = doc
-        .signals
-        .snapshot()
-        .with_update_inputs(policy.vulnerabilities, policy.osv_checks, policy.gossip)
-        .finish();
-    manifest.collect_update_all_edits(
-        &doc.content,
-        policy.versions(snapshot.version_data(), doc.ecosystem),
-        policy.freshness,
-    )
+/// Everything one update-all plan reads from a document, taken in a single pass so that the
+/// edits, the version they apply to and the data they were planned from agree.
+pub(crate) struct UpdateAllInput {
+    policy: UpdateAllPolicy,
+    ecosystem: EcosystemId,
+    manifest: Arc<dyn ParsedManifest>,
+    content: String,
+    snapshot: SignalsSnapshot,
+    version: Option<i32>,
+}
+
+impl UpdateAllInput {
+    /// `None` when the document is unknown, not [ready for a batch
+    /// update](crate::document::DocumentState::is_ready_for_batch_update) or has no parse result.
+    pub(crate) fn read(state: &ServerState, uri: &Uri, policy: UpdateAllPolicy) -> Option<Self> {
+        state
+            .with_document(uri, |doc| {
+                if !doc.is_ready_for_batch_update() {
+                    return None;
+                }
+                let manifest = doc.manifest_arc()?;
+                let snapshot = doc
+                    .signals
+                    .snapshot()
+                    .with_update_inputs(policy.vulnerabilities, policy.osv_checks, policy.gossip)
+                    .finish();
+                Some(Self {
+                    ecosystem: doc.ecosystem,
+                    manifest,
+                    content: doc.content.clone(),
+                    snapshot,
+                    version: doc.version,
+                    policy,
+                })
+            })
+            .flatten()
+    }
+
+    /// The document version the planned edits apply to.
+    pub(crate) const fn version(&self) -> Option<i32> {
+        self.version
+    }
+
+    fn versions(&self) -> VersionData<'_> {
+        self.policy
+            .versions(self.snapshot.version_data(), self.ecosystem)
+    }
+}
+
+/// The edits the "Update N outdated" lens counts and its command applies, planned off the
+/// async workers because re-parsing a candidate edit is CPU work.
+///
+/// `None` when planning failed.
+pub(crate) async fn update_all_edits(input: Arc<UpdateAllInput>) -> Option<Vec<TextEdit>> {
+    tokio::task::spawn_blocking(move || {
+        input.manifest.collect_update_all_edits(
+            &input.content,
+            input.versions(),
+            input.policy.freshness,
+        )
+    })
+    .await
+    .inspect_err(|error| tracing::error!(%error, "update-all planning failed"))
+    .ok()
 }
 
 /// Handles `textDocument/codeLens` requests using trait-based delegation.
@@ -111,35 +159,10 @@ pub async fn handle_code_lens(
         )
     };
 
-    // Release the DashMap shard `Ref` before awaiting (#333): `with_document` only hands
-    // `extract` a borrowed `&DocumentState` synchronously, so it can't leak across the await below.
-    let Some((ecosystem, ecosystem_id, manifest, content, snapshot)) = state
-        .with_document(uri, |doc| {
-            let ecosystem = state.ecosystem_registry.get(doc.ecosystem)?;
-
-            // Refuse the same conditions `execute_update_all_outdated` requires, so the lens
-            // never renders a click target the command would then refuse (see
-            // `DocumentState::is_ready_for_batch_update`).
-            if !doc.is_ready_for_batch_update() {
-                return None;
-            }
-
-            let manifest = doc.manifest_arc()?;
-            let snapshot = doc
-                .signals
-                .snapshot()
-                .with_update_inputs(policy.vulnerabilities, policy.osv_checks, policy.gossip)
-                .finish();
-            Some((
-                ecosystem,
-                doc.ecosystem,
-                manifest,
-                doc.content.clone(),
-                snapshot,
-            ))
-        })
-        .flatten()
-    else {
+    let Some(input) = UpdateAllInput::read(&state, uri, policy).map(Arc::new) else {
+        return vec![];
+    };
+    let Some(ecosystem) = state.ecosystem_registry.get(input.ecosystem) else {
         return vec![];
     };
 
@@ -151,22 +174,23 @@ pub async fn handle_code_lens(
         tracing::warn!("URI is not representable as a url::Url: {:?}", uri);
         return vec![];
     };
-    let versions = policy.versions(snapshot.version_data(), ecosystem_id);
-    let mut lenses = manifest
-        .generate_code_lenses(
-            &content,
-            versions,
-            policy.freshness,
-            &domain_uri,
-            COMMAND_ID,
-        )
-        .await;
+    // A failed plan drops only this lens, never the independent pin-to-SHA one below.
+    let outdated = update_all_edits(Arc::clone(&input))
+        .await
+        .map_or_default(|edits| edits.len());
+    let mut lenses: Vec<CodeLens> =
+        deps_core::lsp_helpers::update_all_lens(outdated, &domain_uri, COMMAND_ID)
+            .into_iter()
+            .collect();
 
     // M4 (#640): the bulk pin-to-SHA lens lives here, not in an ecosystem override, so no
     // override can silently drop it. Same on/off toggle as the pin diagnostic (#633): a
     // lens is permanently rendered, so disabling the flag must suppress it too.
     if severities.mutable_ref_pin_enabled {
-        let count = manifest.collect_pin_all_to_sha_edits(versions).len();
+        let count = input
+            .manifest
+            .collect_pin_all_to_sha_edits(input.versions())
+            .len();
         lenses.extend(deps_core::lsp_helpers::build_pin_all_to_sha_lens(
             count,
             ecosystem.pin_all_to_sha_noun(),
@@ -232,76 +256,6 @@ mod tests {
 
         let result = handle_code_lens(state, params(uri), true, client, config).await;
         assert!(result.is_empty());
-    }
-
-    /// #333 liveness regression: `handle_code_lens` must release the DashMap shard
-    /// `Ref` on the document *before* awaiting `Ecosystem::generate_code_lenses`, so a
-    /// concurrent `documents.get_mut` on the same URI (e.g. a `didChange`) is never
-    /// blocked behind an in-flight (or stuck) lens generation.
-    ///
-    /// `BlockingEcosystem::generate_code_lenses` waits on a `Barrier` before blocking
-    /// forever (`std::future::pending`), standing in for an override that performs real
-    /// I/O — the worst case for a shard `Ref` held across the call. The test only
-    /// proceeds to race the writer once that future has demonstrably started executing
-    /// (via the barrier); a concurrent write racing here must complete almost
-    /// immediately, proving the `Ref` was already dropped before the call was awaited.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_concurrent_document_write_not_blocked_by_in_flight_code_lens() {
-        use crate::document::DocumentState;
-        use crate::test_utils::blocking_ecosystem::{BlockingEcosystem, BlockingHook};
-
-        use tokio::sync::Barrier;
-
-        let state = Arc::new(ServerState::new());
-        let started = Arc::new(Barrier::new(2));
-        let blocking = Arc::new(BlockingEcosystem {
-            started: Arc::clone(&started),
-            hook: BlockingHook::CodeLenses,
-        });
-        state.ecosystem_registry.register(blocking.clone());
-
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-        let manifest = blocking.manifest(&url);
-        let mut doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-        doc.set_version(Some(1));
-        state.update_document(uri.clone(), doc);
-
-        let (client, config) = create_test_client_and_config();
-
-        let handler_task = tokio::spawn({
-            let state = Arc::clone(&state);
-            let uri = uri.clone();
-            async move { handle_code_lens(state, params(uri), true, client, config).await }
-        });
-
-        // Block until `generate_code_lenses` has actually started (barrier) before racing
-        // the writer; timeout so a regression that never reaches the await hangs loudly instead of forever.
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
-            .await
-            .expect("handle_code_lens did not reach generate_code_lenses within 5s");
-
-        // Spawned as its own task deliberately — see completion.rs's #319 test for why
-        // `DashMap::get_mut` needs a real async yield point to race the timeout.
-        let write_task = tokio::spawn({
-            let state = Arc::clone(&state);
-            let uri = uri.clone();
-            async move {
-                state.documents.get_mut(&uri).unwrap().set_loading();
-            }
-        });
-        let write_result =
-            tokio::time::timeout(std::time::Duration::from_millis(500), write_task).await;
-
-        handler_task.abort();
-
-        assert!(
-            write_result.is_ok(),
-            "#333 regression: a concurrent documents.get_mut on the same URI must not \
-             block on an in-flight generate_code_lenses call — the DashMap shard Ref \
-             must be dropped before the call is awaited, not after it"
-        );
     }
 
     #[cfg(feature = "cargo")]
@@ -399,10 +353,10 @@ mod tests {
 
             let (client, config) = create_test_client_and_config();
             let policy = UpdateAllPolicy::from_config(&*config.read().await);
-            let edits = {
-                let doc = state.get_document(&uri).unwrap();
-                update_all_edits(&doc, doc.manifest().unwrap(), &policy)
-            };
+            let input = UpdateAllInput::read(&state, &uri, policy).expect("ready document");
+            let edits = update_all_edits(Arc::new(input))
+                .await
+                .expect("planning succeeds");
             let lenses = handle_code_lens(state, params(uri), true, client, config).await;
 
             let titles: Vec<_> = lenses

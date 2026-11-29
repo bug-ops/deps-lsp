@@ -725,6 +725,17 @@ pub const fn normal_kind<T: ?Sized>(_dependency: &T) -> Option<DependencyKind> {
     Some(DependencyKind::Normal)
 }
 
+/// Why a bulk writer must never rewrite a dependency's declared requirement.
+///
+/// Reported through [`Dependency::rewrite_restriction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteRestriction {
+    /// The declaration is one of several constraints of the same package, each for its own
+    /// environment (Poetry multiple constraints); writing one version into it would collapse
+    /// the split.
+    OneOfMultipleConstraints,
+}
+
 /// Generic dependency trait.
 ///
 /// All parsed dependencies must implement this for generic handler access.
@@ -734,6 +745,15 @@ pub trait Dependency: Send + Sync {
 
     /// The native package-manager publish-age window that applies to this dependency, if any.
     fn native_cooldown(&self) -> Option<&crate::native_cooldown::NativeCooldown> {
+        None
+    }
+
+    /// Why bulk writers must leave this declaration alone, `None` when they may rewrite it.
+    ///
+    /// A restricted dependency is still checked and reported. The bulk planners (the "Update N
+    /// outdated" lens, its command, `deps-cli update` and its `--security-only` mode) never write
+    /// it. Per-position code actions may, because there the user picks the single occurrence.
+    fn rewrite_restriction(&self) -> Option<RewriteRestriction> {
         None
     }
 

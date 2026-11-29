@@ -32,6 +32,18 @@ A workflow file that is not valid YAML publishes a `parse-error` diagnostic at t
 and `deps-cli check` prints a `failed to parse` warning for it. A file matched only by the bare
 `action.yml`/`action.yaml` name stays silent, because that name matches anywhere in a workspace.
 
+## Malformed Entries
+
+Entries the server cannot check get a
+[Warning](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) instead of
+disappearing:
+
+- a `uses:` value that is not a well-formed reference, such as `uses: checkout`;
+- a `jobs`, `steps` or step value of the wrong YAML shape, in workflows and in a composite
+  action's `runs.steps`.
+
+Local paths (`./...`), `docker://` references and empty values you are still typing stay silent.
+
 ## Non-Semver Tag Handling (issue #550)
 
 When a GitHub Action repository has only tags that don't parse as full semantic versions — such as

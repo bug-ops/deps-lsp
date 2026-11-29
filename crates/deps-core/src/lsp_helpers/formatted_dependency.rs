@@ -124,7 +124,12 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
         current: &str,
     ) -> Option<String>;
 
-    /// See [`crate::edit::plan_verified_fix`].
+    /// [`crate::edit::plan_verified_fix`] for a bulk writer, which rewrites no declaration
+    /// carrying a [`Dependency::rewrite_restriction`]: where that function would plan a rewrite
+    /// of one, this returns [`VulnFixSkip::MultipleConstraints`] instead.
+    ///
+    /// Per-position code actions call [`crate::edit::plan_verified_fix`] directly instead, so a
+    /// user can still apply a fix to the one declaration they picked.
     ///
     /// # Errors
     ///
@@ -322,13 +327,18 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
         current: &str,
         version_native: &str,
     ) -> Result<PlannedUpdate, VulnFixSkip> {
-        crate::edit::plan_verified_fix(
+        let planned = crate::edit::plan_verified_fix(
             self.dep,
             version_range,
             current,
             version_native,
             self.formatter,
-        )
+        )?;
+        // Only a rewrite is refused: a declaration that needs none keeps its own reason.
+        if self.dep.rewrite_restriction().is_some() {
+            return Err(VulnFixSkip::MultipleConstraints);
+        }
+        Ok(planned)
     }
 
     fn latest_verdict(

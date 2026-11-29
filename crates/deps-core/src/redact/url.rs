@@ -1794,6 +1794,10 @@ enum SegmentKind {
     /// prefix check in this module (e.g. [`find_token_prefix_at`]), and the only kind the
     /// unprefixed length-only rule in [`piece_should_mask`] applies to.
     PathPiece,
+    /// A piece of free text that is not a URL ([`mask_prefixed_tokens`]): only a known token
+    /// prefix with a body mixing upper case, lower case and digits is masked, so an ordinary
+    /// package name is not mistaken for a token.
+    BareToken,
 }
 
 /// Whether every byte of `piece` is in the narrow charset a real token/host-label piece can be
@@ -1857,6 +1861,13 @@ fn prefixed_body_qualifies(prefix: &str, body: &str, kind: SegmentKind) -> bool 
                 && (prefix.ends_with('.') || !body.contains('.'))
                 && category_count(body) >= 2
         }
+        // Free text holds package names, which share these prefixes and often mix lowercase
+        // with digits (`sk-video-processing2`), so all three categories are required.
+        SegmentKind::BareToken => {
+            body.len() >= PREFIXED_TOKEN_MIN_BODY_LEN
+                && (prefix.ends_with('.') || !body.contains('.'))
+                && category_count(body) == 3
+        }
         SegmentKind::HostLabel => {
             body.len() >= UNPREFIXED_TOKEN_MIN_LEN
                 && body.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -1916,8 +1927,18 @@ fn piece_should_mask(piece: &str, kind: SegmentKind, preceding: Option<&str>) ->
                 || is_unprefixed_base64url_token(piece)
                 || is_marked_hex_token(piece, preceding)
         }
-        SegmentKind::HostLabel => false,
+        SegmentKind::HostLabel | SegmentKind::BareToken => false,
     }
+}
+
+/// Where one piece of free text ends for [`mask_prefixed_tokens`]: the path delimiters plus the
+/// query, quoting and whitespace characters a coordinate or error message can wrap a token in.
+const BARE_TOKEN_DELIMITERS: &[u8] = b"/=;,@:?# \t\"'`()[]{}<>";
+
+/// Masks every [`TOKEN_PREFIXES`]-shaped piece of a value that need not be a URL, such as a bare
+/// token typed where a coordinate belongs.
+pub(super) fn mask_prefixed_tokens(text: &str) -> Cow<'_, str> {
+    mask_delimited_pieces(text, BARE_TOKEN_DELIMITERS, SegmentKind::BareToken)
 }
 
 /// [`piece_should_mask`]'s base64url carve-out (#1432): whether `piece` is at least
@@ -3628,7 +3649,7 @@ mod tests {
     /// recursion, so a value with a huge number of `/`-separated segments cannot abort the whole
     /// process with an unbounded stack.
     #[test]
-    fn test_redact_authority_suffix_large_slash_chain_is_iterative_not_recursive() {
+    fn test_redact_authority_suffix_large_slash_chain_without_recursion_is_linear_time() {
         let redacted = redact_userinfo_scaling("large slash chain", 200_000, |n| {
             format!("a@b{}user:hunter2@evil", "/x".repeat(n))
         });

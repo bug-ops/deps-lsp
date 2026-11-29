@@ -54,6 +54,9 @@ pub struct DartParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
+    /// Dependency sections that are not a mapping (#2204), read by
+    /// [`deps_core::ParseResult::invalid_declarations`].
+    pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
 }
 
 /// Builds a scalar's [`FieldValue`], forcing [`FieldValue::Unpositioned`] while replaying a
@@ -259,6 +262,8 @@ struct RawDependency {
 /// structural kind/key-toggling mechanics.
 #[derive(Default)]
 struct FramePayload {
+    /// `Root` only: the last key read, anchoring a report about a wrong-typed section.
+    root_key: Option<MarkedScalar>,
     /// Which section this frame belongs to — set on a [`FrameRole::DependencySectionValue`]
     /// frame when it is created; read back from the parent frame when a child
     /// [`FrameRole::DependencyEntryValue`] finalizes.
@@ -312,6 +317,22 @@ impl FramePayload {
     }
 }
 
+/// Records the root's section key when its value, not being a mapping or null, is about to be
+/// consumed.
+fn report_wrong_typed_section(
+    pending: PendingKey,
+    key: &mut Option<MarkedScalar>,
+    wrong: &mut Vec<MarkedScalar>,
+    budget: &mut DependencyBudget,
+) {
+    if matches!(pending, PendingKey::Section(_))
+        && let Some(key) = key.take()
+        && budget.allow()
+    {
+        wrong.push(key);
+    }
+}
+
 /// The generic frame-stack mechanics ([`deps_core::yaml_walk::FrameStack`]) driven by
 /// [`PubspecReceiver`], parameterized on this crate's own role/key vocabulary and
 /// per-frame [`FramePayload`].
@@ -351,6 +372,8 @@ struct PubspecReceiver {
     stack: Stack,
     entries: Vec<RawDependency>,
     sdk: Option<String>,
+    /// Keys of dependency sections whose value is not a mapping.
+    wrong_sections: Vec<MarkedScalar>,
     /// Scalar text, style, and tag seen under a YAML anchor (`&name`), keyed by
     /// `yaml-rust2`'s internal anchor id — looked up on `Event::Alias` so an aliased
     /// dependency value (`pkg: *shared`) still resolves to real text instead of being
@@ -404,6 +427,7 @@ impl PubspecReceiver {
             stack: Stack::new(),
             entries: Vec::new(),
             sdk: None,
+            wrong_sections: Vec::new(),
             anchors: ScalarAnchorTable::new(AnchorLimits::UNBOUNDED),
             event_log: Vec::new(),
             container_anchors: HashMap::new(),
@@ -528,9 +552,17 @@ impl PubspecReceiver {
         let Self {
             stack,
             entries,
+            wrong_sections,
             budget,
             ..
         } = self;
+
+        if kind == FrameKind::Sequence
+            && let Some(top) = stack.top_mut()
+        {
+            let pending = *top.pending_key();
+            report_wrong_typed_section(pending, &mut top.payload.root_key, wrong_sections, budget);
+        }
 
         let mut payload = FramePayload {
             section: new_section,
@@ -642,6 +674,11 @@ impl PubspecReceiver {
                     self.stack.observe_key(PendingKey::None);
                 } else {
                     let key = key_for(role, &value);
+                    if role == FrameRole::Root
+                        && let Some(top) = self.stack.top_mut()
+                    {
+                        top.payload.root_key = Some(MarkedScalar::new(value, style, marker));
+                    }
                     self.stack.observe_key(key);
                 }
             }
@@ -650,6 +687,7 @@ impl PubspecReceiver {
                     stack,
                     entries,
                     sdk,
+                    wrong_sections,
                     budget,
                     ..
                 } = self;
@@ -680,6 +718,15 @@ impl PubspecReceiver {
                                 },
                             );
                         }
+                    }
+                    FrameRole::Root if !is_null => {
+                        let pending = *top.pending_key();
+                        report_wrong_typed_section(
+                            pending,
+                            &mut top.payload.root_key,
+                            wrong_sections,
+                            budget,
+                        );
                     }
                     FrameRole::Root | FrameRole::Irrelevant => {}
                     FrameRole::EnvironmentValue => {
@@ -738,8 +785,13 @@ impl PubspecReceiver {
                         }
                         self.stack.observe_key(PendingKey::None);
                     }
-                    (_, Some((text, _style))) => {
+                    (_, Some((text, style))) => {
                         let key = key_for(role, &text);
+                        if role == FrameRole::Root
+                            && let Some(top) = self.stack.top_mut()
+                        {
+                            top.payload.root_key = Some(MarkedScalar::new(text, style, marker));
+                        }
                         self.stack.observe_key(key);
                     }
                     (_, None) => self.stack.observe_key(PendingKey::None),
@@ -790,6 +842,7 @@ impl PubspecReceiver {
                     stack,
                     entries,
                     sdk,
+                    wrong_sections,
                     budget,
                     ..
                 } = self;
@@ -833,9 +886,18 @@ impl PubspecReceiver {
                             *sdk = Some(text);
                         }
                     }
-                    // `Root` already tried the container-anchor replay above; this arm now
-                    // only catches a genuinely unresolvable alias in this position (e.g. an
-                    // unknown anchor id) — a graceful no-op, same as `Irrelevant`.
+                    // A scalar alias is as wrong-typed as the literal scalar it stands for.
+                    FrameRole::Root if resolved.is_some() => {
+                        let pending = *top.pending_key();
+                        report_wrong_typed_section(
+                            pending,
+                            &mut top.payload.root_key,
+                            wrong_sections,
+                            budget,
+                        );
+                    }
+                    // `Root` already tried the container-anchor replay above; what is left is
+                    // a null or unresolvable alias, a graceful no-op like `Irrelevant`.
                     FrameRole::Root | FrameRole::Irrelevant => {}
                 }
                 stack.consume_value();
@@ -1080,12 +1142,22 @@ pub fn parse_pubspec_yaml(content: &str, doc_uri: &Url) -> Result<DartParseResul
         .into_iter()
         .map(|raw| build_dependency(content, &line_table, raw))
         .collect();
+    let invalid_declarations = receiver
+        .wrong_sections
+        .into_iter()
+        .map(|key| deps_core::InvalidDeclarationOccurrence {
+            range: key.range(content, &line_table).unwrap_or_default(),
+            key: key.into_text(),
+            reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+        })
+        .collect();
 
     Ok(DartParseResult {
         dependencies,
         sdk_constraint: receiver.sdk,
         uri: doc_uri.clone(),
         dependency_truncation,
+        invalid_declarations,
     })
 }
 
@@ -1095,6 +1167,7 @@ deps_core::impl_parse_result!(
         dependencies: dependencies,
         uri: uri,
         dependency_truncation: dependency_truncation,
+        invalid_declarations: invalid_declarations,
     }
 );
 
@@ -1112,6 +1185,33 @@ mod tests {
         #[cfg(not(windows))]
         let path = "/test/pubspec.yaml";
         Url::from_file_path(path).unwrap()
+    }
+
+    /// #2204: a section that is not a mapping is reported once; an empty one stays silent.
+    #[test]
+    fn test_wrong_typed_sections_are_reported() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("dependencies: http\n", &["dependencies"]),
+            (
+                "dev_dependencies:\n  - http\ndependency_overrides: 1\n",
+                &["dev_dependencies", "dependency_overrides"],
+            ),
+            ("x: &s [a]\ndependencies: *s\n", &["dependencies"]),
+            ("x: &s http\ndependencies: *s\n", &["dependencies"]),
+            (
+                "dependencies:\ndev_dependencies: ~\ndependency_overrides: {}\n",
+                &[],
+            ),
+        ];
+        for (yaml, keys) in cases {
+            let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+            let reported: Vec<&str> = result
+                .invalid_declarations
+                .iter()
+                .map(|occurrence| occurrence.key.as_str())
+                .collect();
+            assert_eq!(reported, keys, "{yaml}");
+        }
     }
 
     #[test]

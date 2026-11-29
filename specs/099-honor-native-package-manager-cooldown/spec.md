@@ -34,7 +34,7 @@ related:
 > **Type / priority**: research / parity (enhancement), P3, cross-ecosystem (`deps-core`, `deps-cargo`, `deps-npm`, `deps-pypi`, `deps-cli`)
 > **Issue**: #1982 (labels `enhancement`, `research`, `P3`, `cross-ecosystem`)
 > **Related issues**: #1569 (open, P4: installer-level cooldown for auto-following ecosystems), #1964 (untrusted-repository config must not hide advisories)
-> **Phase**: Phases 1 to 4 implemented (Cargo PR #2043; npm, pnpm, Bun and uv PR #2055; Yarn, uv index-level and advisory tests PR #2068). Eligible version under a held latest (#2190, #2191): implemented, PR pending. Open `[NEEDS CLARIFICATION]`: 1 (item 8, only for Maven, Gradle, NuGet, Composer, Bundler and Go; items 1 to 7 resolved below, Dart and Swift verified in spec 102).
+> **Phase**: Phases 1 to 4 implemented (Cargo PR #2043; npm, pnpm, Bun and uv PR #2055; Yarn, uv index-level and advisory tests PR #2068). Eligible version under a held latest (#2190, #2191): implemented, PR #2205. Open `[NEEDS CLARIFICATION]`: 1 (item 8, only for Maven, Gradle, NuGet, Composer, Bundler and Go; items 1 to 7 resolved below, Dart and Swift verified in spec 102).
 
 > [!abstract]
 > deps-lsp's freshness signal (hover "recently published" callout, diagnostics, update code actions, `deps-cli update` fallback) is driven only by `freshness.cooldown_secs` (default 3 days). Since 2025-2026 every major package manager ships its own release-age gate (Cargo `min-publish-age`, npm `min-release-age`, pnpm `minimumReleaseAge`, Yarn `npmMinimalAgeGate`, Bun `minimumReleaseAge`, uv `exclude-newer`), but deps-lsp never reads them. The editor can therefore recommend a version the project's own resolver will refuse. This spec makes the native window an input to the effective freshness window, explains the reason in the UI, and keeps the untrusted-repository threat model intact: a native window may delay a recommended upgrade, but never hides a vulnerability diagnostic.
@@ -149,7 +149,7 @@ Terminology: **native window** is the duration derived from the project's own pa
 | ID | Requirement | Priority |
 |----|------------|----------|
 | FR-001 | WHEN an ecosystem's manifest scope declares a native release-age window THE SYSTEM SHALL compute the effective window for each dependency in that scope from the native window and `freshness.cooldown_secs`, using the rule fixed by `[NEEDS CLARIFICATION]` item 3. | must |
-| FR-002 | WHEN a version is held THE SYSTEM SHALL NOT write it, except a security-fix target (FR-019); `check`, LSP diagnostics and inlay hints SHALL be judged against the newest eligible version (FR-021, FR-024) and `deps-cli update` SHALL propose it (FR-023). Hover stays advisory. The bulk lens follows the lens exception below. | must |
+| FR-002 | WHEN a version is held THE SYSTEM SHALL NOT write it, except a security-fix target (FR-019); `check`, LSP diagnostics and inlay hints SHALL be judged against the newest eligible version (FR-021, FR-024) and `deps-cli update` SHALL propose it (FR-023). Hover stays advisory. The bulk lens and its command write the newest eligible version in place of a held `latest`, planned exactly as `deps-cli update` plans it (FR-016). | must |
 | FR-003 | WHEN a version is excluded by a native window THE SYSTEM SHALL state the source in the hover callout and the diagnostic message, in the form `excluded by <tool> <setting> = <value>`. | must |
 | FR-004 | WHEN the native window comes from Cargo THE SYSTEM SHALL read `[registry] global-min-publish-age`, the matching `[registries.<name>] min-publish-age`, and `[resolver] incompatible-publish-age` from the `.cargo/config.toml` hierarchy already used for registry configuration, and SHALL apply the window only when `incompatible-publish-age` resolves to `deny`. | must |
 | FR-005 | WHEN a Cargo dependency resolves to a registry without publish-time data, or is a git or path dependency THE SYSTEM SHALL NOT apply a native window to it. | must |
@@ -163,9 +163,9 @@ Terminology: **native window** is the duration derived from the project's own pa
 | FR-013 | WHERE the user sets the opt-out configuration THE SYSTEM SHALL ignore all native windows and apply only `freshness.cooldown_secs`. | must |
 | FR-014 | WHEN a native setting is present but malformed, out of range, or in an unsupported unit THE SYSTEM SHALL ignore that setting, fall back to `freshness.cooldown_secs`, and log one `tracing` warning naming the file and key, without failing the document load. | must |
 | FR-015 | WHEN a native config file changes on disk (`.cargo/config.toml`, `.npmrc`, `pnpm-workspace.yaml`, `pyproject.toml`, `uv.toml`) THE SYSTEM SHALL recompute affected documents through the existing watched-file reparse path. | should |
-| FR-016 | WHEN `deps-cli update` computes its cooldown fallback THE SYSTEM SHALL apply the same effective window as the LSP for the same manifest, so both interfaces produce identical edits, except that the LSP bulk lens skips held dependencies (lens exception below). | must |
+| FR-016 | WHEN `deps-cli update` computes its cooldown fallback THE SYSTEM SHALL apply the same effective window as the LSP for the same manifest, so both interfaces produce identical edits, the "Update N outdated" lens and its command included. | must |
 | FR-017 | WHEN the native tool's per-package exemption matches a dependency THE SYSTEM SHALL use only `freshness.cooldown_secs` for that dependency. | should |
-| FR-018 | WHEN a version is held THE SYSTEM SHALL NOT write it through the "Update N outdated" lens or its command, and SHALL NOT offer a refactor action "Update to <that version>"; the lens count SHALL exclude held dependencies. A held dependency SHALL be a typed planner outcome that keeps current and target and is never written; an OSV `Flagged` or `Unverified` outcome takes precedence. For refactor actions an unknown publish time counts as eligible, and publish times stored at fetch time are used when the registry's version list lacks them. The lens command SHALL plan from the same inputs as the lens, so it never writes an OSV-flagged or not-yet-verified `latest`. With no window in effect, planned edits and actions are unchanged apart from that OSV rule. | must |
+| FR-018 | WHEN a version is held THE SYSTEM SHALL NOT write it through the "Update N outdated" lens or its command, and SHALL NOT offer a refactor action "Update to <that version>"; the lens count SHALL include a held dependency only when its newest eligible version is written in its place. A held dependency SHALL be a typed planner outcome that keeps current and target, and its target is never written; an OSV `Flagged` or `Unverified` outcome takes precedence. For refactor actions an unknown publish time counts as eligible, except after a cut publish-date lookup (FR-005 note below), and publish times stored at fetch time are used when the registry's version list lacks them. The lens command SHALL plan from the same inputs as the lens, so it never writes an OSV-flagged or not-yet-verified `latest`. With no window in effect, planned edits and actions are unchanged apart from that OSV rule. | must |
 | FR-019 | WHEN a vulnerability fix target is held THE SYSTEM SHALL keep the target unchanged and name the hold in the action title: `inside <source>` for a native hold (wins when both apply), else `published <age> ago, inside the release cooldown` whenever the target's publish time is known (GOSSIP holds included). Only for a GOSSIP hold without a known publish time is the suffix exactly `; inside the release cooldown (deps.dev/GOSSIP)`. | must |
 | FR-020 | WHEN `latest` is held THE SYSTEM SHALL NOT offer the unsatisfiable-requirement fix that would write it. | must |
 | FR-021 | WHEN `latest` is held and its OSV verdict is `Verified` or `NotApplicable` THE SYSTEM SHALL decide the outdated diagnostic per the FR-021 table below, identically in `deps-cli check` and the LSP for the same data. | must |
@@ -200,10 +200,9 @@ A `Flagged` or `Unverified` `latest` is unchanged. Hover stays advisory.
 
 The up-to-date hint is shown only when up-to-date hints are enabled. A held `latest` whose `e` is admitted by the requirement but newer than the lock file reads up to date (the FR-021 verdict), while an unheld `latest` in the same lock-behind position reads as needing an update.
 
-### Lens exception
+### FR-005 note: cut publish-date lookup
 
-> [!warning] Exception to FR-002 and FR-016
-> The LSP bulk lens skips a held dependency, while `deps-cli update` may write its newest eligible version, so the two edit sets can differ for held dependencies only. Code actions still offer eligible versions among their listed targets. Follow-up: #2192 (P3).
+"No publish time, so no window is applied" (FR-005, NFR-004) holds for registries that never offer dates. A version whose publish-date lookup was cut (`MissingPublishTime::LookupCut`) is not such a case: it fails closed as `CooldownBlocker::PublishTimeUnknown`. Bulk writes and "Update to <version>" actions do not write it, and the diagnostic says the publish time could not be checked (see [[004-release-freshness-signal/changes/archive/2026-11-29-go-publish-time-enrichment|the 004 delta]]).
 
 ## 4. Non-Functional Requirements
 
@@ -353,6 +352,7 @@ Resolved open questions and the shape that shipped:
 - An ecosystem-unsafe pick ends the list with no retry past it ([[075-cli-update-cooldown-fallback/spec|075]] FR-001); `deps-cli check` now runs the fallback OSV round.
 - The Phase 1 "within native cooldown" unplannable outcome is replaced by the held planner outcome (FR-018).
 - Change record: [[099-honor-native-package-manager-cooldown/changes/archive/2026-11-25-eligible-version-under-hold|delta, 2026-11-25]].
+- The bulk lens writes the newest eligible version like `deps-cli update` (#2192, FR-002, FR-016). Change record: [[099-honor-native-package-manager-cooldown/changes/archive/2026-11-29-lens-plans-eligible-version|delta, 2026-11-29]] (PR #2224).
 
 ## 11. See Also
 

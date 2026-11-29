@@ -307,6 +307,9 @@ pub struct GithubActionsParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
+    /// Malformed `uses:` values, `repos[]` entries and wrong-shaped sections (#2193, #2204),
+    /// in source order, read by [`deps_core::ParseResult::invalid_declarations`].
+    pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
 }
 
 deps_core::impl_parse_result!(
@@ -315,6 +318,7 @@ deps_core::impl_parse_result!(
         dependencies: dependencies,
         uri: uri,
         dependency_truncation: dependency_truncation,
+        invalid_declarations: invalid_declarations,
     }
 );
 
@@ -408,6 +412,7 @@ mod tests {
             }],
             uri,
             dependency_truncation: None,
+            invalid_declarations: Vec::new(),
         };
         assert_eq!(result.dependencies().len(), 1);
         assert!(result.uri().path().ends_with("ci.yml"));

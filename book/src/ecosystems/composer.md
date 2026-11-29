@@ -27,6 +27,10 @@ next minor), exact pins, wildcards, hyphenated ranges (`1.0 - 2.0`, equivalent t
 `composer.lock` exists alongside the manifest, it is read to resolve each dependency's actual
 in-use (installed) version, shown alongside the declared constraint.
 
+A `require` or `require-dev` value that is not an object is [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)
+at its key. `null` and the empty array `[]`, which PHP tools write for an empty object, are not
+reported.
+
 ## Version Comparison
 
 `compare_versions` previously discarded everything after the first non-digit character in a

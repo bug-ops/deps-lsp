@@ -2714,15 +2714,33 @@ impl std::fmt::Display for VulnKey {
 /// Separates the normalized name from the version signature in a duplicated dependency's key.
 const VERSION_QUALIFIER_SEPARATOR: char = '\u{0}';
 
-/// Per-occurrence [`VulnKey`]s for one document, keyed by
-/// [`Dependency::name_range`](crate::Dependency::name_range) — returned by
-/// [`vulnerability_keys`].
+/// Where one declaration sits: the spans of its name and of its version.
 ///
-/// Deliberately exposes no public lookup by [`Range`](crate::position::Range): only
+/// The name span alone does not identify an occurrence, because several constraints of one
+/// package can share it (Poetry multiple constraints).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct OccurrenceSpan {
+    name: crate::position::Range,
+    version: Option<crate::position::Range>,
+}
+
+impl OccurrenceSpan {
+    fn of(dep: &dyn crate::Dependency) -> Self {
+        Self {
+            name: dep.name_range(),
+            version: dep.version_range(),
+        }
+    }
+}
+
+/// Per-occurrence [`VulnKey`]s for one document, keyed by each declaration's name and version
+/// spans — returned by [`vulnerability_keys`].
+///
+/// Deliberately exposes no public lookup: only
 /// [`vuln_key_for`] and [`crate::lsp_helpers::resolve_scan_outcome`] may read an entry, which
 /// makes a forgotten normalized-name/declared-name fallback impossible for any caller outside
 /// `deps-core` — the exact bug class (four independently hand-written copies of the same
-/// 3-step chain) issue #1400 closes on the read-by-range side. Combined with
+/// 3-step chain) issue #1400 closes on the read-by-occurrence side. Combined with
 /// [`VulnerabilityMap`] itself being keyed by `VulnKey` (#1413), a producer or consumer can no
 /// longer bypass [`vuln_key_for`]/[`crate::lsp_helpers::resolve_scan_outcome`] with a raw
 /// string insert/lookup — the type system rejects it at the call site.
@@ -2733,22 +2751,22 @@ const VERSION_QUALIFIER_SEPARATOR: char = '\u{0}';
 /// so it falls back to [`vuln_key_for`]'s plain normalized-name key. Two or more synthetic-range
 /// occurrences that share a name therefore still share one [`VulnerabilityMap`] entry.
 #[derive(Debug, Clone, Default)]
-pub struct VulnKeys(HashMap<crate::position::Range, VulnKey>);
+pub struct VulnKeys(HashMap<OccurrenceSpan, VulnKey>);
 
 impl VulnKeys {
-    /// Looks up the [`VulnKey`] for one occurrence's name range — `pub(crate)` only: the
+    /// Looks up the [`VulnKey`] of one declaration — `pub(crate)` only: the
     /// public entry points are [`vuln_key_for`] (produces a key, falling back to the
     /// normalized name) and [`crate::lsp_helpers::resolve_scan_outcome`] (looks an outcome
     /// up by that key).
-    pub(crate) fn get(&self, range: &crate::position::Range) -> Option<&VulnKey> {
-        self.0.get(range)
+    pub(crate) fn get(&self, dep: &dyn crate::Dependency) -> Option<&VulnKey> {
+        self.0.get(&OccurrenceSpan::of(dep))
     }
 }
 
 /// Returns the [`VulnKey`] `dep`'s occurrence should be scanned/looked-up under.
 ///
-/// Prefers `keys`' version-qualified entry for `dep`'s
-/// [`name_range`](crate::Dependency::name_range) (see [`vulnerability_keys`]); falls back to
+/// Prefers `keys`' version-qualified entry for `dep`'s own declaration (see
+/// [`vulnerability_keys`]); falls back to
 /// `formatter`'s ecosystem-normalized name when `keys` is `None` (a caller with no
 /// [`EcosystemId`](crate::EcosystemId) to give `vulnerability_keys`, e.g. most test fixtures)
 /// or has no entry for this occurrence (e.g. a synthetic name range, which
@@ -2820,16 +2838,16 @@ pub fn vuln_key_for(
     keys: Option<&VulnKeys>,
     formatter: &dyn crate::lsp_helpers::EcosystemFormatter,
 ) -> VulnKey {
-    keys.and_then(|k| k.get(&dep.name_range()).cloned())
+    keys.and_then(|k| k.get(dep).cloned())
         .unwrap_or_else(|| VulnKey(formatter.normalize_package_name(dep.name()).into_string()))
 }
 
 /// Computes the [`VulnerabilityMap`] key each occurrence in `parse_result`
 /// should be scanned/looked-up under.
 ///
-/// Keyed by [`Dependency::name_range`](crate::Dependency::name_range) —
-/// unique per occurrence within one document, so callers holding a specific
-/// `dep` (not just its name) can look their own key up directly.
+/// Keyed by each declaration's name and version spans — unique per occurrence within one
+/// document, so callers holding a specific `dep` (not just its name) can look their own key up
+/// directly.
 ///
 /// Normally an occurrence's key is just its normalized name (the common
 /// case, and the only form most `VulnerabilityMap` test fixtures use). When
@@ -3057,7 +3075,7 @@ where
             } else {
                 name.clone()
             };
-            (dep.name_range(), VulnKey(key))
+            (OccurrenceSpan::of(dep), VulnKey(key))
         })
         .collect();
     VulnKeys(map)
@@ -4569,6 +4587,7 @@ mod vulnerability_keys_candidates_tests {
     use crate::{
         ConcreteVersion, EcosystemId, NormalizedName, PackageName, ParseResult, VersionReq,
     };
+    use std::assert_matches;
 
     #[test]
     fn distinct_signatures_for_two_occurrences_resolving_to_different_candidates() {
@@ -4640,8 +4659,8 @@ mod vulnerability_keys_candidates_tests {
             EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        let current_key = keys.get(&deps[0].name_range()).unwrap();
-        let renamed_key = keys.get(&deps[1].name_range()).unwrap();
+        let current_key = keys.get(deps[0]).unwrap();
+        let renamed_key = keys.get(deps[1]).unwrap();
 
         assert_ne!(
             current_key, renamed_key,
@@ -4694,13 +4713,130 @@ mod vulnerability_keys_candidates_tests {
 
         let deps = parse_result.dependencies();
         assert!(
-            keys.get(&deps[0].name_range()).is_none(),
+            keys.get(deps[0]).is_none(),
             "the synthetic-range dependency must not be keyed"
         );
         assert!(
-            keys.get(&deps[1].name_range()).is_some(),
+            keys.get(deps[1]).is_some(),
             "the real dependency's own range must still be present"
         );
+    }
+
+    /// A declaration whose name span is `name_line` and whose version span is on `line`, the
+    /// shape of one element of a Poetry multiple-constraints array.
+    fn constraint(req: &str, name_line: u32, line: u32) -> MockDep {
+        MockDep {
+            name: PackageName::new("serde"),
+            version_req: VersionReq::new(req),
+            version_range: Range::new(Position::new(line, 10), Position::new(line, 14)),
+            name_range: Range::new(Position::new(name_line, 0), Position::new(name_line, 5)),
+        }
+    }
+
+    /// The keys of `deps`, against a lock file retaining `0.9.15` and `1.0.219` of `serde`.
+    fn keys_of(deps: Vec<Box<dyn crate::Dependency>>) -> Vec<VulnKey> {
+        use crate::lsp_helpers::test_support::MockMixedParseResult;
+
+        let parse_result = MockMixedParseResult {
+            deps,
+            uri: crate::test_util::test_uri("/test/pyproject.toml"),
+        };
+        let serde = NormalizedName::for_test("serde");
+        let resolved =
+            std::collections::HashMap::from([(serde.clone(), ConcreteVersion::from("1.0.219"))]);
+        let candidates = std::collections::HashMap::from([(
+            serde,
+            crate::lsp_helpers::LockCandidates::from(vec![
+                ConcreteVersion::from("0.9.15"),
+                ConcreteVersion::from("1.0.219"),
+            ]),
+        )]);
+        let formatter = MOCK_FORMATTER.for_dependency();
+        let keys = vulnerability_keys(
+            &parse_result,
+            &resolved,
+            Some(&candidates),
+            &formatter,
+            EcosystemId::Cargo,
+        );
+        crate::ParseResult::dependencies(&parse_result)
+            .into_iter()
+            .map(|dep| vuln_key_for(dep, Some(&keys), &formatter))
+            .collect()
+    }
+
+    /// #2196: constraints sharing one name span keep their own verdicts, in either order.
+    #[test]
+    fn constraints_sharing_a_name_span_keep_distinct_keys_and_verdicts() {
+        for [first, second] in [["1.0", "0.9"], ["0.9", "1.0"]] {
+            let keys = keys_of(vec![
+                Box::new(constraint(first, 0, 1)),
+                Box::new(constraint(second, 0, 2)),
+            ]);
+
+            assert_ne!(keys[0], keys[1], "{first} then {second}");
+            for (key, requirement) in keys.iter().zip([first, second]) {
+                let pinned = if requirement == "1.0" {
+                    "v:1.0.219"
+                } else {
+                    "v:0.9.15"
+                };
+                assert!(key.as_str().ends_with(pinned), "{requirement}: {key}");
+            }
+            let map = VulnerabilityMap::from([
+                (keys[0].clone(), ScanOutcome::Clean),
+                (
+                    keys[1].clone(),
+                    ScanOutcome::Skipped(SkipReason::NonRegistrySource),
+                ),
+            ]);
+            assert_matches!(map.get(&keys[0]), Some(ScanOutcome::Clean));
+            assert_matches!(map.get(&keys[1]), Some(ScanOutcome::Skipped(_)));
+        }
+    }
+
+    /// #2196: a git element of the same array is keyed as a non-registry one, not under its
+    /// registry sibling's pin.
+    #[test]
+    fn git_constraint_sharing_a_name_span_gets_its_own_key() {
+        use crate::lsp_helpers::test_support::MockSourcedDep;
+
+        let git = || MockSourcedDep {
+            inner: constraint("1.0", 0, 2),
+            source: crate::parser::DependencySource::Git {
+                url: "https://example.com/serde".to_string(),
+                rev: None,
+            },
+        };
+        let registry = || constraint("1.0", 0, 1);
+
+        let registry_first = keys_of(vec![Box::new(registry()), Box::new(git())]);
+        let git_first = keys_of(vec![Box::new(git()), Box::new(registry())]);
+
+        assert!(registry_first[0].as_str().ends_with("v:1.0.219"));
+        assert!(registry_first[1].as_str().ends_with("\u{0}n"));
+        assert_eq!(
+            git_first,
+            [registry_first[1].clone(), registry_first[0].clone()]
+        );
+    }
+
+    /// The same package in two dependency groups: distinct pins stay apart and equal pins
+    /// share one scan key.
+    #[test]
+    fn two_groups_keep_distinct_pins_apart_and_share_equal_ones() {
+        let distinct = keys_of(vec![
+            Box::new(constraint("1.0", 0, 0)),
+            Box::new(constraint("0.9", 3, 3)),
+        ]);
+        assert_ne!(distinct[0], distinct[1]);
+
+        let equal = keys_of(vec![
+            Box::new(constraint("1.0", 0, 0)),
+            Box::new(constraint("1.0", 3, 3)),
+        ]);
+        assert_eq!(equal[0], equal[1]);
+        assert_eq!(equal[0].as_str(), "serde");
     }
 
     /// Resolves each occurrence's `version_requirement()` text to a fixed tag set on one commit.
@@ -4813,10 +4949,7 @@ mod vulnerability_keys_candidates_tests {
             EcosystemId::GithubActions,
         );
         let deps = parse_result.dependencies();
-        assert_ne!(
-            keys.get(&deps[0].name_range()),
-            keys.get(&deps[1].name_range())
-        );
+        assert_ne!(keys.get(deps[0]), keys.get(deps[1]));
     }
 
     /// #1981: two occurrences of one name with the same primary but different lock alternatives
@@ -4852,10 +4985,7 @@ mod vulnerability_keys_candidates_tests {
             EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        assert_ne!(
-            keys.get(&deps[0].name_range()),
-            keys.get(&deps[1].name_range())
-        );
+        assert_ne!(keys.get(deps[0]), keys.get(deps[1]));
 
         let ranged = crate::lsp_helpers::resolve_in_use_versions(
             &parse_result.deps[1],
@@ -5075,8 +5205,8 @@ mod vulnerability_keys_candidates_tests {
             EcosystemId::GithubActions,
         );
         let deps = parse_result.dependencies();
-        let complete = keys.get(&deps[0].name_range()).unwrap();
-        let truncated = keys.get(&deps[1].name_range()).unwrap();
+        let complete = keys.get(deps[0]).unwrap();
+        let truncated = keys.get(deps[1]).unwrap();
         assert_ne!(complete, truncated);
         assert!(!complete.as_str().ends_with("truncated"));
         assert!(truncated.as_str().ends_with("truncated"));
@@ -5105,8 +5235,8 @@ mod vulnerability_keys_candidates_tests {
             EcosystemId::GithubActions,
         );
         let deps = parse_result.dependencies();
-        let cold = keys.get(&deps[1].name_range()).unwrap();
-        assert_ne!(keys.get(&deps[0].name_range()).unwrap(), cold);
+        let cold = keys.get(deps[1]).unwrap();
+        assert_ne!(keys.get(deps[0]).unwrap(), cold);
         assert!(cold.as_str().ends_with("not-yet-indexed"));
     }
 }

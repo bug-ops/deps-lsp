@@ -20,6 +20,15 @@ chapter documents them together; ecosystem-specific notes are called out where t
 </dependencies>
 ```
 
+A `<plugin>` without a `<groupId>` is checked under `org.apache.maven.plugins`, as Maven itself
+does. A plugin's own `<dependencies>` are checked and updated like any other dependency (one
+without a `<groupId>` is reported as declaring no coordinate). Elements nested in `<exclusions>`
+or `<configuration>` never replace the coordinates or version of the entry around them.
+
+Coordinates and versions written as `<![CDATA[...]]>` are read, and an update rewrites the text
+inside the CDATA section. A value split into several text or CDATA fragments is read but never
+rewritten. CDATA in other places, such as `<properties>`, is not read.
+
 Hovering over `commons-lang3` or `3.14.0` queries **Maven Central**
 (`repo1.maven.org/maven2`) for the artifact's `maven-metadata.xml`, showing the latest
 release and recent version history. A `groupId` under `androidx.*`, `com.google.firebase.*`,
@@ -113,7 +122,8 @@ a hidden name.
 
 An unreadable `[libraries]` entry (malformed short notation, or a table without `module` or
 `group` + `name`) produces a Warning diagnostic in the editor and in `deps-cli check` instead of
-being dropped silently.
+being dropped silently. A `libraries` or `plugins` key that is not a table is reported too,
+once, at the key.
 
 When you save a settings file, open documents are re-evaluated: a newly declared catalog is
 checked with the text in your editor, and a catalog that is no longer declared has its
@@ -130,8 +140,8 @@ Limits of settings-declared catalogs:
   the catalog, and direct child directories of the catalog's two nearest parent directories
   (sibling layouts). Settings files elsewhere are not found.
 - The sibling lookup never leaves the project: it stops at the outermost of the nearest `.git`
-  directory and your workspace folder (in the CLI, the walked directory, or the working directory
-  for a file given by path). Without either, it does not run. It also skips hidden and symlinked
+  directory and your workspace folder. In the CLI the second limit is the working directory for a
+  file given by path or a directory inside it, and the walked directory for a directory outside it. Without either, it does not run. It also skips hidden and symlinked
   directories and reads a bounded number of entries and settings files.
 - The CLI directory walk visits a hidden catalog only when a settings file found in the same walk
   declares it, and the catalog lies inside the walked directory.
@@ -161,8 +171,8 @@ repository directory, and only classified as non-registry when its jar is actual
 there (resolves #1503). A dependency with no matching jar under any `file://` repository — an
 implicit Maven Central dependency declared in the same file, for example — keeps its normal
 Central-resolvable classification; a version-range requirement (e.g. `[1.0,2.0)`) and a
-`<plugin>` entry (which resolves through the separate `<pluginRepositories>` config) are
-never probed this way. `${project.basedir}` (the pom.xml's own containing directory) resolves
+`<plugin>` entry or its `<dependencies>` (which resolve through the separate
+`<pluginRepositories>` config) are never probed this way. `${project.basedir}` (the pom.xml's own containing directory) resolves
 correctly in the repository URL, but a `file://` URL that carries a host — a potential
 Windows UNC path — is rejected outright rather than probed, since resolving it could make
 Windows silently attempt SMB authentication against that host.
@@ -252,8 +262,8 @@ through:
 - **Gradle Plugin Portal** (`plugins.gradle.org`, the fallback for a group ID not found on
   Maven Central) — the listing has no date column; same result as above.
 
-This is intentional graceful degradation (US-003), the same shape as Go's documented
-partial freshness coverage (`/@v/list` carries no per-version dates either) — not a bug.
+This is intentional graceful degradation (US-003), not a bug. Go's coverage is partial too (see
+[Release Dates and the Freshness Cooldown](go.md#release-dates-and-the-freshness-cooldown)).
 
 ## Supply-Chain Signals (Gradle)
 

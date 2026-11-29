@@ -26,6 +26,10 @@ hover, completion, and diagnostics — both schemes get the identical LSP experi
 data otherwise gets (outdated/unsatisfiable diagnostics, inlay hints, code actions), just
 sourced from different upstream registries.
 
+An `imports` or `scopes` value that is not an object is [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)
+at its key (`null` is not reported). An `npm:/` specifier with no package name is reported as
+well.
+
 ## Lock Files
 
 `deno.lock` supplies the in-use version for both `jsr:` and `npm:` imports, so hover, inlay hints and

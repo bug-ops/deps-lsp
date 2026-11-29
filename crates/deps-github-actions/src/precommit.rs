@@ -7,14 +7,17 @@
 //!
 //! Only `https://github.com/<owner>/<repo>` repositories are resolvable. `local`, `meta` and
 //! every other host or URL shape are skipped without error; a GitHub entry whose `repo` or
-//! `rev` is missing or not a string is skipped with a warning.
+//! `rev` is missing, empty or not a string, and a `repos` value or entry of the wrong shape, are
+//! skipped with a warning and reported as invalid declarations.
 
-use crate::parser::{RefSite, build_ref_dependency};
+use crate::parser::{RefSite, build_ref_dependency, misshapen_declarations, sort_by_position};
 use crate::types::{GithubActionsDependency, GithubActionsParseResult};
-use deps_core::lsp_helpers::{CommentStyle, LineOffsetTable, MarkedScalar, byte_span_to_range};
+use deps_core::lsp_helpers::{
+    CommentStyle, LineOffsetTable, MarkedScalar, byte_span_to_range, is_plain_null,
+};
 use deps_core::parser::DependencySource;
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
-use deps_core::{DepsError, Range, Result};
+use deps_core::{DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Range, Result};
 use url::Url;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::Marker;
@@ -50,6 +53,8 @@ enum Key {
 struct RawEntry {
     repo: Option<MarkedScalar>,
     rev: Option<MarkedScalar>,
+    /// The entry's first key, where a malformed entry without a usable value is reported.
+    first_key: Option<MarkedScalar>,
 }
 
 impl RawEntry {
@@ -64,9 +69,47 @@ impl RawEntry {
 struct PreCommitReceiver {
     stack: FrameStack<Role, Key, ()>,
     entries: Vec<RawEntry>,
+    /// The latest `repos:` key.
+    repos_key: Option<MarkedScalar>,
+    /// A wrong-shaped `repos` value or entry, with where to report it.
+    misshapen: Vec<(&'static str, MarkedScalar)>,
 }
 
 impl PreCommitReceiver {
+    /// Reports the pending `repos` value, or a `repos` entry, when its value is not a `kind`.
+    fn check_container(&mut self, kind: FrameKind) {
+        let Some(top) = self.stack.top() else {
+            return;
+        };
+        let wrong = match (*top.role(), *top.pending_key()) {
+            (Role::Root, Key::Repos) => kind != FrameKind::Sequence,
+            (Role::ReposSeq, _) => kind != FrameKind::Mapping,
+            _ => false,
+        };
+        if wrong && let Some(key) = &self.repos_key {
+            self.misshapen.push(("repos", key.clone()));
+        }
+    }
+
+    /// Reports a non-null scalar where the `repos` sequence or one of its entries is expected.
+    fn check_scalar(&mut self, value: &MarkedScalar) {
+        let Some(top) = self.stack.top() else {
+            return;
+        };
+        if is_plain_null(value.style(), None, value.text()) {
+            return;
+        }
+        match (*top.role(), *top.pending_key()) {
+            (Role::Root, Key::Repos) => {
+                if let Some(key) = &self.repos_key {
+                    self.misshapen.push(("repos", key.clone()));
+                }
+            }
+            (Role::ReposSeq, _) => self.misshapen.push(("repos", value.clone())),
+            _ => {}
+        }
+    }
+
     fn child_role(&self, kind: FrameKind) -> Role {
         match (self.stack.top(), kind) {
             (None, FrameKind::Mapping) => Role::Root,
@@ -81,6 +124,7 @@ impl PreCommitReceiver {
     }
 
     fn push_container(&mut self, kind: FrameKind) {
+        self.check_container(kind);
         let role = self.child_role(kind);
         if role == Role::Entry {
             self.entries.push(RawEntry::default());
@@ -127,9 +171,19 @@ impl MarkedEventReceiver for PreCommitReceiver {
             Event::Scalar(value, style, _anchor, _tag) => {
                 if self.stack.scalar_position() == ScalarPosition::Key {
                     let key = self.key_for(&value);
+                    let scalar = MarkedScalar::new(value, style, &marker);
+                    if key == Key::Repos {
+                        self.repos_key = Some(scalar);
+                    } else if self.stack.top_role_or(Role::Other) == Role::Entry
+                        && let Some(entry) = self.entries.last_mut()
+                    {
+                        entry.first_key.get_or_insert(scalar);
+                    }
                     self.stack.observe_key(key);
                 } else {
-                    self.record_value(MarkedScalar::new(value, style, &marker));
+                    let scalar = MarkedScalar::new(value, style, &marker);
+                    self.check_scalar(&scalar);
+                    self.record_value(scalar);
                     self.stack.consume_value();
                 }
             }
@@ -199,21 +253,53 @@ fn trimmed_span(
 }
 
 /// A `repos[]` entry that should have been a pin but has a missing, non-string or empty
-/// `repo` or `rev`; counted and reported once per document.
+/// `repo` or `rev`; counted for the warning and reported as an invalid declaration.
 struct MalformedEntry;
+
+/// Where and under which name a malformed entry is reported: its `repo`, else its `rev`, else
+/// its first key.
+fn malformed_occurrence(
+    entry: &RawEntry,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> InvalidDeclarationOccurrence {
+    // A null value's marker sits past the entry, so it cannot locate it.
+    let present = |scalar: &&MarkedScalar| !is_plain_null(scalar.style(), None, scalar.text());
+    let at = entry
+        .repo
+        .as_ref()
+        .filter(present)
+        .or_else(|| entry.rev.as_ref().filter(present))
+        .or(entry.first_key.as_ref());
+    InvalidDeclarationOccurrence {
+        range: at
+            .and_then(|scalar| scalar.range(content, line_table))
+            .unwrap_or_default(),
+        key: entry
+            .repo
+            .as_ref()
+            .filter(|repo| !is_plain_non_string(repo) && !repo.text().trim().is_empty())
+            .map_or_else(|| "repos".to_owned(), |repo| repo.text().trim().to_owned()),
+        reason: InvalidDeclarationReason::MissingCoordinate,
+    }
+}
 
 /// `Ok(None)` for an entry that is deliberately not a GitHub pin (`local`, `meta`, another
 /// host); `Err` for a malformed one.
 fn build_dependency(
     content: &str,
     line_table: &LineOffsetTable,
-    entry: RawEntry,
+    entry: &RawEntry,
 ) -> std::result::Result<Option<GithubActionsDependency>, MalformedEntry> {
-    let repo = entry.repo.ok_or(MalformedEntry)?;
-    let Some((name_start, name_end, repo_text)) = trimmed_span(&repo, content, line_table) else {
+    let repo = entry
+        .repo
+        .as_ref()
+        .filter(|repo| !is_plain_non_string(repo) && !repo.text().trim().is_empty())
+        .ok_or(MalformedEntry)?;
+    let Some((name_start, name_end, repo_text)) = trimmed_span(repo, content, line_table) else {
         return Ok(None);
     };
-    let Some(name) = github_repo_name(&repo_text).filter(|_| !is_plain_non_string(&repo)) else {
+    let Some(name) = github_repo_name(&repo_text) else {
         tracing::debug!("skipping a pre-commit repository that is not an https GitHub URL");
         return Ok(None);
     };
@@ -221,9 +307,10 @@ fn build_dependency(
 
     let rev = entry
         .rev
+        .as_ref()
         .filter(|rev| !is_plain_non_string(rev))
         .ok_or(MalformedEntry)?;
-    let Some((ref_start, _, ref_text)) = trimmed_span(&rev, content, line_table) else {
+    let Some((ref_start, _, ref_text)) = trimmed_span(rev, content, line_table) else {
         return Ok(None);
     };
     if ref_text.is_empty() {
@@ -294,6 +381,8 @@ pub fn parse_precommit_config(content: &str, uri: &Url) -> Result<GithubActionsP
     let mut receiver = PreCommitReceiver {
         stack: FrameStack::new(),
         entries: Vec::new(),
+        repos_key: None,
+        misshapen: Vec::new(),
     };
     Parser::new_from_str(content)
         .load(&mut receiver, false)
@@ -304,18 +393,21 @@ pub fn parse_precommit_config(content: &str, uri: &Url) -> Result<GithubActionsP
     let mut dependencies = Vec::new();
     let mut malformed = 0_usize;
     let mut first_malformed = None;
+    let mut invalid_declarations = misshapen_declarations(receiver.misshapen, content, &line_table);
     for (index, entry) in receiver.entries.into_iter().enumerate() {
         if entry.is_local_or_meta() || !budget.allow() {
             continue;
         }
-        match build_dependency(content, &line_table, entry) {
+        match build_dependency(content, &line_table, &entry) {
             Ok(dependency) => dependencies.extend(dependency),
             Err(MalformedEntry) => {
                 malformed += 1;
                 first_malformed.get_or_insert(index);
+                invalid_declarations.push(malformed_occurrence(&entry, content, &line_table));
             }
         }
     }
+    sort_by_position(&mut invalid_declarations);
     if let Some(first) = first_malformed {
         tracing::warn!(
             malformed,
@@ -328,12 +420,60 @@ pub fn parse_precommit_config(content: &str, uri: &Url) -> Result<GithubActionsP
         dependencies,
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
+        invalid_declarations,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_entries_and_wrong_shapes_are_reported() {
+        let missing = InvalidDeclarationReason::MissingCoordinate;
+        let unsupported = InvalidDeclarationReason::UnsupportedValue;
+        let uri = deps_core::test_util::test_uri("/repo/.pre-commit-config.yaml");
+        for (content, expected) in [
+            ("repos: black\n", vec![("repos", unsupported, 0)]),
+            ("repos: {}\n", vec![("repos", unsupported, 0)]),
+            (
+                "repos:\n  - black\n  - hooks: []\n",
+                vec![("repos", unsupported, 1), ("repos", missing, 2)],
+            ),
+            (
+                "repos:\n  - repo: https://github.com/psf/black\n  - rev: v1\n",
+                vec![
+                    ("https://github.com/psf/black", missing, 1),
+                    ("repos", missing, 2),
+                ],
+            ),
+            (
+                "repos:\n  - repo: \"\"\n    rev: v1\n",
+                vec![("repos", missing, 1)],
+            ),
+            (
+                "repos:\n  - repo:\n    rev: v1\n",
+                vec![("repos", missing, 2)],
+            ),
+            (
+                "repos:\n  - repo: 5\n    rev: v1\n",
+                vec![("repos", missing, 1)],
+            ),
+            ("repos:\n", Vec::new()),
+            (
+                "repos:\n  - repo: local\n  - repo: meta\n  - repo: https://gitlab.com/a/b\n",
+                Vec::new(),
+            ),
+        ] {
+            let parsed = parse_precommit_config(content, &uri).expect("valid yaml");
+            let found: Vec<_> = parsed
+                .invalid_declarations
+                .iter()
+                .map(|found| (found.key.as_str(), found.reason, found.range.start.line))
+                .collect();
+            assert_eq!(found, expected, "{content}");
+        }
+    }
 
     #[test]
     fn local_and_meta_entries_do_not_use_the_dependency_limit() {

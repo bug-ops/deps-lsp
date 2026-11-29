@@ -64,7 +64,7 @@ pub(crate) use osv_scan::{rescan_after_resolved_version_change, run_license_pref
 pub(crate) use resolved::RefetchPolicy;
 pub(crate) use state::{
     CLIENT_REFRESH_TIMEOUT, DocStamp, LicenseRefresh, PrefetchVisibility, PublishGate,
-    PublishTicket, RefreshKind, refresh_with_timeout, spawn_supervised,
+    PublishTicket, RefreshKind, SignalsSnapshot, refresh_with_timeout, spawn_supervised,
 };
 pub use state::{
     ColdStartLimiter, DocumentState, LSP_DISPATCH_CONCURRENCY, LoadingState, PackageSignals,

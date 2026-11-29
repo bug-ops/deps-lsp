@@ -149,7 +149,13 @@ THEN the diagnostics, hover, inlay hints, and code action behavior SHALL be iden
 | FR-012 | THE SYSTEM SHALL route GitHub API requests through the existing `deps-lsp.executeCommand` handler (or extend it) rather than introducing a parallel execution pathway; the "update action pin" command SHALL apply the version change as a `WorkspaceEdit` consistent with how other ecosystems perform updates | should |
 | FR-013 | THE SYSTEM SHALL produce equivalent behavior (hover, diagnostics, inlay hints, code actions) across all workflows and all action references, not introducing ecosystem-specific divergence — any GitHub-ecosystem-specific behavior must be documented and justified | must |
 | FR-014 | WHEN the GitHub API returns a 403 Forbidden (rate limit exceeded) without a valid `GITHUB_TOKEN` set THE SYSTEM SHALL display a user-facing error message recommending the user set `GITHUB_TOKEN` to increase the quota, consistent with how `crates/deps-swift/src/registry.rs` lines 82-86 handles the same situation | must |
-| FR-015 | WHEN parsing a workflow file where an action reference is unparseable or the owner/repo is malformed THE SYSTEM SHALL log a warning and skip that reference gracefully (no diagnostic, no crash) — the workflow itself remains parseable | should |
+| FR-015 | WHEN parsing a workflow file where an action reference is unparseable or the owner/repo is malformed THE SYSTEM SHALL log a warning, skip that reference gracefully (no crash) and report it as an invalid declaration at the entry — the workflow itself remains parseable | should |
+
+### FR-015 (wrong-shaped entries)
+
+A `jobs` value, a job's `steps` value or a step of the wrong YAML shape is reported the same way, as is a composite `action.yml` `runs.steps` value or step. Valid non-registry entries (`./local`, `docker://`, FR-003) stay unreported.
+
+Change record: [[014-github-actions-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR #2224).
 
 ## 4. Non-Functional Requirements
 
@@ -181,7 +187,7 @@ maps from `DocumentState`.
 | Workflow file with zero action references | No diagnostics returned (empty list) |
 | Action reference using `./local` (relative path action) | Parsed but skipped gracefully — no diagnostic, no version check, no hover |
 | Action reference using `docker://image:tag` | Parsed but skipped — container images are not version-pinnable in the same way |
-| Action reference with a malformed `owner/repo` (e.g., missing `/`, extra segments) | Logged as a warning, skipped gracefully; workflow parsing continues |
+| Action reference with a malformed `owner/repo` (e.g., missing `/`, extra segments) | Logged as a warning, skipped gracefully and reported as an invalid declaration at the entry; workflow parsing continues |
 | Action reference where the repository does not exist (404 from GitHub API) | Diagnostic: "Repository not found: owner/repo"; no version data shown |
 | Workflow file is edited while version data is being fetched | Subsequent `textDocument/hover` request on the new content SHALL trigger a fresh parse and fetch; old loading state is discarded |
 | GitHub API returns 403 Forbidden (rate limit exhausted) and no `GITHUB_TOKEN` is set | User-facing error message: "GitHub API rate limit (60 req/hr unauthenticated) exhausted. Set GITHUB_TOKEN to increase limit to 5000 req/hr: export GITHUB_TOKEN=$(gh auth token)" |
@@ -202,7 +208,7 @@ maps from `DocumentState`.
 | SC-005 | Code action produces valid YAML + trailing comment | Code actions that update action pins produce syntactically valid YAML and include trailing `# vX.Y.Z` comments per Dependabot/Renovate convention, verified via round-trip parse |
 | SC-006 | Cross-ecosystem consistency | GitHub Actions behavior (hover format, diagnostic language, inlay-hint templates) verified identical to same scenarios in other ecosystems, documented in `.local/testing/coverage.md` LSP Feature Matrix |
 | SC-007 | PAT support | Optional `GITHUB_TOKEN` environment variable correctly increases GitHub API quota from 60 to 5000 req/hr, verified via mock rate-limit headers |
-| SC-008 | Graceful degradation | Workflows with invalid action references or unreachable repositories do not prevent other actions in the same workflow from being processed; malformed actions log warnings and are skipped |
+| SC-008 | Graceful degradation | Workflows with invalid action references or unreachable repositories do not prevent other actions in the same workflow from being processed; malformed actions log warnings, are skipped and are reported as invalid declarations at the entry |
 
 ## 8. Agent Boundaries
 

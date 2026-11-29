@@ -18,6 +18,7 @@ use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::{PackageName, Result, VersionReq};
 use jsonc_parser::ast::{Object, StringLit, Value};
+use jsonc_parser::common::Ranged;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -117,7 +118,8 @@ pub struct DenoParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796).
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
     /// `imports` entries that are not a usable value or a malformed `jsr:`/`npm:` specifier
-    /// (#2181), read by [`deps_core::ParseResult::invalid_declarations`].
+    /// (#2181) and `imports`/`scopes` values that are not objects (#2204), read by
+    /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
     /// Every `.npmrc`-resolved alternate registry index an `npm:`-scheme import classified
     /// against (#1227) — the `deno.json` counterpart of
@@ -214,18 +216,34 @@ pub fn parse_deno_json_with_context(
     let mut invalid_declarations = Vec::new();
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    if let Some(Value::Object(root)) = root
-        && let Some(imports_prop) = find_last_prop(&root, "imports")
-        && let Value::Object(imports) = &imports_prop.value
-    {
-        collect_imports(
-            imports,
-            content,
-            &line_table,
-            &mut dependencies,
-            &mut invalid_declarations,
-            &mut budget,
-        );
+    if let Some(Value::Object(root)) = root {
+        for section in ["imports", "scopes"] {
+            let Some(prop) = find_last_prop(&root, section) else {
+                continue;
+            };
+            match &prop.value {
+                Value::Object(imports) if section == "imports" => collect_imports(
+                    imports,
+                    content,
+                    &line_table,
+                    &mut dependencies,
+                    &mut invalid_declarations,
+                    &mut budget,
+                ),
+                Value::Object(_) | Value::NullKeyword(_) => {}
+                Value::StringLit(_)
+                | Value::NumberLit(_)
+                | Value::BooleanLit(_)
+                | Value::Array(_) => {
+                    let name = prop.name.range();
+                    invalid_declarations.push(deps_core::InvalidDeclarationOccurrence {
+                        range: byte_span_to_range(content, &line_table, name.start, name.end),
+                        key: section.to_owned(),
+                        reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+                    });
+                }
+            }
+        }
     }
 
     let resolved_registries = classify_npm_imports(&mut dependencies, uri, ctx);
@@ -335,10 +353,10 @@ fn collect_imports(
                     continue;
                 }
                 // A URL, a path, a bare alias, or a directory mapping (`npm:/preact@10/`) is
-                // not a malformed registry dependency.
-                if crate::specifier::split_scheme(&value_lit.value)
-                    .is_none_or(|(_, rest)| rest.starts_with('/'))
-                {
+                // not a malformed registry dependency; a bare `npm:/` names no package.
+                if crate::specifier::split_scheme(&value_lit.value).is_none_or(|(_, rest)| {
+                    rest.strip_prefix('/').is_some_and(|path| !path.is_empty())
+                }) {
                     continue;
                 }
                 deps_core::InvalidDeclarationReason::MalformedCoordinate
@@ -1126,6 +1144,27 @@ mod tests {
                     deps_core::InvalidDeclarationReason::MalformedCoordinate
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn test_wrong_typed_sections_and_a_nameless_specifier_are_reported() {
+        let parse = |content: &str| {
+            parse_deno_json(content, &deps_core::test_util::test_uri("/p/deno.json")).unwrap()
+        };
+        let unsupported = deps_core::InvalidDeclarationReason::UnsupportedValue;
+
+        assert_eq!(
+            reported(&parse(r#"{"imports": [], "scopes": "x"}"#)),
+            ["imports", "scopes"].map(|key| (key.to_owned(), unsupported))
+        );
+        assert!(reported(&parse(r#"{"imports": null, "scopes": {}}"#)).is_empty());
+        assert_eq!(
+            reported(&parse(r#"{"imports": {"broken": "npm:/"}}"#)),
+            [(
+                "broken".to_owned(),
+                deps_core::InvalidDeclarationReason::MalformedCoordinate
+            )]
         );
     }
 

@@ -7,7 +7,9 @@
 use crate::types::{ComposerDependency, ComposerSection};
 use deps_core::Result;
 use deps_core::json_ast::{JsonAst, JsonSection};
-use deps_core::json_helpers::{non_string_entry_declarations, string_valued_entries};
+use deps_core::json_helpers::{
+    DependencySection, dependency_object, non_string_entry_declarations, string_valued_entries,
+};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::{InvalidStabilityOccurrence, StabilityFloor};
 use serde_json::Value;
@@ -323,24 +325,40 @@ fn parse_composer_json_inner(content: &str, uri: &Url) -> Result<(ComposerParseR
     ];
 
     for (key, section) in SECTIONS {
-        if let Some(deps) = root.get(key).and_then(|v| v.as_object()) {
-            let positions = ast.as_ref().and_then(|ast| ast.section(key));
-            dependencies.extend(parse_section(
-                content,
-                deps,
-                section,
-                positions.as_ref(),
-                &line_table,
-                &mut budget,
-            ));
-            invalid_declarations.extend(
-                non_string_entry_declarations(deps, positions.as_ref(), content, &line_table)
-                    .into_iter()
-                    .filter(|occurrence| {
-                        !is_platform_package(&occurrence.key) && invalid_budget.allow()
-                    }),
-            );
+        // PHP encodes an empty object as `[]`, so an empty array declares nothing.
+        if root
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
         }
+        let deps = match dependency_object(&root, key, ast.as_ref(), content, &line_table) {
+            DependencySection::Absent => continue,
+            DependencySection::Entries(deps) => deps,
+            DependencySection::WrongType(occurrence) => {
+                if invalid_budget.allow() {
+                    invalid_declarations.push(occurrence);
+                }
+                continue;
+            }
+        };
+        let positions = ast.as_ref().and_then(|ast| ast.section(key));
+        dependencies.extend(parse_section(
+            content,
+            deps,
+            section,
+            positions.as_ref(),
+            &line_table,
+            &mut budget,
+        ));
+        invalid_declarations.extend(
+            non_string_entry_declarations(deps, positions.as_ref(), content, &line_table)
+                .into_iter()
+                .filter(|occurrence| {
+                    !is_platform_package(&occurrence.key) && invalid_budget.allow()
+                }),
+        );
     }
 
     let (repositories, packagist_disabled) = parse_repositories(&root);
@@ -1972,6 +1990,25 @@ mod tests {
             .into_iter()
             .map(|occurrence| (occurrence.key, occurrence.reason))
             .collect()
+    }
+
+    #[test]
+    fn test_wrong_typed_sections_are_reported_but_the_php_empty_object_is_not() {
+        let parse = |content: &str| {
+            parse_composer_json(content, &deps_core::test_util::test_uri("/p/composer.json"))
+                .unwrap()
+        };
+
+        assert_eq!(
+            reported(&parse(
+                r#"{"require": "monolog/monolog", "require-dev": [1]}"#
+            )),
+            ["require", "require-dev"].map(|key| (
+                key.to_owned(),
+                deps_core::InvalidDeclarationReason::UnsupportedValue
+            ))
+        );
+        assert!(reported(&parse(r#"{"require": [], "require-dev": null}"#)).is_empty());
     }
 
     #[test]

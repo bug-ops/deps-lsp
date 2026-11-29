@@ -70,7 +70,7 @@ pub use code_actions::generate_code_actions;
 #[cfg(feature = "lsp-responses")]
 pub use code_lenses::{
     PIN_ALL_TO_SHA_COMMAND_ID, PinNoun, build_pin_all_to_sha_lens, collect_update_all_edits,
-    generate_code_lenses,
+    update_all_lens,
 };
 pub use diagnostics::{
     BoundedVersionReq, DEPRECATED_DIAGNOSTIC_CODE, DiagnosticSeverities,
@@ -332,6 +332,9 @@ pub enum CooldownBlocker {
         /// When `latest` was published, per the registry.
         published_at: PublishTime,
     },
+    /// The registry has publish times but lost this version's one
+    /// ([`MissingPublishTime`](crate::MissingPublishTime)), so it may be inside the window.
+    PublishTimeUnknown,
 }
 
 /// Read-time-only outcome of [`cooldown_disposition`] — never stored on [`PackageVersions`].
@@ -376,7 +379,10 @@ pub enum CooldownPrecedence {
 /// The GOSSIP-vs-local cooldown precedence rule for a single `(name, version)` pair.
 ///
 /// An authoritative GOSSIP verdict wins outright, and only when GOSSIP has none does the local
-/// heuristic ([`local_cooldown_precedence`]) apply.
+/// heuristic ([`local_cooldown_precedence`]) apply. A version whose publish time was lost
+/// (`missing`, with no `published_at`) is then held as
+/// [`CooldownBlocker::PublishTimeUnknown`] instead of reading as old enough, unless the window
+/// is empty and so holds nothing.
 ///
 /// Extracted from [`cooldown_disposition`] (spec 075 FR-004) so `deps-engine`'s fetch-time
 /// fallback-candidate search (`compute_cooldown_fallback`) can share the exact same rule
@@ -400,6 +406,7 @@ pub enum CooldownPrecedence {
 ///     &NormalizedName::for_test("left-pad"),
 ///     "2.0.0",
 ///     Some(PublishTime::from_unix_secs(1_000)),
+///     None,
 ///     CooldownWindow::from_secs(500),
 ///     PublishTime::from_unix_secs(2_000),
 /// );
@@ -410,6 +417,7 @@ pub enum CooldownPrecedence {
 ///     &NormalizedName::for_test("left-pad"),
 ///     "2.0.0",
 ///     Some(PublishTime::from_unix_secs(1_000)),
+///     None,
 ///     CooldownWindow::from_secs(5_000),
 ///     PublishTime::from_unix_secs(2_000),
 /// );
@@ -421,13 +429,22 @@ pub fn cooldown_precedence(
     name: &NormalizedName,
     version: &str,
     published_at: Option<PublishTime>,
+    missing: Option<crate::MissingPublishTime>,
     cooldown: CooldownWindow,
     now: PublishTime,
 ) -> CooldownPrecedence {
     match gossip_cooldown_for(gossip_prefetch, name, version, now) {
         GossipCooldownLookup::Active => CooldownPrecedence::Blocked(CooldownBlocker::Gossip),
         GossipCooldownLookup::NotActive => CooldownPrecedence::Cleared,
-        GossipCooldownLookup::Unavailable => local_cooldown_precedence(published_at, cooldown, now),
+        GossipCooldownLookup::Unavailable => match (published_at, missing) {
+            (None, Some(crate::MissingPublishTime::LookupCut)) if cooldown.contains(0) => {
+                CooldownPrecedence::Blocked(CooldownBlocker::PublishTimeUnknown)
+            }
+            (published_at @ Some(_), _)
+            | (published_at @ None, None | Some(crate::MissingPublishTime::LookupCut)) => {
+                local_cooldown_precedence(published_at, cooldown, now)
+            }
+        },
     }
 }
 
@@ -535,9 +552,17 @@ pub fn cooldown_disposition<'a>(
     native: Option<&NativeGate<'a>>,
     now: PublishTime,
 ) -> CooldownDisposition<'a> {
-    let blocked_by = |version: &str, published_at| {
+    let blocked_by = |version: &str, published_at, missing| {
         let cooldown = freshness.cooldown()?;
-        match cooldown_precedence(gossip_prefetch, name, version, published_at, cooldown, now) {
+        match cooldown_precedence(
+            gossip_prefetch,
+            name,
+            version,
+            published_at,
+            missing,
+            cooldown,
+            now,
+        ) {
             CooldownPrecedence::Cleared => None,
             CooldownPrecedence::Blocked(by) => Some(by),
         }
@@ -549,7 +574,7 @@ pub fn cooldown_disposition<'a>(
         let candidates = &versions.cooldown_candidates;
         let eligible = candidates.entries().iter().find(|candidate| {
             let published_at = Some(candidate.published_at);
-            blocked_by(candidate.version.as_str(), published_at).is_none()
+            blocked_by(candidate.version.as_str(), published_at, None).is_none()
                 && !natively_excluded(published_at, &candidate.version)
         });
         match (eligible, candidates.end()) {
@@ -570,13 +595,19 @@ pub fn cooldown_disposition<'a>(
     if !freshness.is_enabled() {
         return CooldownDisposition::NotEvaluated;
     }
-    blocked_by(versions.latest.as_str(), versions.published_at).map_or(
-        CooldownDisposition::Cleared,
-        |by| CooldownDisposition::Blocked {
-            by,
-            newest: newest(),
-        },
+    blocked_by(
+        versions.latest.as_str(),
+        versions.published_at,
+        versions.missing_publish_time,
     )
+    .map_or(CooldownDisposition::Cleared, |by| {
+        // A lost publish time leaves no basis for calling any older version eligible.
+        let newest = match by {
+            CooldownBlocker::PublishTimeUnknown => NewestEligible::Undetermined,
+            CooldownBlocker::Gossip | CooldownBlocker::Local { .. } => newest(),
+        };
+        CooldownDisposition::Blocked { by, newest }
+    })
 }
 
 /// A view of `cached_versions` where every held package whose newest eligible version exists
@@ -634,23 +665,25 @@ pub fn cooldown_fallback_view<S: std::hash::BuildHasher>(
     cached_versions
         .iter()
         .map(|(name, versions)| {
-            let mut substituted = versions.clone();
             let gate = native_cooldowns
                 .get(name)
                 .map(|cooldown| NativeGate::for_name(cooldown, name, &version_data));
-            if let CooldownDisposition::Blocked { newest, .. }
-            | CooldownDisposition::NativeHeld { newest, .. } = cooldown_disposition(
+            let substituted = match cooldown_disposition(
                 versions,
                 name,
                 freshness,
                 gossip_prefetch,
                 gate.as_ref(),
                 now,
-            ) && let Some(candidate) = newest.candidate()
-            {
-                substituted.latest = candidate.version.clone();
-                substituted.published_at = Some(candidate.published_at);
+            ) {
+                CooldownDisposition::Blocked { newest, .. }
+                | CooldownDisposition::NativeHeld { newest, .. } => newest.candidate(),
+                CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => None,
             }
+            .map_or_else(
+                || versions.clone(),
+                |candidate| versions.to_fallback(candidate),
+            );
             (name.clone(), substituted)
         })
         .collect()
@@ -1162,6 +1195,9 @@ pub struct PackageVersions {
     /// overwrite) without the other. Bundling them here makes that
     /// desync impossible: whoever sets `latest` sets `published_at` too.
     pub published_at: Option<crate::freshness::PublishTime>,
+    /// Why [`Self::published_at`] is `None` although the registry has publish times; see
+    /// [`CooldownBlocker::PublishTimeUnknown`].
+    pub missing_publish_time: Option<crate::MissingPublishTime>,
     /// Set when a version was excluded from being [`Self::latest`] solely because of an
     /// active GOSSIP cooldown finding whose version was strictly newer than the dependency's
     /// already-in-use version (`deps-cli` spec 074, FR-003/FR-005's floor-protected filter —
@@ -1224,6 +1260,7 @@ impl PackageVersions {
             published_at: None,
             gossip_excluded_version: None,
             cooldown_candidates: CooldownCandidates::default(),
+            missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
         }
     }
@@ -1242,6 +1279,38 @@ impl PackageVersions {
         self
     }
 
+    /// Records that `latest`'s publish time was lost. See [`Self::missing_publish_time`].
+    #[must_use]
+    pub const fn with_missing_publish_time(mut self, missing: crate::MissingPublishTime) -> Self {
+        self.missing_publish_time = Some(missing);
+        self
+    }
+
+    /// Why `version`'s publish time is unknown, recorded for [`Self::latest`] only.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::{ConcreteVersion, MissingPublishTime, PackageVersions};
+    ///
+    /// let versions = PackageVersions::latest_only("2.0.0")
+    ///     .with_missing_publish_time(MissingPublishTime::LookupCut);
+    /// assert_eq!(
+    ///     versions.missing_publish_time_of(&ConcreteVersion::new("2.0.0")),
+    ///     Some(MissingPublishTime::LookupCut)
+    /// );
+    /// assert_eq!(versions.missing_publish_time_of(&ConcreteVersion::new("1.0.0")), None);
+    /// ```
+    #[must_use]
+    pub fn missing_publish_time_of(
+        &self,
+        version: &ConcreteVersion,
+    ) -> Option<crate::MissingPublishTime> {
+        (*version == self.latest)
+            .then_some(self.missing_publish_time)
+            .flatten()
+    }
+
     /// Attaches the version a GOSSIP cooldown finding excluded from being [`Self::latest`].
     /// See [`Self::gossip_excluded_version`].
     #[must_use]
@@ -1258,6 +1327,33 @@ impl PackageVersions {
     ) -> Self {
         self.publish_times = publish_times;
         self
+    }
+
+    /// This entry with `fallback` standing in for `latest`.
+    ///
+    /// Only `latest` and `published_at` differ, so everything judged against the substitute
+    /// uses the same version list and yank data as the original.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::CooldownFallback;
+    /// use deps_core::{PackageVersions, PublishTime};
+    ///
+    /// let versions = PackageVersions::latest_only("2.0.0");
+    /// let fallback = CooldownFallback::new("1.9.0".into(), PublishTime::from_unix_secs(7));
+    /// let substituted = versions.to_fallback(&fallback);
+    /// assert_eq!(substituted.latest, "1.9.0");
+    /// assert_eq!(substituted.published_at, Some(PublishTime::from_unix_secs(7)));
+    /// ```
+    #[must_use]
+    pub fn to_fallback(&self, fallback: &CooldownFallback) -> Self {
+        Self {
+            latest: fallback.version.clone(),
+            published_at: Some(fallback.published_at),
+            missing_publish_time: None,
+            ..self.clone()
+        }
     }
 
     /// Publish time of `version`.
@@ -1348,6 +1444,7 @@ impl PackageVersions {
             published_at: None,
             gossip_excluded_version: None,
             cooldown_candidates: CooldownCandidates::default(),
+            missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
         }
     }
@@ -1375,6 +1472,7 @@ impl PackageVersions {
             published_at: None,
             gossip_excluded_version: None,
             cooldown_candidates: CooldownCandidates::default(),
+            missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
         }
     }
@@ -2039,7 +2137,7 @@ fn resolve_by_vuln_key<'a, V>(
     keys: Option<&crate::osv::VulnKeys>,
     key: &PackageKey,
 ) -> Option<&'a V> {
-    keys.and_then(|k| k.get(&dep.name_range()))
+    keys.and_then(|k| k.get(dep))
         .and_then(|vuln_key| map.get(vuln_key))
         .or_else(|| map.get(&VulnKey::from_name(key.normalized())))
 }
@@ -4249,6 +4347,69 @@ mod tests {
     }
 
     // --- cooldown_disposition (spec 075 FR-004/NFR-002) ---
+
+    #[test]
+    fn cooldown_disposition_ignores_a_lost_publish_time_under_an_empty_window() {
+        let versions = PackageVersions::latest_only("2.0.0")
+            .with_missing_publish_time(crate::MissingPublishTime::LookupCut);
+        let disposition = cooldown_disposition(
+            &versions,
+            &crate::NormalizedName::for_test("serde"),
+            crate::FreshnessSettings::Enabled {
+                cooldown: crate::CooldownWindow::from_secs(0),
+            },
+            None,
+            None,
+            PublishTime::from_unix_secs(100_000),
+        );
+
+        assert_eq!(disposition, CooldownDisposition::Cleared);
+    }
+
+    /// A lost publish time holds `latest` with nothing eligible, but only while a window is on
+    /// and GOSSIP has not answered.
+    #[test]
+    fn cooldown_disposition_holds_a_latest_whose_publish_time_was_lost() {
+        let name = crate::NormalizedName::for_test("serde");
+        let now = PublishTime::from_unix_secs(100_000);
+        let versions = PackageVersions::latest_only("2.0.0")
+            .with_missing_publish_time(crate::MissingPublishTime::LookupCut)
+            .with_cooldown_fallback(CooldownFallback::new(
+                "1.9.0".into(),
+                PublishTime::from_unix_secs(1_000),
+            ));
+        let window = crate::FreshnessSettings::Enabled {
+            cooldown: crate::CooldownWindow::from_secs(500),
+        };
+
+        assert_eq!(
+            cooldown_disposition(&versions, &name, window, None, None, now),
+            CooldownDisposition::Blocked {
+                by: CooldownBlocker::PublishTimeUnknown,
+                newest: NewestEligible::Undetermined,
+            }
+        );
+        assert_eq!(
+            cooldown_disposition(
+                &versions,
+                &name,
+                crate::FreshnessSettings::Disabled,
+                None,
+                None,
+                now
+            ),
+            CooldownDisposition::NotEvaluated
+        );
+        let dated = versions
+            .clone()
+            .with_published_at(PublishTime::from_unix_secs(1_000));
+        assert_eq!(
+            cooldown_disposition(&dated, &name, window, None, None, now),
+            CooldownDisposition::Cleared
+        );
+        let substituted = versions.to_fallback(&versions.cooldown_candidates.entries()[0]);
+        assert_eq!(substituted.missing_publish_time, None);
+    }
 
     /// Spec 099: a native publish-age hold is reported even with freshness disabled, and names
     /// only a candidate that itself clears the native window.

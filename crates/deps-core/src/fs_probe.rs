@@ -87,13 +87,67 @@ pub const PRUNED_WALK_DIRECTORIES: &[&str] = &[
     "build",
 ];
 
-/// Folds `.` and `..` components of an absolute `path` without touching the filesystem (no
-/// `canonicalize`, no symlink resolution).
+/// What [`lexically_fold`] does with a `..` that has no normal component before it to fold
+/// against (a leading `..`, or one right after the root).
 ///
-/// A `..` right after the root is dropped, as a real filesystem resolves `/..`. Returns `None`
-/// for a relative path: its leading `..` has nothing to fold against, and silently dropping it
-/// would name another file. The folding is lexical, so after a symlinked directory `..` may
-/// name a different location than the filesystem would.
+/// # Examples
+///
+/// ```
+/// use deps_core::fs_probe::{LeadingParent, lexically_fold};
+/// use std::path::Path;
+///
+/// let path = Path::new("../a");
+/// assert_eq!(lexically_fold(path, LeadingParent::Clamp), Path::new("a"));
+/// assert_eq!(lexically_fold(path, LeadingParent::Keep), Path::new("../a"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadingParent {
+    /// Drop it, as a real filesystem resolves `/..`.
+    Clamp,
+    /// Keep it, so a path that leaves its base still names that outside location.
+    Keep,
+}
+
+/// Folds `.` and `x/..` pairs of `path` without touching the filesystem (no `canonicalize`, no
+/// symlink resolution), treating an unfoldable `..` as `leading` says.
+///
+/// The folding is lexical, so after a symlinked directory `..` may name a different location
+/// than the filesystem would. A relative `path` stays relative.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::fs_probe::{LeadingParent, lexically_fold};
+/// use std::path::Path;
+///
+/// assert_eq!(
+///     lexically_fold(Path::new("app/./b/../../../x"), LeadingParent::Keep),
+///     Path::new("../x")
+/// );
+/// ```
+#[must_use]
+pub fn lexically_fold(path: &Path, leading: LeadingParent) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(folded.components().next_back(), Some(Component::Normal(_))) {
+                    folded.pop();
+                } else if leading == LeadingParent::Keep {
+                    folded.push(component);
+                }
+            }
+            other => folded.push(other),
+        }
+    }
+    folded
+}
+
+/// [`lexically_fold`] with [`LeadingParent::Clamp`], for absolute paths only.
+///
+/// Returns `None` for a relative path: its leading `..` has nothing to fold against, and
+/// silently dropping it would name another file.
 ///
 /// # Examples
 ///
@@ -110,20 +164,8 @@ pub const PRUNED_WALK_DIRECTORIES: &[&str] = &[
 /// ```
 #[must_use]
 pub fn lexically_normalize(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other),
-        }
-    }
-    Some(normalized)
+    path.is_absolute()
+        .then(|| lexically_fold(path, LeadingParent::Clamp))
 }
 
 /// Ancestor directories of `start_dir`, inclusive, capped at [`MAX_CONFIG_ANCESTOR_DEPTH`].
@@ -948,6 +990,30 @@ pub async fn snapshot_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lexically_fold_leading_parent_policies() {
+        for (input, clamped, kept) in [
+            ("a/./b/../c", "a/c", "a/c"),
+            ("../a", "a", "../a"),
+            ("../../a", "a", "../../a"),
+            ("a/../../b", "b", "../b"),
+            ("/../x", "/x", "/../x"),
+            ("./a", "a", "a"),
+        ] {
+            let path = Path::new(input);
+            assert_eq!(
+                lexically_fold(path, LeadingParent::Clamp),
+                PathBuf::from(clamped),
+                "{input}"
+            );
+            assert_eq!(
+                lexically_fold(path, LeadingParent::Keep),
+                PathBuf::from(kept),
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn read_to_string_capped_returns_content_under_cap() {

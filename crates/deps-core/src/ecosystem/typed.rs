@@ -5,9 +5,7 @@
 
 use std::sync::Arc;
 #[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{
-    CodeAction, CodeLens, DocumentLink, InlayHint, Position, TextEdit,
-};
+use tower_lsp_server::ls_types::{CodeAction, DocumentLink, InlayHint, Position, TextEdit};
 
 #[cfg(feature = "lsp-responses")]
 use super::EcosystemConfig;
@@ -352,40 +350,6 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
         Vec::new()
     }
 
-    /// Generate the "Update N outdated dependencies" code lens for the document.
-    ///
-    /// The shared "update all outdated" lens has no enable/disable toggle of its own —
-    /// that's `code_lens.enabled` in `deps-lsp`'s config, gating the whole handler before
-    /// this method is ever called. An ecosystem-specific bulk lens gated on a
-    /// `DiagnosticSeverities` flag (e.g. GitHub Actions' "Pin N actions to commit SHA",
-    /// issue #633) is wired directly in `deps-lsp`'s `handlers::code_lens`, not through an
-    /// override of this method — see [`Self::pin_all_to_sha_edits`].
-    ///
-    /// Default implementation delegates to `lsp_helpers::generate_code_lenses` using
-    /// `self.own_formatter()`. Override only if custom behavior is needed.
-    #[cfg(feature = "lsp-responses")]
-    fn code_lenses<'a>(
-        &'a self,
-        parsed: ParsedView<'a, Self::Parsed>,
-        content: &'a str,
-        versions: VersionData<'a>,
-        freshness: crate::freshness::FreshnessSettings,
-        uri: &'a url::Url,
-        command_id: &'a str,
-    ) -> BoxFuture<'a, Vec<CodeLens>> {
-        Box::pin(async move {
-            crate::lsp_helpers::generate_code_lenses(
-                &parsed,
-                content,
-                versions,
-                freshness,
-                self.own_formatter(),
-                uri,
-                command_id,
-            )
-        })
-    }
-
     /// Lifecycle hook run synchronously, once per [`Self::completions`] call,
     /// before context detection — for setup that must happen regardless of which
     /// [`crate::completion::CompletionContext`] the request turns out to be (e.g. warming a
@@ -581,8 +545,7 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
     /// without an extra network round trip — a lens is push-based and must never block
     /// on, or trigger, a fetch. Empty by default: most ecosystems have no mutable-ref
     /// pin concept at all. The lens/command wiring itself lives in `deps-lsp`'s
-    /// `handlers::code_lens` (not a trait default here), so no override of
-    /// [`Self::code_lenses`] can accidentally suppress it.
+    /// `handlers::code_lens`, so no ecosystem override can suppress it.
     #[cfg(feature = "lsp-responses")]
     fn pin_all_to_sha_edits(
         &self,

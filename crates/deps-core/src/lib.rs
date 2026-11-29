@@ -58,7 +58,7 @@
 //!
 //! As of issue #1083, the remaining *response*-shaped surface — `generate_hover`,
 //! `generate_diagnostics` (retyped to the protocol-agnostic [`diagnostic::Diagnostic`], not
-//! merely gated), `generate_code_actions`, `generate_code_lenses`, `generate_inlay_hints`,
+//! merely gated), `generate_code_actions`, `update_all_lens`, `generate_inlay_hints`,
 //! `generate_document_links`, `generate_completions`/`complete_version`/
 //! `complete_package_name`/`complete_feature`, and the [`completion`] module itself — is
 //! gated behind the `lsp-responses` Cargo feature, along with the `tower-lsp-server`
@@ -266,15 +266,15 @@ pub use ecosystem::{
     DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
     InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource, OwnerReach, ParseResult,
     ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass,
-    TypedEcosystem, UserHome, WatchedConfig, WatchedConfigEffect, normal_kind,
+    RewriteRestriction, TypedEcosystem, UserHome, WatchedConfig, WatchedConfigEffect, normal_kind,
     parse_manifest_blocking, parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{
     EcosystemReparse, EditSpan, FixTargetContext, ManifestEdit, ManifestReparse, PlannedUpdate,
     UnplannableReason, UpdateCandidate, UpdateKind, VulnFixSkip, apply_edits, classify_update,
-    collect_update_candidates, collect_update_edits, dedup_overlapping_edits, plan_verified_fix,
-    plan_vulnerability_fix, resolve_recommended_fix, resolve_verified_fix,
+    collect_update_candidates, dedup_overlapping_edits, held_fallback_update, plan_verified_fix,
+    plan_vulnerability_fix, resolve_recommended_fix, resolve_verified_fix, writable_fallback_edit,
 };
 pub use endpoint_contact::{EndpointObserver, observe_endpoint};
 pub use error::{
@@ -314,8 +314,8 @@ pub use lsp_helpers::{
 #[cfg(feature = "lsp-responses")]
 pub use lsp_helpers::{
     collect_update_all_edits, generate_code_actions as lsp_generate_code_actions,
-    generate_code_lenses as lsp_generate_code_lenses, generate_hover as lsp_generate_hover,
-    generate_inlay_hints as lsp_generate_inlay_hints, single_file_edit, to_ls_uri,
+    generate_hover as lsp_generate_hover, generate_inlay_hints as lsp_generate_inlay_hints,
+    single_file_edit, to_ls_uri,
 };
 pub use matched_spans::MatchedSpans;
 pub use mtime_cache::{DEFAULT_MAX_CACHED_FILES, MAX_CACHED_FILE_BYTES, MtimeFileCache};
@@ -332,9 +332,10 @@ pub use parser::{
 pub use path_segment::{DotSegmentError, SafePathSegment, SegmentedPathName};
 pub use position::{Position, Range};
 pub use registry::{
-    ChainNotFound, Deprecation, Metadata, MetadataAny, PublishTimeDemand, Registry, RegistryAny,
-    RemovalStatus, Version, VersionAny, classify_default_registry_url, existence_wildcard_req,
-    find_latest_stable, has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
+    ChainNotFound, Deprecation, FetchDeadline, Metadata, MetadataAny, MissingPublishTime,
+    PreparedSelection, PublishTimeDemand, Registry, RegistryAny, RemovalStatus, Version,
+    VersionAny, classify_default_registry_url, existence_wildcard_req, find_latest_stable,
+    has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
     is_existence_wildcard_str, not_found_or, select_latest_for_existence,
 };
 pub use registry_endpoint::{CachedEndpoint, EgressTier, EndpointFingerprint, RegistryEndpoint};

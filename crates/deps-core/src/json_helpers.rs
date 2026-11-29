@@ -11,10 +11,10 @@
 //! This is a different concern from [`crate::json_ast`], which recovers a dependency's
 //! *position* in the source text from a separate jsonc-AST parse of the same content. This
 //! module reads the `serde_json::Value` tree callers already hold and borrows positions from
-//! that AST only to anchor [`non_string_entry_declarations`].
+//! that AST only to anchor [`non_string_entry_declarations`] and [`dependency_object`].
 
 use crate::ecosystem::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
-use crate::json_ast::JsonSection;
+use crate::json_ast::{JsonAst, JsonSection};
 use crate::lsp_helpers::LineOffsetTable;
 
 /// Iterates a JSON object's entries, yielding only those whose value is a plain string.
@@ -104,6 +104,64 @@ pub fn non_string_entry_declarations(
     skipped
 }
 
+/// What a JSON manifest holds under the key of a dependency section.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DependencySection<'v> {
+    /// The key is missing or `null`, so nothing is declared.
+    Absent,
+    /// The section's name-to-requirement object.
+    Entries(&'v serde_json::Map<String, serde_json::Value>),
+    /// The key holds something other than an object, so none of its content is checked.
+    WrongType(InvalidDeclarationOccurrence),
+}
+
+/// Reads the dependency section `key` of `root`, reporting a value of the wrong type.
+///
+/// A section such as `"dependencies": ["express"]` would otherwise be skipped with no sign that
+/// it is not checked (#2204). The occurrence sits at the section's key, or at the start of the
+/// file when `ast` is `None`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::json_ast::JsonAst;
+/// use deps_core::json_helpers::{DependencySection, dependency_object};
+/// use deps_core::lsp_helpers::LineOffsetTable;
+///
+/// let content = r#"{"require": "monolog/monolog"}"#;
+/// let root: serde_json::Value = serde_json::from_str(content)?;
+/// let section = dependency_object(
+///     &root,
+///     "require",
+///     JsonAst::parse(content).as_ref(),
+///     content,
+///     &LineOffsetTable::new(content),
+/// );
+///
+/// assert!(matches!(section, DependencySection::WrongType(found) if found.key == "require"));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[must_use]
+pub fn dependency_object<'v>(
+    root: &'v serde_json::Value,
+    key: &str,
+    ast: Option<&JsonAst<'_>>,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> DependencySection<'v> {
+    match root.get(key) {
+        None | Some(serde_json::Value::Null) => DependencySection::Absent,
+        Some(serde_json::Value::Object(entries)) => DependencySection::Entries(entries),
+        Some(_) => DependencySection::WrongType(InvalidDeclarationOccurrence {
+            range: ast
+                .and_then(|ast| ast.root_property_position(key, content, line_table))
+                .map_or_default(|(name_range, _)| name_range),
+            key: key.to_owned(),
+            reason: InvalidDeclarationReason::UnsupportedValue,
+        }),
+    }
+}
+
 /// Accepts a JSON value that is either a single string or an array of strings, and
 /// normalizes it to `Option<Vec<String>>` — never erroring on an unexpected shape.
 ///
@@ -189,6 +247,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     // --- `string_valued_entries` (#624: consolidated from deps-npm #619 / deps-composer #621) ---
 
@@ -226,6 +285,52 @@ mod tests {
         let deps = deps.as_object().unwrap();
 
         assert_eq!(string_valued_entries(deps).count(), 0);
+    }
+
+    // --- `dependency_object` (#2204) ---
+
+    fn section_of<'v>(root: &'v serde_json::Value, content: &str) -> DependencySection<'v> {
+        dependency_object(
+            root,
+            "deps",
+            JsonAst::parse(content).as_ref(),
+            content,
+            &LineOffsetTable::new(content),
+        )
+    }
+
+    #[test]
+    fn test_dependency_object_reports_every_non_object_value_at_its_key() {
+        for value in [r#"["a"]"#, "[]", r#""a""#, "1", "true"] {
+            let content = format!(r#"{{"deps": {value}}}"#);
+            let root: serde_json::Value = serde_json::from_str(&content).unwrap();
+
+            let DependencySection::WrongType(found) = section_of(&root, &content) else {
+                panic!("{value} must be reported");
+            };
+
+            assert_eq!(found.key, "deps", "{value}");
+            assert_eq!(found.reason, InvalidDeclarationReason::UnsupportedValue);
+            assert_eq!(
+                (found.range.start.character, found.range.end.character),
+                (2, 6),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dependency_object_missing_or_null_is_absent_and_object_is_entries() {
+        for content in ["{}", r#"{"deps": null}"#] {
+            let root: serde_json::Value = serde_json::from_str(content).unwrap();
+            assert_eq!(section_of(&root, content), DependencySection::Absent);
+        }
+        let content = r#"{"deps": {}}"#;
+        let root: serde_json::Value = serde_json::from_str(content).unwrap();
+        assert_matches!(
+            section_of(&root, content),
+            DependencySection::Entries(entries) if entries.is_empty()
+        );
     }
 
     // --- `deserialize_string_or_string_array` (#662: consolidated from deps-composer's
