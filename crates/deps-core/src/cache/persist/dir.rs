@@ -103,9 +103,9 @@ pub(super) struct NoCacheDir;
 
 /// The absolute per-user cache root, for example `~/.cache`.
 ///
-/// Only constructible through [`CacheDir::resolve`], so the path is always absolute.
+/// Only constructible through resolution from the environment, so the path is always absolute.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CacheDir(PathBuf);
+pub struct CacheDir(PathBuf);
 
 impl CacheDir {
     /// Resolves the cache root for the platform this binary targets.

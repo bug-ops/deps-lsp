@@ -25,7 +25,7 @@ mod target_tests;
 
 use crate::net_policy::EnvSource;
 use crate::policy_config::CachePersistence;
-use dir::CacheDir;
+pub use dir::CacheDir;
 #[doc(hidden)]
 pub use key::persistable_hosts;
 
@@ -34,7 +34,7 @@ pub use key::persistable_hosts;
 /// `Disk` carries the already-validated cache root, so holding one proves the directory could be
 /// resolved; every failure to resolve it degrades to `Memory`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PersistenceTarget {
+pub enum PersistenceTarget {
     /// Memory only.
     Memory,
     /// Memory plus the disk tier rooted at the given cache directory.
@@ -46,7 +46,7 @@ impl PersistenceTarget {
     ///
     /// `Disk` with an unresolvable user cache directory falls back to `Memory` and logs a single
     /// warning; no other path logs.
-    pub(crate) fn from_config(config: CachePersistence, env: &impl EnvSource) -> Self {
+    pub fn from_config(config: CachePersistence, env: &impl EnvSource) -> Self {
         match config {
             CachePersistence::Memory => Self::Memory,
             CachePersistence::Disk => match CacheDir::user_default(env) {
@@ -58,4 +58,15 @@ impl PersistenceTarget {
             },
         }
     }
+}
+
+/// How a flush of pending disk writes ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushOutcome {
+    /// Every write queued before the call has been applied.
+    Drained,
+    /// The deadline passed with writes still pending.
+    TimedOut,
+    /// The disk tier is off, so there was nothing to flush.
+    Inactive,
 }

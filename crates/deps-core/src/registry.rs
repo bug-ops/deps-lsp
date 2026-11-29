@@ -1090,6 +1090,27 @@ pub enum MissingPublishTime {
     LookupCut,
 }
 
+/// What is known about when one version was published.
+///
+/// One value per version, so a version cannot be both dated and marked as lost.
+#[derive(Debug, Clone)]
+pub enum ReleaseAge {
+    /// The registry reported the publish time.
+    Dated(crate::freshness::PublishTime),
+    /// The registry reports no publish time for this version.
+    Undated,
+    /// The registry has publish times, but delivered none for this version.
+    Missing(MissingPublishTime),
+}
+
+impl ReleaseAge {
+    /// The age `version` reports: its publish time first, then the lost-lookup mark.
+    #[must_use]
+    pub fn of(_version: &dyn Version) -> Self {
+        todo!("#2228")
+    }
+}
+
 /// Package-level deprecation/abandonment payload: why a package is deprecated, and what
 /// to use instead.
 ///

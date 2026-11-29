@@ -342,6 +342,34 @@ pub enum CooldownBlocker {
     PublishTimeUnknown,
 }
 
+/// Why the version a security fix writes is worth a release-age note.
+#[derive(Debug)]
+pub enum FixTargetAge {
+    /// The version is still inside the package manager's own publish-age window.
+    InsideNativeWindow(NativeCooldown),
+    /// A window applies, but the version's publish time was lost.
+    PublishTimeUnchecked,
+    /// The version is still inside the freshness cooldown.
+    InsideCooldown {
+        /// When the version was published; `None` when only deps.dev/GOSSIP knows.
+        published_at: Option<crate::freshness::PublishTime>,
+    },
+}
+
+/// The release-age note for writing `target` of `dep`, shared by the editor and the CLI.
+///
+/// `None` when no window applies to `target`. The note never changes the fix target.
+#[must_use]
+pub fn fix_target_age(
+    _dep: &dyn crate::Dependency,
+    _key: &crate::PackageKey,
+    _versions: &VersionData<'_>,
+    _target: &crate::ConcreteVersion,
+    _freshness: crate::FreshnessSettings,
+) -> Option<FixTargetAge> {
+    todo!("#2228")
+}
+
 /// Read-time-only outcome of [`cooldown_disposition`] — never stored on [`PackageVersions`].
 ///
 /// Spec 075 NFR-002: a stored disposition would be a fetch-time snapshot, violating spec 072
@@ -1363,6 +1391,12 @@ impl PackageVersions {
     ) -> Self {
         self.publish_times = publish_times;
         self
+    }
+
+    /// Attaches the age of each entry of [`Self::available`], same order and length.
+    #[must_use]
+    pub fn with_release_ages(self, _release_ages: Arc<[crate::ReleaseAge]>) -> Self {
+        todo!("#2228")
     }
 
     /// This entry with `fallback` standing in for `latest`.

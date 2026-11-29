@@ -5,8 +5,7 @@ use serde::Deserialize;
 /// Where the registry HTTP cache keeps its entries.
 ///
 /// Deserialized from the lowercase strings `"memory"` and `"disk"`; any other value is rejected
-/// so a typo cannot silently select a tier. There is deliberately no `Default`: the default is
-/// chosen where the setting is wired into [`CacheConfig`].
+/// so a typo cannot silently select a tier. The default is [`Self::Disk`].
 ///
 /// # Examples
 ///
@@ -17,12 +16,13 @@ use serde::Deserialize;
 /// assert_eq!(tier, CachePersistence::Disk);
 /// assert!(serde_json::from_str::<CachePersistence>("\"Disk\"").is_err());
 /// ```
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CachePersistence {
     /// Entries live only in process memory.
     Memory,
     /// Entries are also persisted to the per-user cache directory.
+    #[default]
     Disk,
 }
 
@@ -631,6 +631,7 @@ impl PolicyConfig {
             enabled: _,
             fetch_timeout: _,
             max_concurrent_fetches: _,
+            persistence: _,
         } = new_cache;
         let FreshnessConfig {
             enabled: _,
@@ -1014,6 +1015,9 @@ pub struct CacheConfig {
         deserialize_with = "deserialize_max_concurrent"
     )]
     pub max_concurrent_fetches: FetchConcurrency,
+    /// Where registry responses are kept: in memory only, or also on disk (default).
+    #[serde(default)]
+    pub persistence: CachePersistence,
 }
 
 impl Default for CacheConfig {
@@ -1039,6 +1043,7 @@ impl CacheConfig {
             enabled: true,
             fetch_timeout: FetchTimeout::DEFAULT,
             max_concurrent_fetches: FetchConcurrency::DEFAULT,
+            persistence: CachePersistence::Disk,
         }
     }
 

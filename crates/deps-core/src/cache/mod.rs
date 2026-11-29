@@ -14,10 +14,12 @@ pub use body::BodyLimit;
 use dashmap::DashMap;
 #[doc(hidden)]
 pub use persist::persistable_hosts;
+pub use persist::{CacheDir, FlushOutcome, PersistenceTarget};
 pub use response::{CachedResponse, CredentialPartition, RevalidationFailure};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use transport::Transport;
 
 mod auth;
@@ -348,6 +350,23 @@ impl HttpCache {
     pub fn set_cache_enabled(&self, mode: CacheMode) {
         self.cache_enabled
             .store(mode == CacheMode::Enabled, Ordering::Relaxed);
+    }
+
+    /// Switches the disk tier on or off, without doing I/O on the caller.
+    pub fn set_persistence(&self, _target: PersistenceTarget) {
+        todo!("#2207")
+    }
+
+    /// Waits at most `deadline` for queued disk writes to be applied.
+    pub async fn flush_persistence(&self, _deadline: Duration) -> FlushOutcome {
+        todo!("#2207")
+    }
+
+    /// The persistence target currently in effect.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn persistence_target(&self) -> PersistenceTarget {
+        todo!("#2207")
     }
 
     /// Returns `Err(DepsError::Offline)` when `network.offline` is set, without making any

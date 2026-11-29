@@ -1493,7 +1493,8 @@ const fn should_notify_in_diagnostics(reason: SkipReason) -> bool {
         | SkipReason::UnmappableEcosystem
         | SkipReason::UnmatchableVersion
         | SkipReason::SiblingTagsUnknown
-        | SkipReason::LockAlternativesUnchecked => false,
+        | SkipReason::LockAlternativesUnchecked
+        | SkipReason::VersionSelector => false,
     }
 }
 

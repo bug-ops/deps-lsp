@@ -2112,6 +2112,9 @@ pub enum SkipReason {
     /// [`crate::osv::MAX_LOCK_ALTERNATIVES`]. The dependency's own version came back clean, so
     /// the answer is not authoritative for the entry the package manager installed (#1981).
     LockAlternativesUnchecked,
+    /// The declared version selects a release for a directive to act on (a `go.mod` `exclude`
+    /// line, or the left side of `replace`), so it is not a version in use (#2234).
+    VersionSelector,
 }
 
 /// Whether a lock file backed a manifest's version resolution; decides whether
@@ -2201,7 +2204,8 @@ impl SkipReason {
             | Self::UnmappableName
             | Self::TemplatedName
             | Self::UnmappableEcosystem
-            | Self::UnmatchableVersion => None,
+            | Self::UnmatchableVersion
+            | Self::VersionSelector => None,
         }
     }
 
@@ -2222,6 +2226,7 @@ impl SkipReason {
             Self::UnevaluableAdvisoryRange => "unevaluable-advisory-range",
             Self::SiblingTagsUnknown => "sibling-tags-unknown",
             Self::LockAlternativesUnchecked => "lock-alternatives-unchecked",
+            Self::VersionSelector => "version-selector",
         }
     }
 
@@ -2270,7 +2275,7 @@ impl SkipReason {
     #[must_use]
     pub const fn unchecked_reason(self) -> Option<&'static str> {
         match self {
-            Self::NonRegistrySource => None,
+            Self::NonRegistrySource | Self::VersionSelector => None,
             Self::UnverifiedRegistrySource => {
                 Some("the registry is not verified as a public mirror, so it was not queried")
             }
