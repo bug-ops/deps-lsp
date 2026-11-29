@@ -268,6 +268,7 @@ impl PublishTimes {
 /// absent from the registry's `time` field: restamping `fetched_at` would clear the TTL
 /// disjunct but leave the miss disjunct true on every subsequent call, causing an unbounded
 /// refetch loop on the per-keystroke completion path.
+#[derive(Debug)]
 struct CachedTimes {
     fetched_at: Instant,
     times: PublishTimes,
@@ -2501,7 +2502,7 @@ mod tests {
         // unchanged and TTL hasn't expired — otherwise a version absent from the registry's
         // `time` field would refetch forever.
         let cached = cached_times(&["9.0.0-missing", "1.0.0"]);
-        assert!(matches!(&cached.times, PublishTimes::Known(times) if times.is_empty()));
+        assert_matches!(&cached.times, PublishTimes::Known(times) if times.is_empty());
         let current = vec!["9.0.0-missing".to_string(), "1.0.0".to_string()];
         // Repeated calls, as completion would issue on every keystroke: never stale.
         for _ in 0..10 {
@@ -2586,7 +2587,7 @@ mod tests {
             .publish_times("widget", &current_top8, &current_top8)
             .await;
 
-        assert!(matches!(result, PublishTimes::Known(cached) if Arc::ptr_eq(&cached, &times)));
+        assert_matches!(result, PublishTimes::Known(cached) if Arc::ptr_eq(&cached, &times));
     }
 
     /// H1: `fetch_publish_times`'s internal timeout must stay strictly tighter than the
@@ -2983,8 +2984,9 @@ mod tests {
 
             let times = registry.fetch_publish_times("widget", &[]).await;
 
-            assert!(
-                matches!(times, PublishTimes::LookupCut(cause) if cause == expected),
+            assert_matches!(
+                times,
+                PublishTimes::LookupCut(cause) if cause == expected,
                 "status {status}: {times:?}"
             );
         }
@@ -3007,7 +3009,7 @@ mod tests {
 
             for _ in 0..3 {
                 let times = registry.publish_times("widget", &top8, &top8).await;
-                assert!(matches!(times, PublishTimes::LookupCut(_)));
+                assert_matches!(times, PublishTimes::LookupCut(_));
             }
 
             mock.assert_async().await;
@@ -3026,10 +3028,7 @@ mod tests {
 
         assert!(started.elapsed() >= PUBLISH_TIMES_FETCH_TIMEOUT);
         assert!(started.elapsed() < PUBLISH_TIMES_FETCH_TIMEOUT + Duration::from_secs(1));
-        assert!(matches!(
-            times,
-            PublishTimes::LookupCut(CutCause::Transient)
-        ));
+        assert_matches!(times, PublishTimes::LookupCut(CutCause::Transient));
     }
 
     #[tokio::test]
@@ -3065,13 +3064,13 @@ mod tests {
             versions[0].missing_publish_time(),
             Some(MissingPublishTime::LookupCut)
         );
-        assert!(matches!(
+        assert_matches!(
             registry.publish_times.get("widget").as_deref(),
             Some(CachedTimes {
                 times: PublishTimes::LookupCut(CutCause::Transient),
                 ..
             })
-        ));
+        );
         abbrev_mock.assert_async().await;
         full_mock.assert_async().await;
     }

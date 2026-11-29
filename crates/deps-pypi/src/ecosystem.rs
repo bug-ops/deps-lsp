@@ -786,10 +786,10 @@ requests = [
                 "2.33.0",
                 &PypiFormatter,
             );
-            assert!(matches!(
+            assert_matches!(
                 planned,
                 Err(deps_core::edit::VulnFixSkip::RequirementAlreadyResolves)
-            ));
+            );
         }
     }
 

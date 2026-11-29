@@ -1,6 +1,7 @@
 //! A native window whose publish-date lookup was cut fails closed with freshness disabled, on
 //! every surface that writes a version (spec 099, FR-005 note).
 
+use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -192,8 +193,9 @@ fn cut_lookup_is_never_planned() {
         FreshnessSettings::Disabled,
         &Formatter,
     );
-    assert!(
-        matches!(candidates[..], [crate::edit::UpdateCandidate::Held { .. }]),
+    assert_matches!(
+        candidates[..],
+        [crate::edit::UpdateCandidate::Held { .. }],
         "{candidates:?}"
     );
     let edits = collect_update_all_edits(
