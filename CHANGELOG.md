@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-core**, **deps-cli**: `RewriteRestriction`, `edit::VulnFixSkip` and `update::SkipReason` gain `VersionSelector` (#2226)
-- **deps-cli**: `LockfileFix::cooldown_held`, `LockfileState::HeldByCooldown` and `UnfixableReason::ResolvesWithinCooldown` carry `HeldRelease`, and `HeldVersion` gains `cause` (#2212)
+- **deps-core**, **deps-cli**: `RewriteRestriction`, `edit::VulnFixSkip` and `update::SkipReason` gain `VersionSelector` (#2226, #2237)
+- **deps-cli**: `LockfileFix::cooldown_held`, `LockfileState::HeldByCooldown` and `UnfixableReason::ResolvesWithinCooldown` carry `HeldRelease`, and `HeldVersion` gains `cause` (#2212, #2237)
 - **deps-core**: `collect_update_all_edits` takes `reparse`, `update_all_lens` replaces the `generate_code_lenses`/`code_lenses` path, `collect_update_edits` is removed, and `UnplannableReason` and `VulnFixSkip` gain `MultipleConstraints` (#2192, #2196, #2224)
 - **deps-cli**: a directory argument inside the working directory uses it as the catalog and config lookup bound, so `update` may also target sibling-declared catalogs (#2202, #2224)
 - **deps-cli**: `LockfileFix` gains the public field `held_edit`, breaking struct-literal construction outside the crate (#2128)
@@ -41,12 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: std-only Windows `CacheDir::open` for the disk cache, relying on the per-user `%LOCALAPPDATA%` ACL, not yet wired into `HttpCache` (#2145, #2149)
 
 ### Fixed
-- **deps-go**: `go.mod` files with CRLF line endings get correct ranges and can be updated (#2210)
-- **deps-npm**: a failed publish-time lookup, including an oversized packument or offline mode, now holds versions under the freshness and native cooldown windows, so packages with a packument over 32 MiB (`vite`) are not updated while a window is active (#2212)
-- **deps-go**: updates no longer rewrite `exclude` versions or the left side of `replace` in `go.mod` (#2226)
-- **deps-lsp**: `updateAllOutdated` and `pinAllToSha` sent right after `didChange` no longer apply edits planned for the previous text (#2211)
-- **deps-pypi**: Poetry bare, caret and tilde requirements are matched as version ranges and keep their operator and precision when rewritten (#2213, #2220)
-- **deps-core**: update-all lens planning no longer reparses the manifest once per held dependency (#2214)
+- **deps-go**: `go.mod` files with CRLF line endings get correct ranges and can be updated (#2210, #2237)
+- **deps-npm**: a failed publish-time lookup, including an oversized packument or offline mode, now holds versions under the freshness and native cooldown windows, so packages with a packument over 32 MiB (`vite`) are not updated while a window is active (#2212, #2237)
+- **deps-go**: updates no longer rewrite `exclude` versions or the left side of `replace` in `go.mod` (#2226, #2237)
+- **deps-lsp**: `updateAllOutdated` and `pinAllToSha` sent right after `didChange` no longer apply edits planned for the previous text (#2211, #2237)
+- **deps-pypi**: Poetry bare, caret and tilde requirements are matched as version ranges and keep their operator and precision when rewritten (#2213, #2220, #2237)
+- **deps-core**: update-all lens planning no longer reparses the manifest once per held dependency (#2214, #2237)
 - **deps-go**: releases from proxy.golang.org carry publish dates, so the freshness cooldown holds them; other GOPROXY hosts are not covered (#2203, #2224)
 - **deps-go**: `replace (` and `exclude (` blocks in `go.mod` are read like their single-line forms (#2194, #2224)
 - **deps-maven**: a `<plugin>` without `<groupId>` is checked under `org.apache.maven.plugins`, and CDATA coordinates are read (#2195, #2200, #2224)
