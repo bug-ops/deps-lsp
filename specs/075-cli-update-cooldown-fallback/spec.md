@@ -217,7 +217,7 @@ encoded here).
 > `### Fixed`/`### Changed` `CHANGELOG.md` entry once spec 076 ships, not a reversion of this
 > line's original `### Changed` entry.
 
-> [!info] Amended by [[099-honor-native-package-manager-cooldown/spec|spec 099: eligible version under a held latest]] (implemented, PR pending)
+> [!info] Amended by [[099-honor-native-package-manager-cooldown/spec|spec 099: eligible version under a held latest]] (implemented, PR #2205)
 > Issues #2190, #2191. The stored `cooldown_fallback: Option<CooldownFallback>` (section 5, NFR-003)
 > becomes a bounded newest-first candidate list collected at fetch time, and the fallback is picked at
 > read time. FR-001 no-retry is kept (an unsafe pick ends the list). NFR-001 step 0: a native window

@@ -155,7 +155,7 @@ THEN the diagnostics, hover, inlay hints, and code action behavior SHALL be iden
 
 A `jobs` value, a job's `steps` value or a step of the wrong YAML shape is reported the same way, as is a composite `action.yml` `runs.steps` value or step. Valid non-registry entries (`./local`, `docker://`, FR-003) stay unreported.
 
-Change record: [[014-github-actions-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR pending).
+Change record: [[014-github-actions-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR #2224).
 
 ## 4. Non-Functional Requirements
 

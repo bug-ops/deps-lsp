@@ -30,7 +30,7 @@ related:
 > **Priority**: P2
 > **Type**: research / parity gap
 
-> [!info] Amended by [[099-honor-native-package-manager-cooldown/spec|spec 099: eligible version under a held latest]] (implemented, PR pending)
+> [!info] Amended by [[099-honor-native-package-manager-cooldown/spec|spec 099: eligible version under a held latest]] (implemented, PR #2205)
 > The freshness cooldown no longer changes only the wording: a held `latest` is not written by the
 > lens or refactor actions, and the outdated diagnostic is judged against the newest eligible version
 > (it may name that version or be absent); inlay hints follow it. Hover stays advisory.
@@ -265,7 +265,7 @@ Use EARS notation. Prefix with FR-NNN.
 > [!note] Go lookup limits (NFR-001, FR-005)
 > A zero cooldown window holds nothing and issues no `.info` request. The walk stops at the first version older than the window in version order, so a recent backport below it stays undated and is not held (follow-up #2219).
 
-Change record: [[004-release-freshness-signal/changes/archive/2026-11-29-go-publish-time-enrichment|delta, 2026-11-29]] (PR pending).
+Change record: [[004-release-freshness-signal/changes/archive/2026-11-29-go-publish-time-enrichment|delta, 2026-11-29]] (PR #2224).
 
 ## 5. Data Model
 

@@ -34,7 +34,7 @@ related:
 > **Type / priority**: research / parity (enhancement), P3, cross-ecosystem (`deps-core`, `deps-cargo`, `deps-npm`, `deps-pypi`, `deps-cli`)
 > **Issue**: #1982 (labels `enhancement`, `research`, `P3`, `cross-ecosystem`)
 > **Related issues**: #1569 (open, P4: installer-level cooldown for auto-following ecosystems), #1964 (untrusted-repository config must not hide advisories)
-> **Phase**: Phases 1 to 4 implemented (Cargo PR #2043; npm, pnpm, Bun and uv PR #2055; Yarn, uv index-level and advisory tests PR #2068). Eligible version under a held latest (#2190, #2191): implemented, PR pending. Open `[NEEDS CLARIFICATION]`: 1 (item 8, only for Maven, Gradle, NuGet, Composer, Bundler and Go; items 1 to 7 resolved below, Dart and Swift verified in spec 102).
+> **Phase**: Phases 1 to 4 implemented (Cargo PR #2043; npm, pnpm, Bun and uv PR #2055; Yarn, uv index-level and advisory tests PR #2068). Eligible version under a held latest (#2190, #2191): implemented, PR #2205. Open `[NEEDS CLARIFICATION]`: 1 (item 8, only for Maven, Gradle, NuGet, Composer, Bundler and Go; items 1 to 7 resolved below, Dart and Swift verified in spec 102).
 
 > [!abstract]
 > deps-lsp's freshness signal (hover "recently published" callout, diagnostics, update code actions, `deps-cli update` fallback) is driven only by `freshness.cooldown_secs` (default 3 days). Since 2025-2026 every major package manager ships its own release-age gate (Cargo `min-publish-age`, npm `min-release-age`, pnpm `minimumReleaseAge`, Yarn `npmMinimalAgeGate`, Bun `minimumReleaseAge`, uv `exclude-newer`), but deps-lsp never reads them. The editor can therefore recommend a version the project's own resolver will refuse. This spec makes the native window an input to the effective freshness window, explains the reason in the UI, and keeps the untrusted-repository threat model intact: a native window may delay a recommended upgrade, but never hides a vulnerability diagnostic.
@@ -352,7 +352,7 @@ Resolved open questions and the shape that shipped:
 - An ecosystem-unsafe pick ends the list with no retry past it ([[075-cli-update-cooldown-fallback/spec|075]] FR-001); `deps-cli check` now runs the fallback OSV round.
 - The Phase 1 "within native cooldown" unplannable outcome is replaced by the held planner outcome (FR-018).
 - Change record: [[099-honor-native-package-manager-cooldown/changes/archive/2026-11-25-eligible-version-under-hold|delta, 2026-11-25]].
-- The bulk lens writes the newest eligible version like `deps-cli update` (#2192, FR-002, FR-016). Change record: [[099-honor-native-package-manager-cooldown/changes/archive/2026-11-29-lens-plans-eligible-version|delta, 2026-11-29]] (PR pending).
+- The bulk lens writes the newest eligible version like `deps-cli update` (#2192, FR-002, FR-016). Change record: [[099-honor-native-package-manager-cooldown/changes/archive/2026-11-29-lens-plans-eligible-version|delta, 2026-11-29]] (PR #2224).
 
 ## 11. See Also
 

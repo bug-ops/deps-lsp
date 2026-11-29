@@ -17,7 +17,7 @@ related:
 # Delta: lens plans the newest eligible version
 
 > [!info] Scope
-> Issues #2192 (user-approved: the lens exception is removed) and #2199. Merged into [[099-honor-native-package-manager-cooldown/spec|099 Honor native package-manager cooldown]] at spec sync (2026-11-29); PR pending.
+> Issues #2192 (user-approved: the lens exception is removed) and #2199. Merged into [[099-honor-native-package-manager-cooldown/spec|099 Honor native package-manager cooldown]] at spec sync (2026-11-29); PR #2224.
 
 ## ADDED
 

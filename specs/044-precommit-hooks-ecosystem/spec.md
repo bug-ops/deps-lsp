@@ -207,7 +207,7 @@ THEN diagnostic severity mapping, hover section structure, and code-action wordi
 | FR-013 | WHEN the GitHub API is rate-limited (403, no `GITHUB_TOKEN` set) THE SYSTEM SHALL degrade gracefully using the same cached-data-fallback and user-facing rate-limit messaging already implemented in `deps_core::github`/`deps-github-actions`, introducing no new rate-limit surface | must |
 | FR-014 | WHEN parsing a `repos:` entry that is malformed (missing `repo:` or `rev:`, wrong YAML shape) THE SYSTEM SHALL log a warning, skip that entry gracefully and report it as an invalid declaration at the entry — the rest of the file remains parseable. A `repos:` value or entry of the wrong YAML shape is reported the same way | should |
 
-Change record: [[044-precommit-hooks-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR pending).
+Change record: [[044-precommit-hooks-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR #2224).
 
 ## 4. Non-Functional Requirements
 

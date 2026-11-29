@@ -184,7 +184,7 @@ A malformed `project:`/`component:` value containing `$` stays unreported only w
 - a `component:` value has an empty version after its last `@`;
 - a `component:` value has no `@` and literal text follows its last variable reference.
 
-Change record: [[030-gitlab-ci-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR pending).
+Change record: [[030-gitlab-ci-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR #2224).
 
 ## 4. Non-Functional Requirements
 

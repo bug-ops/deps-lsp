@@ -14,7 +14,7 @@ related:
 # Delta: report invalid GitLab CI declarations
 
 > [!info] Scope
-> Issues #2193 and #2204 (user-approved: all parsers). Merged into [[030-gitlab-ci-ecosystem/spec|030 GitLab CI ecosystem]] at spec sync (2026-11-29); PR pending.
+> Issues #2193 and #2204 (user-approved: all parsers). Merged into [[030-gitlab-ci-ecosystem/spec|030 GitLab CI ecosystem]] at spec sync (2026-11-29); PR #2224.
 
 ## ADDED
 

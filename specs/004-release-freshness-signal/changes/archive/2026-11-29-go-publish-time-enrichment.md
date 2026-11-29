@@ -14,7 +14,7 @@ related:
 # Delta: go publish-time enrichment on the public proxy
 
 > [!info] Scope
-> Issue #2203 (public route only, user-approved). Merged into [[004-release-freshness-signal/spec|004 Release freshness signal]] at spec sync (2026-11-29); PR pending.
+> Issue #2203 (public route only, user-approved). Merged into [[004-release-freshness-signal/spec|004 Release freshness signal]] at spec sync (2026-11-29); PR #2224.
 
 ## ADDED
 

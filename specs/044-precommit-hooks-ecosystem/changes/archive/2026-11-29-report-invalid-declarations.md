@@ -14,7 +14,7 @@ related:
 # Delta: report invalid pre-commit declarations
 
 > [!info] Scope
-> Issues #2193 and #2204 (user-approved: all parsers). Merged into [[044-precommit-hooks-ecosystem/spec|044 pre-commit hooks ecosystem]] at spec sync (2026-11-29); PR pending.
+> Issues #2193 and #2204 (user-approved: all parsers). Merged into [[044-precommit-hooks-ecosystem/spec|044 pre-commit hooks ecosystem]] at spec sync (2026-11-29); PR #2224.
 
 ## ADDED
 

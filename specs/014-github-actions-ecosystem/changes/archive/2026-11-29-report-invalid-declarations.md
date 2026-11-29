@@ -14,7 +14,7 @@ related:
 # Delta: report invalid GitHub Actions declarations
 
 > [!info] Scope
-> Issues #2193 and #2204 (user-approved: all parsers). Merged into [[014-github-actions-ecosystem/spec|014 GitHub Actions ecosystem]] at spec sync (2026-11-29); PR pending.
+> Issues #2193 and #2204 (user-approved: all parsers). Merged into [[014-github-actions-ecosystem/spec|014 GitHub Actions ecosystem]] at spec sync (2026-11-29); PR #2224.
 
 ## ADDED
 
