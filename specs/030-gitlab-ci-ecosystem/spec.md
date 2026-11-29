@@ -169,8 +169,22 @@ THEN the diagnostics, hover, inlay hints, and code action behavior SHALL be iden
 | FR-012 | WHEN a `project:` or `component:` include's host segment is `$CI_SERVER_FQDN` (or another unresolved CI-time variable), **and `registries.gitlab_instance_host` (FR-011a) is unset**, THE SYSTEM SHALL skip version resolution and surface an informational (not error/warning) diagnostic explaining that the host cannot be statically determined and naming that setting as the remedy — no default host is guessed and no git-remote inference is performed (see Open Questions resolution: the codebase has no existing git-plumbing utility, and guessing a host risks showing version data from the wrong GitLab instance, violating NFR-003) | must |
 | FR-013 | THE SYSTEM SHALL produce equivalent behavior (hover, diagnostics, inlay hints, code actions) across all GitLab CI files and all include references, not introducing ecosystem-specific divergence from the other 12+ supported ecosystems, per the cross-ecosystem-consistency rule | must |
 | FR-014 | WHEN the GitLab API returns `429` (rate limited) or `401`/`403` (auth required / insufficient scope) without a valid access token configured THE SYSTEM SHALL display a user-facing error message recommending the user configure a Personal/Project Access Token, mirroring `deps_core::github::github_rate_limit_error` (`crates/deps-core/src/github.rs:129`) for the message shape and `GithubActionsRegistry::map_tags_error` (`crates/deps-github-actions/src/registry.rs:216`) for the status-code-to-`DepsError` mapping. Note that GitLab's status semantics differ from GitHub's — GitHub signals rate limiting with `403`, GitLab with `429` — so the mapping SHALL NOT be copied arm-for-arm | must |
-| FR-015 | WHEN parsing a GitLab CI file where an include entry is unparseable or the `project:`/`component:` path is malformed THE SYSTEM SHALL log a warning and skip that reference gracefully | should |
+| FR-015 | WHEN parsing a GitLab CI file where an include entry is unparseable or the `project:`/`component:` path is malformed THE SYSTEM SHALL log a warning, skip that reference gracefully and report it as an invalid declaration at the entry | should |
 | FR-016 | THE SYSTEM SHALL NOT parse or version-check `image:` / `services:` entries under this ecosystem — those are explicitly out of scope | must |
+
+### FR-015 (wrong-shaped `include`)
+
+An `include` value of the wrong YAML shape is reported the same way.
+
+### FR-015 (CI/CD variables)
+
+A malformed `project:`/`component:` value containing `$` stays unreported only where variable expansion could repair it. It is still reported when the defect lies in text no variable can repair:
+
+- the value contains whitespace;
+- a `component:` value has an empty version after its last `@`;
+- a `component:` value has no `@` and literal text follows its last variable reference.
+
+Change record: [[030-gitlab-ci-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR pending).
 
 ## 4. Non-Functional Requirements
 
@@ -227,7 +241,7 @@ cannot be split into host + path by inspection).
 | Hover on a `component:` include vs. a `project:` include | A `project:` include renders the standard hover heading link to the project. A `component:` include renders no heading link — its name ends in the component segment, which is not part of the project URL — and instead carries the project link as a line in the hover body. Declared NFR-004 carve-out; every other surface is identical for both kinds |
 | Version completion invoked on an include whose host is unresolved (FR-012) | Returns no completion items. The include has no resolvable host, so it has no version list to complete from — consistent with its lack of hover version data and outdated diagnostic, not an additional divergence |
 | `component:` version pin is `~latest` or a partial semver (e.g. `1.2`, `1`) | Resolved via `semver::VersionReq` range matching against published CI/CD Catalog release tags, per FR-007's documented GitLab priority order |
-| `project:`/`component:` path is malformed (missing segments, invalid characters) | Logged as a warning, skipped gracefully; file parsing continues |
+| `project:`/`component:` path is malformed (missing segments, invalid characters) | Logged as a warning, skipped gracefully and reported as an invalid declaration at the entry; file parsing continues |
 | Referenced project does not exist or is private with no accessible token (404/403 from GitLab API) | Diagnostic: "Project not found or inaccessible: org/project"; no version data shown |
 | `component:` release name (e.g. `@1.0`) does not match any published release via semver-range matching | Diagnostic: "No matching release found for `1.0`"; hover shows no resolvable version |
 | GitLab API returns 401/403 (rate limit exhausted or private project) and no access token is configured | User-facing error message recommending the user configure a Personal/Project Access Token to increase quota / gain access |

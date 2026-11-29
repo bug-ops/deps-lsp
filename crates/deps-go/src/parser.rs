@@ -79,6 +79,51 @@ pub fn parse_go_mod(content: &str, doc_uri: &Url) -> Result<GoParseResult> {
     parse_go_mod_with_context(content, doc_uri, &GoParseContext::default())
 }
 
+/// The `go.mod` block the parser is inside; the entries of a block omit its keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoBlock {
+    None,
+    Require,
+    Replace,
+    Exclude,
+}
+
+impl GoBlock {
+    /// The block in effect after a line that opens one (`require (`, `replace (`, `exclude (`);
+    /// [`Self::None`] when the same line also closes it, `None` for any other line.
+    fn opened_by(line: &str) -> Option<Self> {
+        [
+            ("require", Self::Require),
+            ("replace", Self::Replace),
+            ("exclude", Self::Exclude),
+        ]
+        .into_iter()
+        .find_map(|(keyword, block)| {
+            let rest = line.strip_prefix(keyword)?.trim_start().strip_prefix('(')?;
+            Some(if rest.contains(')') {
+                Self::None
+            } else {
+                block
+            })
+        })
+    }
+
+    /// The operands of a `keyword` directive on `line`: the whole line inside the `own` block,
+    /// the text after the keyword for a single-line directive, `None` otherwise.
+    fn operands<'a>(self, line: &'a str, own: Self, keyword: &str) -> Option<&'a str> {
+        if self == own {
+            return Some(line);
+        }
+        match self {
+            Self::None | Self::Require => line
+                .strip_prefix(keyword)?
+                .strip_prefix(char::is_whitespace)
+                .map(str::trim_start),
+            Self::Replace | Self::Exclude => None,
+        }
+    }
+}
+
 /// Parses a go.mod file and extracts all dependencies with positions.
 ///
 /// Resolves each dependency's [`deps_core::parser::DependencySource`] against `ctx`'s
@@ -113,23 +158,19 @@ pub fn parse_go_mod_with_context(
         std::sync::LazyLock::new(|| Regex::new(r"^\s*go\s+(\S+)").unwrap());
     // Same guarantee as MODULE_PATTERN above.
     #[expect(clippy::unwrap_used, reason = "constant regex literal")]
-    static REQUIRE_BLOCK_START: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^\s*require\s*\(").unwrap());
-    // Same guarantee as MODULE_PATTERN above.
-    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
     // Trailing `(?:\s+(\S+))?` (group 4, the replacement's own version) is optional: a
     // filesystem replacement (`replace X => ./local/path`) carries no version at all (#1202)
     // — a mandatory version there previously made the whole line fail to match, silently
     // dropping the directive instead of classifying it as `Path`.
     static REPLACE_PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"^\s*replace\s+(\S+)\s+(?:(\S+)\s+)?=>\s+(\S+)(?:\s+(\S+))?").unwrap()
+        Regex::new(r"^(\S+)\s+(?:(\S+)\s+)?=>\s+(\S+)(?:\s+(\S+))?").unwrap()
     });
     // Same guarantee as MODULE_PATTERN above.
     #[expect(clippy::unwrap_used, reason = "constant regex literal")]
     static EXCLUDE_PATTERN: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^\s*exclude\s+(\S+)\s+(\S+)").unwrap());
+        std::sync::LazyLock::new(|| Regex::new(r"^(\S+)\s+(\S+)").unwrap());
 
-    let mut in_require_block = false;
+    let mut block = GoBlock::None;
     let mut line_offset = 0;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
@@ -145,14 +186,14 @@ pub fn parse_go_mod_with_context(
             go_version = Some(caps[1].to_string());
         }
 
-        if REQUIRE_BLOCK_START.is_match(line_trimmed) {
-            in_require_block = true;
+        if let Some(opened) = GoBlock::opened_by(line_trimmed) {
+            block = opened;
             line_offset += line.len() + 1;
             continue;
         }
 
-        if in_require_block && line_trimmed.contains(')') {
-            in_require_block = false;
+        if block != GoBlock::None && line_trimmed.contains(')') {
+            block = GoBlock::None;
             line_offset += line.len() + 1;
             continue;
         }
@@ -160,7 +201,7 @@ pub fn parse_go_mod_with_context(
         let requirement = read_requirement_line(
             line,
             line_without_comment,
-            in_require_block,
+            block,
             line_offset,
             content,
             &line_table,
@@ -173,7 +214,10 @@ pub fn parse_go_mod_with_context(
             _ => {}
         }
 
-        if let Some(caps) = REPLACE_PATTERN.captures(line_trimmed) {
+        if let Some(caps) = block
+            .operands(line_trimmed, GoBlock::Replace, "replace")
+            .and_then(|operands| REPLACE_PATTERN.captures(operands))
+        {
             let module = &caps[1];
             let version = caps.get(2).map(|m| m.as_str());
             let target = &caps[3];
@@ -191,7 +235,10 @@ pub fn parse_go_mod_with_context(
             }
         }
 
-        if let Some(caps) = EXCLUDE_PATTERN.captures(line_trimmed) {
+        if let Some(caps) = block
+            .operands(line_trimmed, GoBlock::Exclude, "exclude")
+            .and_then(|operands| EXCLUDE_PATTERN.captures(operands))
+        {
             let module = &caps[1];
             let version = &caps[2];
             if let Some(dep) = parse_exclude_line(
@@ -351,7 +398,7 @@ fn strip_line_comment(line: &str) -> &str {
 fn read_requirement_line(
     line: &str,
     code: &str,
-    in_require_block: bool,
+    block: GoBlock,
     line_offset: usize,
     content: &str,
     line_table: &LineOffsetTable,
@@ -360,6 +407,11 @@ fn read_requirement_line(
     static REQUIRE_SINGLE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^\s*require\s+(\S+)\s+(\S+)").unwrap());
 
+    let in_require_block = match block {
+        GoBlock::Require => true,
+        GoBlock::None => false,
+        GoBlock::Replace | GoBlock::Exclude => return None,
+    };
     let trimmed = code.trim();
     let rest = trimmed
         .strip_prefix("require ")
@@ -1407,5 +1459,53 @@ require (
         assert_eq!(result.dependencies.len(), 1);
         let keys: Vec<_> = reported(&result).into_iter().map(|(key, _)| key).collect();
         assert_eq!(keys, ["github.com/a/b", "github.com/e/f"]);
+    }
+
+    #[test]
+    fn test_block_entries_have_the_ranges_of_their_own_line() {
+        let content = "module m\n\nreplace (\n\texample.com/a v1.0.0 => example.com/b v1.1.0 // why\n)\nexclude(\n\texample.com/c v0.2.0\n)\n";
+        let result = parse_go_mod(content, &test_uri()).unwrap();
+
+        let [replace, exclude] = result.dependencies.as_slice() else {
+            panic!("expected two entries: {:?}", result.dependencies);
+        };
+        assert_eq!(replace.directive, GoDirective::Replace);
+        assert_eq!(replace.module_path.as_str(), "example.com/a");
+        assert_eq!(replace.module_path_range.start.line, 3);
+        assert_eq!(replace.module_path_range.start.character, 1);
+        assert_eq!(exclude.directive, GoDirective::Exclude);
+        assert_eq!(exclude.module_path_range.start.line, 6);
+        assert!(result.invalid_declarations.is_empty());
+    }
+
+    #[test]
+    fn test_one_line_empty_block_does_not_stay_open() {
+        for opening in ["require ()", "replace ()", "exclude ( )"] {
+            let content = format!("{opening}\nrequire example.com/b v1.0.0\n");
+            let result = parse_go_mod(&content, &test_uri()).unwrap();
+
+            let [dependency] = result.dependencies.as_slice() else {
+                panic!("{opening}: {:?}", result.dependencies);
+            };
+            assert_eq!(dependency.directive, GoDirective::Require, "{opening}");
+            assert_eq!(dependency.module_path.as_str(), "example.com/b");
+            assert!(result.invalid_declarations.is_empty(), "{opening}");
+        }
+    }
+
+    #[test]
+    fn test_directives_resume_after_a_block_closes() {
+        let content = "replace (\n\texample.com/a => ../a\n)\nrequire example.com/b v1.0.0\nexclude example.com/c v0.1.0\n";
+        let result = parse_go_mod(content, &test_uri()).unwrap();
+
+        let directives: Vec<_> = result.dependencies.iter().map(|d| d.directive).collect();
+        assert_eq!(
+            directives,
+            [
+                GoDirective::Replace,
+                GoDirective::Require,
+                GoDirective::Exclude
+            ]
+        );
     }
 }

@@ -9,6 +9,7 @@
 //! it cannot parse the common NuGet forms. `deps-maven` set the precedent for a crate-local
 //! hand-rolled comparator under the same constraint (no maintained crate for Maven's scheme).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Bound;
 
@@ -419,11 +420,26 @@ pub(crate) fn float_matches(version: &str, parsed: &ParsedVersion, pattern: &Flo
 /// pattern cannot be parsed or no version matches.
 pub fn resolve_float<'a, S: AsRef<str>>(versions: &'a [S], pattern: &str) -> Option<&'a str> {
     let float = parse_float(pattern)?;
-    let mut best: Option<(&'a str, ParsedVersion)> = None;
+    let candidates = versions.iter().map(|v| {
+        let version = v.as_ref();
+        (version, Cow::Owned(ParsedVersion::parse(version)))
+    });
+    versions
+        .get(highest_float_match(candidates, &float)?)
+        .map(AsRef::as_ref)
+}
 
-    for v in versions.iter().map(AsRef::as_ref) {
-        let parsed = ParsedVersion::parse(v);
-        if !float_matches(v, &parsed, &float) {
+/// The position of the highest candidate matching `float`, the first one among equals.
+///
+/// Each candidate carries its parse, so a caller holding parsed versions does not parse again.
+pub(crate) fn highest_float_match<'a>(
+    candidates: impl Iterator<Item = (&'a str, Cow<'a, ParsedVersion>)>,
+    float: &FloatPattern,
+) -> Option<usize> {
+    let mut best: Option<(usize, Cow<'a, ParsedVersion>)> = None;
+
+    for (index, (version, parsed)) in candidates.enumerate() {
+        if !float_matches(version, &parsed, float) {
             continue;
         }
 
@@ -431,11 +447,11 @@ pub fn resolve_float<'a, S: AsRef<str>>(versions: &'a [S], pattern: &str) -> Opt
             compare_parsed(&parsed, best_parsed) == Ordering::Greater
         });
         if is_better {
-            best = Some((v, parsed));
+            best = Some((index, parsed));
         }
     }
 
-    best.map(|(v, _)| v)
+    best.map(|(index, _)| index)
 }
 
 #[cfg(test)]

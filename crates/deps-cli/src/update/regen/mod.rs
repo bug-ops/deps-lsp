@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use deps_core::fs_probe::{LeadingParent, lexically_fold};
 use deps_core::lockfile::LockFileCache;
 use deps_core::lsp_helpers::{EcosystemFormatter, RequirementGate};
 use deps_core::osv::AffectsVersion;
@@ -169,7 +170,10 @@ impl DisplayLockPath {
     pub fn display_of(&self, path: &Path) -> PathBuf {
         let from = self.real.parent().unwrap_or_else(|| Path::new(""));
         let shown_dir = self.shown.parent().unwrap_or_else(|| Path::new(""));
-        lexically_normalized(&shown_dir.join(relative_route(from, path)))
+        lexically_fold(
+            &shown_dir.join(relative_route(from, path)),
+            LeadingParent::Keep,
+        )
     }
 
     /// Builds a display path for fixtures that stand in for a regeneration result.
@@ -1813,7 +1817,10 @@ impl Session<'_> {
             .parent()
             .unwrap_or_else(|| Path::new(""));
         DisplayLockPath {
-            shown: lexically_normalized(&display_dir.join(relative_route(&from, &to))),
+            shown: lexically_fold(
+                &display_dir.join(relative_route(&from, &to)),
+                LeadingParent::Keep,
+            ),
             real: to,
         }
     }
@@ -1921,26 +1928,6 @@ fn relative_route(from: &Path, to: &Path) -> PathBuf {
     }
     route.extend(to_components.iter().skip(common));
     route
-}
-
-/// `path` with `.` dropped and every `x/..` pair collapsed, without touching the filesystem.
-///
-/// A `..` with no normal component before it (leading, or right after the root) is kept.
-fn lexically_normalized(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// Whether pnpm's workspace directory is set in the environment (read through `env_var`).

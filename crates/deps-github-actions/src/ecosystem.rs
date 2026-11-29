@@ -894,6 +894,7 @@ mod tests {
             }],
             uri: deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml"),
             dependency_truncation: None,
+            invalid_declarations: Vec::new(),
         };
 
         let cache = Arc::new(deps_core::HttpCache::new());
@@ -2399,6 +2400,7 @@ mod tests {
                 versions,
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
+                &|_: &str| None,
             );
 
             assert_eq!(
@@ -2477,6 +2479,7 @@ mod tests {
                 versions(),
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
+                &|_: &str| None,
             );
             let mut edit_lines: Vec<u32> = edits.iter().map(|e| e.range.start.line).collect();
             edit_lines.sort_unstable();
@@ -2656,13 +2659,20 @@ mod tests {
                     deps_core::lsp_helpers::DiagnosticSeverities::default(),
                 )
                 .await;
-                let planned = deps_core::edit::collect_update_edits(
+                let planned = deps_core::edit::collect_update_candidates(
                     &ParsedView::new(&parse_result),
                     &content,
                     versions,
                     deps_core::FreshnessSettings::Disabled,
                     &eco.formatter,
-                );
+                )
+                .into_iter()
+                .filter_map(|candidate| match candidate {
+                    deps_core::edit::UpdateCandidate::Planned(planned) => Some(planned),
+                    deps_core::edit::UpdateCandidate::Held { .. }
+                    | deps_core::edit::UpdateCandidate::Unplannable { .. } => None,
+                })
+                .collect::<Vec<_>>();
                 assert_eq!(newer_count(&diagnostics), 1, "{line}: {diagnostics:?}");
                 assert_eq!(
                     planned.len(),
@@ -3179,13 +3189,20 @@ mod tests {
             let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
             let content = format!("steps:\n  - {{uses: {name}@{old}}}\n");
             let parse_result = eco.parse(&content, &uri).await.unwrap();
-            let planned = deps_core::edit::collect_update_edits(
+            let planned = deps_core::edit::collect_update_candidates(
                 &ParsedView::new(&parse_result),
                 &content,
                 deps_core::VersionData::new(&cached, &resolved),
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
-            );
+            )
+            .into_iter()
+            .filter_map(|candidate| match candidate {
+                deps_core::edit::UpdateCandidate::Planned(planned) => Some(planned),
+                deps_core::edit::UpdateCandidate::Held { .. }
+                | deps_core::edit::UpdateCandidate::Unplannable { .. } => None,
+            })
+            .collect::<Vec<_>>();
             let edits: Vec<_> = planned.into_iter().map(|p| p.edit).collect();
             assert_eq!(
                 deps_core::edit::apply_edits(&content, &edits),
@@ -3357,6 +3374,7 @@ mod tests {
                 deps_core::VersionData::new(&cached, &resolved),
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
+                &|_: &str| None,
             );
             assert!(edits.is_empty(), "{edits:?}");
         }

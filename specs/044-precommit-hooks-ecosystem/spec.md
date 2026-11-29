@@ -205,7 +205,9 @@ THEN diagnostic severity mapping, hover section structure, and code-action wordi
 | FR-011 | THE SYSTEM SHALL NOT parse or resolve `hooks[].additional_dependencies` entries in phase 1 — see Open Questions for whether this belongs to a follow-up phase | must |
 | FR-012 | THE SYSTEM SHALL produce equivalent hover/diagnostic/inlay-hint/code-action behavior across all `.pre-commit-config.yaml` instances and all `repos:` entries, per the project's cross-ecosystem-consistency rule (`.claude/rules/continuous-improvement.md`) | must |
 | FR-013 | WHEN the GitHub API is rate-limited (403, no `GITHUB_TOKEN` set) THE SYSTEM SHALL degrade gracefully using the same cached-data-fallback and user-facing rate-limit messaging already implemented in `deps_core::github`/`deps-github-actions`, introducing no new rate-limit surface | must |
-| FR-014 | WHEN parsing a `repos:` entry that is malformed (missing `repo:` or `rev:`, wrong YAML shape) THE SYSTEM SHALL log a warning and skip that entry gracefully — the rest of the file remains parseable | should |
+| FR-014 | WHEN parsing a `repos:` entry that is malformed (missing `repo:` or `rev:`, wrong YAML shape) THE SYSTEM SHALL log a warning, skip that entry gracefully and report it as an invalid declaration at the entry — the rest of the file remains parseable. A `repos:` value or entry of the wrong YAML shape is reported the same way | should |
+
+Change record: [[044-precommit-hooks-ecosystem/changes/archive/2026-11-29-report-invalid-declarations|delta, 2026-11-29]] (PR pending).
 
 ## 4. Non-Functional Requirements
 
@@ -242,7 +244,7 @@ and every other ecosystem.
 | `rev:` is a commit SHA with no corresponding tag | Hover shows the raw SHA with no resolved tag, plus the latest available tag; no false "resolved" claim |
 | Same `owner/repo` appears in both `.github/workflows/*.yml` (via `uses:`) and `.pre-commit-config.yaml` (via `repo:`/`rev:`) in the same workspace | Tag list for that repository is served from the same shared cache entry — no duplicate registry fetch (NFR-001/NFR-002) |
 | GitHub API rate limit exhausted (403, no `GITHUB_TOKEN`) | Same user-facing message and cached-data fallback already implemented for GitHub Actions — no new messaging path |
-| Malformed `repos:` entry (missing `repo:` or `rev:` key) | Logged as a warning, entry skipped, rest of file parses normally (FR-014) |
+| Malformed `repos:` entry (missing `repo:` or `rev:` key) | Logged as a warning, entry skipped and reported as an invalid declaration at the entry, rest of file parses normally (FR-014) |
 | `.pre-commit-config.yaml` is not valid YAML | Parse error logged; handlers gracefully return empty results, consistent with how other ecosystems handle malformed manifests |
 
 ## 7. Success Criteria
@@ -319,7 +321,7 @@ All eight former open-question markers are closed.
   not (`MutablePinPolicy::DotlessNonHex`). Code `pre-commit-mutable-ref-pin`, noun "hook".
 - **Short hex revs.** A `rev` of 7 to 39 hex characters is non-resolvable in phase 1 (no version
   diagnostics); a 40-hex `rev` is a SHA pin.
-- **Malformed entries.** A missing or non-string `repo`/`rev` is skipped with a warn log (FR-014).
+- **Malformed entries.** A missing, empty or non-string `repo`/`rev` is skipped with a warn log and reported as an invalid declaration at the entry (FR-014).
 - **SHA comments.** `# v1.2` (bare) and `# frozen: v1.2` (what `pre-commit autoupdate --freeze`
   writes) are both read; a rewrite keeps the style it parsed and an uncommented pin gets the
   flavor default (`frozen:` for pre-commit).

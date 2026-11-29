@@ -42,6 +42,37 @@ machinery renders `requirements.txt` entries identically, so switching between `
 and a requirements file changes nothing about hover/diagnostic/completion behavior for an
 otherwise-identical requirement string.
 
+## Poetry Multiple Constraints
+
+Poetry lets one package carry different constraints for different environments:
+
+```toml
+[tool.poetry.dependencies]
+numpy = [
+  { version = "^1.24", python = "<3.12" },
+  { version = "^1.26", python = ">=3.12" },
+]
+```
+
+Each constraint is checked on its own, with its own diagnostics. Bulk updates never rewrite them,
+because writing the same latest version into each would collapse the split:
+
+- the "Update N outdated dependencies" lens leaves them out;
+- `deps-cli update`, with or without `--security-only`, does not write an outdated or vulnerable
+  one, reports `one of several per-environment constraints; rewriting it would collapse the split`,
+  and exits `1`.
+
+A per-line code action can still change one constraint, since you choose it explicitly.
+
+## Wrong-Typed Sections
+
+A dependency section of the wrong type is
+[reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) as
+`has an unsupported value` at its key. This covers `project.dependencies`,
+`optional-dependencies` and `dependency-groups` (the table and each group), Poetry's
+`dependencies`, `group` and each group, `build-system.requires`, and the `Pipfile` sections
+`packages` and `dev-packages`.
+
 ## Custom/Private Indexes
 
 A PyPI/pip dependency whose applicable index is overridden via `requirements.txt`

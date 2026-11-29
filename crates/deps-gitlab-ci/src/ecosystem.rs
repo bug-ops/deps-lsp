@@ -1035,6 +1035,7 @@ mod tests {
             uri,
             dependency_truncation: None,
             blocked_registries: Vec::new(),
+            invalid_declarations: Vec::new(),
         };
 
         let diagnostics = unresolved_host_diagnostics(&parse_result.dependencies);
@@ -1089,6 +1090,7 @@ mod tests {
             uri,
             dependency_truncation: None,
             blocked_registries: Vec::new(),
+            invalid_declarations: Vec::new(),
         };
 
         let diagnostics = unresolved_host_diagnostics(&parse_result.dependencies);
@@ -1147,6 +1149,7 @@ mod tests {
             uri,
             dependency_truncation: None,
             blocked_registries: Vec::new(),
+            invalid_declarations: Vec::new(),
         };
 
         let diagnostics = unresolved_host_diagnostics(&parse_result.dependencies);
@@ -1427,6 +1430,7 @@ mod tests {
             uri: deps_core::test_util::test_uri("/repo/.gitlab-ci.yml"),
             dependency_truncation: None,
             blocked_registries: Vec::new(),
+            invalid_declarations: Vec::new(),
         };
         let formatter = GitlabCiFormatter::new(
             Arc::new(DashMap::new()),
@@ -2434,6 +2438,7 @@ mod tests {
                 uri: uri.clone(),
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             (registry, formatter, parse_result, uri, range.start)
         }
@@ -2637,6 +2642,7 @@ mod tests {
                 uri: uri.clone(),
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
 
             let action = build_dynamic_component_pin_action(
@@ -3198,6 +3204,7 @@ mod tests {
                 uri,
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
             let cache = Arc::new(HttpCache::new());
@@ -3239,6 +3246,7 @@ mod tests {
                 uri,
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
             let cache = Arc::new(HttpCache::new());
@@ -3285,6 +3293,7 @@ mod tests {
                 uri,
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
             let cache = Arc::new(HttpCache::new());
@@ -3340,6 +3349,7 @@ mod tests {
                 uri: uri.clone(),
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let content = "include:\n  - project: org/proj\n    ref: *pin\n";
             let cache = Arc::new(HttpCache::new());
@@ -3385,6 +3395,7 @@ mod tests {
                 uri,
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let content = "include:\n  - project: org/proj\n    ref: *pin\n";
             let cache = Arc::new(HttpCache::new());
@@ -3426,6 +3437,7 @@ mod tests {
                 uri,
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let cache = Arc::new(HttpCache::new());
             let eco = GitlabCiEcosystem::new(cache);
@@ -3457,6 +3469,7 @@ mod tests {
                 uri,
                 dependency_truncation: None,
                 blocked_registries: Vec::new(),
+                invalid_declarations: Vec::new(),
             };
             let cache = Arc::new(HttpCache::new());
             let eco = GitlabCiEcosystem::new(cache);
@@ -3505,6 +3518,7 @@ mod tests {
                 deps_core::VersionData::new(&cached, &resolved),
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
+                &|_: &str| None,
             );
             let planned: Vec<(u32, &str)> = edits
                 .iter()
@@ -3584,6 +3598,7 @@ mod tests {
                 versions(),
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
+                &|_: &str| None,
             );
             let mut edit_lines: Vec<u32> = edits.iter().map(|e| e.range.start.line).collect();
             edit_lines.sort_unstable();
@@ -3702,6 +3717,7 @@ mod tests {
                     deps_core::VersionData::new(&self.cached, &resolved),
                     deps_core::FreshnessSettings::Disabled,
                     &self.eco.formatter,
+                    &|_: &str| None,
                 )
             }
 

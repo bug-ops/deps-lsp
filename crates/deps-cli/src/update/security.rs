@@ -511,6 +511,21 @@ fn classify_vulnerable_dependency(
             &fix.advisory_ids,
             ignore_rule_overridden,
         ),
+        Err(VulnFixSkip::MultipleConstraints) => PlannedUpdateItem::new(
+            dep.name().as_str().to_string(),
+            current,
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::NotSafelyEditable(
+                    deps_core::edit::UnplannableReason::MultipleConstraints,
+                ),
+                target: Some(deps_core::ConcreteVersion::new(version_native.as_str())),
+            },
+            fix.advisory_ids,
+            ignore_rule_overridden,
+            None,
+            None,
+        )
+        .with_dependency_kind(dep.kind()),
         // #1779: a commit pin whose fix version has no release tag in a complete tag list is
         // never a lockfile-only update — the requirement does not already admit the fix.
         Err(VulnFixSkip::NoReleaseTagForFix) => unfixable_item(

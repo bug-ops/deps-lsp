@@ -31,7 +31,7 @@ use tracing::Instrument;
 mod signals;
 
 pub use signals::PackageSignals;
-pub(crate) use signals::PrefetchVisibility;
+pub(crate) use signals::{PrefetchVisibility, SignalsSnapshot};
 
 /// How many LSP messages `tower-lsp-server` dispatches at once.
 ///

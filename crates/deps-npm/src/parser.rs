@@ -7,7 +7,9 @@ use crate::config::{DeclaredNpmRegistry, NpmConfig, NpmParseContext};
 use crate::types::{NpmDependency, NpmDependencyOrigin, NpmDependencySection};
 use deps_core::Result;
 use deps_core::json_ast::{JsonAst, JsonSection};
-use deps_core::json_helpers::{non_string_entry_declarations, string_valued_entries};
+use deps_core::json_helpers::{
+    DependencySection, dependency_object, non_string_entry_declarations, string_valued_entries,
+};
 use deps_core::lsp_helpers::LineOffsetTable;
 use serde_json::Value;
 use url::Url;
@@ -50,8 +52,8 @@ pub struct NpmParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
-    /// Entries of a dependency section that are not version strings (#2181), read by
-    /// [`deps_core::ParseResult::invalid_declarations`].
+    /// Entries of a dependency section that are not version strings (#2181) and sections that
+    /// are not objects (#2204), read by [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
     /// `Some(range of the `catalogs.default` key)` when a parsed `pnpm-workspace.yaml` defines
     /// the default catalog twice (a top-level `catalog:` and `catalogs.default:`), which pnpm
@@ -167,22 +169,30 @@ pub fn parse_package_json_with_context(
     ];
 
     for (key, section) in SECTIONS {
-        if let Some(deps) = root.get(key).and_then(|v| v.as_object()) {
-            let positions = ast.as_ref().and_then(|ast| ast.section(key));
-            dependencies.extend(parse_dependency_section(
-                content,
-                deps,
-                section,
-                positions.as_ref(),
-                &line_table,
-                &mut budget,
-            ));
-            invalid_declarations.extend(
-                non_string_entry_declarations(deps, positions.as_ref(), content, &line_table)
-                    .into_iter()
-                    .filter(|_| invalid_budget.allow()),
-            );
-        }
+        let deps = match dependency_object(&root, key, ast.as_ref(), content, &line_table) {
+            DependencySection::Absent => continue,
+            DependencySection::Entries(deps) => deps,
+            DependencySection::WrongType(occurrence) => {
+                if invalid_budget.allow() {
+                    invalid_declarations.push(occurrence);
+                }
+                continue;
+            }
+        };
+        let positions = ast.as_ref().and_then(|ast| ast.section(key));
+        dependencies.extend(parse_dependency_section(
+            content,
+            deps,
+            section,
+            positions.as_ref(),
+            &line_table,
+            &mut budget,
+        ));
+        invalid_declarations.extend(
+            non_string_entry_declarations(deps, positions.as_ref(), content, &line_table)
+                .into_iter()
+                .filter(|_| invalid_budget.allow()),
+        );
     }
 
     let manifest_dir = manifest_directory(uri);
@@ -2081,6 +2091,7 @@ mod tests {
             versions,
             deps_core::FreshnessSettings::Disabled,
             &crate::formatter::NpmFormatter,
+            &|_: &str| None,
         );
 
         assert!(
@@ -2448,6 +2459,26 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn test_wrong_typed_sections_are_reported_at_their_key() {
+        let result = parse_package_json(
+            r#"{"dependencies": ["express"], "devDependencies": "jest", "peerDependencies": null, "optionalDependencies": {"ok": "1"}}"#,
+            &deps_core::test_util::test_uri("/p/package.json"),
+        )
+        .unwrap();
+
+        assert_eq!(result.dependencies.len(), 1);
+        let unsupported = deps_core::InvalidDeclarationReason::UnsupportedValue;
+        assert_eq!(
+            reported(&result),
+            [
+                ("dependencies".to_owned(), unsupported),
+                ("devDependencies".to_owned(), unsupported),
+            ]
+        );
+        assert_eq!(result.invalid_declarations[0].range.start.character, 2);
     }
 
     #[test]

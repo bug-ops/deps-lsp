@@ -15,7 +15,6 @@
 use crate::types::{MavenDependency, MavenScope};
 use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
-use deps_core::position::Range;
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -55,18 +54,58 @@ enum ParseContext {
     Repository,
 }
 
+/// Which kind of coordinate-carrying element is being parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclarationElement {
+    Dependency,
+    Plugin,
+}
+
+/// The group Maven assumes for a `<plugin>` that declares none.
+const DEFAULT_PLUGIN_GROUP_ID: &str = "org.apache.maven.plugins";
+
+/// An element's text, accumulated over its `Text` and `CDATA` fragments.
+struct FieldText {
+    value: String,
+    /// Byte span from the first fragment to the last one. With several fragments it covers markup,
+    /// so it never matches `value` and edits fail closed.
+    start: usize,
+    end: usize,
+}
+
+impl FieldText {
+    /// Appends a fragment; `raw` is its slice of `content`, `value` its decoded text.
+    fn append(slot: &mut Option<Self>, content: &str, raw: &str, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let (start, end) = content
+            .substr_range(raw)
+            .map_or_default(|range| (range.start, range.end));
+        match slot {
+            Some(text) => {
+                text.value.push_str(value);
+                text.end = end;
+            }
+            None => {
+                *slot = Some(Self {
+                    value: value.to_owned(),
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+}
+
 /// Accumulator for a single dependency being parsed.
 #[derive(Default)]
 struct DepAccum {
     /// Byte span of the element's tag name, anchoring a notice about a missing coordinate.
     element_span: (usize, usize),
     group_id: Option<String>,
-    artifact_id: Option<String>,
-    artifact_id_start: u64,
-    artifact_id_end: u64,
-    version: Option<String>,
-    version_start: u64,
-    version_end: u64,
+    artifact_id: Option<FieldText>,
+    version: Option<FieldText>,
     /// Byte offset right after `<version>`'s opening tag, captured unconditionally on
     /// `Start` (independent of whether a `Text` event ever follows) — quick-xml's reader
     /// (`trim_text(true)`) emits no `Text` event at all for an empty or whitespace-only
@@ -79,6 +118,11 @@ struct DepAccum {
     /// `<systemPath>` text, present only for a `scope: system` dependency (#1202, Maven fix)
     /// — the explicit, already-per-dependency local-jar binding `MavenScope::System` names.
     system_path: Option<String>,
+    /// How many descendant elements are open. Only a direct child (depth 1) names a field, so
+    /// `<exclusions>` or `<configuration>` never overwrite the element's own coordinate.
+    depth: usize,
+    /// Text of the open direct child.
+    text: Option<FieldText>,
 }
 
 /// Upper bound on how many distinct `file://` repository directories a single `pom.xml` can
@@ -128,14 +172,14 @@ fn is_version_range_syntax(version: &str) -> bool {
     version.contains(['[', ']', '(', ')', ','])
 }
 
-/// A dependency finalized during parsing, paired with whether it came from `<plugins>` rather
-/// than `<dependencies>`/`<dependencyManagement>` (#1503) — kept together (rather than as two
-/// index-correlated `Vec`s) so the file:// probing loop below can never desync which flag
+/// A dependency finalized during parsing, paired with the kind whose repositories resolve it
+/// (a `<plugin>` and its `<dependencies>` use the plugin ones) (#1503) — kept together (rather
+/// than as two index-correlated `Vec`s) so the file:// probing loop below can never desync which flag
 /// belongs to which dependency. A `<plugin>` resolves via the separate `<pluginRepositories>`
 /// config, so it must never be reclassified by a `<repositories>` file:// match.
 struct AccumulatedDep {
     dep: MavenDependency,
-    is_plugin: bool,
+    resolved_as: DeclarationElement,
 }
 
 /// Parses a `pom.xml` document into a [`MavenParseResult`].
@@ -145,7 +189,7 @@ struct AccumulatedDep {
 /// Returns an error if the content is not well-formed XML.
 #[expect(
     clippy::too_many_lines,
-    reason = "13 mutable parse-state vars threaded through one XML event loop"
+    reason = "mutable parse state threaded through one XML event loop"
 )]
 pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
     let line_table = LineOffsetTable::new(content);
@@ -159,7 +203,8 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
     reader.config_mut().trim_text(true);
 
     let mut context_stack: Vec<ParseContext> = vec![ParseContext::Root];
-    let mut current_dep: Option<DepAccum> = None;
+    // Innermost last: a plugin stays open while its `<dependencies>` are parsed.
+    let mut open_elements: Vec<DepAccum> = Vec::new();
     let mut current_tag: Option<String> = None;
     let mut current_prop_key: Option<String> = None;
     let mut root_tag: Option<String> = None;
@@ -179,6 +224,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
             Event::Start(ref e) => {
                 let tag = e.local_name().as_ref().to_string();
                 let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
+                let ctx_is_plugin = ctx == ParseContext::Plugin;
 
                 match (ctx, tag.as_str()) {
                     (ParseContext::Root, "dependencies") => {
@@ -199,13 +245,11 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                     }
                     (ParseContext::Dependencies, "dependency") => {
                         context_stack.push(ParseContext::Dependency);
-                        current_dep = Some(DepAccum::at(content, e.local_name().as_ref()));
-                        current_tag = None;
+                        open_elements.push(DepAccum::at(content, e.local_name().as_ref()));
                     }
                     (ParseContext::Plugins, "plugin") => {
                         context_stack.push(ParseContext::Plugin);
-                        current_dep = Some(DepAccum::at(content, e.local_name().as_ref()));
-                        current_tag = None;
+                        open_elements.push(DepAccum::at(content, e.local_name().as_ref()));
                     }
                     (ParseContext::Root, "properties") => {
                         context_stack.push(ParseContext::Properties);
@@ -224,11 +268,18 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                         current_tag = Some(field.to_string());
                     }
                     (ParseContext::Dependency | ParseContext::Plugin, field) => {
-                        current_tag = Some(field.to_string());
-                        if field == "version"
-                            && let Some(dep) = current_dep.as_mut()
-                        {
-                            dep.version_open_pos = Some(reader.buffer_position());
+                        if let Some(element) = open_elements.last_mut() {
+                            if ctx_is_plugin && element.depth == 0 && field == "dependencies" {
+                                context_stack.push(ParseContext::Dependencies);
+                            } else {
+                                element.depth += 1;
+                                if element.depth == 1 {
+                                    element.text = None;
+                                    if field == "version" {
+                                        element.version_open_pos = Some(reader.buffer_position());
+                                    }
+                                }
+                            }
                         }
                     }
                     (ParseContext::Root, tag @ ("version" | "groupId" | "artifactId")) => {
@@ -236,46 +287,19 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                     }
                     _ => {}
                 }
-                let _ = pos;
             }
             Event::Text(ref e) => {
-                let text_start = pos;
-                let text = {
-                    let s = e.trim().to_string();
-                    quick_xml::escape::unescape(&s)
-                        .map(|c| c.into_owned())
-                        .unwrap_or(s)
-                };
-                let text_end = reader.buffer_position();
+                let raw = e.trim();
+                let text = quick_xml::escape::unescape(raw)
+                    .map_or_else(|_| raw.to_owned(), std::borrow::Cow::into_owned);
 
                 let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
 
                 if matches!(ctx, ParseContext::Dependency | ParseContext::Plugin) {
-                    if let (Some(ref tag), Some(ref mut dep)) =
-                        (current_tag.clone(), current_dep.as_mut())
+                    if let Some(element) = open_elements.last_mut()
+                        && element.depth == 1
                     {
-                        match tag.as_str() {
-                            "groupId" => {
-                                dep.group_id = Some(text);
-                            }
-                            "artifactId" => {
-                                dep.artifact_id = Some(text);
-                                dep.artifact_id_start = text_start;
-                                dep.artifact_id_end = text_end;
-                            }
-                            "version" => {
-                                dep.version = Some(text);
-                                dep.version_start = text_start;
-                                dep.version_end = text_end;
-                            }
-                            "scope" => {
-                                dep.scope = Some(text);
-                            }
-                            "systemPath" => {
-                                dep.system_path = Some(text);
-                            }
-                            _ => {}
-                        }
+                        FieldText::append(&mut element.text, content, raw, &text);
                     }
                 } else if ctx == ParseContext::Properties
                     && let Some(key) = current_prop_key.take()
@@ -300,6 +324,17 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                     );
                 }
             }
+            Event::CData(ref e) => {
+                if matches!(
+                    context_stack.last(),
+                    Some(ParseContext::Dependency | ParseContext::Plugin)
+                ) && let Some(element) = open_elements.last_mut()
+                    && element.depth == 1
+                {
+                    let raw = e.trim();
+                    FieldText::append(&mut element.text, content, raw, raw);
+                }
+            }
             Event::Empty(ref e) => {
                 // A self-closing `<version/>` never fires `Start`+`End` — quick-xml emits a
                 // single `Empty` event for it instead — so without this arm it fell through
@@ -314,7 +349,8 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
                 if tag == "version"
                     && matches!(ctx, ParseContext::Dependency | ParseContext::Plugin)
-                    && let Some(dep) = current_dep.as_mut()
+                    && let Some(dep) = open_elements.last_mut()
+                    && dep.depth == 0
                 {
                     let p = reader.buffer_position();
                     dep.version_open_pos = Some(p);
@@ -326,27 +362,49 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
 
                 match (ctx, tag.as_str()) {
+                    (ParseContext::Dependency | ParseContext::Plugin, field)
+                        if open_elements.last().is_some_and(|open| open.depth > 0) =>
+                    {
+                        if let Some(element) = open_elements.last_mut() {
+                            if element.depth == 1 {
+                                if let Some(text) = element.text.take() {
+                                    element.assign(field, text);
+                                }
+                                if field == "version" && element.version.is_none() {
+                                    element.version_close_pos = Some(pos);
+                                }
+                            }
+                            element.depth -= 1;
+                        }
+                    }
                     (ParseContext::Dependency, "dependency") | (ParseContext::Plugin, "plugin") => {
-                        let this_is_plugin = tag == "plugin";
+                        let element = if tag == "plugin" {
+                            DeclarationElement::Plugin
+                        } else {
+                            DeclarationElement::Dependency
+                        };
                         context_stack.pop();
-                        if let Some(dep) = current_dep.take() {
+                        if let Some(dep) = open_elements.pop() {
                             if let Some(occurrence) =
-                                missing_coordinate(&dep, this_is_plugin, content, &line_table)
+                                missing_coordinate(&dep, element, content, &line_table)
                             {
                                 if invalid_budget.allow() {
                                     invalid_declarations.push(occurrence);
                                 }
                             } else if let Some(maven_dep) =
-                                finalize_dep(dep, content, &line_table, &properties)
+                                finalize_dep(dep, element, content, &line_table, &properties)
                                 && budget.allow()
                             {
                                 dependencies.push(AccumulatedDep {
                                     dep: maven_dep,
-                                    is_plugin: this_is_plugin,
+                                    resolved_as: if open_elements.is_empty() {
+                                        element
+                                    } else {
+                                        DeclarationElement::Plugin
+                                    },
                                 });
                             }
                         }
-                        current_tag = None;
                     }
                     (ParseContext::Dependencies, "dependencies")
                     | (ParseContext::DependencyManagement, "dependencyManagement")
@@ -360,17 +418,6 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                         current_tag = None;
                     }
                     (ParseContext::Repository, _) => {
-                        current_tag = None;
-                    }
-                    (ParseContext::Dependency | ParseContext::Plugin, "version") => {
-                        if let Some(dep) = current_dep.as_mut()
-                            && dep.version.is_none()
-                        {
-                            dep.version_close_pos = Some(pos);
-                        }
-                        current_tag = None;
-                    }
-                    (ParseContext::Dependency | ParseContext::Plugin, _) => {
                         current_tag = None;
                     }
                     _ => {}
@@ -457,7 +504,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
             // scope for this probe.
             let mut probes_remaining = MAX_TOTAL_PROBE_ATTEMPTS;
             'dependencies: for accum in &mut dependencies {
-                if accum.is_plugin
+                if accum.resolved_as == DeclarationElement::Plugin
                     || accum.dep.source != deps_core::parser::DependencySource::Registry
                 {
                     continue;
@@ -523,23 +570,36 @@ impl DepAccum {
             ..Self::default()
         }
     }
+
+    /// Stores the text of the closed child element `field`; the last occurrence wins.
+    fn assign(&mut self, field: &str, text: FieldText) {
+        match field {
+            "groupId" => self.group_id = Some(text.value),
+            "artifactId" => self.artifact_id = Some(text),
+            "version" => self.version = Some(text),
+            "scope" => self.scope = Some(text.value),
+            "systemPath" => self.system_path = Some(text.value),
+            _ => {}
+        }
+    }
 }
 
 /// A notice for an element that cannot name a package. A plugin may omit `groupId`, which
-/// Maven then defaults, so it is not reported for that.
+/// [`finalize_dep`] defaults, so it is not reported for that.
 fn missing_coordinate(
     dep: &DepAccum,
-    is_plugin: bool,
+    element: DeclarationElement,
     content: &str,
     line_table: &LineOffsetTable,
 ) -> Option<deps_core::InvalidDeclarationOccurrence> {
-    let key = match (&dep.group_id, &dep.artifact_id) {
+    let artifact_id = dep.artifact_id.as_ref().map(|text| text.value.as_str());
+    let key = match (dep.group_id.as_deref(), artifact_id) {
         (Some(_), Some(_)) => return None,
-        (None, Some(_)) if is_plugin => return None,
-        (group, artifact) => artifact
-            .as_deref()
-            .or(group.as_deref())
-            .unwrap_or(if is_plugin { "plugin" } else { "dependency" }),
+        (None, Some(_)) if element == DeclarationElement::Plugin => return None,
+        (group, artifact) => artifact.or(group).unwrap_or(match element {
+            DeclarationElement::Plugin => "plugin",
+            DeclarationElement::Dependency => "dependency",
+        }),
     };
     let (start, end) = dep.element_span;
     Some(deps_core::InvalidDeclarationOccurrence {
@@ -551,36 +611,28 @@ fn missing_coordinate(
 
 fn finalize_dep(
     dep: DepAccum,
+    element: DeclarationElement,
     content: &str,
     line_table: &LineOffsetTable,
     properties: &HashMap<String, PropertyValue>,
 ) -> Option<MavenDependency> {
-    let group_id = dep.group_id?;
-    let artifact_id = dep.artifact_id?;
+    let group_id = match (dep.group_id, element) {
+        (Some(group_id), _) => group_id,
+        (None, DeclarationElement::Plugin) => DEFAULT_PLUGIN_GROUP_ID.to_owned(),
+        (None, DeclarationElement::Dependency) => return None,
+    };
+    let artifact = dep.artifact_id?;
+    // name_range covers the artifactId text (primary hover/action target)
+    let name_range = byte_span_to_range(content, line_table, artifact.start, artifact.end);
+    let artifact_id = artifact.value;
     let name = format!("{group_id}:{artifact_id}");
 
-    // name_range covers the artifactId text (primary hover/action target)
-    let name_range = text_range(
-        content,
-        line_table,
-        dep.artifact_id_start as usize,
-        dep.artifact_id_end as usize,
-        &artifact_id,
-    );
-
     let version_range = if let Some(v) = dep.version.as_ref() {
-        Some(text_range(
-            content,
-            line_table,
-            dep.version_start as usize,
-            dep.version_end as usize,
-            v,
-        ))
+        Some(byte_span_to_range(content, line_table, v.start, v.end))
     } else if let (Some(open), Some(close)) = (dep.version_open_pos, dep.version_close_pos) {
         // `<version></version>` (or whitespace-only content quick-xml elides entirely under
-        // `trim_text(true)`) — `text_range` bails out on empty text since it has nothing to
-        // search for, so build the (possibly zero-width) span directly from the tag's own
-        // boundaries instead (#1161). `version_req` below deliberately stays `None`: there is
+        // `trim_text(true)`) — there is no text span to use, so build the (possibly zero-width)
+        // span directly from the tag's own boundaries instead (#1161). `version_req` below deliberately stays `None`: there is
         // still no literal text to report as a requirement, only a trackable position.
         let start = content.floor_char_boundary(open as usize);
         let end = content.floor_char_boundary((close as usize).max(open as usize));
@@ -614,7 +666,9 @@ fn finalize_dep(
         deps_core::parser::DependencySource::Registry
     };
 
-    let version_req = dep.version.map(|v| resolve_properties(&v, properties));
+    let version_req = dep
+        .version
+        .map(|v| resolve_properties(&v.value, properties));
 
     Some(MavenDependency {
         group_id,
@@ -672,37 +726,6 @@ fn resolve_properties(input: &str, properties: &HashMap<String, PropertyValue>) 
         );
     }
     result
-}
-
-/// Finds the LSP range of `text` within content, searching near `hint_start`.
-///
-/// Limitation: uses `str::find` which returns the first occurrence at or after
-/// `hint_start`. For pom.xml files with duplicate artifactId values across
-/// different groupIds, the range may point to an earlier occurrence if the
-/// byte hint is imprecise. This is acceptable for MVP single-version-tag use.
-// `search_from` is floor_char_boundary-clamped just below before slicing `content`.
-#[allow(clippy::string_slice)]
-fn text_range(
-    content: &str,
-    line_table: &LineOffsetTable,
-    hint_start: usize,
-    _hint_end: usize,
-    text: &str,
-) -> Range {
-    if text.is_empty() {
-        return Range::default();
-    }
-    // `hint_start` is a quick-xml buffer offset; `floor_char_boundary` clamps it to both
-    // `content.len()` (if past the end) and the nearest char boundary, since it is not
-    // guaranteed to land on either (#680).
-    let search_from = content.floor_char_boundary(hint_start);
-    if let Some(rel) = content[search_from..].find(text) {
-        let abs_start = search_from + rel;
-        let abs_end = abs_start + text.len();
-        byte_span_to_range(content, line_table, abs_start, abs_end)
-    } else {
-        Range::default()
-    }
 }
 
 deps_core::impl_parse_result!(
@@ -1714,6 +1737,24 @@ mod tests {
         );
     }
 
+    // A later sibling closing must not move the position captured at `</version>`.
+    #[test]
+    fn test_empty_version_range_is_unaffected_by_a_following_element() {
+        let xml = "<project><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version></version><scope>test</scope></dependency></dependencies></project>";
+
+        let result = parse_pom_xml(xml, &test_uri()).unwrap();
+        let range = result.dependencies[0].version_range.unwrap();
+
+        let expected =
+            u32::try_from(xml.split("<version>").next().unwrap().len() + "<version>".len())
+                .unwrap();
+        assert_eq!((range.start.line, range.end.line), (0, 0));
+        assert_eq!(
+            (range.start.character, range.end.character),
+            (expected, expected)
+        );
+    }
+
     // #1161 follow-up: whitespace-only content between the tags must behave identically to
     // fully empty, since quick-xml elides an all-whitespace text node under `trim_text(true)`
     // the same way it elides a genuinely empty one.
@@ -1937,27 +1978,159 @@ mod tests {
         assert_eq!(dep.name_range.start.line, 4);
     }
 
+    /// #680: ranges after multi-byte text on the same line count UTF-16 units, not bytes.
     #[test]
-    fn test_text_range_hint_start_inside_multibyte_char_does_not_panic() {
-        // #680: `hint_start` (a quick-xml buffer offset) is not guaranteed to land on a char
-        // boundary. "café" is 5 bytes ('é' occupies bytes 3-4); hint_start = 4 lands inside it.
-        let content = "café<version>1.0</version>";
-        let line_table = LineOffsetTable::new(content);
-
-        // hint_start = 0 is a safe boundary, used as the known-good baseline.
-        let expected = text_range(content, &line_table, 0, 0, "1.0");
-        // hint_start = 4 lands mid-character in 'é' and must clamp down rather than panic,
-        // while still locating the same text.
-        let actual = text_range(content, &line_table, 4, 4, "1.0");
-
-        assert_eq!(actual.start.line, expected.start.line);
-        assert_eq!(actual.start.character, expected.start.character);
-        assert_eq!(actual.end.line, expected.end.line);
-        assert_eq!(actual.end.character, expected.end.character);
-        assert_ne!(
-            actual.start.character, actual.end.character,
-            "must locate real text"
+    fn test_version_range_after_multibyte_text() {
+        let (xml, dep) = single_dependency(
+            "<groupId>café</groupId><artifactId>a</artifactId><version>1.0</version>",
         );
+        let range = dep.version_range.unwrap();
+        let expected = xml.split("1.0").next().unwrap().encode_utf16().count();
+        assert_eq!(range.start.character as usize, expected);
+        assert_eq!(range.end.character as usize, expected + 3);
+    }
+
+    /// Text under the version range of a single-line, ASCII-only manifest.
+    fn version_slice<'a>(xml: &'a str, dep: &MavenDependency) -> &'a str {
+        let range = dep.version_range.unwrap();
+        assert_eq!((range.start.line, range.end.line), (0, 0));
+        xml.get(range.start.character as usize..range.end.character as usize)
+            .unwrap()
+    }
+
+    fn single_dependency(fields: &str) -> (String, MavenDependency) {
+        let xml = format!(
+            "<project><dependencies><dependency>{fields}</dependency></dependencies></project>"
+        );
+        let mut result = parse_pom_xml(&xml, &test_uri()).unwrap();
+        assert_eq!(result.dependencies.len(), 1);
+        let dep = result.dependencies.remove(0);
+        (xml, dep)
+    }
+
+    /// #2200: a padded CDATA value and its span are both trimmed, so an edit stays inside the
+    /// section.
+    #[test]
+    fn test_padded_cdata_version_span_is_trimmed() {
+        let (xml, dep) = single_dependency(
+            "<groupId><![CDATA[g]]></groupId><artifactId><![CDATA[A]]></artifactId><version> <![CDATA[ 4.12 ]]> </version>",
+        );
+        assert_eq!(dep.name, "g:A");
+        assert_eq!(dep.version_req, Some("4.12".into()));
+        assert_eq!(version_slice(&xml, &dep), "4.12");
+    }
+
+    /// #2200: fragments accumulate, and the span then covers markup, never the literal value.
+    #[test]
+    fn test_multi_fragment_version_accumulates_with_non_literal_span() {
+        let (xml, dep) = single_dependency(
+            "<groupId>g</groupId><artifactId>a</artifactId><version>4.<![CDATA[12]]></version>",
+        );
+        assert_eq!(dep.version_req, Some("4.12".into()));
+        assert_eq!(version_slice(&xml, &dep), "4.<![CDATA[12");
+    }
+
+    /// #2200: an empty CDATA section is no value.
+    #[test]
+    fn test_blank_cdata_version_has_no_requirement() {
+        let (_, dep) = single_dependency(
+            "<groupId>g</groupId><artifactId>a</artifactId><version><![CDATA[ ]]></version>",
+        );
+        assert!(dep.version_req.is_none());
+        assert!(dep.version_range.is_some());
+    }
+
+    /// `(name, version, version line)` of every parsed dependency; the version line is the only
+    /// place an update can write.
+    fn declared(xml: &str) -> Vec<(String, Option<String>, Option<u32>)> {
+        parse_pom_xml(xml, &test_uri())
+            .unwrap()
+            .dependencies
+            .into_iter()
+            .map(|dep| {
+                (
+                    dep.name.as_str().to_owned(),
+                    dep.version_req.map(|v| v.as_str().to_owned()),
+                    dep.version_range.map(|range| range.start.line),
+                )
+            })
+            .collect()
+    }
+
+    fn entry(name: &str, version: &str, line: u32) -> (String, Option<String>, Option<u32>) {
+        (name.to_owned(), Some(version.to_owned()), Some(line))
+    }
+
+    #[test]
+    fn test_nested_configuration_versions_never_become_the_plugin_version() {
+        let xml = "<project><build><plugins><plugin>
+<artifactId>maven-enforcer-plugin</artifactId>
+<version>3.5.0</version>
+<configuration><rules>
+<requireMavenVersion><version>3.2.5</version></requireMavenVersion>
+<requireJavaVersion><version>1.8</version><![CDATA[x]]></requireJavaVersion>
+</rules><version/></configuration>
+</plugin></plugins></build></project>";
+
+        assert_eq!(
+            declared(xml),
+            [entry(
+                "org.apache.maven.plugins:maven-enforcer-plugin",
+                "3.5.0",
+                2
+            )]
+        );
+    }
+
+    #[test]
+    fn test_plugin_without_version_takes_none_from_its_configuration() {
+        let xml = "<project><build><plugins><plugin><artifactId>p</artifactId><configuration><version>1.8</version></configuration></plugin></plugins></build></project>";
+
+        assert_eq!(
+            declared(xml),
+            [("org.apache.maven.plugins:p".to_owned(), None, None)]
+        );
+    }
+
+    #[test]
+    fn test_exclusions_do_not_overwrite_the_dependency_coordinate() {
+        let xml = "<project><dependencies><dependency>
+<groupId>org.a</groupId><artifactId>lib</artifactId><version>1.0</version>
+<exclusions><exclusion><groupId>org.b</groupId><artifactId>excluded</artifactId></exclusion></exclusions>
+</dependency></dependencies></project>";
+
+        assert_eq!(declared(xml), [entry("org.a:lib", "1.0", 1)]);
+    }
+
+    #[test]
+    fn test_plugin_dependencies_are_parsed_as_their_own_dependencies() {
+        let xml = "<project><build><plugins><plugin>
+<artifactId>p</artifactId>
+<dependencies>
+<dependency><groupId>org.c</groupId><artifactId>tool</artifactId><version>2.0</version></dependency>
+</dependencies>
+<version>1.0</version>
+</plugin></plugins></build></project>";
+
+        assert_eq!(
+            declared(xml),
+            [
+                entry("org.c:tool", "2.0", 3),
+                entry("org.apache.maven.plugins:p", "1.0", 5),
+            ]
+        );
+    }
+
+    /// #2195
+    #[test]
+    fn test_plugin_without_group_id_defaults_to_maven_plugins_group() {
+        let result = parse_pom_xml(
+            "<project><build><plugins><plugin><artifactId>p</artifactId></plugin></plugins></build></project>",
+            &test_uri(),
+        )
+        .unwrap();
+        assert_eq!(result.dependencies[0].name, "org.apache.maven.plugins:p");
+        assert!(reported(&result).is_empty());
     }
 
     #[test]

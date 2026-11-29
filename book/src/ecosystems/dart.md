@@ -30,6 +30,9 @@ constraint is satisfied; an outdated dependency gets an inlay hint and a diagnos
 `dependency_overrides` are all parsed, along with YAML anchor/alias-based section reuse (see
 below).
 
+A `dependencies`, `dev_dependencies` or `dependency_overrides` value that is not a mapping is
+[reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) at its key. An empty section is not reported.
+
 ## Custom/Private Registries (issue #980)
 
 Unlike [Cargo](cargo.md)/[npm](npm.md)/[PyPI](pypi.md)/[Go](go.md)/[NuGet](nuget.md), `deps-dart`

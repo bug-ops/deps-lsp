@@ -158,7 +158,7 @@ pub(crate) fn manifest_of<E: deps_core::TypedEcosystem>(
 }
 
 /// Shared scaffolding for the `#319`/`#333` DashMap-Ref-across-await regression tests in
-/// `handlers::{hover, completion, inlay_hints, diagnostics, code_lens}`: a no-op
+/// `handlers::{hover, completion, inlay_hints, diagnostics}`: a no-op
 /// [`Registry`]/[`EcosystemFormatter`]/[`ParseResult`] trio, plus a [`BlockingEcosystem`]
 /// whose single selected `generate_*` method blocks on a [`tokio::sync::Barrier`] before
 /// hanging forever — standing in for an override that performs real (never-returning)
@@ -174,7 +174,7 @@ pub(crate) mod blocking_ecosystem {
     };
     use std::sync::Arc;
     use tokio::sync::Barrier;
-    use tower_lsp_server::ls_types::{CodeLens, InlayHint, Position};
+    use tower_lsp_server::ls_types::{InlayHint, Position};
 
     pub(crate) struct NoopRegistry;
     impl Registry for NoopRegistry {
@@ -207,7 +207,6 @@ pub(crate) mod blocking_ecosystem {
     pub(crate) enum BlockingHook {
         InlayHints,
         Diagnostics,
-        CodeLenses,
         Completions,
     }
 
@@ -272,21 +271,6 @@ pub(crate) mod blocking_ecosystem {
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 self.block_on(BlockingHook::Diagnostics).await;
-            })
-        }
-
-        fn code_lenses<'a>(
-            &'a self,
-            _parsed: ParsedView<'a, StubParseResult>,
-            _content: &'a str,
-            _versions: VersionData<'a>,
-            _freshness: deps_core::FreshnessSettings,
-            _uri: &'a url::Url,
-            _command_id: &'a str,
-        ) -> BoxFuture<'a, Vec<CodeLens>> {
-            Box::pin(async move {
-                self.block_on(BlockingHook::CodeLenses).await;
-                vec![]
             })
         }
 

@@ -579,6 +579,10 @@ fn held_hint<F: DependencyFormatter>(
             by: CooldownBlocker::Local { .. },
             newest,
         } => ("release cooldown".to_string(), newest),
+        CooldownDisposition::Blocked {
+            by: CooldownBlocker::PublishTimeUnknown,
+            newest,
+        } => ("publish time could not be checked".to_string(), newest),
         CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => return None,
     };
     let held = format!(

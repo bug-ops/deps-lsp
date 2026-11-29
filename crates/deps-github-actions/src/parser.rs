@@ -22,11 +22,11 @@
 use crate::types::{GithubActionsDependency, GithubActionsParseResult, PinStyle, ShaComment};
 use deps_core::lsp_helpers::{
     CommentStyle, CommitSha, LineOffsetTable, MarkedScalar, ShaPinTail, byte_span_to_range,
-    read_sha_pin_tail, ref_is_last_on_line, warn_rejected_value,
+    is_plain_null, read_sha_pin_tail, ref_is_last_on_line, warn_rejected_value,
 };
 use deps_core::parser::DependencySource;
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
-use deps_core::{DepsError, Range, Result};
+use deps_core::{DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Range, Result};
 use url::Url;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
@@ -110,6 +110,25 @@ fn classify_uses_value(value: &str) -> ParsedUses {
 
 // --- Event-driven `uses:` scalar detection ---
 
+/// What a YAML frame is in the workflow's or composite action's structure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Anything whose shape the parser does not check.
+    Other,
+    /// The document's root mapping.
+    Root,
+    /// The `jobs:` mapping.
+    Jobs,
+    /// One job mapping.
+    Job,
+    /// The `runs:` mapping of an action manifest.
+    Runs,
+    /// A `steps:` sequence.
+    Steps,
+    /// One step mapping.
+    Step,
+}
+
 /// Which special key (if any) a `Mapping` frame's `awaiting_key: false` state is
 /// currently waiting on the value for.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -120,14 +139,15 @@ enum PendingKey {
     None,
     Uses,
     With,
+    Jobs,
+    Runs,
+    Steps,
 }
 
 /// The generic frame-stack mechanics ([`deps_core::yaml_walk::FrameStack`]) driven by
-/// [`WorkflowReceiver`]. This crate has no role vocabulary of its own — every
-/// structural distinction it needs collapses to whether a `with:` ancestor is in
-/// scope, so the role type parameter is the unit type and that one fact is carried
-/// directly as each frame's `payload`.
-type Stack = FrameStack<(), PendingKey, bool>;
+/// [`WorkflowReceiver`]: [`Role`] places the frame for shape checks, and the `payload`
+/// says whether a `with:` ancestor is in scope.
+type Stack = FrameStack<Role, PendingKey, bool>;
 
 /// One `uses:` scalar found by [`WorkflowReceiver`], not yet classified or range-mapped —
 /// see [`MarkedScalar`], whose `span()` resolves the value's byte offset only once
@@ -158,6 +178,10 @@ struct WorkflowReceiver {
     /// `runs` scalar key, so such an action would be misclassified. Considered too
     /// obscure to warrant merge-key resolution here.
     has_top_level_runs_key: bool,
+    /// The latest `jobs:`/`steps:` key, where a wrong-shaped section is reported.
+    section_key: Option<(&'static str, MarkedScalar)>,
+    /// Wrong-shaped sections and steps, with the section name and where to report them.
+    misshapen: Vec<(&'static str, MarkedScalar)>,
 }
 
 impl WorkflowReceiver {
@@ -166,6 +190,61 @@ impl WorkflowReceiver {
             stack: Stack::new(),
             candidates: Vec::new(),
             has_top_level_runs_key: false,
+            section_key: None,
+            misshapen: Vec::new(),
+        }
+    }
+
+    /// Reports the pending `jobs`/`steps` section, or step, when its value is not a `kind`.
+    fn check_container(&mut self, kind: FrameKind) {
+        let Some(top) = self.stack.top() else {
+            return;
+        };
+        let wrong = match (*top.role(), *top.pending_key()) {
+            (Role::Root, PendingKey::Jobs) => kind != FrameKind::Mapping,
+            (Role::Job | Role::Runs, PendingKey::Steps) => kind != FrameKind::Sequence,
+            (Role::Steps, _) => kind != FrameKind::Mapping,
+            _ => false,
+        };
+        if wrong && let Some(section) = &self.section_key {
+            self.misshapen.push(section.clone());
+        }
+    }
+
+    /// Reports a non-null scalar where a `jobs`/`steps` section or a step is expected.
+    fn check_scalar(&mut self, value: &MarkedScalar) {
+        let Some(top) = self.stack.top() else {
+            return;
+        };
+        if is_plain_null(value.style(), None, value.text()) {
+            return;
+        }
+        match (*top.role(), *top.pending_key()) {
+            (Role::Root, PendingKey::Jobs) | (Role::Job | Role::Runs, PendingKey::Steps) => {
+                if let Some(section) = &self.section_key {
+                    self.misshapen.push(section.clone());
+                }
+            }
+            (Role::Steps, _) => self.misshapen.push(("steps", value.clone())),
+            _ => {}
+        }
+    }
+
+    fn child_role(&self, kind: FrameKind) -> Role {
+        let Some(top) = self.stack.top() else {
+            return if kind == FrameKind::Mapping {
+                Role::Root
+            } else {
+                Role::Other
+            };
+        };
+        match (*top.role(), *top.pending_key(), kind) {
+            (Role::Root, PendingKey::Jobs, FrameKind::Mapping) => Role::Jobs,
+            (Role::Root, PendingKey::Runs, FrameKind::Mapping) => Role::Runs,
+            (Role::Jobs, _, FrameKind::Mapping) => Role::Job,
+            (Role::Job | Role::Runs, PendingKey::Steps, FrameKind::Sequence) => Role::Steps,
+            (Role::Steps, _, FrameKind::Mapping) => Role::Step,
+            _ => Role::Other,
         }
     }
 
@@ -183,7 +262,9 @@ impl WorkflowReceiver {
         // Computed before `FrameStack::push` transitions state — must reflect the
         // parent's own with:-ancestor status, not the child's freshly pushed one.
         let is_with_ancestor = self.child_is_with_ancestor();
-        self.stack.push(kind, (), is_with_ancestor);
+        self.check_container(kind);
+        let role = self.child_role(kind);
+        self.stack.push(kind, role, is_with_ancestor);
     }
 }
 
@@ -201,21 +282,35 @@ impl MarkedEventReceiver for WorkflowReceiver {
                         self.has_top_level_runs_key = true;
                     }
                     let is_with_ancestor = self.stack.top().is_some_and(|top| top.payload);
-                    let key = if value == "uses" && !is_with_ancestor {
-                        PendingKey::Uses
-                    } else if value == "with" {
-                        PendingKey::With
-                    } else {
-                        PendingKey::None
+                    let key = match (self.stack.top_role_or(Role::Other), value.as_str()) {
+                        (_, "uses") if !is_with_ancestor => PendingKey::Uses,
+                        (_, "with") => PendingKey::With,
+                        (Role::Root, "jobs") => PendingKey::Jobs,
+                        (Role::Root, "runs") => PendingKey::Runs,
+                        (Role::Job | Role::Runs, "steps") => PendingKey::Steps,
+                        _ => PendingKey::None,
                     };
+                    let section = match key {
+                        PendingKey::Jobs => Some("jobs"),
+                        PendingKey::Steps => Some("steps"),
+                        PendingKey::None
+                        | PendingKey::Uses
+                        | PendingKey::With
+                        | PendingKey::Runs => None,
+                    };
+                    if let Some(section) = section {
+                        self.section_key =
+                            Some((section, MarkedScalar::new(value, style, &marker)));
+                    }
                     self.stack.observe_key(key);
                 } else {
+                    let scalar = MarkedScalar::new(value, style, &marker);
+                    self.check_scalar(&scalar);
                     let is_uses_value = self.stack.top().is_some_and(|top| {
                         top.kind() == FrameKind::Mapping && *top.pending_key() == PendingKey::Uses
                     });
                     if is_uses_value {
-                        self.candidates
-                            .push(UsesCandidate::new(value, style, &marker));
+                        self.candidates.push(scalar);
                     }
                     self.stack.consume_value();
                 }
@@ -322,8 +417,9 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
     dependency(site.ref_text.clone(), make_range(ref_start, ref_end), pin)
 }
 
-/// Builds a [`GithubActionsDependency`] for one `uses:` candidate, or `None` if its
-/// `owner/repo` prefix does not look like a GitHub identifier (logged and skipped, FR-015).
+/// Builds a [`GithubActionsDependency`] for one `uses:` candidate. `Err` reports a value whose
+/// `owner/repo` prefix does not look like a GitHub identifier (logged and skipped, FR-015);
+/// `None` means there is nothing to report: a null value, or one not located in `content`.
 // `ref_start`/`ref_end` build on `span_start`, which is char-boundary-aligned (see the trim
 // re-anchoring comment below), plus whole-substring byte counts, so arithmetic never lands
 // mid-character; `range_end` comes from `read_sha_pin_tail`, which clamps it to a char boundary.
@@ -332,7 +428,7 @@ fn build_dependency(
     content: &str,
     line_table: &LineOffsetTable,
     candidate: UsesCandidate,
-) -> Option<GithubActionsDependency> {
+) -> Option<std::result::Result<GithubActionsDependency, InvalidDeclarationOccurrence>> {
     // Whether the whole `uses:` scalar was unquoted. For a quoted scalar, any Range below
     // sits inside the quotes, so a SHA-pin edit must not write `{sha} # {tag}` there (#473,
     // FR-010) — read once and carried on every constructed dependency.
@@ -356,7 +452,7 @@ fn build_dependency(
         |start: usize, end: usize| -> Range { byte_span_to_range(content, line_table, start, end) };
 
     match classify_uses_value(candidate.text()) {
-        ParsedUses::Path => Some(GithubActionsDependency {
+        ParsedUses::Path => Some(Ok(GithubActionsDependency {
             name: trimmed_value.clone().into(),
             name_range: make_range(span_start, span_end),
             version_req: None,
@@ -367,8 +463,8 @@ fn build_dependency(
             },
             is_plain_scalar,
             is_last_on_line: true,
-        }),
-        ParsedUses::Docker => Some(GithubActionsDependency {
+        })),
+        ParsedUses::Docker => Some(Ok(GithubActionsDependency {
             name: trimmed_value.clone().into(),
             name_range: make_range(span_start, span_end),
             version_req: None,
@@ -377,10 +473,10 @@ fn build_dependency(
             source: DependencySource::Url { url: trimmed_value },
             is_plain_scalar,
             is_last_on_line: true,
-        }),
+        })),
         ParsedUses::NoAt { name } => {
             let name_end = span_start + name.len();
-            Some(GithubActionsDependency {
+            Some(Ok(GithubActionsDependency {
                 name: name.into(),
                 name_range: make_range(span_start, name_end),
                 version_req: None,
@@ -389,7 +485,7 @@ fn build_dependency(
                 source: DependencySource::Registry,
                 is_plain_scalar,
                 is_last_on_line: true,
-            })
+            }))
         }
         ParsedUses::Ref {
             name,
@@ -404,7 +500,7 @@ fn build_dependency(
             let name_range = make_range(span_start, name_end);
 
             if is_reusable_workflow {
-                return Some(GithubActionsDependency {
+                return Some(Ok(GithubActionsDependency {
                     name: name.clone().into(),
                     name_range,
                     version_req: None,
@@ -415,10 +511,10 @@ fn build_dependency(
                     },
                     is_plain_scalar,
                     is_last_on_line: true,
-                });
+                }));
             }
 
-            Some(build_ref_dependency(&RefSite {
+            Some(Ok(build_ref_dependency(&RefSite {
                 content,
                 line_table,
                 name,
@@ -429,8 +525,10 @@ fn build_dependency(
                 style: candidate.style(),
                 is_plain_scalar,
                 accepted_comments: CommentStyle::BARE_ONLY,
-            }))
+            })))
         }
+        // A null `uses:` is a value still being typed, not a malformed coordinate.
+        ParsedUses::Malformed if is_plain_null(candidate.style(), None, candidate.text()) => None,
         ParsedUses::Malformed => {
             // Logs only the value's length, not the raw attacker-controlled text
             // (security S-5) — matches every other rejection site in the workspace,
@@ -440,7 +538,11 @@ fn build_dependency(
                 "workflow uses: value",
                 candidate.text(),
             );
-            None
+            Some(Err(InvalidDeclarationOccurrence {
+                range: make_range(span_start, span_end),
+                key: trimmed_value,
+                reason: InvalidDeclarationReason::MalformedCoordinate,
+            }))
         }
     }
 }
@@ -485,6 +587,7 @@ pub fn parse_workflow_yaml(content: &str, uri: &Url) -> Result<GithubActionsPars
                 dependencies: Vec::new(),
                 uri: uri.clone(),
                 dependency_truncation: None,
+                invalid_declarations: Vec::new(),
             });
         }
         return Err(DepsError::parse_error("workflow.yml", &e));
@@ -502,6 +605,7 @@ pub fn parse_workflow_yaml(content: &str, uri: &Url) -> Result<GithubActionsPars
             dependencies: Vec::new(),
             uri: uri.clone(),
             dependency_truncation: None,
+            invalid_declarations: Vec::new(),
         });
     }
 
@@ -510,18 +614,57 @@ pub fn parse_workflow_yaml(content: &str, uri: &Url) -> Result<GithubActionsPars
     // setup, range computation) rather than after, so a `uses:` step beyond the ceiling
     // never reaches it.
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
-    let dependencies = receiver
-        .candidates
-        .into_iter()
-        .filter(|_| budget.allow())
-        .filter_map(|candidate| build_dependency(content, &line_table, candidate))
-        .collect();
+    let mut dependencies = Vec::new();
+    let mut invalid_declarations = misshapen_declarations(receiver.misshapen, content, &line_table);
+    for candidate in receiver.candidates.into_iter().filter(|_| budget.allow()) {
+        match build_dependency(content, &line_table, candidate) {
+            Some(Ok(dependency)) => dependencies.push(dependency),
+            Some(Err(occurrence)) => invalid_declarations.push(occurrence),
+            None => {}
+        }
+    }
+    sort_by_position(&mut invalid_declarations);
 
     Ok(GithubActionsParseResult {
         dependencies,
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
+        invalid_declarations,
     })
+}
+
+/// Reports each wrong-shaped section or entry at the scalar that locates it, bounded like the
+/// dependency list.
+pub(crate) fn misshapen_declarations(
+    misshapen: Vec<(&'static str, MarkedScalar)>,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> Vec<InvalidDeclarationOccurrence> {
+    if !misshapen.is_empty() {
+        tracing::warn!(
+            count = misshapen.len(),
+            "skipped sections or entries of the wrong YAML shape"
+        );
+    }
+    let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    misshapen
+        .into_iter()
+        .filter(|_| budget.allow())
+        .map(|(key, at)| InvalidDeclarationOccurrence {
+            range: at.range(content, line_table).unwrap_or_default(),
+            key: key.to_owned(),
+            reason: InvalidDeclarationReason::UnsupportedValue,
+        })
+        .collect()
+}
+
+pub(crate) fn sort_by_position(occurrences: &mut [InvalidDeclarationOccurrence]) {
+    occurrences.sort_by_key(|occurrence| {
+        (
+            occurrence.range.start.line,
+            occurrence.range.start.character,
+        )
+    });
 }
 
 /// Whether `uri`'s basename is exactly `action.yml` or `action.yaml` — the same
@@ -594,6 +737,71 @@ mod tests {
         let dep = &result.dependencies[0];
         assert_eq!(slice(content, dep.name_range), "actions/checkout");
         assert_eq!(slice(content, dep.version_range().unwrap()), "v4");
+    }
+
+    // --- #2193/#2204: invalid declarations ---
+
+    fn reported(
+        result: &GithubActionsParseResult,
+    ) -> Vec<(&str, deps_core::InvalidDeclarationReason, u32)> {
+        result
+            .invalid_declarations
+            .iter()
+            .map(|found| (found.key.as_str(), found.reason, found.range.start.line))
+            .collect()
+    }
+
+    #[test]
+    fn test_malformed_uses_is_reported_and_non_registry_ones_are_not() {
+        let content = "steps:\n  - uses: foo\n  - uses: ./local\n  - uses: docker://alpine:3\n  - uses: o/r\n  - uses:\n";
+        let result = parse_workflow_yaml(content, &test_uri()).unwrap();
+
+        assert_eq!(
+            reported(&result),
+            [(
+                "foo",
+                deps_core::InvalidDeclarationReason::MalformedCoordinate,
+                1
+            )]
+        );
+    }
+
+    #[test]
+    fn test_wrong_shaped_jobs_steps_and_step_are_reported() {
+        let unsupported = deps_core::InvalidDeclarationReason::UnsupportedValue;
+        for (content, expected) in [
+            ("on: push\njobs: build\n", vec![("jobs", unsupported, 1)]),
+            ("jobs: [a]\n", vec![("jobs", unsupported, 0)]),
+            (
+                "jobs:\n  a:\n    steps: build\n",
+                vec![("steps", unsupported, 2)],
+            ),
+            (
+                "jobs:\n  a:\n    steps:\n      - build\n      - []\n",
+                vec![("steps", unsupported, 2), ("steps", unsupported, 3)],
+            ),
+            (
+                "runs:\n  using: composite\n  steps: {}\n",
+                vec![("steps", unsupported, 2)],
+            ),
+        ] {
+            let result = parse_workflow_yaml(content, &test_uri()).unwrap();
+            assert_eq!(reported(&result), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn test_empty_sections_and_unrelated_keys_are_silent() {
+        for content in [
+            "jobs:\n",
+            "jobs:\n  a:\n    steps:\n",
+            "jobs:\n  a:\n    steps:\n      -\n",
+            "jobs:\n  a:\n    uses: o/r/.github/workflows/x.yml@v1\n    with:\n      steps: build\n",
+            "env:\n  jobs: build\n  steps: x\n",
+        ] {
+            let result = parse_workflow_yaml(content, &test_uri()).unwrap();
+            assert!(result.invalid_declarations.is_empty(), "{content}");
+        }
     }
 
     // --- Pin contract table ---

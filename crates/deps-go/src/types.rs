@@ -56,6 +56,9 @@ pub struct GoVersion {
     pub is_pseudo: bool,
     /// Whether this version is retracted
     pub retracted: bool,
+    /// Set when a publish-date lookup for this version was attempted or due but delivered
+    /// nothing, so a release cooldown must not treat it as old (#2203).
+    pub missing_publish_time: Option<deps_core::MissingPublishTime>,
 }
 
 /// Package metadata from proxy.golang.org.
@@ -154,6 +157,10 @@ impl deps_core::registry::Version for GoVersion {
         self.published_at
     }
 
+    fn missing_publish_time(&self) -> Option<deps_core::MissingPublishTime> {
+        self.missing_publish_time
+    }
+
     fn is_prerelease(&self) -> bool {
         // +incompatible is never a pre-release indicator, unlike a plain '-' suffix.
         self.is_pseudo
@@ -230,6 +237,7 @@ mod tests {
             published_at: deps_core::PublishTime::parse_rfc3339("2023-01-01T00:00:00Z"),
             is_pseudo: false,
             retracted: false,
+            missing_publish_time: None,
         };
 
         assert_eq!(version.version_string().as_str(), "v1.9.1");
@@ -249,6 +257,7 @@ mod tests {
             published_at: None,
             is_pseudo: true,
             retracted: false,
+            missing_publish_time: None,
         };
 
         assert!(version.is_prerelease());
@@ -262,6 +271,7 @@ mod tests {
             published_at: None,
             is_pseudo: false,
             retracted: true,
+            missing_publish_time: None,
         };
 
         assert!(version.removal_status().blocks_resolution());

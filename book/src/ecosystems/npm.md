@@ -32,6 +32,10 @@ dependency name searches the npm registry. `watched_configs` covers `.npmrc` and
 of every open `package.json` so pushed diagnostics stay current without waiting for the next
 in-editor edit.
 
+A `dependencies`, `devDependencies`, `peerDependencies` or `optionalDependencies` value that is
+not an object is [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) as `has an unsupported value` at its key.
+A `null` section declares nothing and is not reported.
+
 ## Custom/Private Registries
 
 An npm dependency whose scope (via `@scope:registry=`) or whose workspace (via a

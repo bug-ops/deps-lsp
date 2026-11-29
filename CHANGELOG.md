@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core**: `collect_update_all_edits` takes `reparse`, `update_all_lens` replaces the `generate_code_lenses`/`code_lenses` path, `collect_update_edits` is removed, and `UnplannableReason` and `VulnFixSkip` gain `MultipleConstraints` (#2192, #2196)
+- **deps-cli**: a directory argument inside the working directory uses it as the catalog and config lookup bound, so `update` may also target sibling-declared catalogs (#2202)
+- **deps-cli**: `LockfileFix` gains the public field `held_edit`, breaking struct-literal construction outside the crate (#2128)
+- **deps-cli**: `format::json::FailureKind` gains `LockfilePinNotKept` and `LockStateDrift` (#2134, #2136)
+- **deps-core**, **deps-cli**: `cooldown_precedence` takes `missing`, `CooldownBlocker` and `SkipReason` gain `PublishTimeUnknown`, and bulk updates no longer write a version whose publish-date lookup was cut short (#2203)
 - **deps-core**: `CooldownDisposition::{Blocked, NativeHeld}` carry `newest: NewestEligible` instead of `fallback` (#2190, #2205)
 - **deps-nuget**: `version::resolve_float` is generic over `AsRef<str>` (#2190, #2205)
 - **deps-core**: `generate_inlay_hints`, `ParsedManifest::generate_inlay_hints` and `TypedEcosystem::inlay_hints` take `freshness` (#2190, #2205)
@@ -34,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: std-only Windows `CacheDir::open` for the disk cache, relying on the per-user `%LOCALAPPDATA%` ACL, not yet wired into `HttpCache` (#2145, #2149)
 
 ### Fixed
+- **deps-go**: releases from proxy.golang.org carry publish dates, so the freshness cooldown holds them; other GOPROXY hosts are not covered (#2203)
+- **deps-go**: `replace (` and `exclude (` blocks in `go.mod` are read like their single-line forms (#2194)
+- **deps-maven**: a `<plugin>` without `<groupId>` is checked under `org.apache.maven.plugins`, and CDATA coordinates are read (#2195, #2200)
+- **deps-maven**: nested `<configuration>` and `<exclusions>` elements no longer overwrite coordinates or get rewritten, and plugin `<dependencies>` are checked (#2195)
+- **deps-lsp**: the update-all lens writes the same eligible version as `deps-cli update` when `latest` is held (#2192)
+- **deps-pypi**: Poetry multiple-constraint dependencies are checked and never rewritten by bulk updates (#2196)
+- **ecosystems**: wrong-typed dependency sections and malformed GitHub Actions, pre-commit and GitLab CI entries are reported instead of skipped (#2204, #2193)
+- **deps-cli**: a manifest reached by several walk paths is reported once (#2201)
+- **deps-core**: credential tokens with a known prefix are masked in invalid-declaration notices (#2193)
 - **deps-lsp**: inlay hints no longer offer a `latest` held by a release-age window and follow the outdated diagnostic (#2190, #2205)
 - **deps-lsp**: update lenses and actions no longer write versions inside the freshness cooldown; security fixes still offer them with a label (#2191, #2205)
 - **deps-cli**, **deps-lsp**: a version held by a cooldown window is no longer reported as outdated; the newest eligible version is named instead, and `update` can write it (#2190, #2205)
@@ -68,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **workspace**: scheduled `semver` job excludes crates new since the baseline and allows the just-published baseline version (#2126, #2128)
 
 ### Changed
+- **deps-nuget**: the cooldown-candidate search parses each version once (#2199)
+- **ci**: `deps-cli` feature-matrix tests run in four legs and linear-time redaction tests run alone under nextest (#2206, #2198)
 - **deps-cli**: a discovered `deps.toml` that is a declared Gradle catalog is skipped with a warning (#2182, #2205)
 - **deps-cli**: `update` can exit 1 under a long native release-age window when the only eligible version is OSV-flagged (#2190, #2205)
 - **deps-cli**: `update` items held by a native release-age window now report current and target versions (#2190, #2205)

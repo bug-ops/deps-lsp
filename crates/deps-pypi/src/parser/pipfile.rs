@@ -77,8 +77,7 @@ impl PypiParser {
         ] {
             let Some(table) = doc
                 .as_table()
-                .and_then(|root| root.get(key))
-                .and_then(Value::as_table)
+                .and_then(|root| ctx.section(root, key, Value::as_table, content, &line_table))
             else {
                 continue;
             };
@@ -149,6 +148,17 @@ mod tests {
 
     fn parse(content: &str) -> ParseResult {
         PypiParser::new().parse_pipfile(content, &uri()).unwrap()
+    }
+
+    #[test]
+    fn wrong_typed_sections_are_reported() {
+        let result = parse("packages = \"requests\"\ndev-packages = []\n");
+        let keys: Vec<_> = result
+            .invalid_declarations
+            .iter()
+            .map(|occurrence| occurrence.key.as_str())
+            .collect();
+        assert_eq!(keys, ["packages", "dev-packages"]);
     }
 
     #[test]

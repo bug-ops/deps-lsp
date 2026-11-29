@@ -229,12 +229,24 @@ jobs:
             # all-features case as one of its slices (`cargo hack --help`) — a standalone line
             # would duplicate that slice for zero extra coverage.
             run: cargo hack nextest run -p deps-engine --each-feature --keep-going --profile ci --no-fail-fast
-          - name: deps-cli
-            # deps-cli (issue #2018): its tests spawn the real binary and walk fixture trees
-            # that need specific ecosystems, so each reduced feature set must be run, not just
-            # compiled. A full local sweep of every slice took about two minutes warm, well
-            # inside this job's timeout, so one leg (like deps-engine above) is enough.
-            run: cargo hack nextest run -p deps-cli --each-feature --keep-going --profile ci --no-fail-fast
+          # deps-cli (issue #2018): its tests spawn the real binary and walk fixture trees
+          # that need specific ecosystems, so each reduced feature set must be run, not just
+          # compiled. Split into 4 legs because one leg ran close to the job timeout (#2206).
+          # The last leg excludes the other legs' features instead of listing its own, so a new
+          # feature is tested there until it is added to a shorter leg (and to the exclusions).
+          - name: deps-cli-1
+            run: cargo hack nextest run -p deps-cli --each-feature --include-features "cargo,npm,pypi,go,bundler" --keep-going --profile ci --no-fail-fast
+          - name: deps-cli-2
+            run: cargo hack nextest run -p deps-cli --each-feature --include-features "dart,maven,gradle,swift,composer" --keep-going --profile ci --no-fail-fast
+          - name: deps-cli-3
+            run: cargo hack nextest run -p deps-cli --each-feature --include-features "nuget,deno,github-actions,gitlab-ci,pre-commit" --keep-going --profile ci --no-fail-fast
+          - name: deps-cli-4
+            # `--exclude-features` drops cargo-hack's all-features slice, so it runs on its own.
+            run: |
+              status=0
+              cargo nextest run -p deps-cli --all-features --profile ci --no-fail-fast || status=1
+              cargo hack nextest run -p deps-cli --each-feature --exclude-features "cargo,npm,pypi,go,bundler,dart,maven,gradle,swift,composer,nuget,deno,github-actions,gitlab-ci,pre-commit" --keep-going --profile ci --no-fail-fast || status=1
+              exit "$status"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -427,13 +439,9 @@ jobs:
         # again — e.g. a future ecosystem crate change that makes `lsp-responses` default,
         # or a new direct dependency edge that forgets to opt out of it.
         #
-        # The positive control uses deps-lsp instead of deps-cli itself: unlike the
-        # test-util guard above, deps-cli's own dependency tree (dev-deps included) never
-        # legitimately contains tower-lsp-server post-#1083, so there's no "expected on one
-        # branch, forbidden on the other" shape to self-check against within deps-cli alone.
-        # deps-lsp is the real LSP server and always links it, so a `cargo tree` output-
-        # format drift or command failure that would silently no-op the grep below is still
-        # caught.
+        # Only deps-cli's dev tree carries tower-lsp-server (deps-core's `lsp-responses`, for
+        # the lens oracle test, #2192). The positive control uses deps-lsp, which always
+        # links it, so `cargo tree` output drift or failure cannot silently pass the grep.
         run: |
           lsp_ctl=$(cargo tree -p deps-lsp -e features,no-dev)
           grep -q 'tower-lsp-server' <<<"$lsp_ctl" || { echo "::error::guard self-check failed: tower-lsp-server not found in deps-lsp's own dependency tree"; exit 1; }

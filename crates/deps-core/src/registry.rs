@@ -1,9 +1,11 @@
 use crate::error::{DepsError, ErrorOrigin, Result};
 use crate::parser::DependencySource;
+use crate::policy_config::FetchTimeout;
 use crate::{ConcreteVersion, EcosystemId, PackageName, RegistryEndpoint, VersionReq};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use std::hash::Hash;
+use std::ops::Range;
 use std::pin::Pin;
 
 /// Whether a version fetch must return publish times for a native release-age window.
@@ -324,6 +326,28 @@ pub trait Registry: Send + Sync + RegistryAny {
         self.get_versions_from(name, source, freshness)
     }
 
+    /// Like [`get_versions_from_with_demand`](Self::get_versions_from_with_demand), told when
+    /// the caller gives the whole call up.
+    ///
+    /// A registry that does optional work after the version list (looking publish times up one
+    /// version at a time, say) overrides this and stops that work at
+    /// [`FetchDeadline::lookup_cutoff`], returning what it has instead of being cancelled
+    /// with nothing. The returned versions are otherwise those of
+    /// `get_versions_from_with_demand`.
+    ///
+    /// Default: ignores `deadline` and forwards to `get_versions_from_with_demand`.
+    fn get_versions_within<'a>(
+        &'a self,
+        name: &'a PackageName,
+        source: &'a DependencySource,
+        freshness: crate::freshness::FreshnessSettings,
+        demand: PublishTimeDemand,
+        deadline: FetchDeadline,
+    ) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
+        let _ = deadline;
+        self.get_versions_from_with_demand(name, source, freshness, demand)
+    }
+
     /// Finds the latest version matching a version requirement.
     ///
     /// Filter with [`RemovalStatus::blocks_resolution`], never with
@@ -494,6 +518,25 @@ pub trait Registry: Send + Sync + RegistryAny {
         None
     }
 
+    /// Prepares repeated selections over one `versions` list.
+    ///
+    /// A caller that selects from many sub-ranges of the same list calls this once, so a
+    /// registry whose [`select_latest_matching`](Self::select_latest_matching) does per-call
+    /// preprocessing (parsing every version string, say) can override this method to do that
+    /// work once. The returned selection must agree with `select_latest_matching` for every
+    /// range, see [`PreparedSelection::select`].
+    ///
+    /// Default: forwards each selection to `select_latest_matching`.
+    fn prepare_selection<'a>(
+        &'a self,
+        versions: &'a [Box<dyn Version>],
+    ) -> Box<dyn PreparedSelection + 'a> {
+        Box::new(DefaultSelection {
+            registry: self,
+            versions,
+        })
+    }
+
     /// Whether [`get_versions`](Self::get_versions) results carry meaningful
     /// per-version yank/deprecation data via [`Version::removal_status`].
     ///
@@ -511,6 +554,104 @@ pub trait Registry: Send + Sync + RegistryAny {
     /// not trigger any additional network request.
     fn reports_yanked(&self) -> bool {
         true
+    }
+}
+
+/// When a package fetch started and how long its caller waits for it.
+///
+/// The caller creates it right before wrapping the fetch in a timeout of the same length, see
+/// [`Registry::get_versions_within`].
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::FetchDeadline;
+/// use deps_core::policy_config::FetchTimeout;
+///
+/// let before = tokio::time::Instant::now();
+/// let deadline = FetchDeadline::starting_now(FetchTimeout::try_from_secs(5).unwrap());
+/// assert!(deadline.lookup_cutoff() >= before + std::time::Duration::from_secs(4));
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct FetchDeadline {
+    start: tokio::time::Instant,
+    timeout: FetchTimeout,
+}
+
+impl FetchDeadline {
+    /// A deadline of `timeout` starting at this instant.
+    #[must_use]
+    pub fn starting_now(timeout: FetchTimeout) -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            timeout,
+        }
+    }
+
+    /// When optional work must stop: four fifths of the timeout after the start, leaving the
+    /// rest to finish and return the result.
+    #[must_use]
+    pub fn lookup_cutoff(self) -> tokio::time::Instant {
+        let timeout = self.timeout.as_duration();
+        self.start + timeout.saturating_sub(timeout / 5)
+    }
+}
+
+/// Repeated "latest matching" selection over one prepared version list.
+///
+/// Built by [`Registry::prepare_selection`].
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::{PreparedSelection, SelectionContext, VersionReq};
+/// use std::ops::Range;
+///
+/// struct Newest(usize);
+///
+/// impl PreparedSelection for Newest {
+///     fn select(
+///         &self,
+///         range: Range<usize>,
+///         _req: &VersionReq,
+///         _selection_context: &SelectionContext,
+///     ) -> Option<usize> {
+///         (!range.is_empty() && range.end <= self.0).then_some(0)
+///     }
+/// }
+///
+/// let picked = Newest(3).select(1..3, &VersionReq::new("*"), &SelectionContext::default());
+/// assert_eq!(picked, Some(0));
+/// ```
+pub trait PreparedSelection {
+    /// Selects within `range` of the prepared list.
+    ///
+    /// Implementors guarantee the result equals
+    /// `select_latest_matching(&versions[range], req, selection_context)`, so the returned index
+    /// is relative to `range.start`. A range outside the list yields `None`, never a panic.
+    fn select(
+        &self,
+        range: Range<usize>,
+        req: &VersionReq,
+        selection_context: &crate::SelectionContext,
+    ) -> Option<usize>;
+}
+
+/// The selection of a registry with nothing to prepare.
+struct DefaultSelection<'a, R: ?Sized> {
+    registry: &'a R,
+    versions: &'a [Box<dyn Version>],
+}
+
+impl<R: Registry + ?Sized> PreparedSelection for DefaultSelection<'_, R> {
+    fn select(
+        &self,
+        range: Range<usize>,
+        req: &VersionReq,
+        selection_context: &crate::SelectionContext,
+    ) -> Option<usize> {
+        self.registry
+            .select_latest_matching(self.versions.get(range)?, req, selection_context)
     }
 }
 
@@ -938,6 +1079,16 @@ impl RemovalStatus {
     }
 }
 
+/// Why a registry that exposes publish times delivered none for a version.
+///
+/// Reported through [`Version::missing_publish_time`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingPublishTime {
+    /// The registry looks publish times up one version at a time and stopped before this one
+    /// (budget, request cap or failed request).
+    LookupCut,
+}
+
 /// Package-level deprecation/abandonment payload: why a package is deprecated, and what
 /// to use instead.
 ///
@@ -1030,6 +1181,15 @@ pub trait Version: Send + Sync + VersionAny {
     /// fetching it would add a network round trip) degrade to pre-feature
     /// behavior: no freshness signal shown, no error, no change in ranking.
     fn published_at(&self) -> Option<crate::freshness::PublishTime> {
+        None
+    }
+
+    /// Why [`Self::published_at`] is `None` for a version whose publish time the registry
+    /// does expose but did not deliver this time.
+    ///
+    /// A caller enforcing a release cooldown must treat such a version as possibly inside it,
+    /// unlike one of a registry without publish metadata. Default `None`: nothing was lost.
+    fn missing_publish_time(&self) -> Option<MissingPublishTime> {
         None
     }
 
@@ -1459,6 +1619,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// The cutoff leaves the caller's timeout some room for every accepted length.
+    #[test]
+    fn lookup_cutoff_is_before_the_timeout_for_every_accepted_length() {
+        for secs in FetchTimeout::MIN.as_secs()..=FetchTimeout::MAX.as_secs() {
+            let deadline = FetchDeadline::starting_now(FetchTimeout::try_from_secs(secs).unwrap());
+            let end = deadline.start + deadline.timeout.as_duration();
+            assert!(deadline.lookup_cutoff() < end, "{secs}s");
+            assert!(deadline.lookup_cutoff() > deadline.start, "{secs}s");
+        }
+    }
+
     use std::assert_matches;
 
     use super::*;

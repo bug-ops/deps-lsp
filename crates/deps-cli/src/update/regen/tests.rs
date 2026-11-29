@@ -510,8 +510,12 @@ fn test_update_exit_code_only_failed_lockfile_raises_to_execution_error() {
 // ---------------------------------------------------------------------------------------------
 
 mod display_path_normalization {
-    use super::super::lexically_normalized;
+    use deps_core::fs_probe::{LeadingParent, lexically_fold};
     use std::path::{Path, PathBuf};
+
+    fn lexically_normalized(path: &Path) -> PathBuf {
+        lexically_fold(path, LeadingParent::Keep)
+    }
 
     #[cfg(unix)]
     #[test]

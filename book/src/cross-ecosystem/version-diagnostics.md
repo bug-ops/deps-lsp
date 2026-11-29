@@ -213,10 +213,16 @@ The diagnostic is cleared as soon as the document parses again or is closed.
 A declaration the parser cannot turn into a dependency is reported instead of silently dropped.
 It gets a Warning at its own position, for example
 `declaration "guava" is not a well-formed coordinate and is not checked`. The other reasons are
-`declares no coordinate` and `has an unsupported value`.
+`declares no coordinate` and `has an unsupported value`. A declaration with an empty name
+reads `unnamed declaration ...`. A credential token with a known prefix (such as `ghp_`,
+`github_pat_` or `glpat-`) is masked as `***` in these messages.
 
-This applies to Cargo, npm, Composer, Deno, PyPI, NuGet, Maven, Go, Swift and Gradle version
-catalogs. `deps-cli check` reports the same text as an `other` finding, so
+This applies to Cargo, npm, Composer, Deno, PyPI, NuGet, Maven, Go, Swift, Gradle version
+catalogs, [GitHub Actions](../ecosystems/github-actions.md#malformed-entries),
+[pre-commit](../ecosystems/pre-commit.md#what-is-parsed) and
+[GitLab CI/CD](../ecosystems/gitlab-ci.md#malformed-includes). A whole dependency section of the
+wrong type is reported too, once, at its key, because nothing inside it is checked. For Dart, only
+such sections are reported. `deps-cli check` reports the same text as an `other` finding, so
 `--fail-on other` turns it into a failing run.
 
 ## Unexpanded Template Placeholders
@@ -241,7 +247,7 @@ that both windows clear, that has a known publish time and that is newer than th
 |---|---|
 | Outdated diagnostic and `deps-cli check` | Names the eligible version and why `latest` is held, for example `... : 2.4.0 (3.0.0 published 1 day ago — still within the release cooldown window)`. No finding when there is nothing newer to move to, or the requirement already admits the eligible version |
 | Inlay hint | Follows the diagnostic: the eligible version (the tooltip says why `latest` is held), or up to date |
-| "Update N outdated dependencies" lens | Skips the dependency; the count excludes it |
+| "Update N outdated dependencies" lens | Writes the eligible version, or skips the dependency (and leaves it out of the count) when there is none |
 | Code actions | Never offer "Update to" a held version, nor an unsatisfiable-requirement fix that writes it. Eligible versions stay in the list |
 | Security quick fix | Keeps its target and notes the hold in the title (`inside <setting>`, or `published ... ago, inside the release cooldown`) |
 | `deps-cli update` | Writes the eligible version, or skips the dependency when there is none |
@@ -252,8 +258,11 @@ that both windows clear, that has a known publish time and that is newer than th
   (for example a range requirement with no lock file, or an undated release in the way), when
   the eligible version is flagged by OSV, or when the in-use version is unknown.
 - A `latest` that is itself flagged or not yet verified is reported as such, as without a window.
-- The lens and `deps-cli update` can therefore differ for held dependencies only: the lens
-  skips them, `update` writes the eligible version.
+- For [Go](../ecosystems/go.md#when-a-date-cannot-be-checked), a `latest` whose publish time could
+  not be checked is held with no eligible version, and nothing writes it.
+- The lens plans held dependencies the same way `deps-cli update` does. The eligible version is
+  written only when it passes the same checks as any other update, including a check that the
+  edited requirement does not still admit a newer, withheld release.
 
 ## CodeLens: "Update N Outdated Dependencies"
 
@@ -264,9 +273,15 @@ version, sharing the same "is this outdated" definition as diagnostics (a requir
 already satisfied by the latest version — e.g. Cargo's `^1.2` accepting `1.9` — is left
 alone; that lag is the lock file's, not the manifest's, to fix).
 
-The lens and its command leave out a dependency whose `latest` is
-[held by a release-age window](#release-age-holds), and one whose `latest` is flagged by OSV or
-not yet verified against it.
+When `latest` is [held by a release-age window](#release-age-holds), the lens and its command
+write the newest eligible version instead, the one `deps-cli update` writes. They leave a
+dependency alone when:
+
+- its `latest` is not written (held, flagged by OSV or not yet verified against it) and there is
+  no eligible version under a hold that can be written safely;
+- it needs a substitute version but shares its name and name position with another dependency, so
+  the two cannot be told apart;
+- it is one of [Poetry's multiple constraints](../ecosystems/pypi.md#poetry-multiple-constraints).
 
 **Coverage caveat.** Before rewriting a dependency's declared version text, the feature
 verifies the manifest span it is about to edit actually *is* that version literal. Some

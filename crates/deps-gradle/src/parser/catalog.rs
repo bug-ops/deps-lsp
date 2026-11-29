@@ -40,23 +40,25 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
     }
 
     let mut dependencies = Vec::new();
-
-    let Some(libs_table) = doc
-        .as_table()
-        .and_then(|t| get_table_val(t, "libraries"))
-        .and_then(|v| v.as_table())
-    else {
-        return Ok(GradleParseResult {
-            dependencies,
-            uri: uri.clone(),
-            dependency_truncation: None,
-            invalid_declarations: Vec::new(),
-        });
-    };
-
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut invalid_declarations = Vec::new();
-    for (key, item) in libs_table {
+    let mut section_table = |key: &str| {
+        let (found, value) = doc.as_table()?.get_key_value(key)?;
+        let table = value.as_table();
+        if table.is_none() && budget.allow() {
+            invalid_declarations.push(InvalidDeclarationOccurrence {
+                range: span_to_range(content, &line_table, found.span),
+                key: key.to_owned(),
+                reason: InvalidDeclarationReason::UnsupportedValue,
+            });
+        }
+        table
+    };
+    let libs_table = section_table("libraries");
+    // `[plugins]` entries are not dependencies; only the section's shape is checked.
+    section_table("plugins");
+
+    for (key, item) in libs_table.into_iter().flatten() {
         if !budget.allow() {
             continue;
         }
@@ -368,6 +370,19 @@ guava = { module = "com.google.guava:guava", version.ref = "guava" }
         let result = parse_version_catalog(content, &make_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert!(result.dependencies[0].version_req.is_none());
+    }
+
+    /// #2204: `libraries` or `plugins` that is not a table is reported, in source order.
+    #[test]
+    fn test_wrong_typed_sections_are_reported() {
+        let result =
+            parse_version_catalog("plugins = []\nlibraries = \"junit\"\n", &make_uri()).unwrap();
+        let reported: Vec<&str> = result
+            .invalid_declarations
+            .iter()
+            .map(|occurrence| occurrence.key.as_str())
+            .collect();
+        assert_eq!(reported, ["plugins", "libraries"]);
     }
 
     #[test]

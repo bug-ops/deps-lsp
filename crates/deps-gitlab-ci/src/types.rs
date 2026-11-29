@@ -418,6 +418,9 @@ pub struct GitlabCiParseResult {
     /// diagnostic, mirroring `deps_cargo`/`deps_npm`/`deps_pypi`/`deps_nuget`'s identical
     /// pattern (#925).
     pub blocked_registries: Vec<deps_core::BlockedRegistryOccurrence>,
+    /// Malformed `project:`/`component:` values and a wrong-shaped `include` (#2193, #2204), in
+    /// source order, read by [`deps_core::ParseResult::invalid_declarations`].
+    pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
 }
 
 deps_core::impl_parse_result!(
@@ -427,6 +430,7 @@ deps_core::impl_parse_result!(
         uri: uri,
         dependency_truncation: dependency_truncation,
         blocked_registries: blocked_registries,
+        invalid_declarations: invalid_declarations,
     }
 );
 
@@ -584,6 +588,7 @@ mod tests {
             uri,
             dependency_truncation: None,
             blocked_registries: Vec::new(),
+            invalid_declarations: Vec::new(),
         };
         assert_eq!(result.dependencies().len(), 1);
         assert!(result.uri().path().ends_with(".gitlab-ci.yml"));

@@ -22,6 +22,54 @@ to its pkg.go.dev page; an outdated requirement gets an inlay hint and a diagnos
 "Update to latest version" code action. `require`/`replace`/`exclude` directives, both the
 single-line and grouped `(...)` block forms, are all parsed with position tracking.
 
+## Release Dates and the Freshness Cooldown
+
+A freshly tagged module release can be [held](../cross-ecosystem/version-diagnostics.md#release-age-holds)
+like a release in any other ecosystem. The proxy's version list carries no dates, so `deps-go`
+asks for `/@v/{version}.info` for the newest stable versions. Prereleases, pseudo-versions and
+retracted versions are not dated.
+
+**Only the public proxy is asked.** Dates are requested from a hop that is
+`https://proxy.golang.org`, whether it is the built-in default or you name it in your own `GOPROXY`
+chain (in the environment or with `go env -w`). No dates are requested from any other proxy, from
+a hop in a `go.env` found through `PATH`, or for a private module. Those versions stay undated and
+the cooldown does not hold them.
+
+The lookup is bounded for each module:
+
+- it walks newest first and stops at the first version older than the cooldown window;
+- it sends at most 16 requests (cached answers do not count);
+- it stops at four fifths of [`cache.fetch_timeout_secs`](../configuration.md), counted from the
+  start of the version fetch, including the version list and any earlier `GOPROXY` hops: 4 s at
+  the 5 s default, 800 ms at the 1 s minimum (a lookup without a fetch timeout gets 800 ms);
+- a failed or timed-out request ends it.
+
+The lookup can lengthen the fetch of a module that is not cached yet, up to that limit. A later
+refresh gets further because the answers are cached.
+
+### When a date cannot be checked
+
+If the lookup is cut short, or the proxy's answer has no readable date, `deps-go` does not assume
+the release is old enough. With the freshness cooldown on, a `latest` in that state is held:
+
+- the diagnostic and hover say `publish time could not be checked`, and no older version is named
+  as eligible;
+- the "Update N outdated dependencies" lens and "Update to" code actions do not write it;
+- `deps-cli update` skips the dependency and exits `0` for it;
+- a security quick fix stays available and notes the unchecked publish time in its title.
+
+An older version without a date is not offered by "Update to" either. A
+[GOSSIP](../cross-ecosystem/gossip-signals.md) cooldown answer for the version takes precedence
+over the missing date.
+
+> **Note:** The date the proxy reports is the commit time, which the module's author controls. The
+> cooldown is a best-effort delay, not a guarantee: a backdated release, or a new tag placed on an
+> old commit, is not held, and a date in the future holds the version until the window after that
+> date passes.
+
+Set `freshness.enabled` to `false` to send no extra requests. See
+[Configuration](../configuration.md) for the cooldown window.
+
 ## `replace` Directives to a Filesystem Path
 
 A module `replace`d to a local filesystem path (`replace acme.com/mod => ./local/mod`) is

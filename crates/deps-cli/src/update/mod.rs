@@ -11,6 +11,8 @@ pub mod security;
 
 #[cfg(test)]
 mod group_tests;
+#[cfg(all(test, feature = "cargo", feature = "npm", feature = "pypi"))]
+mod lens_oracle_tests;
 #[cfg(all(test, feature = "npm"))]
 mod security_lockfile_fix_tests;
 
@@ -20,12 +22,11 @@ use deps_core::VersionReq;
 use deps_core::edit::{
     CooldownHold, EditSpan, ManifestEdit, ManifestReparse, PlannedCurrent, PlannedUpdate,
     UnplannableReason, UpdateCandidate, UpdateKind, apply_edits, classify_update,
-    dedup_overlapping_edits,
+    dedup_overlapping_edits, held_fallback_update,
 };
 use deps_core::lsp_helpers::{
-    CachedVersionsMap, CooldownDisposition, EcosystemFormatter, FallbackEditRejection,
-    FallbackEditVerdict, FormattedDependency, LatestVerdict, NewestEligible, cooldown_disposition,
-    fallback_edit_excludes_newer,
+    CachedVersionsMap, CooldownBlocker, CooldownDisposition, EcosystemFormatter,
+    FormattedDependency, LatestVerdict, NewestEligible, cooldown_disposition,
 };
 use deps_core::{NormalizedName, PackageKey, PackageName};
 use std::collections::HashMap;
@@ -283,6 +284,8 @@ pub(crate) fn cooldown_held_versions(
     let Some(versions) = analysis.cached_versions.get(key.normalized()) else {
         return Vec::new();
     };
+    // Only `latest` records a lost publish time: lookups are cut newest-first, so no lost
+    // version lies between a written target and `latest`.
     let published: Vec<_> = if versions.publish_times.len() == versions.available.len() {
         versions
             .available
@@ -301,6 +304,7 @@ pub(crate) fn cooldown_held_versions(
                     key.normalized(),
                     version.as_str(),
                     *published_at,
+                    versions.missing_publish_time_of(version),
                     cooldown,
                     analysis.now,
                 ),
@@ -492,6 +496,9 @@ pub enum SkipReason {
     /// package publishing faster than the cooldown window can still resolve via its fallback,
     /// provided one clears every guard.
     WithinFreshnessCooldown,
+    /// The latest version's publish time could not be checked, so it is treated as possibly
+    /// inside the freshness cooldown: explained and skipped, never an error (exit 0).
+    PublishTimeUnknown,
     /// The package manager's own publish-age window holds back `latest` (spec 099 Phase 1):
     /// explained and skipped, never an error (exit 0).
     WithinNativeCooldown,
@@ -687,6 +694,7 @@ impl PlannedUpdateItem {
                 SkipReason::NotRequested
                 | SkipReason::IgnoreRule
                 | SkipReason::WithinFreshnessCooldown
+                | SkipReason::PublishTimeUnknown
                 | SkipReason::WithinNativeCooldown
                 | SkipReason::OverlapsAnotherEdit
                 | SkipReason::NotInGroup => false,
@@ -719,6 +727,43 @@ impl PlannedUpdateItem {
         }
     }
 
+    /// The base reason text of a [`SkipReason::NotSafelyEditable`] skip.
+    fn not_safely_editable_reason(&self, why: UnplannableReason) -> &'static str {
+        // `NotSafelyEditable(LatestFlaggedByOsv|LatestUnverified)` is reused for a blocked
+        // fallback candidate (row 10, FR-011) as well as a blocked `latest`, and
+        // `UpdateCandidate` carries no marker of the view, so `cooldown_fallback` names it.
+        let fallback_blocked = matches!(
+            self.cooldown_fallback,
+            Some(CooldownFallbackNote::Blocked { .. })
+        );
+        match why {
+            UnplannableReason::UnsafeLatestVersion => {
+                "the registry-reported latest version failed a safety check"
+            }
+            UnplannableReason::NonLiteralSpan => {
+                "the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten"
+            }
+            UnplannableReason::NoOpRewrite => {
+                "no single unambiguous rewrite exists for this dependency's requirement syntax"
+            }
+            UnplannableReason::MultipleConstraints => {
+                "one of several per-environment constraints; rewriting it would collapse the split"
+            }
+            UnplannableReason::LatestFlaggedByOsv if fallback_blocked => {
+                "the cooldown fallback candidate is flagged by OSV.dev — refusing to write it"
+            }
+            UnplannableReason::LatestFlaggedByOsv => {
+                "the registry's latest version is flagged by OSV.dev — refusing to write it"
+            }
+            UnplannableReason::LatestUnverified if fallback_blocked => {
+                "the cooldown fallback candidate could not be verified against OSV.dev — refusing to write it"
+            }
+            UnplannableReason::LatestUnverified => {
+                "the registry's latest version could not be verified against OSV.dev — refusing to write it"
+            }
+        }
+    }
+
     /// A one-line human-readable reason for [`Self::outcome`] (FR-021's `reason` field).
     #[must_use]
     pub fn reason(&self) -> String {
@@ -736,60 +781,9 @@ impl PlannedUpdateItem {
                 ..
             } => "not named by --package",
             Outcome::Skipped {
-                reason:
-                    SkipReason::NotSafelyEditable(
-                        deps_core::edit::UnplannableReason::UnsafeLatestVersion,
-                    ),
+                reason: SkipReason::NotSafelyEditable(why),
                 ..
-            } => "the registry-reported latest version failed a safety check",
-            Outcome::Skipped {
-                reason:
-                    SkipReason::NotSafelyEditable(deps_core::edit::UnplannableReason::NonLiteralSpan),
-                ..
-            } => {
-                "the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten"
-            }
-            Outcome::Skipped {
-                reason:
-                    SkipReason::NotSafelyEditable(deps_core::edit::UnplannableReason::NoOpRewrite),
-                ..
-            } => "no single unambiguous rewrite exists for this dependency's requirement syntax",
-            // Fix-cycle item 6/M1 minor: `NotSafelyEditable(LatestFlaggedByOsv|LatestUnverified)`
-            // is reused for a blocked FALLBACK candidate (row 10, FR-011) as well as a blocked
-            // `latest` — `UpdateCandidate` carries no marker distinguishing which view produced
-            // it, so the base text branches on `cooldown_fallback` instead of naming "latest"
-            // unconditionally (which previously read as self-contradictory once the `Blocked`
-            // attribution suffix below named the fallback candidate specifically).
-            Outcome::Skipped {
-                reason:
-                    SkipReason::NotSafelyEditable(
-                        deps_core::edit::UnplannableReason::LatestFlaggedByOsv,
-                    ),
-                ..
-            } => {
-                if matches!(
-                    self.cooldown_fallback,
-                    Some(CooldownFallbackNote::Blocked { .. })
-                ) {
-                    "the cooldown fallback candidate is flagged by OSV.dev — refusing to write it"
-                } else {
-                    "the registry's latest version is flagged by OSV.dev — refusing to write it"
-                }
-            }
-            Outcome::Skipped {
-                reason:
-                    SkipReason::NotSafelyEditable(deps_core::edit::UnplannableReason::LatestUnverified),
-                ..
-            } => {
-                if matches!(
-                    self.cooldown_fallback,
-                    Some(CooldownFallbackNote::Blocked { .. })
-                ) {
-                    "the cooldown fallback candidate could not be verified against OSV.dev — refusing to write it"
-                } else {
-                    "the registry's latest version could not be verified against OSV.dev — refusing to write it"
-                }
-            }
+            } => self.not_safely_editable_reason(*why),
             Outcome::Skipped {
                 reason: SkipReason::OverlapsAnotherEdit,
                 ..
@@ -798,6 +792,12 @@ impl PlannedUpdateItem {
                 reason: SkipReason::WithinFreshnessCooldown,
                 ..
             } => "the selected update target was published within the freshness cooldown window",
+            Outcome::Skipped {
+                reason: SkipReason::PublishTimeUnknown,
+                ..
+            } => {
+                "the latest version's publish time could not be checked, so it may be within the freshness cooldown window"
+            }
             Outcome::Skipped {
                 reason: SkipReason::WithinNativeCooldown,
                 ..
@@ -1068,10 +1068,6 @@ fn resolve_cooldown_fallback_view(
 /// assert_eq!(plan.items[0].target(), Some(&ConcreteVersion::from("1.2.0")));
 /// ```
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass joining the latest and fallback views per occurrence"
-)]
 pub fn plan_updates(
     analysis: &ManifestAnalysis,
     content: &str,
@@ -1098,34 +1094,12 @@ pub fn plan_updates(
     // `collect_update_candidates` pass below on the same "something actually changed" check
     // either way — `None` means no dependency is cooldown-blocked with a usable fallback.
     let fallback_view = resolve_cooldown_fallback_view(analysis, freshness, now);
-    // Issue #1561 item 1 (defense-in-depth, library-API callers only — `deps-cli`'s own
-    // `analyze_manifest` always populates both together): an empty map, never a bare `None`,
-    // stands in for a missing `fallback_status` whenever `latest_status` IS populated — a bare
-    // `None` here would make `latest_verdict` treat every fallback candidate as
-    // `NotApplicable` ("no check needed"), silently bypassing OSV verification instead of
-    // failing closed to `Unverified` the way a genuinely never-checked candidate does.
-    let empty_fallback_status = deps_core::osv::LatestStatusMap::new();
     let fallback_candidates = match fallback_view.as_ref() {
-        Some(view) => {
-            let mut fallback_version_data =
-                deps_core::VersionData::new(view, &analysis.resolved_versions)
-                    .with_resolved_version_candidates(&analysis.resolved_version_candidates)
-                    .with_ecosystem(analysis.ecosystem_id)
-                    .with_gossip_prefetch(&analysis.gossip_findings)
-                    .with_now(analysis.now);
-            fallback_version_data = match analysis.fallback_status.as_ref() {
-                Some(fallback_status) => fallback_version_data.with_latest_status(fallback_status),
-                None if analysis.latest_status.is_some() => {
-                    fallback_version_data.with_latest_status(&empty_fallback_status)
-                }
-                None => fallback_version_data,
-            };
-            analysis.parse_result.collect_update_candidates(
-                content,
-                fallback_version_data,
-                freshness,
-            )
-        }
+        Some(view) => analysis.parse_result.collect_update_candidates(
+            content,
+            analysis.version_data().for_fallback(view),
+            freshness,
+        ),
         None => Vec::new(),
     };
 
@@ -1467,70 +1441,6 @@ fn osv_verdict_details(
     }
 }
 
-/// `candidate` re-rendered so its requirement keeps the floor at the fallback `target`
-/// (a bare partial such as `5` must not become `6`, which admits older `6.x`); `None` for an
-/// unexpanded placeholder.
-fn floor_safe_candidate(
-    dep: &dyn FormattedDependency<'_>,
-    candidate: &ManifestEdit,
-    target: &ConcreteVersion,
-) -> Option<ManifestEdit> {
-    let current = dep.dependency().version_requirement()?;
-    let new_text = dep.floor_safe_replacement_text(target, current.as_str())?;
-    Some(ManifestEdit {
-        range: candidate.range,
-        new_text,
-    })
-}
-
-/// The edit to write for a cooldown/OSV fallback `target`, or `None` when the fail-closed
-/// guard rejects every rendering of it.
-///
-/// The operator-preserving `candidate` goes through [`fallback_edit_excludes_newer`] first. Only
-/// an `EditedAdmitsNewer` rejection (a caret range that would admit the withheld newer version)
-/// triggers one retry with the ecosystem's exact-pin rendering
-/// (`PackageRendering::format_version_exact_pin`), re-validated by the same guard (#1892).
-fn writable_fallback_edit(
-    reparse: &dyn ManifestReparse,
-    content: &str,
-    bound: &dyn FormattedDependency<'_>,
-    candidate: &ManifestEdit,
-    target: &ConcreteVersion,
-    available: &[ConcreteVersion],
-    package_key: &PackageKey,
-) -> Option<ManifestEdit> {
-    let formatter = bound.formatter();
-    let dep = bound.dependency();
-    let candidate = &floor_safe_candidate(bound, candidate, target)?;
-    let verdict = fallback_edit_excludes_newer(
-        formatter, reparse, content, dep, candidate, target, available,
-    );
-    let reason = match verdict {
-        FallbackEditVerdict::Writable => return Some(candidate.clone()),
-        FallbackEditVerdict::Rejected(reason) => reason,
-    };
-    tracing::debug!(
-        package = ?package_key.normalized(),
-        fallback = %target,
-        ?reason,
-        "fallback edit rejected by fallback_edit_excludes_newer"
-    );
-    if reason != FallbackEditRejection::EditedAdmitsNewer {
-        return None;
-    }
-    let current = dep.version_requirement()?;
-    let exact_text = formatter
-        .format_version_exact_pin_replacing(target, current.as_str())
-        .filter(|text| *text != candidate.new_text)?;
-    let exact = ManifestEdit {
-        range: candidate.range,
-        new_text: exact_text,
-    };
-    let retry =
-        fallback_edit_excludes_newer(formatter, reparse, content, dep, &exact, target, available);
-    matches!(retry, FallbackEditVerdict::Writable).then_some(exact)
-}
-
 /// Records, on a default-mode `Applied` item, the versions inside the cooldown window that the
 /// package manager could still resolve past its target (#2115), so a regeneration rejects them.
 fn with_cooldown_held(
@@ -1614,6 +1524,19 @@ fn resolve_occurrence(
         );
     }
 
+    // The restriction outranks every window: no pause or substitute applies to a declaration
+    // no bulk writer may rewrite.
+    if matches!(
+        latest_candidate,
+        UpdateCandidate::Unplannable {
+            reason: UnplannableReason::MultipleConstraints,
+            ..
+        }
+    ) {
+        let (current, outcome, advisory_ids) = resolve_from_latest(latest_candidate, ignore_rules);
+        return build(current, outcome, advisory_ids, None);
+    }
+
     let package_versions = analysis.cached_versions.get(package_key.normalized());
     let version_data = analysis.version_data();
     let native_gate = dep.and_then(|dep| {
@@ -1648,9 +1571,16 @@ fn resolve_occurrence(
     };
     let hold_reason = match disposition {
         CooldownDisposition::NativeHeld { .. } => SkipReason::WithinNativeCooldown,
+        CooldownDisposition::Blocked {
+            by: CooldownBlocker::PublishTimeUnknown,
+            ..
+        } => SkipReason::PublishTimeUnknown,
         CooldownDisposition::NotEvaluated
         | CooldownDisposition::Cleared
-        | CooldownDisposition::Blocked { .. } => SkipReason::WithinFreshnessCooldown,
+        | CooldownDisposition::Blocked {
+            by: CooldownBlocker::Gossip | CooldownBlocker::Local { .. },
+            ..
+        } => SkipReason::WithinFreshnessCooldown,
     };
     let latest_is_osv_unplannable = matches!(
         &latest_candidate,
@@ -1754,38 +1684,22 @@ fn resolve_occurrence(
                         cooldown_skip_from_latest(&latest_candidate)
                     }
                 }
-                Some(UpdateCandidate::Planned(fb)) => {
-                    // Issue #1561 item 2 (defense-in-depth): `fb.target` (the fallback view's
-                    // own planned edit) and `fallback.version` (this occurrence's own
-                    // `cooldown_disposition` pick, computed independently above) must always
-                    // agree by construction — both ultimately derive from the same stored
-                    // `CooldownFallback`. Never write an edit neither computation fully
-                    // vouches for; a divergence falls through to the same fail-closed handling
-                    // as "fallback absent" above.
-                    if fb.target != fallback.version {
-                        return if latest_is_osv_unplannable {
-                            resolve_latest_only(latest_candidate)
-                        } else {
-                            cooldown_skip_from_latest(&latest_candidate)
-                        };
-                    }
-                    // Spec 076 FR-022/FR-023/FR-025: one uniform, re-parse-based guard applied
-                    // identically to the `Located` (this occurrence has a lockfile-resolved
-                    // in-use version) and `Absent` (spec 076's no-lockfile) paths — no per-
-                    // ecosystem override, no Go exception (removed, FR-022: `ExactMatcher`
-                    // alone is sufficient once this guard ships).
-                    let writable_edit = dep.and_then(|dep| {
-                        writable_fallback_edit(
+                Some(candidate @ UpdateCandidate::Planned(_)) => {
+                    // The one guard shared with the lens: `held_fallback_update` refuses a
+                    // target other than this occurrence's own eligible version (issue #1561 item
+                    // 2, spec 076 FR-022/FR-023/FR-025) and an edit that would admit a newer one.
+                    let writable = dep.and_then(|dep| {
+                        held_fallback_update(
+                            Some(&candidate),
+                            fallback,
+                            dep,
                             reparse,
                             content,
-                            dep,
-                            &fb.edit,
-                            &fb.target,
                             available,
-                            &package_key,
                         )
                     });
-                    if let Some(edit) = writable_edit {
+                    if let Some(fb) = writable {
+                        let edit = fb.edit.clone();
                         // Rows 7 & 9 (fix-cycle item 3/S3): `ignore_rules` now runs against
                         // the SELECTED (fallback) target unconditionally, regardless of
                         // whether latest is OSV-blocked — previously row 7 wrote the fallback
@@ -1865,7 +1779,7 @@ fn resolve_occurrence(
                     }
                 }
                 // FR-011: an OSV-flagged/unverified fallback must surface here even when
-                // `fallback_edit_excludes_newer` (never consulted in this arm) would also reject it.
+                // the fallback guard (never consulted in this arm) would also reject it.
                 Some(UpdateCandidate::Unplannable {
                     reason: fb_reason, ..
                 }) => {
@@ -2081,6 +1995,7 @@ mod tests {
     }
 
     use super::*;
+    use deps_core::edit::writable_fallback_edit;
     use deps_core::licenses::LicensePolicy;
     use deps_core::lsp_helpers::DependencyFormatter;
     use deps_core::parser::DependencySource;
@@ -2243,7 +2158,7 @@ mod tests {
     }
 
     /// Spec 076 T004/M6: a [`ManifestReparse`] stub that must never actually be called — for
-    /// fixtures whose disposition never reaches [`fallback_edit_excludes_newer`]'s re-parse
+    /// fixtures whose disposition never reaches [`deps_core::lsp_helpers::fallback_edit_excludes_newer`]'s re-parse
     /// phase (freshness disabled, no fallback candidate, or the fallback view's own OSV/
     /// structural rejection resolves the occurrence before the guard ever runs).
     fn never_reparse(_content: &str) -> Option<Box<dyn ParseResult>> {

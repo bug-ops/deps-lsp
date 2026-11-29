@@ -213,11 +213,15 @@ fn run_check_command(
     osv_endpoint: &OsvEndpoint,
 ) -> ExitCode {
     let walk_paths = args.walk_paths();
+    let current_dir = std::env::current_dir()
+        .ok()
+        .and_then(|dir| ClaimBound::new(&dir));
     let config_lookup = config::ConfigLookup::for_walk_paths(&walk_paths, |default| {
-        // Bounded by the directory the lookup inspects, like the walk's own root.
-        let bound = std::path::absolute(default)
-            .ok()
-            .and_then(|path| path.parent().and_then(ClaimBound::new));
+        // Bounded like the walk of the directory the lookup inspects.
+        let bound = std::path::absolute(default).ok().and_then(|path| {
+            path.parent()
+                .and_then(|dir| walk::lookup_bound(dir, current_dir.as_ref()))
+        });
         manifest_claimed_without_policy(default, bound.as_ref())
     });
     let cli_config = match config::load_for_check(args.config.as_deref(), &config_lookup) {

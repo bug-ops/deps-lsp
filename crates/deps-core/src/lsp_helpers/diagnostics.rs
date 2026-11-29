@@ -1170,6 +1170,9 @@ where
     }
 
     push_collapsed_fetch_failures(&mut diagnostics, fetch_failed, uri);
+    // Constraints of one Poetry array share a name range, so name-anchored rules repeat.
+    let mut seen = std::collections::HashSet::new();
+    diagnostics.retain(|d| seen.insert((d.range, d.message().to_owned())));
     diagnostics
 }
 
@@ -1391,7 +1394,7 @@ fn invalid_minimum_stability_notice(
 ///
 /// Reads: `parse_result.invalid_declarations()`.
 /// Emits: one [`Severity::Warning`] per occurrence, at the declaration's own range, naming its
-/// sanitized key and the rejection reason.
+/// sanitized key ("unnamed declaration" when nothing is left of it) and the rejection reason.
 fn invalid_declaration_notices(diagnostics: &mut Vec<Diagnostic>, parse_result: &dyn ParseResult) {
     for occurrence in parse_result.invalid_declarations() {
         let key = sanitize_and_truncate_for_diagnostic(
@@ -1403,11 +1406,16 @@ fn invalid_declaration_notices(diagnostics: &mut Vec<Diagnostic>, parse_result: 
             InvalidDeclarationReason::MissingCoordinate => "declares no coordinate",
             InvalidDeclarationReason::UnsupportedValue => "has an unsupported value",
         };
+        let subject = if key.is_empty() {
+            "unnamed declaration".to_owned()
+        } else {
+            format!("declaration \"{key}\"")
+        };
         diagnostics.push(
             Diagnostic::new(
                 DiagnosticKind::Notice,
                 occurrence.range,
-                format!("declaration \"{key}\" {problem} and is not checked"),
+                format!("{subject} {problem} and is not checked"),
             )
             .with_severity(Severity::Warning),
         );
@@ -2920,6 +2928,28 @@ fn push_unverified_latest_check_failed(
     );
 }
 
+/// Why the freshness cooldown holds `latest`: worded for a message naming `latest` alone, and
+/// for one that names it after the eligible version.
+fn blocked_clauses(by: CooldownBlocker, now: PublishTime) -> (String, String) {
+    match by {
+        CooldownBlocker::Gossip => (
+            "deps.dev/GOSSIP reports this release is still within its cooldown window".to_string(),
+            "is held back by a deps.dev/GOSSIP cooldown".to_string(),
+        ),
+        CooldownBlocker::Local { published_at } => {
+            let clause = format!(
+                "published {} — still within the release cooldown window",
+                format_relative_age(published_at.age_secs_from(now))
+            );
+            (clause.clone(), clause)
+        }
+        CooldownBlocker::PublishTimeUnknown => (
+            "publish time could not be checked".to_string(),
+            "publish time could not be checked".to_string(),
+        ),
+    }
+}
+
 /// The message about a held `latest`, naming the newest eligible version when there is one.
 /// `None` when there is nothing to report.
 fn held_message<F: DependencyFormatter>(
@@ -3078,26 +3108,8 @@ fn apply_outdated_rule<F: DependencyFormatter>(
                         &clause,
                     )
                 }
-                CooldownDisposition::Blocked {
-                    by: CooldownBlocker::Gossip,
-                    newest,
-                } => held_message(
-                    ctx,
-                    package_versions,
-                    vuln_keys,
-                    newest,
-                    &latest,
-                    "deps.dev/GOSSIP reports this release is still within its cooldown window",
-                    "is held back by a deps.dev/GOSSIP cooldown",
-                ),
-                CooldownDisposition::Blocked {
-                    by: CooldownBlocker::Local { published_at },
-                    newest,
-                } => {
-                    let clause = format!(
-                        "published {} — still within the release cooldown window",
-                        format_relative_age(published_at.age_secs_from(ctx.now))
-                    );
+                CooldownDisposition::Blocked { by, newest } => {
+                    let (clause, after_version) = blocked_clauses(by, ctx.now);
                     held_message(
                         ctx,
                         package_versions,
@@ -3105,7 +3117,7 @@ fn apply_outdated_rule<F: DependencyFormatter>(
                         newest,
                         &latest,
                         &clause,
-                        &clause,
+                        &after_version,
                     )
                 }
                 CooldownDisposition::Cleared | CooldownDisposition::NotEvaluated => {
@@ -4055,11 +4067,18 @@ mod tests {
         let parse_result = InvalidDeclarationsParseResult {
             deps: Vec::new(),
             uri: crate::test_util::test_uri("/test/libs.versions.toml"),
-            invalid: vec![InvalidDeclarationOccurrence {
-                range,
-                key: "bad\u{7}key".to_string(),
-                reason: InvalidDeclarationReason::MalformedCoordinate,
-            }],
+            invalid: vec![
+                InvalidDeclarationOccurrence {
+                    range,
+                    key: "bad\u{7}key".to_string(),
+                    reason: InvalidDeclarationReason::MalformedCoordinate,
+                },
+                InvalidDeclarationOccurrence {
+                    range,
+                    key: String::new(),
+                    reason: InvalidDeclarationReason::MissingCoordinate,
+                },
+            ],
         };
 
         let cached_versions = HashMap::new();
@@ -4083,6 +4102,9 @@ mod tests {
         assert_eq!(notices[0].range, range);
         assert!(!notices[0].message().contains('\u{7}'));
         assert!(notices[0].message().contains("bad"));
+        assert!(diagnostics.iter().any(|d| {
+            d.message() == "unnamed declaration declares no coordinate and is not checked"
+        }));
     }
 
     /// #2170 security L1: a key that carries a credential URL is redacted before it reaches the
@@ -5599,6 +5621,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7278,6 +7301,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7338,6 +7362,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7406,6 +7431,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7478,6 +7504,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7632,6 +7659,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7695,6 +7723,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7827,6 +7856,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -7925,6 +7955,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8025,6 +8056,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8410,6 +8442,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8563,6 +8596,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8630,6 +8664,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8680,6 +8715,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8734,6 +8770,7 @@ mod tests {
                 published_at: Some(published_at_at_boundary),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -8791,6 +8828,7 @@ mod tests {
                 published_at: Some(published_at_just_inside),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -9656,6 +9694,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -9713,6 +9752,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -9763,6 +9803,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -9819,6 +9860,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -9903,6 +9945,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -10747,6 +10790,7 @@ mod tests {
                 published_at: None,
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -11036,8 +11080,8 @@ mod tests {
             crate::EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        let vulnerable_key = keys.get(&deps[0].name_range()).unwrap().clone();
-        let patched_key = keys.get(&deps[1].name_range()).unwrap().clone();
+        let vulnerable_key = keys.get(deps[0]).unwrap().clone();
+        let patched_key = keys.get(deps[1]).unwrap().clone();
         assert_ne!(
             vulnerable_key, patched_key,
             "differently-versioned occurrences of one name must get distinct keys"
@@ -11143,8 +11187,8 @@ mod tests {
             crate::EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        let current_key = keys.get(&deps[0].name_range()).unwrap().clone();
-        let renamed_key = keys.get(&deps[1].name_range()).unwrap().clone();
+        let current_key = keys.get(deps[0]).unwrap().clone();
+        let renamed_key = keys.get(deps[1]).unwrap().clone();
         assert_ne!(
             current_key, renamed_key,
             "occurrences resolving to different lockfile candidates must get distinct keys"
@@ -12079,6 +12123,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12136,6 +12181,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12211,6 +12257,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12285,6 +12332,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12369,6 +12417,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12439,6 +12488,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12490,6 +12540,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12590,6 +12641,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );
@@ -12656,6 +12708,7 @@ mod tests {
                     published_at: None,
                     gossip_excluded_version: None,
                     cooldown_candidates: Default::default(),
+                    missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                 },
             );

@@ -8,7 +8,7 @@
 
 use crate::config::{NuGetAuth, NuGetSourceChain, ResolvedHop};
 use crate::types::{NuGetVersion, PackageInfo};
-use crate::version::compare_versions;
+use crate::version::{ParsedVersion, compare_versions};
 use dashmap::DashMap;
 use deps_core::net_policy::{PolicyGate, RegistryAccessPolicy, RegistryTrust, TrustedPrefix};
 use deps_core::parser::DependencySource;
@@ -21,6 +21,7 @@ use deps_core::{
     SafePathSegment,
 };
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -1357,6 +1358,74 @@ fn pick_latest_matching(versions: Vec<NuGetVersion>, req: &str) -> Option<NuGetV
     })
 }
 
+/// The index [`NuGetRegistry`]'s selection picks among `versions` for `req`.
+///
+/// `parsed_at` supplies the parse of the version at an index, so a caller that already holds it
+/// pays no second parse.
+fn select_among<'a>(
+    versions: &'a [Box<dyn deps_core::Version>],
+    req: &deps_core::VersionReq,
+    parsed_at: impl Fn(usize, &str) -> Cow<'a, ParsedVersion>,
+) -> Option<usize> {
+    if versions.is_empty() {
+        return None;
+    }
+    let req_str = req.as_str();
+    let req_str = if req_str.is_empty() { "*" } else { req_str };
+    let strings = || {
+        versions
+            .iter()
+            .map(|v| v.version_string().as_str())
+            .enumerate()
+    };
+
+    let matched = if req_str.contains('*') {
+        crate::version::parse_float(req_str).and_then(|float| {
+            let candidates = strings().map(|(i, version)| (version, parsed_at(i, version)));
+            crate::version::highest_float_match(candidates, &float)
+        })
+    } else {
+        let req_is_prerelease_bearing = req_str.contains('-');
+        crate::version::parse_range(req_str).and_then(|range| {
+            strings()
+                .find(|&(i, version)| {
+                    crate::version::range_contains_parsed(&parsed_at(i, version), &range)
+                        && (req_is_prerelease_bearing || !crate::version::is_prerelease(version))
+                })
+                .map(|(i, _)| i)
+        })
+    };
+
+    matched.or_else(|| {
+        deps_core::is_existence_wildcard_str(req_str)
+            .then(|| deps_core::select_latest_for_existence(versions, |v| v.as_ref()))
+            .flatten()
+    })
+}
+
+/// A version list parsed once for repeated selections.
+struct ParsedSelection<'a> {
+    versions: &'a [Box<dyn deps_core::Version>],
+    parsed: Vec<ParsedVersion>,
+}
+
+impl deps_core::PreparedSelection for ParsedSelection<'_> {
+    fn select(
+        &self,
+        range: std::ops::Range<usize>,
+        req: &deps_core::VersionReq,
+        _selection_context: &deps_core::SelectionContext,
+    ) -> Option<usize> {
+        let versions = self.versions.get(range.clone())?;
+        let parsed = self.parsed.get(range)?;
+        select_among(versions, req, |i, version| {
+            parsed
+                .get(i)
+                .map_or_else(|| Cow::Owned(ParsedVersion::parse(version)), Cow::Borrowed)
+        })
+    }
+}
+
 fn parse_search_response(data: &[u8], limit: usize) -> Result<Vec<PackageInfo>> {
     let response: SearchResponse = deps_core::parse_json_checked(data)?;
 
@@ -1500,33 +1569,21 @@ impl deps_core::Registry for NuGetRegistry {
         deps_core::test_util::SelectionContextCapture::record(selection_context);
         #[cfg(not(test))]
         let _ = selection_context;
-        if versions.is_empty() {
-            return None;
-        }
-        let req_str = req.as_str();
-        let req_str = if req_str.is_empty() { "*" } else { req_str };
+        select_among(versions, req, |_, version| {
+            Cow::Owned(ParsedVersion::parse(version))
+        })
+    }
 
-        let matched = if req_str.contains('*') {
-            // Borrowed: candidate collection calls this once per remaining suffix.
-            let strings: Vec<&str> = versions
+    fn prepare_selection<'a>(
+        &'a self,
+        versions: &'a [Box<dyn deps_core::Version>],
+    ) -> Box<dyn deps_core::PreparedSelection + 'a> {
+        Box::new(ParsedSelection {
+            versions,
+            parsed: versions
                 .iter()
-                .map(|v| v.version_string().as_str())
-                .collect();
-            crate::version::resolve_float(&strings, req_str)
-                .and_then(|matched| strings.iter().position(|s| *s == matched))
-        } else {
-            let req_is_prerelease_bearing = req_str.contains('-');
-            versions.iter().position(|v| {
-                crate::version::satisfies(v.version_string().as_str(), req_str)
-                    && (req_is_prerelease_bearing
-                        || !crate::version::is_prerelease(v.version_string().as_str()))
-            })
-        };
-
-        matched.or_else(|| {
-            deps_core::is_existence_wildcard_str(req_str)
-                .then(|| deps_core::select_latest_for_existence(versions, |v| v.as_ref()))
-                .flatten()
+                .map(|v| ParsedVersion::parse(v.version_string().as_str()))
+                .collect(),
         })
     }
 
@@ -2177,6 +2234,70 @@ mod tests {
     deps_core::registry_conformance! {
         mod nuget_registry_api_conformance;
         ty: NuGetRegistry;
+    }
+
+    /// #2199: the prepared selection must agree with `select_latest_matching` over every
+    /// sub-range of pseudo-randomly drawn lists.
+    #[test]
+    fn prepared_selection_agrees_with_select_latest_matching_on_every_subrange() {
+        use deps_core::{Registry, SelectionContext, VersionReq};
+
+        const POOL: [&str; 14] = [
+            "2.0.0",
+            "2.0.0-beta1",
+            "1.9.0",
+            "1.2.3",
+            "1.2.3.0",
+            "1.2.3+build",
+            "1.2.3-rc.1",
+            "1.2.0",
+            "1.0.0",
+            "1.0.0-alpha",
+            "0.9.0",
+            "10.0.0",
+            "not-a-version",
+            "",
+        ];
+        let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+        let context = SelectionContext::none();
+        let reqs = [
+            "*",
+            "1.*",
+            "1.2.3",
+            "[1.0,2.0)",
+            "",
+            "*-*",
+            "1.*.0",
+            "[2.0,1.0]",
+        ];
+        let mut state = 0x2199_u64;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % bound
+        };
+
+        for _ in 0..200 {
+            let versions: Vec<Box<dyn deps_core::Version>> = (0..next(9))
+                .map(|_| Box::new(v(POOL[next(POOL.len())])) as Box<dyn deps_core::Version>)
+                .collect();
+            let prepared = registry.prepare_selection(&versions);
+            for req in reqs.map(VersionReq::new) {
+                for start in 0..=versions.len() {
+                    for end in start..=versions.len() {
+                        assert_eq!(
+                            prepared.select(start..end, &req, &context),
+                            registry.select_latest_matching(&versions[start..end], &req, &context),
+                            "{start}..{end} of {} for {:?}",
+                            versions.len(),
+                            req.as_str(),
+                        );
+                    }
+                }
+                assert_eq!(prepared.select(0..versions.len() + 1, &req, &context), None);
+            }
+        }
     }
 
     /// Regression for #423: the trait impl's `select_latest_matching` must rescue a

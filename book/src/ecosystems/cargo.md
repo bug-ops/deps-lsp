@@ -37,6 +37,10 @@ Update edits keep a partial requirement's precision: `~0.7` with a latest of 0.1
 redundant `^` is dropped), not the full version. A prerelease pick, an all-zero requirement
 (`0`, `^0.0`) and a security-fix or cooldown-fallback target write the full version.
 
+A `dependencies`, `dev-dependencies`, `build-dependencies` (also under `target.*`) or
+`workspace.dependencies` value that is not a table, and a `target`, `target.<spec>` or `workspace` key that is not
+one, is [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) at its key.
+
 ## Custom/Private Registries
 
 A Cargo dependency declared as `registry = "<alias>"` or `registry-index = "<url>"`

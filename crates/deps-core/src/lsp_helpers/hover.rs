@@ -171,7 +171,9 @@ where
     .await;
     let cached_latest = resolvable.then(|| versions.cached_for(&key)).flatten();
     let latest_line = latest.latest_line(available_versions.as_deref(), cached_latest);
-    let precedence = latest_cooldown_precedence(freshness, latest_line, &versions, &key, now);
+    let missing = latest.latest_missing_publish_time(available_versions.as_deref(), cached_latest);
+    let precedence =
+        latest_cooldown_precedence(freshness, latest_line, missing, &versions, &key, now);
     // #394 S2: version-qualified key so a hover on one occurrence of a duplicated name never
     // shows another occurrence's OSV result. Computed before `push_latest_hover_section` (issue
     // #1517) so that section's own OSV latest-verdict lookup can use it too.
@@ -445,6 +447,7 @@ fn current_version_text<'a, F: DependencyFormatter>(
 fn latest_cooldown_precedence(
     freshness: crate::freshness::FreshnessSettings,
     latest_line: Option<(&str, Option<PublishTime>)>,
+    missing: Option<crate::MissingPublishTime>,
     versions: &VersionData<'_>,
     key: &PackageKey,
     now: PublishTime,
@@ -458,6 +461,7 @@ fn latest_cooldown_precedence(
             key.normalized(),
             latest_ver,
             published_at,
+            missing,
             cooldown,
             now,
         ),
@@ -493,6 +497,22 @@ struct LatestPick {
 }
 
 impl LatestPick {
+    /// Why the publish time of the [`Self::latest_line`] version is unknown.
+    fn latest_missing_publish_time(
+        &self,
+        available: Option<&[Box<dyn Version>]>,
+        cached: Option<&super::PackageVersions>,
+    ) -> Option<crate::MissingPublishTime> {
+        match available {
+            Some(v) if !v.is_empty() => self
+                .live_idx
+                .and_then(|idx| v.get(idx))
+                .or(self.list_fallback.as_ref())
+                .and_then(|live| live.missing_publish_time()),
+            _ => cached.and_then(|v| v.missing_publish_time),
+        }
+    }
+
     /// The `**Latest**` version and its publish time. A non-empty live list with no stable entry
     /// tries `list_fallback` (#373) first rather than Ch1, since the cache's version wouldn't be
     /// part of what the live list just showed. An empty live list has no such contradiction risk
@@ -1017,6 +1037,12 @@ fn push_latest_hover_section(
                  window.\n\
                  > It may still be yanked or superseded; consider verifying before \
                  upgrading.\n\n",
+            );
+        }
+        CooldownPrecedence::Blocked(CooldownBlocker::PublishTimeUnknown) => {
+            markdown.push_static(
+                "> ⏳ **Publish time could not be checked** — this release is treated as \
+                 possibly within the cooldown window.\n\n",
             );
         }
         CooldownPrecedence::Cleared => {}
@@ -4644,6 +4670,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -4696,6 +4723,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -4742,6 +4770,7 @@ mod tests {
                 published_at: Some(PublishTime::from_unix_secs(now.as_unix_secs() - 60 * 60)),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -4799,6 +4828,7 @@ mod tests {
                 published_at: Some(PublishTime::from_unix_secs(now.as_unix_secs() - 60 * 60)),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -4842,6 +4872,7 @@ mod tests {
                 published_at: Some(PublishTime::from_unix_secs(now.as_unix_secs() - 60 * 60)),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -4930,6 +4961,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -4977,6 +5009,7 @@ mod tests {
                 published_at: Some(published_at_at_boundary),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -5025,6 +5058,7 @@ mod tests {
                 published_at: Some(published_at_just_inside),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -5097,6 +5131,7 @@ mod tests {
                 )),
                 gossip_excluded_version: None,
                 cooldown_candidates: Default::default(),
+                missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
             },
         );
@@ -6652,8 +6687,8 @@ mod tests {
             crate::EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        let vulnerable_key = keys.get(&deps[0].name_range()).unwrap().clone();
-        let patched_key = keys.get(&deps[1].name_range()).unwrap().clone();
+        let vulnerable_key = keys.get(deps[0]).unwrap().clone();
+        let patched_key = keys.get(deps[1]).unwrap().clone();
         assert_ne!(vulnerable_key, patched_key);
 
         let mut vulns: VulnerabilityMap = VulnerabilityMap::new();
@@ -6762,8 +6797,8 @@ mod tests {
             crate::EcosystemId::Cargo,
         );
         let deps = parse_result.dependencies();
-        let current_key = keys.get(&deps[0].name_range()).unwrap().clone();
-        let renamed_key = keys.get(&deps[1].name_range()).unwrap().clone();
+        let current_key = keys.get(deps[0]).unwrap().clone();
+        let renamed_key = keys.get(deps[1]).unwrap().clone();
         assert_ne!(current_key, renamed_key);
 
         let mut vulns: VulnerabilityMap = VulnerabilityMap::new();

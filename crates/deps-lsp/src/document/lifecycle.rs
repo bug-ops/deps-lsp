@@ -4016,7 +4016,7 @@ mod tests {
         use std::path::Path;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::sync::Barrier;
-        use tower_lsp_server::ls_types::{CodeLens, InlayHint, Position};
+        use tower_lsp_server::ls_types::{InlayHint, Position};
 
         struct FakeDependency {
             name: PackageName,
@@ -4173,17 +4173,6 @@ mod tests {
                 _loading_state: deps_core::LoadingState,
                 _config: &'a EcosystemConfig,
             ) -> BoxFuture<'a, Vec<InlayHint>> {
-                Box::pin(async move { vec![] })
-            }
-            fn code_lenses<'a>(
-                &'a self,
-                _parsed: deps_core::ParsedView<'a, FakeParseResult>,
-                _content: &'a str,
-                _versions: VersionData<'a>,
-                _freshness: deps_core::FreshnessSettings,
-                _uri: &'a url::Url,
-                _command_id: &'a str,
-            ) -> BoxFuture<'a, Vec<CodeLens>> {
                 Box::pin(async move { vec![] })
             }
             fn completions<'a>(

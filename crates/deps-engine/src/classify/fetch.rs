@@ -12,6 +12,7 @@ use crate::progress::ProgressSender;
 use deps_core::ConcreteVersion;
 use deps_core::Deprecation;
 use deps_core::ErrorOrigin;
+use deps_core::FetchDeadline;
 use deps_core::FetchFailure;
 use deps_core::LookupMiss;
 use deps_core::NormalizedName;
@@ -582,7 +583,6 @@ pub async fn fetch_latest_versions_parallel(
     use futures::stream::{self, StreamExt};
 
     let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let timeout = fetch_timeout.as_duration();
     let wildcard_req = deps_core::VersionReq::new("*");
     let check_yanked = registry.reports_yanked();
 
@@ -610,7 +610,7 @@ pub async fn fetch_latest_versions_parallel(
                         wildcard_req,
                         freshness,
                         demand,
-                        timeout,
+                        fetch_timeout,
                         selection_context,
                         check_yanked,
                         gossip,
@@ -771,6 +771,7 @@ struct ResolvedPick {
     version: ConcreteVersion,
     removal_status: RemovalStatus,
     published_at: Option<deps_core::freshness::PublishTime>,
+    missing_publish_time: Option<deps_core::MissingPublishTime>,
     deprecation: Option<Deprecation>,
     license: Vec<String>,
 }
@@ -792,6 +793,7 @@ impl Pick {
             version: v.version_string().clone(),
             removal_status: v.removal_status(),
             published_at: v.published_at(),
+            missing_publish_time: v.missing_publish_time(),
             deprecation: v.deprecation().cloned(),
             license: v.license().to_vec(),
         })
@@ -822,7 +824,7 @@ async fn fetch_and_classify_package(
     wildcard_req: &VersionReq,
     freshness: deps_core::freshness::FreshnessSettings,
     demand: deps_core::PublishTimeDemand,
-    timeout: Duration,
+    fetch_timeout: FetchTimeout,
     selection_context: &deps_core::SelectionContext,
     check_yanked: bool,
     gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
@@ -835,9 +837,12 @@ async fn fetch_and_classify_package(
     // spec FR-001) over `get_versions`: populates `published_at` where supported (#339) and
     // routes a resolved `AlternateRegistry` source to its own index — zero extra cost
     // either way for registries with no override.
+    let timeout = fetch_timeout.as_duration();
+    // Built right before the timeout so the registry sees the very window it is held to.
+    let deadline = FetchDeadline::starting_now(fetch_timeout);
     let result = tokio::time::timeout(
         timeout,
-        registry.get_versions_from_with_demand(name, &source, freshness, demand),
+        registry.get_versions_within(name, &source, freshness, demand, deadline),
     )
     .await;
 
@@ -1005,6 +1010,7 @@ async fn fetch_and_classify_package(
                 Pick::Resolved(ResolvedPick {
                     version,
                     published_at,
+                    missing_publish_time,
                     ..
                 }) => {
                     let mut versions = PackageVersions::new(version, available)
@@ -1012,6 +1018,9 @@ async fn fetch_and_classify_package(
                         .with_publish_times(publish_times);
                     if let Some(published_at) = published_at {
                         versions = versions.with_published_at(published_at);
+                    }
+                    if let Some(missing) = missing_publish_time {
+                        versions = versions.with_missing_publish_time(missing);
                     }
                     if let Some(excluded) = gossip_excluded_version {
                         versions = versions.with_gossip_excluded_version(excluded);
@@ -1328,7 +1337,7 @@ fn in_use_floor(in_use_versions: &[ConcreteVersion], versions: &[Box<dyn Version
 
 /// Collects the versions that may stand in for `latest` while a release-age window holds it.
 ///
-/// Each entry is the ecosystem's own pick ([`Registry::select_latest_matching`]) among the
+/// Each entry is the ecosystem's own pick ([`Registry::prepare_selection`]) among the
 /// versions older than the previous one, so prereleases and the like are ranked by the
 /// ecosystem's rules rather than by list position. Windows (GOSSIP included) are judged at read
 /// time, not here. The search stops, marking the list truncated, at an ecosystem-unsafe pick (no
@@ -1357,13 +1366,13 @@ fn compute_cooldown_candidates(
     let mut entries: Vec<CooldownFallback> = Vec::new();
     let mut next = latest_at + 1;
     let mut previous = latest;
+    let selection = registry.prepare_selection(versions);
     // Bounds every turn, duplicates included: each one scans the rest of the list.
     for _ in 0..2 * MAX_COOLDOWN_CANDIDATES {
         let Some(rest) = versions.get(next..end).filter(|rest| !rest.is_empty()) else {
             return CooldownCandidates::new(entries, CandidatesEnd::Exhausted);
         };
-        let Some(pick) = registry.select_latest_matching(rest, wildcard_req, &selection_context)
-        else {
+        let Some(pick) = selection.select(next..end, wildcard_req, &selection_context) else {
             return CooldownCandidates::new(entries, CandidatesEnd::Exhausted);
         };
         let Some(candidate) = rest.get(pick) else {
@@ -1814,6 +1823,103 @@ mod tests {
         );
     }
 
+    /// Answers `get_versions_within` one millisecond before the deadline's cutoff and records
+    /// the deadline it was handed.
+    #[derive(Default)]
+    struct DeadlineRegistry {
+        seen: std::sync::Mutex<Vec<FetchDeadline>>,
+    }
+
+    impl deps_core::Registry for DeadlineRegistry {
+        fn get_versions<'a>(
+            &'a self,
+            _name: &'a deps_core::PackageName,
+        ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn Version>>>> {
+            Box::pin(async move { Ok(vec![]) })
+        }
+
+        fn get_versions_within<'a>(
+            &'a self,
+            _name: &'a deps_core::PackageName,
+            _source: &'a deps_core::parser::DependencySource,
+            _freshness: deps_core::freshness::FreshnessSettings,
+            _demand: deps_core::PublishTimeDemand,
+            deadline: FetchDeadline,
+        ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn Version>>>> {
+            self.seen.lock().unwrap().push(deadline);
+            Box::pin(async move {
+                tokio::time::sleep_until(
+                    deadline.lookup_cutoff() - std::time::Duration::from_millis(1),
+                )
+                .await;
+                let version = deps_core::test_util::MockVersion::new("1.0.0");
+                Ok(vec![Box::new(version) as Box<dyn Version>])
+            })
+        }
+
+        fn select_latest_matching(
+            &self,
+            versions: &[Box<dyn Version>],
+            _req: &deps_core::VersionReq,
+            _selection_context: &SelectionContext,
+        ) -> Option<usize> {
+            (!versions.is_empty()).then_some(0)
+        }
+
+        fn get_latest_matching<'a>(
+            &'a self,
+            _name: &'a deps_core::PackageName,
+            _req: &'a deps_core::VersionReq,
+            _selection_context: &'a SelectionContext,
+        ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Option<Box<dyn Version>>>>
+        {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn search_raw<'a>(
+            &'a self,
+            _query: &'a str,
+            _limit: usize,
+        ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn deps_core::Metadata>>>>
+        {
+            Box::pin(async move { Ok(vec![]) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_registry_gets_the_engine_deadline_and_its_cutoff_is_not_timed_out() {
+        let registry = Arc::new(DeadlineRegistry::default());
+        let started = tokio::time::Instant::now();
+
+        let result = fetch_latest_versions_parallel(
+            deps_core::EcosystemId::Go,
+            Arc::clone(&registry) as Arc<dyn deps_core::Registry>,
+            with_registry_source(vec![PackageName::new("pkg")]),
+            &HashMap::new(),
+            None,
+            deps_core::freshness::FreshnessSettings::default(),
+            deps_core::PublishTimeDemand::NotRequired,
+            secs(5),
+            conc(1),
+            &SelectionContext::none(),
+            None,
+        )
+        .await;
+
+        let seen = registry.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let timeout = secs(5).as_duration();
+        assert_eq!(
+            seen[0].lookup_cutoff(),
+            started + timeout.saturating_sub(timeout / 5)
+        );
+        assert_eq!(result.failed_count(), 0);
+        assert_eq!(
+            result.versions[&NormalizedName::for_test("pkg")].latest,
+            "1.0.0"
+        );
+    }
+
     #[tokio::test]
     async fn test_fetch_latest_versions_parallel_fast_packages_not_blocked() {
         use deps_core::{Metadata, Registry, Version};
@@ -2222,6 +2328,46 @@ mod tests {
             serde.published_at,
             Some(PublishTime::from_unix_secs(2_000)),
             "published_at must be 1.0.214's own timestamp, not the yanked 1.0.213 entry's"
+        );
+    }
+
+    /// A lost publish time must reach `PackageVersions`, or the cooldown reads the version as
+    /// old enough.
+    #[tokio::test]
+    async fn test_fetch_latest_versions_parallel_carries_the_lost_publish_time_of_latest() {
+        use deps_core::Registry;
+        use deps_core::test_util::MockVersion;
+
+        let registry: Arc<dyn Registry> = Arc::new(
+            deps_core::test_util::MockRegistry::new().with_versions(vec![
+                MockVersion::new("1.1.0")
+                    .with_missing_publish_time(deps_core::MissingPublishTime::LookupCut),
+                MockVersion::new("1.0.0"),
+            ]),
+        );
+
+        let result = fetch_latest_versions_parallel(
+            deps_core::EcosystemId::Go,
+            registry,
+            with_registry_source(vec![PackageName::new("serde")]),
+            &HashMap::new(),
+            None,
+            deps_core::freshness::FreshnessSettings::default(),
+            deps_core::PublishTimeDemand::NotRequired,
+            secs(10),
+            conc(10),
+            &SelectionContext::none(),
+            None,
+        )
+        .await;
+
+        let versions = result
+            .versions
+            .get(&NormalizedName::for_test("serde"))
+            .expect("serde should be fetched");
+        assert_eq!(
+            versions.missing_publish_time,
+            Some(deps_core::MissingPublishTime::LookupCut)
         );
     }
 

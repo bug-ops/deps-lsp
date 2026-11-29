@@ -12,7 +12,7 @@ use crate::document::{
     trigger_typosquat_prefetch_for_open_documents,
 };
 use crate::file_watcher;
-use crate::handlers::code_lens::{UpdateAllPolicy, update_all_edits};
+use crate::handlers::code_lens::{UpdateAllInput, UpdateAllPolicy, update_all_edits};
 use crate::handlers::{
     code_actions, code_lens, completion, diagnostics, document_link, hover, inlay_hints,
 };
@@ -2208,34 +2208,19 @@ impl Backend {
     /// the whole batch if its buffer moved between computation and apply — this closes
     /// the remaining race for clients that support it. Clients that don't advertise the
     /// capability get the plain `changes` map instead, which carries no version; for
-    /// those, this recompute-at-click-time step is the only staleness mitigation.
-    // `doc` is explicitly `drop`ped before every `.await` reachable from here; clippy's
-    // `await_holding_invalid_type` doesn't recognize a manual drop in this shape and flags
-    // it anyway. Verified false positive.
-    #[allow(clippy::await_holding_invalid_type)]
+    /// those, the command refuses a document whose version moved while it was planning.
     async fn execute_update_all_outdated(&self, uri: Uri) {
         let policy = UpdateAllPolicy::from_config(&*self.config.read().await);
-        let Some(doc) = self.state.get_document(&uri) else {
+        let Some(input) = UpdateAllInput::read(&self.state, &uri, policy).map(Arc::new) else {
             self.warn_update_all_outdated_not_ready().await;
             return;
         };
 
-        if !doc.is_ready_for_batch_update() {
-            drop(doc);
-            self.warn_update_all_outdated_not_ready().await;
-            return;
-        }
-
-        let Some(manifest) = doc.manifest() else {
-            tracing::warn!("No parse result for {:?}", uri);
-            drop(doc);
+        let version = input.version();
+        let Some(edits) = update_all_edits(input).await else {
             self.warn_update_all_outdated_not_ready().await;
             return;
         };
-
-        let edits = update_all_edits(&doc, manifest, &policy);
-        let version = doc.version;
-        drop(doc);
 
         if edits.is_empty() {
             // Not a failure — the document changed since the lens render, or the command
@@ -2258,6 +2243,13 @@ impl Backend {
             .and_then(|w| w.workspace_edit.as_ref())
             .and_then(|we| we.document_changes)
             .unwrap_or(false);
+
+        // The plain `changes` map carries no version, so a document that moved while the
+        // edits were planned is refused here.
+        if self.state.with_document(&uri, |doc| doc.version) != Some(version) {
+            self.warn_update_all_outdated_not_ready().await;
+            return;
+        }
 
         let edit = build_batch_workspace_edit(&uri, version, edits, supports_document_changes);
         self.apply_batch_edit(&uri, edit, "dependency updates")
@@ -6375,6 +6367,68 @@ let package = Package(
                 serde_json::from_value(message.params().expect("params").clone()).unwrap();
             assert_eq!(params.uri, canonical_uri);
             assert!(params.diagnostics.is_empty());
+        }
+
+        /// A `didChange` landing while the edits are planned must abort the command: the plain
+        /// `changes` map carries no version, so a client without `documentChanges` would apply
+        /// edits planned for another buffer.
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_aborts_when_the_document_moved() {
+            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            doc_state.update_cached_versions(
+                std::iter::once((
+                    NormalizedName::for_test("serde"),
+                    deps_core::PackageVersions::latest_only("2.0.0"),
+                ))
+                .collect(),
+            );
+            verify_latest(&mut doc_state, "serde", "2.0.0");
+            backend.state.update_document(uri.clone(), doc_state);
+
+            // The command reads the client capabilities after planning, so holding them for
+            // writing parks it exactly between the plan and the apply.
+            let capabilities = backend.client_capabilities.write().await;
+            let params = command_params(&uri);
+            let command = backend.execute_command(params);
+            tokio::pin!(command);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut command)
+                    .await
+                    .is_err(),
+                "the command must be waiting for the capabilities"
+            );
+            backend
+                .state
+                .documents
+                .get_mut(&uri)
+                .unwrap()
+                .set_version(Some(2));
+            drop(capabilities);
+            assert_eq!(command.await, Ok(None));
+
+            let message = next_client_message(&mut socket).await;
+            assert_eq!(
+                show_message_text(&message),
+                "deps-lsp: dependency data is not ready for this document"
+            );
         }
 
         /// Regression coverage for issue #1382: `apply_batch_edit`'s

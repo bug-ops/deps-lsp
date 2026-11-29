@@ -66,34 +66,3 @@ pub(super) fn is_absolute_document_link_target(target: &str) -> bool {
         || target.starts_with('\\')
         || matches!(target.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
-
-/// Lexically resolves `.`/`..` components in `path` without touching the filesystem — no
-/// `canonicalize`, no symlink resolution, since `generate_document_links` never opens the
-/// target, only publishes it as a clickable `DocumentLink`.
-///
-/// Assumes `path` is rooted: a `..` with nothing left to pop is simply dropped rather
-/// than kept as a literal component — the same clamp-at-root behavior a real filesystem
-/// gives `/..`. Keeping it (a prior version of this function did) produces a non-canonical
-/// path like `/../etc/shadow`: still rejected by the workspace-root containment check
-/// today, but a misleading tooltip if that check is ever skipped (#937 finding C2). Every
-/// call site upholds the assumption: the join-target call always sees `base_dir.join(...)`
-/// (rooted, since `base_dir` comes from the manifest's own file URI), and the
-/// workspace-root call site filters through [`is_absolute_document_link_target`] first
-/// (#937 finding R2) rather than `Path::is_absolute()` — the latter is platform-dependent
-/// (a POSIX-style root like `/project` is not "absolute" per `Path` on Windows, only
-/// "has_root"), which would silently skip containment for exactly that shape on Windows. A
-/// relative `path` isn't rejected here either way, it just won't clamp to a meaningful
-/// root.
-pub(super) fn lexically_normalize(path: &std::path::Path) -> std::path::PathBuf {
-    let mut result = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                result.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => result.push(other),
-        }
-    }
-    result
-}

@@ -457,7 +457,8 @@ pub struct ParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
-    /// Requirements the parser could not turn into a dependency (#2181), read by
+    /// Requirements the parser could not turn into a dependency (#2181) and wrong-typed
+    /// dependency sections (#2204), read by
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
 }
@@ -774,6 +775,7 @@ impl PypiParser {
             index_route: None,
             native_cooldown: None,
             uv_index: None,
+            rewrite_restriction: None,
         })
     }
 }
