@@ -258,8 +258,10 @@ that both windows clear, that has a known publish time and that is newer than th
   (for example a range requirement with no lock file, or an undated release in the way), when
   the eligible version is flagged by OSV, or when the in-use version is unknown.
 - A `latest` that is itself flagged or not yet verified is reported as such, as without a window.
-- For [Go](../ecosystems/go.md#when-a-date-cannot-be-checked), a `latest` whose publish time could
-  not be checked is held with no eligible version, and nothing writes it.
+- For [Go](../ecosystems/go.md#when-a-date-cannot-be-checked) and
+  [npm](../ecosystems/npm.md#when-publish-times-cannot-be-checked), a `latest` whose publish time
+  could not be checked is held with no eligible version, and neither the lens, "Update to" nor
+  `deps-cli update` writes it.
 - The lens plans held dependencies the same way `deps-cli update` does. The eligible version is
   written only when it passes the same checks as any other update, including a check that the
   edited requirement does not still admit a newer, withheld release.
@@ -281,7 +283,12 @@ dependency alone when:
   no eligible version under a hold that can be written safely;
 - it needs a substitute version but shares its name and name position with another dependency, so
   the two cannot be told apart;
-- it is one of [Poetry's multiple constraints](../ecosystems/pypi.md#poetry-multiple-constraints).
+- it is one of [Poetry's multiple constraints](../ecosystems/pypi.md#poetry-multiple-constraints);
+- it is a [`go.mod` `exclude` or replaced version](../ecosystems/go.md#versions-that-are-never-rewritten).
+
+If you edit the file while the command is running, or the server has not finished processing your
+latest edit, it applies nothing and warns
+`deps-lsp: the document changed, no dependency updates were applied; run the command again`.
 
 **Coverage caveat.** Before rewriting a dependency's declared version text, the feature
 verifies the manifest span it is about to edit actually *is* that version literal. Some

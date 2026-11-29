@@ -725,15 +725,41 @@ pub const fn normal_kind<T: ?Sized>(_dependency: &T) -> Option<DependencyKind> {
     Some(DependencyKind::Normal)
 }
 
-/// Why a bulk writer must never rewrite a dependency's declared requirement.
+/// Why a writer must not rewrite a dependency's declared requirement.
 ///
-/// Reported through [`Dependency::rewrite_restriction`].
+/// Reported through [`Dependency::rewrite_restriction`];
+/// [`Self::forbids_picked_rewrite`] tells which writers it stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewriteRestriction {
     /// The declaration is one of several constraints of the same package, each for its own
     /// environment (Poetry multiple constraints); writing one version into it would collapse
     /// the split.
     OneOfMultipleConstraints,
+    /// The declared version names one specific release for the manifest to act on (go.mod's
+    /// `exclude` and the left side of `replace`), not a requirement to keep current; moving it
+    /// would change what the directive applies to.
+    VersionSelector,
+}
+
+impl RewriteRestriction {
+    /// Whether even a per-position code action, where the user picks the single occurrence,
+    /// must leave the declaration alone. Bulk writers never rewrite a restricted declaration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::RewriteRestriction;
+    ///
+    /// assert!(RewriteRestriction::VersionSelector.forbids_picked_rewrite());
+    /// assert!(!RewriteRestriction::OneOfMultipleConstraints.forbids_picked_rewrite());
+    /// ```
+    #[must_use]
+    pub const fn forbids_picked_rewrite(self) -> bool {
+        match self {
+            Self::OneOfMultipleConstraints => false,
+            Self::VersionSelector => true,
+        }
+    }
 }
 
 /// Generic dependency trait.
@@ -748,11 +774,12 @@ pub trait Dependency: Send + Sync {
         None
     }
 
-    /// Why bulk writers must leave this declaration alone, `None` when they may rewrite it.
+    /// Why writers must leave this declaration alone, `None` when they may rewrite it.
     ///
     /// A restricted dependency is still checked and reported. The bulk planners (the "Update N
     /// outdated" lens, its command, `deps-cli update` and its `--security-only` mode) never write
-    /// it. Per-position code actions may, because there the user picks the single occurrence.
+    /// it. Per-position code actions may unless
+    /// [`RewriteRestriction::forbids_picked_rewrite`].
     fn rewrite_restriction(&self) -> Option<RewriteRestriction> {
         None
     }

@@ -122,8 +122,9 @@ pub fn exit_code(
 /// finding: [`crate::update::plan_updates`] now calls `dedup_applied_items` on itself, per
 /// FR-015, making this variant reachable from default-mode `update` for the first time; leaving
 /// it out of this exemption list regressed a scenario that exited clean before that change) —
-/// or [`Outcome::Skipped`] with reason [`SkipReason::NotInGroup`], an update `--group` left out
-/// on purpose.
+/// [`Outcome::Skipped`] with reason [`SkipReason::NotInGroup`], an update `--group` left out
+/// on purpose — or [`Outcome::Skipped`] with reason [`SkipReason::VersionSelector`], a
+/// declaration that is never rewritten (go.mod's `exclude` and `replace`).
 /// `1` if at least one item is
 /// [`Outcome::Skipped`] with reason [`SkipReason::NotSafelyEditable`],
 /// [`Outcome::RequiresLockfileUpdate`], or [`Outcome::Unfixable`] — these represent something

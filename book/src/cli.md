@@ -489,12 +489,16 @@ explicit choice.
     has no matching release in the repository's complete tag list (GitHub Actions, GitLab CI;
     for a GitLab `component:` include, its release list), so the pin cannot be rewritten and
     still points at the vulnerable commit, or (`--lockfile regenerate` with `--security-only`) the package manager would
-    resolve a version inside the freshness cooldown window once the edit is written, so the edit
+    resolve a version the freshness cooldown holds once the edit is written, so the edit
     is withheld. A missing, cold or truncated tag list cannot prove that, and is reported as no verified fix instead. For the
     last five causes (a yanked, confirmed-unsupported-requirement-shape, oversized-requirement,
     no-release-tag or withheld-by-cooldown fix target), the table's target column and JSON `target` field report
     that rejected version instead of staying empty, so the operator can see what was ruled out
     even though nothing was written.
+
+  A `go.mod`
+  [`exclude` or replaced version](ecosystems/go.md#versions-that-are-never-rewritten) is outside
+  these three outcomes: it is reported `skipped` and does not affect the exit code.
 
   For a registry that does not report yank status at all, the yank check is inert for that
   ecosystem (a documented limitation, not a bug) — such a dependency can still be classified
@@ -686,27 +690,30 @@ refused with exit `2`). `go get` may also raise the module's `require` line in `
 
 A tool that cannot pin an exact version (`npm update`, `pnpm update`, `pipenv upgrade --lock-only`
 and the like) may lock a newer in-range release that is still inside the freshness cooldown
-window, and `update` accepts such a pin only when that version is outside the window. When the tool
-lands inside it, `update` restores the lock files from the snapshot and withholds the held fixes:
+window, and `update` accepts such a pin only when that version is outside the window. A version
+whose publish-date lookup failed (see [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)
+and [Go](ecosystems/go.md#when-a-date-cannot-be-checked)) is held the same way. When the tool
+lands on a held version, `update` restores the lock files from the snapshot and withholds the held fixes:
 
 - A held lock-file-only pin stays `requires-lockfile-update` (exit `1`), with a reason that names
-  the resolved version and the window.
+  the resolved version and the window, or says its publish time could not be checked. Only a
+  version inside the window comes with the advice to rerun once it has cleared.
 - A held pin that edits the manifest is not written: the edit is removed from the manifest and the
-  reason names the resolved version and the window. In the default mode the item is `skipped`
-  (exit `0`), like any release the cooldown window holds back. With `--security-only` it is
+  reason names the resolved version and the same cause. In the default mode the item is `skipped`
+  (exit `0`), like any release the cooldown holds back. With `--security-only` it is
   `unfixable` (exit `1`) and its target shows in the `target` column.
 - The tool runs once more for the remaining pins, and their fixes apply.
 - When every pin is held, nothing is rerun: the manifest and the lock files stay unchanged and the
-  table's lockfile line reads `not applicable — every fix resolved to a version inside the
-  freshness cooldown window and was withheld`, and the JSON `lockfile.reason` is
+  table's lockfile line reads `not applicable — every fix resolved to a version the freshness
+  cooldown holds and was withheld`, and the JSON `lockfile.reason` is
   `all-withheld-by-cooldown`.
 
 With `--open-pr`, a withheld fix and its version never reach the proposal; a run that settles
 nothing opens none.
 
 The run fails with `cooldown-held-version` (exit `2`, lock files restored) only when the manifest
-changed during the run (or cannot be rewritten), or when the single retry lands inside the window again. A manifest edit that the retry holds is written back out of the manifest before the run fails, so it is not left applied. A version without
-a known publish time, or any version with freshness disabled, is not held back, and a
+changed during the run (or cannot be rewritten), or when the single retry lands on a held version again. A manifest edit that the retry holds is written back out of the manifest before the run fails, so it is not left applied. A version without
+a known publish time (unless its lookup failed), or any version with freshness disabled, is not held back, and a
 cooldown-fallback target is unaffected because it is pinned exactly. `update` checks the window
 itself; the package manager's own cooldown setting is not consulted.
 
@@ -789,7 +796,7 @@ unambiguous entry or no original request to restore, or does not parse), and the
 `lock-state-drift` means a Gradle lock regeneration or layout migration would have changed the locked
 coordinates of a module other than the pinned ones. `fallback-pin-not-kept` means a cooldown-fallback pin could not be kept in
 the lock (Yarn Berry or Deno re-key refused or failed), and the lock file is restored.
-`cooldown-held-version` means the tool locked a version inside the freshness cooldown window and
+`cooldown-held-version` means the tool locked a version the freshness cooldown holds and
 the single retry without the held pins held again, or the manifest changed during the run or could not be rewritten; the
 lock files are restored.
 The report carries the first held package as `package` and its version as `found`, and a `held`
@@ -1034,7 +1041,7 @@ writing.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown, including a Go `latest` whose [publish time could not be checked](ecosystems/go.md#when-a-date-cannot-be-checked) (reported as a `skipped` outcome, see above) |
+| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, a `--security-only` skip of a [`go.mod` version that is never rewritten](ecosystems/go.md#versions-that-are-never-rewritten), or a version held back by the default-mode freshness cooldown, including a Go or npm `latest` whose publish time could not be checked ([Go](ecosystems/go.md#when-a-date-cannot-be-checked), [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)) (reported as a `skipped` outcome, see above) |
 | `1` | At least one item the run *wanted* to fix but could not — an unsafe/unrecognized span, one of Poetry's multiple constraints, `requires-lockfile-update`, `unfixable`, or a cooldown-fallback candidate that was itself OSV-flagged/unverified (also under a package manager's release-age window) |
 | `2` | Execution error — a failed `--lockfile regenerate` step (report still printed), not a single recognized manifest, a registry required to classify the manifest was unreachable, a write/read failure, a symlinked manifest path (refused before any read, not just before the write), stale content detected before write, or `--security-only` combined with `network.offline`/vulnerability scanning disabled |
 

@@ -13,9 +13,9 @@ use deps_core::net_policy::RegistryTrust;
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
-    DepsError, EcosystemId, EgressTier, HOVER_RECENT_VERSIONS, HttpCache, PublishTime,
-    PublishTimeDemand, RegistryEndpoint, RequestHeader, Result, SafePathSegment, SegmentedPathName,
-    not_found_or as core_not_found_or,
+    DepsError, EcosystemId, EgressTier, HOVER_RECENT_VERSIONS, HttpCache, MissingPublishTime,
+    PublishTime, PublishTimeDemand, RegistryEndpoint, RequestHeader, Result, SafePathSegment,
+    SegmentedPathName, not_found_or as core_not_found_or,
     parser::DependencySource,
     registry::{KeyShape, register_capped_with_occupied},
 };
@@ -56,6 +56,13 @@ const ABBREVIATED_ACCEPT: &str = "application/vnd.npm.install-v1+json";
 /// brand-new release promptly, independent of this TTL.
 const PUBLISH_TIMES_TTL: Duration = Duration::from_hours(1);
 
+/// How long a [`CutCause::Transient`] lookup is trusted before a retry.
+///
+/// Much shorter than [`PUBLISH_TIMES_TTL`] so a transient failure does not hold updates for an
+/// hour. A [`CutCause::Permanent`] one keeps the full TTL, since retrying would only download
+/// the same unusable packument again.
+const PUBLISH_TIMES_TRANSIENT_CUT_TTL: Duration = Duration::from_mins(5);
+
 /// Cap on the number of packages [`NpmRegistry::publish_times`] retains derived maps for.
 /// Not a copy of `HttpCache::evict_entries`'s byte-budget eviction — [`parse_package_times`]
 /// retains only entries whose version is in the package's actual published-version list
@@ -78,7 +85,7 @@ const PUBLISH_TIMES_MAX_ENTRIES: usize = 256;
 /// entire outer budget and lose the package's whole version list ("Registry lookup
 /// failed") where it previously succeeded. Mirrors `deps-swift`'s
 /// `RELEASE_DATES_FETCH_TIMEOUT` pattern: elapsing this timeout is treated the same as
-/// any other fetch failure — an empty map, never propagated as an error.
+/// any other fetch failure — [`PublishTimes::LookupCut`], never propagated as an error.
 ///
 /// This is a mitigation, not a structural bound: it is a fixed, independent cap, not
 /// derived from whatever outer budget remains after the abbreviated fetch that runs first
@@ -214,6 +221,44 @@ fn not_found_or(err: DepsError, name: &str) -> DepsError {
     core_not_found_or(err, name, REGISTRY, &[])
 }
 
+/// Why a publish-time lookup delivered nothing, which decides how soon retrying is worthwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutCause {
+    /// The request failed or timed out; a retry may succeed.
+    Transient,
+    /// The packument itself is unusable (over the size limit or unparseable).
+    Permanent,
+}
+
+impl CutCause {
+    const fn of_fetch_error(error: &DepsError) -> Self {
+        if matches!(error, DepsError::ResponseTooLarge { .. }) {
+            Self::Permanent
+        } else {
+            Self::Transient
+        }
+    }
+}
+
+/// Outcome of one full-packument publish-time lookup.
+#[derive(Debug, Clone)]
+enum PublishTimes {
+    /// The packument was read; a version absent from the map has no recorded publish time.
+    Known(Arc<HashMap<String, PublishTime>>),
+    /// The lookup was started and delivered nothing (fetch error, size limit, timeout or parse
+    /// error), so every version's age is unknown.
+    LookupCut(CutCause),
+}
+
+impl PublishTimes {
+    const fn ttl(&self) -> Duration {
+        match self {
+            Self::Known(_) | Self::LookupCut(CutCause::Permanent) => PUBLISH_TIMES_TTL,
+            Self::LookupCut(CutCause::Transient) => PUBLISH_TIMES_TRANSIENT_CUT_TTL,
+        }
+    }
+}
+
 /// A TTL'd, derived `{version -> PublishTime}` map built from one package's full packument,
 /// plus the top-8 version set it was built against.
 ///
@@ -223,9 +268,10 @@ fn not_found_or(err: DepsError, name: &str) -> DepsError {
 /// absent from the registry's `time` field: restamping `fetched_at` would clear the TTL
 /// disjunct but leave the miss disjunct true on every subsequent call, causing an unbounded
 /// refetch loop on the per-keystroke completion path.
+#[derive(Debug)]
 struct CachedTimes {
     fetched_at: Instant,
-    times: Arc<HashMap<String, PublishTime>>,
+    times: PublishTimes,
     top_seen: Box<[String]>,
 }
 
@@ -492,31 +538,31 @@ impl NpmRegistry {
     /// is. `current_top8` is used *only* for the TTL-invalidation predicate and `top_seen`,
     /// never for retention.
     ///
-    /// Never fails the caller: a fetch or parse error degrades to an empty map, logged at
-    /// `debug` — ages vanish, the version list (already fetched via [`Self::get_versions`])
-    /// does not.
+    /// Never fails the caller: a fetch or parse error yields [`PublishTimes::LookupCut`], logged
+    /// at `debug` — the version list (already fetched via [`Self::get_versions`]) is kept and a
+    /// cooldown holds it.
     async fn publish_times(
         &self,
         name: &str,
         all_versions: &[String],
         current_top8: &[String],
-    ) -> Arc<HashMap<String, PublishTime>> {
+    ) -> PublishTimes {
         if let Some(cached) = self.publish_times.get(name)
             && !publish_times_stale(&cached, Instant::now(), current_top8)
         {
-            return Arc::clone(&cached.times);
+            return cached.times.clone();
         }
 
         if self.publish_times.len() >= PUBLISH_TIMES_MAX_ENTRIES {
             self.evict_publish_times();
         }
 
-        let times = Arc::new(self.fetch_publish_times(name, all_versions).await);
+        let times = self.fetch_publish_times(name, all_versions).await;
         self.publish_times.insert(
             name.to_string(),
             CachedTimes {
                 fetched_at: Instant::now(),
-                times: Arc::clone(&times),
+                times: times.clone(),
                 top_seen: current_top8.to_vec().into_boxed_slice(),
             },
         );
@@ -536,17 +582,13 @@ impl NpmRegistry {
     /// pseudo-entries, which are never queried (lookups are always by a real version
     /// string), for free. Callers pass the package's full version list here, not just the
     /// top-8 window, so npm's coverage has no NuGet-style tail gap.
-    async fn fetch_publish_times(
-        &self,
-        name: &str,
-        known_versions: &[String],
-    ) -> HashMap<String, PublishTime> {
+    async fn fetch_publish_times(&self, name: &str, known_versions: &[String]) -> PublishTimes {
         // Only reachable from `get_versions_with`, after `get_versions` already validated
         // `name` via `safe_name_segments` — an error here is unreachable in practice, but
-        // still degrades to the same "no publish times" outcome as any other fetch failure
+        // still degrades to the same cut-lookup outcome as any other fetch failure
         // rather than panicking.
         let Ok(segments) = safe_name_segments(name) else {
-            return HashMap::new();
+            return PublishTimes::LookupCut(CutCause::Permanent);
         };
         let url = versions_url(&self.registry_base, segments);
         let headers = [RequestHeader::Accept("application/json")];
@@ -568,7 +610,7 @@ impl NpmRegistry {
             Ok(Ok(body)) => body,
             Ok(Err(e)) => {
                 tracing::debug!(package = %deps_core::net_policy::redact_declaration_key(name), error = %e, "full packument fetch failed, publish times unavailable");
-                return HashMap::new();
+                return PublishTimes::LookupCut(CutCause::of_fetch_error(&e));
             }
             Err(_) => {
                 tracing::debug!(
@@ -576,15 +618,15 @@ impl NpmRegistry {
                     timeout_secs = PUBLISH_TIMES_FETCH_TIMEOUT.as_secs(),
                     "full packument fetch timed out, publish times unavailable"
                 );
-                return HashMap::new();
+                return PublishTimes::LookupCut(CutCause::Transient);
             }
         };
 
         match parse_package_times(&body, known_versions) {
-            Ok(times) => times,
+            Ok(times) => PublishTimes::Known(Arc::new(times)),
             Err(e) => {
                 tracing::debug!(package = %deps_core::net_policy::redact_declaration_key(name), error = %e, "full packument parse failed, publish times unavailable");
-                HashMap::new()
+                PublishTimes::LookupCut(CutCause::Permanent)
             }
         }
     }
@@ -743,6 +785,7 @@ fn parse_package_metadata(data: &[u8]) -> Result<Vec<NpmVersion>> {
                     version: version.into(),
                     deprecation: NpmDeprecation::from_registry_field(meta.deprecated.as_deref()),
                     published_at: None,
+                    missing_publish_time: None,
                 },
                 parsed,
             ))
@@ -798,18 +841,18 @@ fn top_n(versions: &[NpmVersion], n: usize) -> Box<[String]> {
         .collect()
 }
 
-/// Whether a [`CachedTimes`] entry must be refetched: expired by TTL, **or** the top-8 set
-/// it was built against no longer matches `current_top8`.
+/// Whether a [`CachedTimes`] entry must be refetched: expired by its outcome's TTL, **or** the
+/// top-8 set it was built against no longer matches `current_top8`.
 ///
-/// Deliberately reads only `cached.fetched_at`/`cached.top_seen`, never `cached.times`'
-/// contents — comparing the *input* set this way is what makes the predicate self-limiting.
-/// An earlier design invalidated on "a top-8 version is missing from `times`" instead, which
-/// cannot self-limit: a version permanently absent from the registry's `time` field would
-/// stay a miss on every call, restamping `fetched_at` only clears the TTL half of the `||`,
-/// and the result is an unbounded refetch loop on the per-keystroke completion path. This
-/// predicate cannot regress into that shape because it has no way to see `times` at all.
+/// Deliberately never reads the cached map's contents (only the outcome kind, for its TTL):
+/// comparing the *input* set this way is what makes the predicate self-limiting. An earlier
+/// design invalidated on "a top-8 version is missing from `times`" instead, which cannot
+/// self-limit: a version permanently absent from the registry's `time` field would stay a miss
+/// on every call, restamping `fetched_at` only clears the TTL half of the `||`, and the result
+/// is an unbounded refetch loop on the per-keystroke completion path. This predicate cannot
+/// regress into that shape because it never looks inside the map.
 fn publish_times_stale(cached: &CachedTimes, now: Instant, current_top8: &[String]) -> bool {
-    now.saturating_duration_since(cached.fetched_at) >= PUBLISH_TIMES_TTL
+    now.saturating_duration_since(cached.fetched_at) >= cached.times.ttl()
         || current_top8 != &*cached.top_seen
 }
 
@@ -999,13 +1042,19 @@ fn boxed_versions(versions: Vec<NpmVersion>) -> Vec<Box<dyn deps_core::Version>>
         .collect()
 }
 
-/// Attaches `published_at` to each version whose string matches an entry in `times`.
+/// Attaches `published_at` to each version whose string matches an entry in `times`, or marks
+/// every version [`MissingPublishTime::LookupCut`] when the lookup was cut.
 ///
-/// A version present in `versions` but absent from `times` is not an error: it simply keeps
-/// `published_at == None`. Order and set of `versions` are untouched (FR-006 guard).
-fn attach_publish_times(versions: &mut [NpmVersion], times: &HashMap<String, PublishTime>) {
+/// A version present in `versions` but absent from a known map is not an error: it simply keeps
+/// `published_at == None`, unmarked. Order and set of `versions` are untouched (FR-006 guard).
+fn attach_publish_times(versions: &mut [NpmVersion], times: &PublishTimes) {
     for v in versions {
-        v.published_at = times.get(v.version.as_str()).copied();
+        match times {
+            PublishTimes::Known(known) => v.published_at = known.get(v.version.as_str()).copied(),
+            PublishTimes::LookupCut(_) => {
+                v.missing_publish_time = Some(MissingPublishTime::LookupCut);
+            }
+        }
     }
 }
 
@@ -1650,11 +1699,13 @@ mod tests {
                     version: "2.0.0".into(),
                     deprecation: NpmDeprecation::Deprecated(None),
                     published_at: None,
+                    missing_publish_time: None,
                 }),
                 Box::new(NpmVersion {
                     version: "1.0.0".into(),
                     deprecation: NpmDeprecation::Active,
                     published_at: None,
+                    missing_publish_time: None,
                 }),
             ];
             req: "*";
@@ -1681,11 +1732,13 @@ mod tests {
                 version: "1.3.0".into(),
                 deprecation: NpmDeprecation::Deprecated(None),
                 published_at: None,
+                missing_publish_time: None,
             }),
             Box::new(NpmVersion {
                 version: "1.2.0".into(),
                 deprecation: NpmDeprecation::Deprecated(None),
                 published_at: None,
+                missing_publish_time: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -1707,6 +1760,7 @@ mod tests {
             version: "1.0.0".into(),
             deprecation: NpmDeprecation::Deprecated(None),
             published_at: None,
+            missing_publish_time: None,
         })];
         let req = VersionReq::new("");
         assert_eq!(
@@ -1732,11 +1786,13 @@ mod tests {
                 version: "19.2.0-canary.1".into(),
                 deprecation: NpmDeprecation::Active,
                 published_at: None,
+                missing_publish_time: None,
             }),
             Box::new(NpmVersion {
                 version: "19.1.0".into(),
                 deprecation: NpmDeprecation::Active,
                 published_at: None,
+                missing_publish_time: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -1760,11 +1816,13 @@ mod tests {
                 version: "2.0.0-alpha".into(),
                 deprecation: NpmDeprecation::Active,
                 published_at: None,
+                missing_publish_time: None,
             }),
             Box::new(NpmVersion {
                 version: "1.0.0-beta".into(),
                 deprecation: NpmDeprecation::Active,
                 published_at: None,
+                missing_publish_time: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -1811,6 +1869,7 @@ mod tests {
             version: "1.0.0".into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         })];
         let oversized = oversized_parseable_range();
         let req = VersionReq::new(&oversized);
@@ -1833,6 +1892,7 @@ mod tests {
             version: at_cap.clone().into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         })];
         let req = VersionReq::new(&at_cap);
         assert_eq!(
@@ -1859,6 +1919,7 @@ mod tests {
             version: "1.0.0".into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         })];
         for requirement in ["~*", "~x", "~X", "=*", "~>x.2.3"] {
             let req = VersionReq::new(requirement);
@@ -2079,6 +2140,7 @@ mod tests {
                         NpmDeprecation::Active
                     },
                     published_at: None,
+                    missing_publish_time: None,
                 }) as Box<dyn deps_core::Version>
             })
             .collect();
@@ -2247,6 +2309,7 @@ mod tests {
             version: s.into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         }
     }
 
@@ -2276,7 +2339,7 @@ mod tests {
             "1.0.0".to_string(),
             PublishTime::parse_rfc3339("2020-01-01T00:00:00Z").unwrap(),
         );
-        attach_publish_times(&mut versions, &times);
+        attach_publish_times(&mut versions, &PublishTimes::Known(Arc::new(times)));
         assert_eq!(
             versions[0].published_at,
             PublishTime::parse_rfc3339("2020-01-01T00:00:00Z")
@@ -2290,7 +2353,7 @@ mod tests {
     #[test]
     fn test_attach_publish_times_empty_map_leaves_all_none() {
         let mut versions = vec![npm_v("1.0.0"), npm_v("2.0.0")];
-        attach_publish_times(&mut versions, &HashMap::new());
+        attach_publish_times(&mut versions, &PublishTimes::Known(Arc::default()));
         assert!(versions.iter().all(|v| v.published_at.is_none()));
     }
 
@@ -2403,7 +2466,7 @@ mod tests {
     fn cached_times(top_seen: &[&str]) -> CachedTimes {
         CachedTimes {
             fetched_at: Instant::now(),
-            times: Arc::new(HashMap::new()),
+            times: PublishTimes::Known(Arc::default()),
             top_seen: top_seen.iter().map(|s| (*s).to_string()).collect(),
         }
     }
@@ -2439,7 +2502,7 @@ mod tests {
         // unchanged and TTL hasn't expired — otherwise a version absent from the registry's
         // `time` field would refetch forever.
         let cached = cached_times(&["9.0.0-missing", "1.0.0"]);
-        assert!(cached.times.is_empty());
+        assert_matches!(&cached.times, PublishTimes::Known(times) if times.is_empty());
         let current = vec!["9.0.0-missing".to_string(), "1.0.0".to_string()];
         // Repeated calls, as completion would issue on every keystroke: never stale.
         for _ in 0..10 {
@@ -2458,7 +2521,7 @@ mod tests {
                 fetched_at: Instant::now()
                     .checked_sub(PUBLISH_TIMES_TTL + Duration::from_secs(1))
                     .unwrap(),
-                times: Arc::new(HashMap::new()),
+                times: PublishTimes::Known(Arc::default()),
                 top_seen: Box::new([]),
             },
         );
@@ -2466,7 +2529,7 @@ mod tests {
             "fresh".to_string(),
             CachedTimes {
                 fetched_at: Instant::now(),
-                times: Arc::new(HashMap::new()),
+                times: PublishTimes::Known(Arc::default()),
                 top_seen: Box::new([]),
             },
         );
@@ -2485,7 +2548,7 @@ mod tests {
                 format!("pkg-{i}"),
                 CachedTimes {
                     fetched_at: Instant::now(),
-                    times: Arc::new(HashMap::new()),
+                    times: PublishTimes::Known(Arc::default()),
                     top_seen: Box::new([]),
                 },
             );
@@ -2514,7 +2577,7 @@ mod tests {
             "widget".to_string(),
             CachedTimes {
                 fetched_at: Instant::now(),
-                times: Arc::clone(&times),
+                times: PublishTimes::Known(Arc::clone(&times)),
                 top_seen: vec!["1.0.0".to_string()].into_boxed_slice(),
             },
         );
@@ -2524,7 +2587,7 @@ mod tests {
             .publish_times("widget", &current_top8, &current_top8)
             .await;
 
-        assert!(Arc::ptr_eq(&result, &times));
+        assert_matches!(result, PublishTimes::Known(cached) if Arc::ptr_eq(&cached, &times));
     }
 
     /// H1: `fetch_publish_times`'s internal timeout must stay strictly tighter than the
@@ -2543,6 +2606,13 @@ mod tests {
 
     // --- publish_times / get_versions_with: end-to-end via mockito (S3 — the mandatory
     // plan §5 hit-count regression guards) ---
+
+    fn known(times: PublishTimes) -> Arc<HashMap<String, PublishTime>> {
+        match times {
+            PublishTimes::Known(times) => times,
+            PublishTimes::LookupCut(_) => panic!("publish-time lookup was cut"),
+        }
+    }
 
     fn full_packument_body(entries: &[(&str, &str)]) -> String {
         let time_entries: Vec<String> = entries
@@ -2581,7 +2651,7 @@ mod tests {
         ];
 
         for _ in 0..10 {
-            let times = registry.publish_times("widget", &top8, &top8).await;
+            let times = known(registry.publish_times("widget", &top8, &top8).await);
             assert!(!times.contains_key("3.0.0-missing"));
             assert!(times.contains_key("2.0.0"));
         }
@@ -2601,7 +2671,7 @@ mod tests {
             "widget".to_string(),
             CachedTimes {
                 fetched_at: Instant::now(),
-                times: Arc::new(HashMap::new()),
+                times: PublishTimes::Known(Arc::default()),
                 top_seen: vec!["1.0.0".to_string()].into_boxed_slice(),
             },
         );
@@ -2621,7 +2691,7 @@ mod tests {
 
         let new_top8 = vec!["2.0.0".to_string(), "1.0.0".to_string()];
 
-        let first = registry.publish_times("widget", &new_top8, &new_top8).await;
+        let first = known(registry.publish_times("widget", &new_top8, &new_top8).await);
         assert!(first.contains_key("2.0.0"));
 
         // Repeated calls with the now-current top8: no further refetch.
@@ -2778,6 +2848,233 @@ mod tests {
         full_mock.assert_async().await;
     }
 
+    // --- #2212: a cut publish-time lookup fails the cooldown closed ---
+
+    /// Versions `2.0.0`/`1.0.0` from a mock registry whose full packument answers
+    /// `full_status` with `full_body`.
+    async fn versions_with_full_packument(
+        full_status: usize,
+        full_body: &str,
+        freshness: deps_core::FreshnessSettings,
+    ) -> Vec<Box<dyn deps_core::Version>> {
+        use deps_core::{PackageName, Registry};
+
+        let mut server = mockito::Server::new_async().await;
+        let registry =
+            NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url());
+        let _abbrev_mock = server
+            .mock("GET", "/widget")
+            .match_header("accept", ABBREVIATED_ACCEPT)
+            .with_status(200)
+            .with_body(r#"{"versions": {"1.0.0": {}, "2.0.0": {}}}"#)
+            .create_async()
+            .await;
+        let _full_mock = server
+            .mock("GET", "/widget")
+            .match_header("accept", "application/json")
+            .with_status(full_status)
+            .with_body(full_body)
+            .create_async()
+            .await;
+
+        Registry::get_versions_with(&registry, &PackageName::new("widget"), freshness)
+            .await
+            .unwrap()
+    }
+
+    fn latest_is_held_as_unknown(latest: &dyn deps_core::Version) -> bool {
+        use deps_core::lsp_helpers::{
+            CooldownBlocker, CooldownDisposition, NewestEligible, PackageVersions,
+            cooldown_disposition,
+        };
+
+        let mut cached = PackageVersions::latest_only(latest.version_string().as_str());
+        if let Some(missing) = latest.missing_publish_time() {
+            cached = cached.with_missing_publish_time(missing);
+        }
+        matches!(
+            cooldown_disposition(
+                &cached,
+                &deps_core::NormalizedName::for_test("widget"),
+                deps_core::FreshnessSettings::default(),
+                None,
+                None,
+                PublishTime::from_unix_secs(2_000_000_000),
+            ),
+            CooldownDisposition::Blocked {
+                by: CooldownBlocker::PublishTimeUnknown,
+                newest: NewestEligible::Undetermined,
+            }
+        )
+    }
+
+    #[tokio::test]
+    async fn test_cut_publish_time_lookup_marks_every_version_and_holds_latest() {
+        let oversized = " ".repeat(32 * 1024 * 1024 + 1);
+        for (status, body) in [(500, ""), (200, oversized.as_str()), (200, "not json")] {
+            let versions =
+                versions_with_full_packument(status, body, deps_core::FreshnessSettings::default())
+                    .await;
+
+            assert_eq!(versions.len(), 2);
+            assert!(versions.iter().all(|v| v.published_at().is_none()
+                && v.missing_publish_time() == Some(MissingPublishTime::LookupCut)));
+            assert!(latest_is_held_as_unknown(versions[0].as_ref()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_successful_lookup_without_time_entry_is_unmarked() {
+        for body in ["{}", r#"{"time": {"1.0.0": "2020-01-01T00:00:00Z"}}"#] {
+            let versions =
+                versions_with_full_packument(200, body, deps_core::FreshnessSettings::default())
+                    .await;
+
+            assert!(versions.iter().all(|v| v.missing_publish_time().is_none()));
+            assert!(!latest_is_held_as_unknown(versions[0].as_ref()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_disabled_freshness_never_marks_a_missing_publish_time() {
+        let versions =
+            versions_with_full_packument(500, "", deps_core::FreshnessSettings::Disabled).await;
+
+        assert!(versions.iter().all(|v| v.missing_publish_time().is_none()));
+    }
+
+    #[test]
+    fn test_publish_times_stale_only_a_transient_cut_expires_early() {
+        let current = vec!["1.0.0".to_string()];
+        let mut cached = cached_times(&["1.0.0"]);
+        let later = cached.fetched_at + PUBLISH_TIMES_TRANSIENT_CUT_TTL;
+        assert!(!publish_times_stale(&cached, later, &current));
+
+        cached.times = PublishTimes::LookupCut(CutCause::Permanent);
+        assert!(!publish_times_stale(&cached, later, &current));
+        assert!(publish_times_stale(
+            &cached,
+            cached.fetched_at + PUBLISH_TIMES_TTL,
+            &current
+        ));
+
+        cached.times = PublishTimes::LookupCut(CutCause::Transient);
+        assert!(publish_times_stale(&cached, later, &current));
+        assert!(!publish_times_stale(&cached, cached.fetched_at, &current));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_publish_times_types_the_cut_cause() {
+        let oversized = " ".repeat(32 * 1024 * 1024 + 1);
+        for (status, body, expected) in [
+            (500, "", CutCause::Transient),
+            (404, "", CutCause::Transient),
+            (200, oversized.as_str(), CutCause::Permanent),
+            (200, "not json", CutCause::Permanent),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let registry =
+                NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url());
+            let _mock = server
+                .mock("GET", "/widget")
+                .with_status(status)
+                .with_body(body)
+                .create_async()
+                .await;
+
+            let times = registry.fetch_publish_times("widget", &[]).await;
+
+            assert_matches!(
+                times,
+                PublishTimes::LookupCut(cause) if cause == expected,
+                "status {status}: {times:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cut_lookup_is_cached_and_not_refetched_within_its_ttl() {
+        for (status, body) in [(500, ""), (200, "not json")] {
+            let mut server = mockito::Server::new_async().await;
+            let registry =
+                NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url());
+            let mock = server
+                .mock("GET", "/widget")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let top8 = vec!["1.0.0".to_string()];
+
+            for _ in 0..3 {
+                let times = registry.publish_times("widget", &top8, &top8).await;
+                assert_matches!(times, PublishTimes::LookupCut(_));
+            }
+
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_hung_full_packument_times_out_as_a_transient_cut() {
+        // Never accepted: the connection completes in the backlog and no response ever comes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let registry = NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), base);
+        let started = tokio::time::Instant::now();
+
+        let times = registry.fetch_publish_times("widget", &[]).await;
+
+        assert!(started.elapsed() >= PUBLISH_TIMES_FETCH_TIMEOUT);
+        assert!(started.elapsed() < PUBLISH_TIMES_FETCH_TIMEOUT + Duration::from_secs(1));
+        assert_matches!(times, PublishTimes::LookupCut(CutCause::Transient));
+    }
+
+    #[tokio::test]
+    async fn test_offline_full_packument_lookup_marks_cached_versions() {
+        use deps_core::{FreshnessSettings, PackageName, Registry};
+
+        let mut server = mockito::Server::new_async().await;
+        let cache = Arc::new(HttpCache::new());
+        let registry = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), server.url());
+        let abbrev_mock = server
+            .mock("GET", "/widget")
+            .match_header("accept", ABBREVIATED_ACCEPT)
+            .with_status(200)
+            .with_body(r#"{"versions": {"1.0.0": {}}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let full_mock = server
+            .mock("GET", "/widget")
+            .match_header("accept", "application/json")
+            .expect(0)
+            .create_async()
+            .await;
+        let name = PackageName::new("widget");
+        Registry::get_versions(&registry, &name).await.unwrap();
+        cache.set_offline(deps_core::NetworkMode::Offline);
+
+        let versions = Registry::get_versions_with(&registry, &name, FreshnessSettings::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            versions[0].missing_publish_time(),
+            Some(MissingPublishTime::LookupCut)
+        );
+        assert_matches!(
+            registry.publish_times.get("widget").as_deref(),
+            Some(CachedTimes {
+                times: PublishTimes::LookupCut(CutCause::Transient),
+                ..
+            })
+        );
+        abbrev_mock.assert_async().await;
+        full_mock.assert_async().await;
+    }
+
     // --- #312: clone shares publish_times/HttpCache, which DenoRegistry::with_npm relies
     // on to dedupe the full-packument fetch for a package in both package.json and deno.json ---
 
@@ -2857,11 +3154,11 @@ mod tests {
         let registry = NpmRegistry::new(Arc::new(HttpCache::new()));
         let top8 = vec!["4.18.2".to_string()];
 
-        let first = registry.publish_times("express", &top8, &top8).await;
+        let first = known(registry.publish_times("express", &top8, &top8).await);
         assert!(!first.is_empty());
 
         // Within TTL and unchanged top-8: must return the identical Arc, not refetch.
-        let second = registry.publish_times("express", &top8, &top8).await;
+        let second = known(registry.publish_times("express", &top8, &top8).await);
         assert!(Arc::ptr_eq(&first, &second));
     }
 

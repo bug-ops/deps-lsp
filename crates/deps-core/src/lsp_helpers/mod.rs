@@ -26,6 +26,7 @@ mod code_actions;
 mod code_lenses;
 mod diagnostics;
 pub mod exemption;
+mod fallback_batch;
 mod formatted_dependency;
 mod formatter;
 mod git_pin;
@@ -43,6 +44,8 @@ mod in_use_version;
 mod inlay_hints;
 mod interactive_fetch;
 mod mutable_ref_pin;
+#[cfg(all(test, feature = "lsp-responses"))]
+mod native_cut_tests;
 mod probe_pass;
 mod sha_comment;
 mod suppression;
@@ -179,6 +182,8 @@ pub use version_data::{
     CachedVersionsMap, LockCandidates, ResolvedCandidatesMap, ResolvedVersionsMap, VersionData,
 };
 use version_grammar::matcher_of;
+
+pub(crate) use fallback_batch::{GuardCandidate, verify_candidates};
 pub use version_grammar::{
     CandidateSet, SemverGrammar, VersionGrammar, grammar_candidates, grammar_matcher,
 };
@@ -343,12 +348,14 @@ pub enum CooldownBlocker {
 /// FR-011's read-time evaluation requirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CooldownDisposition<'a> {
-    /// The freshness feature is disabled — cooldown has no effect at all.
+    /// The freshness feature is disabled and no native window holds `latest`.
     NotEvaluated,
     /// `latest` is not blocked by cooldown (no GOSSIP verdict, or a past one; no active local
     /// heuristic result).
     Cleared,
-    /// `latest` is currently blocked by the freshness cooldown.
+    /// `latest` is currently blocked by the freshness cooldown, or a native window applies
+    /// but its publish date could not be checked ([`CooldownBlocker::PublishTimeUnknown`],
+    /// reported even with freshness disabled).
     Blocked {
         /// What blocked `latest`.
         by: CooldownBlocker,
@@ -590,6 +597,18 @@ pub fn cooldown_disposition<'a>(
         return CooldownDisposition::NativeHeld {
             cooldown: gate.cooldown(),
             newest: newest(),
+        };
+    }
+    if native.is_some_and(|gate| {
+        gate.is_unverifiable(
+            versions.published_at_of(&versions.latest),
+            versions.missing_publish_time_of(&versions.latest),
+            &versions.latest,
+        )
+    }) {
+        return CooldownDisposition::Blocked {
+            by: CooldownBlocker::PublishTimeUnknown,
+            newest: NewestEligible::Undetermined,
         };
     }
     if !freshness.is_enabled() {
@@ -997,29 +1016,46 @@ pub fn fallback_edit_excludes_newer(
     fallback: &ConcreteVersion,
     available: &[ConcreteVersion],
 ) -> FallbackEditVerdict {
+    match GuardCandidate::new(formatter, dep, candidate.clone(), fallback, available) {
+        Ok(guarded) => verify_candidates(formatter, reparse, content, &[guarded])
+            .pop()
+            .unwrap_or(FallbackEditVerdict::Rejected(
+                FallbackEditRejection::ReparseFailed,
+            )),
+        Err(reason) => FallbackEditVerdict::Rejected(reason),
+    }
+}
+
+/// Phase 1 of [`fallback_edit_excludes_newer`]: every check that needs no reparse. Returns the
+/// `available` entries strictly newer than `fallback`, for phase 2.
+fn check_original_requirement<'a>(
+    formatter: &dyn crate::lsp_helpers::EcosystemFormatter,
+    dep: &dyn Dependency,
+    candidate: &crate::edit::ManifestEdit,
+    fallback: &ConcreteVersion,
+    available: &'a [ConcreteVersion],
+) -> Result<&'a [ConcreteVersion], FallbackEditRejection> {
     use FallbackEditRejection::{
-        CandidateSpanMismatch, EditedAdmitsNewer, EditedExcludesFallback, EditedOversized,
-        EditedUncompilable, FallbackUnlisted, OccurrenceNotUnique, OriginalAlreadyUpToDate,
-        OriginalExcludesFallback, OriginalOversized, OriginalResolvesPastFallback,
-        OriginalUncompilable, ReparseFailed,
+        CandidateSpanMismatch, FallbackUnlisted, OriginalAlreadyUpToDate, OriginalExcludesFallback,
+        OriginalOversized, OriginalResolvesPastFallback, OriginalUncompilable,
     };
 
     // Precondition (D5, fix-cycle M2): `candidate` must target THIS occurrence's own span.
     if Some(candidate.range) != dep.version_range() {
-        return FallbackEditVerdict::Rejected(CandidateSpanMismatch);
+        return Err(CandidateSpanMismatch);
     }
 
     // Phase 1: R0, the ORIGINAL declared requirement — no parse needed.
     let Some(r0) = dep.version_requirement() else {
-        return FallbackEditVerdict::Rejected(OriginalUncompilable);
+        return Err(OriginalUncompilable);
     };
     // a0-pre (issue #1580, CWE-400 defense-in-depth mirroring #1472/#1578): fail closed before
     // `compile_bounded_requirement` ever sees an oversized requirement string.
     let Some(r0) = BoundedVersionReq::new(r0) else {
-        return FallbackEditVerdict::Rejected(OriginalOversized);
+        return Err(OriginalOversized);
     };
     let Some(r0_matcher) = formatter.compile_bounded_requirement(r0) else {
-        return FallbackEditVerdict::Rejected(OriginalUncompilable);
+        return Err(OriginalUncompilable);
     };
 
     // Fix-cycle (issues #1564/#1561, CWE-1284 class): `fallback`'s own position is looked up
@@ -1031,11 +1067,11 @@ pub fn fallback_edit_excludes_newer(
     // `OriginalUncompilable` instead of `FallbackUnlisted` — same final `Rejected` outcome either
     // way, this only affects the `tracing::debug!` reason.
     let Some(fallback_pos) = available.iter().position(|v| v == fallback) else {
-        return FallbackEditVerdict::Rejected(FallbackUnlisted);
+        return Err(FallbackUnlisted);
     };
 
     if formatter.is_bounded_requirement_up_to_date(r0, fallback) {
-        return FallbackEditVerdict::Rejected(OriginalAlreadyUpToDate);
+        return Err(OriginalAlreadyUpToDate);
     }
     // d0 (issues #1564/#1561 fix, matching #1565's shipped floor-comparison exactly): a FLOOR
     // comparison over R0's raw admitted-set membership (`compile_bounded_requirement(..).matches`), not
@@ -1052,7 +1088,7 @@ pub fn fallback_edit_excludes_newer(
         .iter()
         .rposition(|v| r0_matcher.matches(v) == Some(true));
     if r0_floor.is_none_or(|floor| floor < fallback_pos) {
-        return FallbackEditVerdict::Rejected(OriginalResolvesPastFallback);
+        return Err(OriginalResolvesPastFallback);
     }
     // Fix-cycle (#1571): R0 admitting `fallback` inside its nominal span yet not `fallback`
     // itself — a `!=`-style exclusion (PyPI/Composer/Bundler) or a `||`-alternation gap
@@ -1071,7 +1107,7 @@ pub fn fallback_edit_excludes_newer(
         // 1.5.0 and `available` = [2.0.0, 1.5.0, 1.0.0] — 2.0.0 fails `matches` too (it's past
         // the `<2.0` ceiling), so (ii) below is vacuous and only this direct check catches it).
         if r0_matcher.explicitly_excludes(fallback) {
-            return FallbackEditVerdict::Rejected(OriginalExcludesFallback);
+            return Err(OriginalExcludesFallback);
         }
         // (ii) Extensional, structural fallback net: some LISTED entry strictly newer than
         // `fallback` still matches R0 (e.g. `r0_floor` (4) >= `fallback_pos` (2) passed above
@@ -1086,31 +1122,26 @@ pub fn fallback_edit_excludes_newer(
             .iter()
             .any(|v| r0_matcher.matches(v) == Some(true))
         {
-            return FallbackEditVerdict::Rejected(OriginalExcludesFallback);
+            return Err(OriginalExcludesFallback);
         }
     }
 
-    // Re-parse (FR-024): apply the candidate edit to a scratch copy and re-parse it.
-    let edited_content = crate::edit::apply_edits(content, std::slice::from_ref(candidate));
-    let Some(parsed) = reparse.reparse(&edited_content) else {
-        return FallbackEditVerdict::Rejected(ReparseFailed);
-    };
+    // `fallback_pos` is `available.iter().position(..)`'s own result, so the slice (every entry
+    // strictly newer than `fallback`, since `available` is newest-first) never panics.
+    #[allow(clippy::indexing_slicing)]
+    Ok(&available[..fallback_pos])
+}
 
-    // Locate the edited occurrence by (normalized name, version_range().start) — invariant
-    // under an edit that only changes text at or after it, unlike `name_range` (round-4 critic
-    // M3: NuGet/Maven/Gradle grammars can put the version before the name).
-    let key = formatter.normalize_package_name(dep.name());
-    let orig_start = dep.version_range().map(|r| r.start);
-    let mut candidates = parsed.dependencies().into_iter().filter(|edited_dep| {
-        formatter.normalize_package_name(edited_dep.name()) == key
-            && edited_dep.version_range().map(|r| r.start) == orig_start
-    });
-    let Some(edited_dep) = candidates.next() else {
-        return FallbackEditVerdict::Rejected(OccurrenceNotUnique);
+/// Phase 2 of [`fallback_edit_excludes_newer`], on the re-parsed edited occurrence.
+fn check_reparsed_requirement(
+    formatter: &dyn crate::lsp_helpers::EcosystemFormatter,
+    edited_dep: &dyn Dependency,
+    fallback: &ConcreteVersion,
+    strictly_newer: &[ConcreteVersion],
+) -> FallbackEditVerdict {
+    use FallbackEditRejection::{
+        EditedAdmitsNewer, EditedExcludesFallback, EditedOversized, EditedUncompilable,
     };
-    if candidates.next().is_some() {
-        return FallbackEditVerdict::Rejected(OccurrenceNotUnique);
-    }
 
     // Phase 2: R1, the re-parsed EDITED requirement.
     let Some(r1) = edited_dep.version_requirement() else {
@@ -1129,12 +1160,7 @@ pub fn fallback_edit_excludes_newer(
     // d1 (round-1 critic S1) is deliberately NOT the d0 floor comparison: an auto-following
     // range's floor sits at `fallback` itself by construction (the edit was rendered FROM
     // `fallback`), so a floor check alone would never see that the SAME range also admits an
-    // entry strictly newer — the auto-follow case this check exists to catch. `fallback_pos` is
-    // `available.iter().position(..)`'s own result, so it is always `<= available.len()` and the
-    // slice below (every entry strictly newer than `fallback`, since `available` is newest-first)
-    // never panics — exact, not the fragile `take_while(|v| *v != fallback)` this replaced.
-    #[allow(clippy::indexing_slicing)]
-    let strictly_newer = &available[..fallback_pos];
+    // entry strictly newer — the auto-follow case this check exists to catch.
     if strictly_newer
         .iter()
         .any(|v| formatter.bounded_requirement_already_resolves_to(r1, v))
@@ -1286,7 +1312,10 @@ impl PackageVersions {
         self
     }
 
-    /// Why `version`'s publish time is unknown, recorded for [`Self::latest`] only.
+    /// Why `version`'s publish time is unknown.
+    ///
+    /// The mark is recorded for [`Self::latest`]; with no [`Self::publish_times`] at all, a cut
+    /// lookup left every version undated, so it answers for every version.
     ///
     /// # Examples
     ///
@@ -1299,14 +1328,21 @@ impl PackageVersions {
     ///     versions.missing_publish_time_of(&ConcreteVersion::new("2.0.0")),
     ///     Some(MissingPublishTime::LookupCut)
     /// );
-    /// assert_eq!(versions.missing_publish_time_of(&ConcreteVersion::new("1.0.0")), None);
+    /// assert_eq!(
+    ///     versions.missing_publish_time_of(&ConcreteVersion::new("1.0.0")),
+    ///     Some(MissingPublishTime::LookupCut)
+    /// );
+    ///
+    /// // With per-version times, only `latest` carries the mark.
+    /// let dated = versions.with_publish_times(std::sync::Arc::from(vec![None]));
+    /// assert_eq!(dated.missing_publish_time_of(&ConcreteVersion::new("1.0.0")), None);
     /// ```
     #[must_use]
     pub fn missing_publish_time_of(
         &self,
         version: &ConcreteVersion,
     ) -> Option<crate::MissingPublishTime> {
-        (*version == self.latest)
+        (*version == self.latest || self.publish_times.is_empty())
             .then_some(self.missing_publish_time)
             .flatten()
     }

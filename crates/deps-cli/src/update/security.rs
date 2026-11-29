@@ -36,7 +36,7 @@ const OSV_CHECK_TIMEOUT_CEILING_SECS: u64 = 30;
 /// same as the default planner.
 ///
 /// `freshness` never changes a fix target (it comes from the advisory); it only records, on each
-/// `RequiresLockfileUpdate` item, which versions are inside the cooldown window, so a lock file
+/// `RequiresLockfileUpdate` item, which versions the cooldown holds, so a lock file
 /// regeneration does not settle on one of them.
 ///
 /// # Examples
@@ -305,6 +305,20 @@ fn classify_vulnerable_dependency(
     let formatter = bound.formatter();
     let ignore_rule_overridden = ignore_override(ignore_rules, key.normalized());
 
+    // Before any verdict on the fix target: nothing here would ever be written.
+    if dep
+        .rewrite_restriction()
+        .is_some_and(deps_core::RewriteRestriction::forbids_picked_rewrite)
+    {
+        let advisory_ids: Vec<_> = dv
+            .advisories
+            .items()
+            .iter()
+            .map(|a| a.id().clone())
+            .collect();
+        return version_selector_item(dep, current, &advisory_ids, ignore_rule_overridden);
+    }
+
     // FR-011: the two-signal, load-bearing `Unfixable` rule — `fetch_and_classify_package`
     // (`crates/deps-engine/src/classify/fetch.rs:605-825`) upholds the disjointness between
     // `fetch_failed` and a present `PackageVersions` entry by convention across a large
@@ -526,6 +540,9 @@ fn classify_vulnerable_dependency(
             None,
         )
         .with_dependency_kind(dep.kind()),
+        Err(VulnFixSkip::VersionSelector) => {
+            version_selector_item(dep, current, &fix.advisory_ids, ignore_rule_overridden)
+        }
         // #1779: a commit pin whose fix version has no release tag in a complete tag list is
         // never a lockfile-only update — the requirement does not already admit the fix.
         Err(VulnFixSkip::NoReleaseTagForFix) => unfixable_item(
@@ -650,6 +667,27 @@ fn skipped_not_requested(
     .with_dependency_kind(bound.dependency().kind())
 }
 
+fn version_selector_item(
+    dep: &dyn deps_core::Dependency,
+    current: CurrentVersion,
+    advisory_ids: &[OsvId],
+    ignore_rule_overridden: bool,
+) -> PlannedUpdateItem {
+    PlannedUpdateItem::new(
+        dep.name().as_str().to_string(),
+        current,
+        Outcome::Skipped {
+            reason: crate::update::SkipReason::VersionSelector,
+            target: None,
+        },
+        advisory_ids.to_vec(),
+        ignore_rule_overridden,
+        None,
+        None,
+    )
+    .with_dependency_kind(dep.kind())
+}
+
 fn unfixable_item(
     dep: &dyn deps_core::Dependency,
     current: CurrentVersion,
@@ -714,6 +752,7 @@ mod tests {
         name: PackageName,
         version_req: Option<VersionReq>,
         version_range: Option<Range>,
+        restriction: Option<deps_core::RewriteRestriction>,
     }
 
     deps_core::impl_unprobed_dependency!(MockDep);
@@ -732,6 +771,9 @@ mod tests {
         }
         fn source(&self) -> DependencySource {
             DependencySource::Registry
+        }
+        fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+            self.restriction
         }
     }
 
@@ -851,6 +893,7 @@ mod tests {
 
     fn dep(name: &str, req: &str) -> MockDep {
         MockDep {
+            restriction: None,
             name: PackageName::new(name),
             version_req: Some(VersionReq::new(req)),
             version_range: Some(Range::new(
@@ -1201,6 +1244,39 @@ mod tests {
         map
     }
 
+    /// #2226: a version selector is explained and skipped, even when the fix would otherwise
+    /// apply, and never fails the run.
+    #[test]
+    fn test_classify_version_selector_is_skipped_and_exit_neutral() {
+        let mut dep = dep("serde", "0.9");
+        dep.restriction = Some(deps_core::RewriteRestriction::VersionSelector);
+        let analysis = test_analysis(cached_with("serde", "1.0.2"), HashSet::new());
+        let formatter = TestFormatter {
+            requirement_already_admits_fix: false,
+            osv_native_differs: false,
+        };
+        let item = classify(
+            mock_parse(dep),
+            &verified_dv("1.0.2"),
+            None,
+            &deps_core::test_util::package_key("serde"),
+            &analysis,
+            formatter,
+            EcosystemId::Cargo,
+            &IgnoreRules::empty(),
+        );
+
+        assert_matches!(
+            item.outcome,
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::VersionSelector,
+                target: None,
+            }
+        );
+        assert!(!item.is_unresolved());
+        assert_eq!(item.advisory_ids.len(), 1);
+    }
+
     #[test]
     fn test_classify_happy_path_is_applied() {
         let dep = dep("serde", "0.9");
@@ -1296,6 +1372,7 @@ mod tests {
     #[test]
     fn test_classify_no_version_requirement_is_requires_lockfile_update() {
         let dep = MockDep {
+            restriction: None,
             name: PackageName::new("serde"),
             version_req: None,
             version_range: None,
@@ -1322,6 +1399,7 @@ mod tests {
     #[test]
     fn test_classify_no_version_range_is_requires_lockfile_update() {
         let dep = MockDep {
+            restriction: None,
             name: PackageName::new("serde"),
             version_req: Some(VersionReq::new("1")),
             version_range: None,
@@ -1758,6 +1836,7 @@ mod tests {
     #[test]
     fn test_classify_unverified_target_with_no_version_requirement_is_unfixable_not_lockfile() {
         let dep = MockDep {
+            restriction: None,
             name: PackageName::new("serde"),
             version_req: None,
             version_range: None,
@@ -2434,7 +2513,10 @@ mod tests {
 
         assert_eq!(
             cooldown_held_versions(&analysis, &key, deps_core::FreshnessSettings::default()),
-            vec![ConcreteVersion::new("1.0.2")]
+            vec![crate::update::HeldRelease {
+                version: ConcreteVersion::new("1.0.2"),
+                cause: crate::update::HoldCause::InsideWindow,
+            }]
         );
     }
 
@@ -2451,7 +2533,7 @@ mod tests {
     fn held_with_one_version_aged(
         age_secs: i64,
         freshness: deps_core::FreshnessSettings,
-    ) -> Vec<ConcreteVersion> {
+    ) -> Vec<crate::update::HeldRelease> {
         let key = PackageKey::new(
             &PackageName::new("lodash"),
             &NO_COMPILE_REQUIREMENT_FORMATTER,
@@ -2466,6 +2548,79 @@ mod tests {
                 .with_publish_times(std::sync::Arc::from(vec![Some(published)])),
         );
         cooldown_held_versions(&analysis, &key, freshness)
+    }
+
+    /// A cut lookup leaves no per-version times, so `--lockfile regenerate` must withhold any
+    /// version, not only `latest`. Without the mark, undated versions stay unheld.
+    #[test]
+    fn test_cooldown_held_versions_holds_every_version_after_a_cut_lookup() {
+        let key = PackageKey::new(
+            &PackageName::new("lodash"),
+            &NO_COMPILE_REQUIREMENT_FORMATTER,
+        );
+        let available = vec![ConcreteVersion::new("1.0.1"), ConcreteVersion::new("1.0.0")];
+        let undated = PackageVersions::new(
+            ConcreteVersion::new("1.0.1"),
+            std::sync::Arc::from(available.clone()),
+        );
+        let held = |versions: PackageVersions| {
+            let mut analysis = test_analysis(HashMap::new(), HashSet::new());
+            analysis
+                .cached_versions
+                .insert(key.normalized().clone(), versions);
+            cooldown_held_versions(&analysis, &key, deps_core::FreshnessSettings::default())
+        };
+
+        let cut = undated
+            .clone()
+            .with_missing_publish_time(deps_core::MissingPublishTime::LookupCut);
+        let (versions, causes): (Vec<_>, Vec<_>) = held(cut)
+            .into_iter()
+            .map(|release| (release.version, release.cause))
+            .unzip();
+        assert_eq!(versions, available);
+        assert_eq!(causes, [crate::update::HoldCause::PublishTimeUnknown; 2]);
+        assert!(held(undated).is_empty());
+    }
+
+    /// Without per-version times an active GOSSIP finding still holds a non-latest version.
+    #[test]
+    fn test_cooldown_held_versions_applies_gossip_to_a_non_latest_version() {
+        use deps_core::deps_dev::{GossipCooldown, GossipRiskLevel};
+
+        let key = PackageKey::new(
+            &PackageName::new("lodash"),
+            &NO_COMPILE_REQUIREMENT_FORMATTER,
+        );
+        let mut analysis = test_analysis(HashMap::new(), HashSet::new());
+        analysis.cached_versions.insert(
+            key.normalized().clone(),
+            PackageVersions::new(
+                ConcreteVersion::new("1.0.1"),
+                std::sync::Arc::from(vec![
+                    ConcreteVersion::new("1.0.1"),
+                    ConcreteVersion::new("1.0.0"),
+                ]),
+            ),
+        );
+        analysis.gossip_findings.insert(
+            key.normalized().clone(),
+            deps_core::test_util::stub_gossip_findings(
+                "1.0.0",
+                Some(GossipCooldown::new(
+                    deps_core::PublishTime::from_unix_secs(i64::MAX / 2),
+                    GossipRiskLevel::High,
+                )),
+            ),
+        );
+
+        assert_eq!(
+            cooldown_held_versions(&analysis, &key, deps_core::FreshnessSettings::default()),
+            vec![crate::update::HeldRelease {
+                version: ConcreteVersion::new("1.0.0"),
+                cause: crate::update::HoldCause::InsideWindow,
+            }]
+        );
     }
 
     #[test]
@@ -2509,7 +2664,10 @@ mod tests {
 
         assert_eq!(
             cooldown_held_versions(&analysis, &key, deps_core::FreshnessSettings::default()),
-            vec![ConcreteVersion::new("1.0.1")]
+            vec![crate::update::HeldRelease {
+                version: ConcreteVersion::new("1.0.1"),
+                cause: crate::update::HoldCause::InsideWindow,
+            }]
         );
     }
 

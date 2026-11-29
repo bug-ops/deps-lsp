@@ -722,7 +722,10 @@ fn withheld_and_applied() -> UpdatePlan {
                 "1.0.0",
                 Outcome::Unfixable(UnfixableReason::ResolvesWithinCooldown {
                     target: ConcreteVersion::from("1.5.0"),
-                    resolved: ConcreteVersion::from("1.6.0"),
+                    resolved: crate::update::HeldRelease {
+                        version: ConcreteVersion::from("1.6.0"),
+                        cause: crate::update::HoldCause::InsideWindow,
+                    },
                 }),
             ),
         ],

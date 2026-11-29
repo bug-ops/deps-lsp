@@ -1084,8 +1084,9 @@ impl RemovalStatus {
 /// Reported through [`Version::missing_publish_time`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingPublishTime {
-    /// The registry looks publish times up one version at a time and stopped before this one
-    /// (budget, request cap or failed request).
+    /// A publish-time lookup covering this version was started or due and delivered nothing:
+    /// a budget or request cap stopped before it, or the request or its response failed (one
+    /// version per lookup for Go, one whole packument for npm).
     LookupCut,
 }
 

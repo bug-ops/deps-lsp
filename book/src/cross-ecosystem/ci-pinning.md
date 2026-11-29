@@ -83,6 +83,10 @@ The lens/command itself is a shared `deps-lsp`/`deps-core` mechanism
 (`ParsedManifest::collect_pin_all_to_sha_edits`, backed by `TypedEcosystem::pin_all_to_sha_edits`); an ecosystem with no mutable-ref pin concept
 simply never shows it.
 
+Like the update lens, the command applies nothing if the document changed after the pins were
+planned, and warns `deps-lsp: the document changed, no SHA pins were applied; run the command
+again`.
+
 **GitHub Actions:** reuses the exact same `TagIndex` lookup the per-step quickfix uses
 (**zero additional network calls**: bulk-pinning N actions costs N hashmap lookups, not N
 registry fetches).

@@ -1,3 +1,4 @@
+use crate::requirement::{RewriteShape, parse_requirement, rewrite_shape};
 use crate::types::{PypiDependency, PypiIndexRoute};
 use deps_core::ConcreteVersion;
 use deps_core::Dependency;
@@ -13,7 +14,8 @@ use deps_core::osv::{NonPublicRoute, OsvPackageName};
 use pep440_rs::{Operator, Version, VersionSpecifiers};
 use std::str::FromStr;
 
-/// PyPI's version grammar: PEP 440 versions against PEP 440 specifier sets.
+/// PyPI's version grammar: PEP 440 versions against PEP 440 specifier sets, with Poetry's
+/// shapes translated into them (see [`parse_requirement`]).
 #[derive(Clone, Copy)]
 struct Pep440Grammar;
 
@@ -25,7 +27,7 @@ impl VersionGrammar for Pep440Grammar {
         Version::from_str(version.as_str()).ok()
     }
 
-    /// `None` for an unresolved requirement, one that is not a PEP 440 specifier set, or one that
+    /// `None` for an unresolved requirement, one [`parse_requirement`] cannot read, or one that
     /// names a [local version identifier]: such a requirement is only satisfiable by custom or
     /// alternate indexes (e.g. the PyTorch wheel index), not the default registry the candidates
     /// come from, so an empty match set would not mean it is unsatisfiable everywhere.
@@ -35,7 +37,7 @@ impl VersionGrammar for Pep440Grammar {
         if PypiFormatter.bounded_requirement_is_unresolved(requirement) {
             return None;
         }
-        let specs = VersionSpecifiers::from_str(requirement.as_str()).ok()?;
+        let specs = parse_requirement(requirement.as_str())?;
         if specs.iter().any(|spec| spec.version().is_local()) {
             return None;
         }
@@ -113,8 +115,21 @@ impl PackageRendering for PypiFormatter {
     /// `dependencies = [...]` array entries could never reach this anyway: an unresolved
     /// `${VAR}` there already fails PEP 440 dependency-specifier parsing at `parse_manifest`
     /// time, so the whole line is dropped before a dependency (and thus `current`) ever exists.
+    ///
+    /// A Poetry bare, `^` or `~` requirement keeps its operator, and `^`/`~` also keep their
+    /// precision, which sets the width of the range.
     fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
         let version = version.as_str();
+        match rewrite_shape(current) {
+            Some(RewriteShape::Exact) => return version.to_string(),
+            Some(RewriteShape::Caret(source)) => {
+                return at_source_precision('^', &source, version);
+            }
+            Some(RewriteShape::Tilde(source)) => {
+                return at_source_precision('~', &source, version);
+            }
+            None => {}
+        }
         let terms: Vec<&str> = current.trim().split(',').map(str::trim).collect();
 
         if terms.iter().any(|t| t.starts_with("===")) {
@@ -177,7 +192,7 @@ impl RequirementResolution for PypiFormatter {
     /// Any specifier other than `<`, `<=`, `!=` whose PEP 440 version is a pre-release or
     /// dev release, so `2.0rc1` and `2.0.0rc1` are recognised as the same opt-in.
     fn requirement_opts_into_prereleases(&self, requirement: BoundedVersionReq<'_>) -> bool {
-        VersionSpecifiers::from_str(requirement.as_str()).is_ok_and(|specs| {
+        parse_requirement(requirement.as_str()).is_some_and(|specs| {
             specs.iter().any(|spec| {
                 !matches!(
                     spec.operator(),
@@ -199,7 +214,7 @@ impl RequirementResolution for PypiFormatter {
             return false;
         };
 
-        let Ok(specs) = VersionSpecifiers::from_str(requirement.as_str()) else {
+        let Some(specs) = parse_requirement(requirement.as_str()) else {
             return false;
         };
 
@@ -267,6 +282,23 @@ impl OsvNaming for PypiFormatter {}
 impl DependencyFormatter for PypiFormatter {
     type Dep = PypiDependency;
 
+    /// A Poetry `^`/`~` requirement names the whole `version`: truncating it would admit older
+    /// releases than the target.
+    fn format_version_replacing_floor_for(
+        &self,
+        dep: &PypiDependency,
+        version: &ConcreteVersion,
+        current: &str,
+    ) -> String {
+        match rewrite_shape(current) {
+            Some(RewriteShape::Caret(_)) => format!("^{version}"),
+            Some(RewriteShape::Tilde(_)) => format!("~{version}"),
+            Some(RewriteShape::Exact) | None => {
+                self.format_version_replacing_for(dep, version, current)
+            }
+        }
+    }
+
     fn is_position_on_dependency(
         &self,
         dep: &PypiDependency,
@@ -316,6 +348,23 @@ impl DependencyFormatter for PypiFormatter {
     }
 }
 
+/// `target` behind `operator`, cut to the precision of `source`.
+///
+/// The full `target` is written when the cut text would no longer admit it (a pre-release or an
+/// epoch, which truncation drops) or would repeat `source`, which action lists drop as no edit.
+fn at_source_precision(operator: char, source: &Version, target: &str) -> String {
+    let source = source.to_string();
+    truncate_release_to_match(&source, target)
+        .filter(|truncated| *truncated != source)
+        .map(|truncated| format!("{operator}{truncated}"))
+        .filter(|candidate| {
+            Version::from_str(target).is_ok_and(|target| {
+                parse_requirement(candidate).is_some_and(|specs| specs.contains(&target))
+            })
+        })
+        .unwrap_or_else(|| format!("{operator}{target}"))
+}
+
 /// Truncates `latest`'s PEP 440 release segments to the same segment count
 /// as `source_version`'s release, joined with `.`. Returns `None` if either
 /// fails to parse, or `latest` has fewer release segments than
@@ -343,7 +392,7 @@ fn truncate_release_to_match(source_version: &str, latest: &str) -> Option<Strin
 mod tests {
     use super::*;
     use deps_core::VersionReq;
-    use deps_core::lsp_helpers::RequirementGate;
+    use deps_core::lsp_helpers::{RequirementGate, RequirementStatus};
 
     const REQUIREMENTS: &[&str] = &[
         ">=1.0",
@@ -368,6 +417,14 @@ mod tests {
         "==1.0.0.post1",
         ">=1!1.0",
         "<=0.9",
+        "1.2.3",
+        "1.2.*",
+        "*",
+        "^1.2",
+        "^0.9",
+        "~1.0",
+        "^1.0.0rc1",
+        "^1 || ^2",
     ];
     const VERSIONS: &[&str] = &[
         "0.9",
@@ -508,6 +565,123 @@ mod tests {
             "not-a-version", ">=1.0" => false,
             "1.0.0", "not-a-specifier" => false
         ];
+    }
+
+    #[test]
+    fn bare_poetry_version_equal_to_latest_is_up_to_date() {
+        let status = |requirement: &str, latest: &str| {
+            PypiFormatter
+                .requirement_status(&VersionReq::new(requirement), &ConcreteVersion::new(latest))
+        };
+        for (requirement, latest) in [
+            ("2.34.2", "2.34.2"),
+            ("2.34", "2.34.0"),
+            ("2.34.*", "2.34.2"),
+            ("*", "2.34.2"),
+            ("^2.19.0", "2.34.2"),
+            ("~2.34", "2.34.2"),
+        ] {
+            assert_eq!(
+                status(requirement, latest),
+                RequirementStatus::UpToDate,
+                "{requirement} vs {latest}"
+            );
+        }
+        for (requirement, latest) in [
+            ("2.34.1", "2.34.2"),
+            ("2.33.*", "2.34.2"),
+            ("^1.0", "2.34.2"),
+            ("~2.33", "2.34.2"),
+        ] {
+            assert_eq!(
+                status(requirement, latest),
+                RequirementStatus::Outdated,
+                "{requirement} vs {latest}"
+            );
+        }
+    }
+
+    #[test]
+    fn poetry_caret_and_tilde_already_admit_a_fix_inside_their_range() {
+        let resolves = |requirement: &str, fix: &str| {
+            PypiFormatter.requirement_already_resolves_to(
+                &VersionReq::new(requirement),
+                &ConcreteVersion::new(fix),
+            )
+        };
+        assert!(resolves("^2.19.0", "2.33.0"));
+        assert!(resolves("~2.19", "2.19.5"));
+        assert!(!resolves("~2.19", "2.33.0"));
+        assert!(!resolves("^0.2.3", "0.3.0"));
+        assert!(!resolves("2.19.0", "2.33.0"));
+    }
+
+    #[test]
+    fn poetry_pre_release_requirement_opts_into_pre_releases() {
+        let opts_in = |requirement: &str| {
+            let requirement = VersionReq::new(requirement);
+            PypiFormatter
+                .requirement_opts_into_prereleases(BoundedVersionReq::new(&requirement).unwrap())
+        };
+        assert!(opts_in("^2.0.0rc1"));
+        assert!(opts_in("2.0.0b1"));
+        assert!(!opts_in("^2.0"));
+    }
+
+    #[test]
+    fn poetry_rewrite_keeps_the_operator_and_precision() {
+        for (current, target, expected) in [
+            ("2.30.0", "2.31.0", "2.31.0"),
+            ("2.30", "2.31.1", "2.31.1"),
+            ("^2.19", "2.31.0", "^2.31"),
+            ("^ 2.19.0", "2.31.0", "^2.31.0"),
+            ("~2.19.0", "2.31.0", "~2.31.0"),
+            ("~1", "2.31.0", "~2"),
+            ("^0", "0.5.1", "^0.5.1"),
+            ("~2.34", "2.34.2", "~2.34.2"),
+            ("^0.2", "0.5.1", "^0.5"),
+            ("^2.19.0.1", "2.31.0", "^2.31.0"),
+            ("~2.19", "2.31.0rc1", "~2.31.0rc1"),
+            ("^1", "1!2.0", "^1!2.0"),
+        ] {
+            let rewritten =
+                PypiFormatter.format_version_replacing(&ConcreteVersion::new(target), current);
+            assert_eq!(rewritten, expected, "{current} -> {target}");
+        }
+    }
+
+    /// Shapes with no operator to keep are rewritten like any other requirement.
+    #[test]
+    fn other_poetry_shapes_use_the_pep440_rewrite() {
+        for current in [
+            "*",
+            "2.19.*",
+            "^2.19,<2.20",
+            "^2.19,",
+            "^1 || ^2",
+            ">=2.0 <2.20",
+        ] {
+            let rewritten =
+                PypiFormatter.format_version_replacing(&ConcreteVersion::new("2.33.0"), current);
+            assert_eq!(rewritten, ">=2.33.0,<3", "{current}");
+        }
+    }
+
+    #[test]
+    fn pep440_rewrite_is_unaffected_by_poetry_shapes() {
+        let rewrite = |current: &str| {
+            PypiFormatter.format_version_replacing(&ConcreteVersion::new("4.0.0"), current)
+        };
+        for (current, expected) in [
+            ("", ">=4.0.0,<5"),
+            (">=1.0", ">=4.0.0,<5"),
+            (">= 1.0, < 2.0", ">=4.0.0,<5"),
+            ("!=1.5", ">=4.0.0,<5"),
+            ("==1.0", "==4.0.0"),
+            ("~=3", ">=4.0.0,<5"),
+        ] {
+            assert_eq!(rewrite(current), expected, "{current}");
+        }
     }
 
     #[test]

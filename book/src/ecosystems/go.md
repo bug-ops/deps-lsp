@@ -22,6 +22,32 @@ to its pkg.go.dev page; an outdated requirement gets an inlay hint and a diagnos
 "Update to latest version" code action. `require`/`replace`/`exclude` directives, both the
 single-line and grouped `(...)` block forms, are all parsed with position tracking.
 
+## Versions That Are Never Rewritten
+
+Only a `require` version is something to keep current. The versions in `exclude` and on the left
+side of `replace` pick one specific release for the directive to act on, so moving them would
+change what the directive does:
+
+```text
+require github.com/google/uuid v1.6.0
+
+exclude github.com/google/uuid v1.0.0                   // never rewritten
+
+replace github.com/google/uuid v1.6.0 => github.com/example/uuid v1.6.1   // v1.6.0 is never rewritten
+```
+
+- The update lens, code actions (including security quick fixes) and `deps-cli update` leave these
+  versions as they are.
+- `deps-cli update --security-only` reports a vulnerable one as `skipped`, and the skip does not
+  fail the run.
+
+> **Known limitation:** these versions are still checked like requirements, so they can be reported
+> as outdated and as vulnerable, even when you exclude a release because it is vulnerable. Such a
+> finding makes `deps-cli check` exit non-zero when its category is in `--fail-on` (`vulnerable`
+> is [in the default set](../cli.md#--fail-on-categories-and-exit-codes)), and `deps-cli update`
+> does not clear it. This is tracked in issue
+> [#2234](https://github.com/bug-ops/deps-lsp/issues/2234).
+
 ## Release Dates and the Freshness Cooldown
 
 A freshly tagged module release can be [held](../cross-ecosystem/version-diagnostics.md#release-age-holds)
