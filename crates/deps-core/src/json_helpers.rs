@@ -247,6 +247,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     // --- `string_valued_entries` (#624: consolidated from deps-npm #619 / deps-composer #621) ---
 
@@ -326,10 +327,10 @@ mod tests {
         }
         let content = r#"{"deps": {}}"#;
         let root: serde_json::Value = serde_json::from_str(content).unwrap();
-        assert!(matches!(
+        assert_matches!(
             section_of(&root, content),
             DependencySection::Entries(entries) if entries.is_empty()
-        ));
+        );
     }
 
     // --- `deserialize_string_or_string_array` (#662: consolidated from deps-composer's

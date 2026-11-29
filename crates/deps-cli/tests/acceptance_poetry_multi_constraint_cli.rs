@@ -3,6 +3,7 @@
 
 #![cfg(feature = "pypi")]
 
+use std::assert_matches;
 use std::sync::Arc;
 
 use deps_cli::analyze::{AnalysisScope, analyze_manifest};
@@ -135,8 +136,9 @@ async fn update_plan_lists_every_poetry_constraint_and_writes_none_of_them() {
             .filter(|item| item.name == name)
             .collect::<Vec<_>>()
     };
-    assert!(
-        matches!(items("bar")[..], [item] if matches!(item.outcome, Outcome::Applied { .. })),
+    assert_matches!(
+        items("bar")[..],
+        [item] if matches!(item.outcome, Outcome::Applied { .. }),
         "control dependency is written: {:?}",
         plan.items
     );

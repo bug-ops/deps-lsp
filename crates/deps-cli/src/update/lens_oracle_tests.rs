@@ -8,6 +8,7 @@
     reason = "test code"
 )]
 
+use std::assert_matches;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -352,14 +353,12 @@ async fn held_poetry_multiple_constraints_are_reported_as_not_safely_editable() 
     let foo: Vec<_> = plan.items.iter().filter(|i| i.name == "foo").collect();
     assert_eq!(foo.len(), 2, "{plan:?}");
     for item in foo {
-        assert!(
-            matches!(
-                item.outcome,
-                Outcome::Skipped {
-                    reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
-                    ..
-                }
-            ),
+        assert_matches!(
+            item.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                ..
+            },
             "{item:?}"
         );
     }
@@ -446,21 +445,17 @@ bar = "^1.0"
     let plan = poetry_security_plan(content, "1.5.0").await;
 
     assert_eq!(plan.items.len(), 2, "one item per constraint: {plan:?}");
-    assert!(
-        matches!(
-            plan.items[0].outcome,
-            Outcome::RequiresLockfileUpdate { .. }
-        ),
+    assert_matches!(
+        plan.items[0].outcome,
+        Outcome::RequiresLockfileUpdate { .. },
         "{plan:?}"
     );
-    assert!(
-        matches!(
-            plan.items[1].outcome,
-            Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
-                ..
-            }
-        ),
+    assert_matches!(
+        plan.items[1].outcome,
+        Outcome::Skipped {
+            reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+            ..
+        },
         "{plan:?}"
     );
 }
@@ -471,14 +466,12 @@ async fn poetry_multiple_constraints_are_not_written_by_the_security_planner() {
 
     assert_eq!(plan.items.len(), 2, "one item per constraint: {plan:?}");
     for item in &plan.items {
-        assert!(
-            matches!(
-                item.outcome,
-                Outcome::Skipped {
-                    reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
-                    ..
-                }
-            ),
+        assert_matches!(
+            item.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                ..
+            },
             "{item:?}"
         );
     }
@@ -578,14 +571,12 @@ async fn latest_with_a_lost_publish_time_is_written_by_neither_writer() {
         fixture.analysis.now,
     );
     assert_eq!(plan.items.len(), 1, "{plan:?}");
-    assert!(
-        matches!(
-            plan.items[0].outcome,
-            Outcome::Skipped {
-                reason: SkipReason::PublishTimeUnknown,
-                ..
-            }
-        ),
+    assert_matches!(
+        plan.items[0].outcome,
+        Outcome::Skipped {
+            reason: SkipReason::PublishTimeUnknown,
+            ..
+        },
         "{plan:?}"
     );
 

@@ -4587,6 +4587,7 @@ mod vulnerability_keys_candidates_tests {
     use crate::{
         ConcreteVersion, EcosystemId, NormalizedName, PackageName, ParseResult, VersionReq,
     };
+    use std::assert_matches;
 
     #[test]
     fn distinct_signatures_for_two_occurrences_resolving_to_different_candidates() {
@@ -4789,8 +4790,8 @@ mod vulnerability_keys_candidates_tests {
                     ScanOutcome::Skipped(SkipReason::NonRegistrySource),
                 ),
             ]);
-            assert!(matches!(map.get(&keys[0]), Some(ScanOutcome::Clean)));
-            assert!(matches!(map.get(&keys[1]), Some(ScanOutcome::Skipped(_))));
+            assert_matches!(map.get(&keys[0]), Some(ScanOutcome::Clean));
+            assert_matches!(map.get(&keys[1]), Some(ScanOutcome::Skipped(_)));
         }
     }
 
