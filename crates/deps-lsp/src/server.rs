@@ -2483,13 +2483,9 @@ mod tests {
     /// `initialize`d (as these tests' `Backend`s never are) — a timeout waiting on one of
     /// those means the gate suppressed it, not that the code path under test never ran.
     ///
-    /// Gated to match its only two call sites (the `not(windows)`-gated canonicalization
-    /// tests below, themselves gated on the `cargo`/`github-actions` features): without
-    /// this gate, the function would have zero callers on the `windows` target, or on any
-    /// feature slice with both `cargo` and `github-actions` disabled (e.g. CI's `cargo
-    /// hack --each-feature`, which runs `deps-lsp` with exactly one ecosystem feature at
-    /// a time), and trip `dead_code` under this workspace's `RUSTFLAGS="-D warnings"` gate.
-    #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
+    /// Gated to match its callers, to avoid `dead_code`: `cargo` tests run on every OS,
+    /// the `github-actions`-only ones are `not(windows)`.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
     async fn next_client_message(
         socket: &mut tower_lsp_server::ClientSocket,
     ) -> tower_lsp_server::jsonrpc::Request {
@@ -2506,9 +2502,8 @@ mod tests {
 
     /// Extracts the `message` field of a captured `window/showMessage` notification.
     ///
-    /// Gated for the same reason as `next_client_message`: its only callers are the two
-    /// canonicalization tests below.
-    #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
+    /// Gated for the same reason as `next_client_message`.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
     fn show_message_text(message: &tower_lsp_server::jsonrpc::Request) -> String {
         assert_eq!(message.method(), "window/showMessage");
         let params: tower_lsp_server::ls_types::ShowMessageParams = serde_json::from_value(
