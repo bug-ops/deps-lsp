@@ -12,14 +12,14 @@
 use crate::lsp_helpers::CooldownFallback;
 use crate::lsp_helpers::{
     DependencyFormatter, DependencyGate, EcosystemFormatter, FallbackEditRejection,
-    FallbackEditVerdict, FormattedDependency, LineOffsetTable, PackageVersions, RequirementGate,
-    RequirementStatus, VersionData, fallback_edit_excludes_newer, is_safe_version_string,
-    literal_span_matches, requirement_is_oversized, requirement_len_exceeds_cap,
-    resolve_in_use_version, slice_for_range, strip_whitespace, warn_rejected_value,
+    FallbackEditVerdict, FormattedDependency, GuardCandidate, LineOffsetTable, PackageVersions,
+    RequirementGate, RequirementStatus, VersionData, is_safe_version_string, literal_span_matches,
+    requirement_is_oversized, requirement_len_exceeds_cap, resolve_in_use_version, slice_for_range,
+    strip_whitespace, verify_candidates, warn_rejected_value,
 };
 use crate::{
-    ConcreteVersion, Dependency, PackageKey, ParseResult, RemovalStatus, TypedParseResult,
-    VersionReq,
+    ConcreteVersion, Dependency, PackageKey, ParseResult, RemovalStatus, RewriteRestriction,
+    TypedParseResult, VersionReq,
 };
 
 /// Whether `current` — or `dep`'s own literal version span — is an unexpanded placeholder.
@@ -696,8 +696,9 @@ pub enum UpdateCandidate {
 /// own classification logic reports for it — this is one of the four central edit-planning
 /// gates that predicate consults.
 ///
-/// A dependency with a [`Dependency::rewrite_restriction`] is reported as
-/// [`UnplannableReason::MultipleConstraints`] and never planned.
+/// A dependency that is [`RewriteRestriction::OneOfMultipleConstraints`] is reported as
+/// [`UnplannableReason::MultipleConstraints`] and never planned; a
+/// [`RewriteRestriction::VersionSelector`] one is not a candidate at all.
 #[must_use]
 pub fn collect_update_candidates<P, F>(
     parse_result: &P,
@@ -724,6 +725,10 @@ where
 ///
 /// A dependency sharing its normalized name and name span with another one gets no substitute:
 /// the two cannot be told apart, so neither is guessed.
+///
+/// All substitutes are guarded together, so `reparse` does not run once per held dependency
+/// (#2214). The number of runs still grows with the largest repetition of one name, since
+/// same-named edits are never verified together (#2232).
 #[cfg(feature = "lsp-responses")]
 pub(crate) fn collect_bulk_updates<P, F>(
     parse_result: &P,
@@ -752,18 +757,64 @@ where
         *occurrences.entry(identity(dep)).or_insert(0_usize) += 1;
     }
 
-    let planned = deps
+    enum Slot<S> {
+        Latest(PlannedUpdate),
+        Substitute(S),
+    }
+
+    let slots: Vec<_> = deps
         .iter()
         .filter_map(|dep| match planner.plan_dependency(dep, versions)? {
-            UpdateCandidate::Planned(planned) => Some(planned),
+            UpdateCandidate::Planned(planned) => Some(Slot::Latest(planned)),
             UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => {
                 (occurrences.get(&identity(dep)) == Some(&1))
-                    .then(|| planner.plan_substitute(dep, versions, reparse))
+                    .then(|| planner.plan_substitute(dep, versions))
                     .flatten()
+                    .map(Slot::Substitute)
             }
         })
         .collect();
+
+    let requests: Vec<FallbackRequest<'_, '_>> = slots
+        .iter()
+        .filter_map(|slot| match slot {
+            Slot::Latest(_) => None,
+            Slot::Substitute(substitute) => Some(substitute.request()),
+        })
+        .collect();
+    let mut guarded = writable_fallback_edits(reparse, content, &requests).into_iter();
+    let planned = slots
+        .iter()
+        .filter_map(|slot| match slot {
+            Slot::Latest(planned) => Some(planned.clone()),
+            Slot::Substitute(substitute) => guarded.next().flatten().map(|edit| PlannedUpdate {
+                edit,
+                ..substitute.planned.clone()
+            }),
+        })
+        .collect();
     dedup_overlapping_edits(planned, "collect_update_all_edits")
+}
+
+/// A substitute update that still has to pass the fallback guard.
+#[cfg(feature = "lsp-responses")]
+struct Substitute<'a, F: DependencyFormatter> {
+    bound: crate::lsp_helpers::BoundDependency<'a, F>,
+    planned: PlannedUpdate,
+    available: &'a [ConcreteVersion],
+}
+
+#[cfg(feature = "lsp-responses")]
+impl<F: DependencyFormatter> Substitute<'_, F> {
+    fn request(&self) -> FallbackRequest<'_, '_> {
+        FallbackRequest {
+            bound: &self.bound,
+            candidate: &self.planned.edit,
+            target: &self.planned.target,
+            available: self.available,
+            package_key: &self.planned.key,
+        }
+    }
 }
 
 /// The inputs every dependency of one document is planned with.
@@ -841,8 +892,13 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             })
         };
 
-        if dep.rewrite_restriction().is_some() {
-            return unplannable(key, UnplannableReason::MultipleConstraints);
+        match dep.rewrite_restriction() {
+            Some(RewriteRestriction::OneOfMultipleConstraints) => {
+                return unplannable(key, UnplannableReason::MultipleConstraints);
+            }
+            // Nothing to bring up to date, so not a candidate at all.
+            Some(RewriteRestriction::VersionSelector) => return None,
+            None => {}
         }
 
         if !is_safe_version_string(latest.as_str()) {
@@ -920,14 +976,17 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         }))
     }
 
-    /// The edit writing `dep`'s newest eligible version while its `latest` is not written.
+    /// The update writing `dep`'s newest eligible version while its `latest` is not written,
+    /// not yet guarded.
     #[cfg(feature = "lsp-responses")]
-    fn plan_substitute(
+    fn plan_substitute<'s>(
         &self,
-        dep: &F::Dep,
-        versions: VersionData<'_>,
-        reparse: &dyn ManifestReparse,
-    ) -> Option<PlannedUpdate> {
+        dep: &'s F::Dep,
+        versions: VersionData<'s>,
+    ) -> Option<Substitute<'s, F>>
+    where
+        'a: 's,
+    {
         use crate::lsp_helpers::{BoundDependency, CooldownDisposition};
 
         let key = PackageKey::new(dep.name(), self.formatter);
@@ -942,14 +1001,25 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             package.to_fallback(eligible),
         )]);
         let fallback = self.plan_dependency(dep, versions.for_fallback(&view));
-        held_fallback_update(
-            fallback.as_ref(),
-            eligible,
-            &BoundDependency::new(self.formatter, dep),
-            reparse,
-            self.content,
-            &package.available,
-        )
+        let planned = planned_for(fallback.as_ref(), eligible)?.clone();
+        Some(Substitute {
+            bound: BoundDependency::new(self.formatter, dep),
+            planned,
+            available: &package.available,
+        })
+    }
+}
+
+/// The planned update in `fallback`, only if it writes exactly `eligible`.
+fn planned_for<'a>(
+    fallback: Option<&'a UpdateCandidate>,
+    eligible: &CooldownFallback,
+) -> Option<&'a PlannedUpdate> {
+    match fallback? {
+        UpdateCandidate::Planned(planned) if planned.target == eligible.version => Some(planned),
+        UpdateCandidate::Planned(_)
+        | UpdateCandidate::Held { .. }
+        | UpdateCandidate::Unplannable { .. } => None,
     }
 }
 
@@ -992,13 +1062,7 @@ pub fn held_fallback_update(
     content: &str,
     available: &[ConcreteVersion],
 ) -> Option<PlannedUpdate> {
-    let planned = match fallback? {
-        UpdateCandidate::Planned(planned) => planned,
-        UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => return None,
-    };
-    if planned.target != eligible.version {
-        return None;
-    }
+    let planned = planned_for(fallback, eligible)?;
     let edit = writable_fallback_edit(
         reparse,
         content,
@@ -1034,7 +1098,7 @@ fn floor_safe_candidate(
 /// guard rejects every rendering of it.
 ///
 /// The operator-preserving `candidate` goes through
-/// [`fallback_edit_excludes_newer`] first.
+/// [`fallback_edit_excludes_newer`](crate::lsp_helpers::fallback_edit_excludes_newer) first.
 /// Only an `EditedAdmitsNewer` rejection (a caret range that would admit the withheld newer
 /// version) triggers one retry with the ecosystem's exact-pin rendering
 /// (`PackageRendering::format_version_exact_pin`), re-validated by the same guard (#1892).
@@ -1080,36 +1144,131 @@ pub fn writable_fallback_edit(
     available: &[ConcreteVersion],
     package_key: &PackageKey,
 ) -> Option<ManifestEdit> {
-    let formatter = bound.formatter();
-    let dep = bound.dependency();
-    let candidate = &floor_safe_candidate(bound, candidate, target)?;
-    let verdict = fallback_edit_excludes_newer(
-        formatter, reparse, content, dep, candidate, target, available,
-    );
-    let reason = match verdict {
-        FallbackEditVerdict::Writable => return Some(candidate.clone()),
-        FallbackEditVerdict::Rejected(reason) => reason,
+    let request = FallbackRequest {
+        bound,
+        candidate,
+        target,
+        available,
+        package_key,
     };
-    tracing::debug!(
-        package = ?package_key.normalized(),
-        fallback = %target,
-        ?reason,
-        "fallback edit rejected by fallback_edit_excludes_newer"
-    );
-    if reason != FallbackEditRejection::EditedAdmitsNewer {
-        return None;
+    writable_fallback_edits(reparse, content, &[request])
+        .pop()
+        .flatten()
+}
+
+/// The arguments of one [`writable_fallback_edit`].
+struct FallbackRequest<'a, 'd> {
+    bound: &'a dyn FormattedDependency<'d>,
+    candidate: &'a ManifestEdit,
+    target: &'a ConcreteVersion,
+    available: &'a [ConcreteVersion],
+    package_key: &'a PackageKey,
+}
+
+/// [`writable_fallback_edit`] for many requests against one document and formatter, in order.
+///
+/// The first renderings share a verification, as do the exact-pin retries.
+fn writable_fallback_edits(
+    reparse: &dyn ManifestReparse,
+    content: &str,
+    requests: &[FallbackRequest<'_, '_>],
+) -> Vec<Option<ManifestEdit>> {
+    let Some(formatter) = requests.first().map(|request| request.bound.formatter()) else {
+        return Vec::new();
+    };
+
+    let candidates: Vec<Option<ManifestEdit>> = requests
+        .iter()
+        .map(|request| floor_safe_candidate(request.bound, request.candidate, request.target))
+        .collect();
+    let verdicts = guard_edits(formatter, reparse, content, requests, &candidates);
+
+    let mut written = vec![None; requests.len()];
+    let mut retries: Vec<Option<ManifestEdit>> = vec![None; requests.len()];
+    for (((request, candidate), verdict), (write, retry)) in requests
+        .iter()
+        .zip(candidates)
+        .zip(verdicts)
+        .zip(written.iter_mut().zip(retries.iter_mut()))
+    {
+        let (Some(candidate), Some(verdict)) = (candidate, verdict) else {
+            continue;
+        };
+        let reason = match verdict {
+            FallbackEditVerdict::Writable => {
+                *write = Some(candidate);
+                continue;
+            }
+            FallbackEditVerdict::Rejected(reason) => reason,
+        };
+        tracing::debug!(
+            package = ?request.package_key.normalized(),
+            fallback = %request.target,
+            ?reason,
+            "fallback edit rejected by fallback_edit_excludes_newer"
+        );
+        if reason != FallbackEditRejection::EditedAdmitsNewer {
+            continue;
+        }
+        *retry = request
+            .bound
+            .dependency()
+            .version_requirement()
+            .and_then(|current| {
+                formatter.format_version_exact_pin_replacing(request.target, current.as_str())
+            })
+            .filter(|text| *text != candidate.new_text)
+            .map(|new_text| ManifestEdit {
+                range: candidate.range,
+                new_text,
+            });
     }
-    let current = dep.version_requirement()?;
-    let exact_text = formatter
-        .format_version_exact_pin_replacing(target, current.as_str())
-        .filter(|text| *text != candidate.new_text)?;
-    let exact = ManifestEdit {
-        range: candidate.range,
-        new_text: exact_text,
-    };
-    let retry =
-        fallback_edit_excludes_newer(formatter, reparse, content, dep, &exact, target, available);
-    matches!(retry, FallbackEditVerdict::Writable).then_some(exact)
+
+    let verdicts = guard_edits(formatter, reparse, content, requests, &retries);
+    for ((write, retry), verdict) in written.iter_mut().zip(retries).zip(verdicts) {
+        if verdict == Some(FallbackEditVerdict::Writable) {
+            *write = retry;
+        }
+    }
+    written
+}
+
+/// The guard's verdict on each present edit, aligned with `requests`.
+fn guard_edits(
+    formatter: &dyn EcosystemFormatter,
+    reparse: &dyn ManifestReparse,
+    content: &str,
+    requests: &[FallbackRequest<'_, '_>],
+    edits: &[Option<ManifestEdit>],
+) -> Vec<Option<FallbackEditVerdict>> {
+    let mut verdicts = vec![None; requests.len()];
+    let mut guarded = Vec::new();
+    let mut slots = Vec::new();
+    for ((request, edit), slot) in requests.iter().zip(edits).zip(verdicts.iter_mut()) {
+        let Some(edit) = edit else {
+            continue;
+        };
+        match GuardCandidate::new(
+            formatter,
+            request.bound.dependency(),
+            edit.clone(),
+            request.target,
+            request.available,
+        ) {
+            Ok(candidate) => {
+                guarded.push(candidate);
+                slots.push(slot);
+            }
+            Err(reason) => *slot = Some(FallbackEditVerdict::Rejected(reason)),
+        }
+    }
+    for (slot, verdict) in slots
+        .into_iter()
+        .zip(verify_candidates(formatter, reparse, content, &guarded))
+    {
+        *slot = Some(verdict);
+    }
+    verdicts
 }
 
 /// Which release-age window holds `dep`'s registry `latest`, if any.
@@ -1182,7 +1341,7 @@ fn planned_current<F: DependencyFormatter>(
 /// already known to be [`crate::osv::ScanOutcome::Vulnerable`].
 ///
 /// Mirrors [`UnplannableReason`]'s role for the default-mode planner (spec 068's typed-skip
-/// convention) — before this type existed, every one of these six causes collapsed into a
+/// convention) — before this type existed, every one of these causes collapsed into a
 /// single `None`, forcing `deps-cli update --security-only`'s
 /// `classify_vulnerable_dependency` to re-run [`resolve_recommended_fix`]'s and
 /// `fix_target_is_verified`'s own chain itself just to tell `NoVerifiedFix` apart from
@@ -1222,10 +1381,14 @@ pub enum VulnFixSkip {
     /// [`crate::lsp_helpers::MAX_REQUIREMENT_LEN`] — unmodellable text is never rewritten,
     /// fail-closed and distinct from a placeholder so a caller can report the size cause.
     OversizedRequirement,
-    /// The fix would rewrite a declaration whose [`Dependency::rewrite_restriction`] is set, so a
-    /// bulk writer reports it instead of applying it. [`plan_verified_fix`] and [`plan_vulnerability_fix`] never
-    /// return this: a per-position code action may still apply the fix.
+    /// The fix would rewrite one of several constraints of a package
+    /// ([`RewriteRestriction::OneOfMultipleConstraints`]), so a bulk writer reports it instead of
+    /// applying it. [`plan_verified_fix`] and [`plan_vulnerability_fix`] never return this: a
+    /// per-position code action may still apply the fix.
     MultipleConstraints,
+    /// The declared version is a [`RewriteRestriction::VersionSelector`], which no writer
+    /// rewrites.
+    VersionSelector,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -1698,7 +1861,7 @@ pub fn resolve_verified_fix(
 ///
 /// # Errors
 ///
-/// Returns [`VulnFixSkip`] for any of the six causes that make an edit impossible or
+/// Returns [`VulnFixSkip`] for any of the causes that make an edit impossible or
 /// unnecessary — see that type's variants.
 pub fn plan_vulnerability_fix<F: DependencyFormatter>(
     dep: &F::Dep,
@@ -1725,7 +1888,8 @@ pub fn plan_vulnerability_fix<F: DependencyFormatter>(
 ///
 /// # Errors
 ///
-/// Returns [`VulnFixSkip::OversizedRequirement`], [`VulnFixSkip::UnresolvedPlaceholder`],
+/// Returns [`VulnFixSkip::VersionSelector`] for a declaration no writer may touch, else
+/// [`VulnFixSkip::OversizedRequirement`], [`VulnFixSkip::UnresolvedPlaceholder`],
 /// [`VulnFixSkip::RequirementAlreadyResolves`], [`VulnFixSkip::NoReleaseTagForFix`],
 /// [`VulnFixSkip::UnverifiedTarget`] (a commit pin whose tag list is unavailable), or
 /// [`VulnFixSkip::NoOpRewrite`] — the causes that can still make an edit unnecessary or
@@ -1737,6 +1901,13 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
     version_native: &str,
     formatter: &F,
 ) -> Result<PlannedUpdate, VulnFixSkip> {
+    if dep
+        .rewrite_restriction()
+        .is_some_and(RewriteRestriction::forbids_picked_rewrite)
+    {
+        return Err(VulnFixSkip::VersionSelector);
+    }
+
     // Checked before the placeholder gate: that gate reports oversized text as a placeholder,
     // which would misattribute a size-based skip to `UnresolvedPlaceholder`.
     if requirement_len_exceeds_cap(current)

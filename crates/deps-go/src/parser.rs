@@ -171,10 +171,12 @@ pub fn parse_go_mod_with_context(
         std::sync::LazyLock::new(|| Regex::new(r"^(\S+)\s+(\S+)").unwrap());
 
     let mut block = GoBlock::None;
-    let mut line_offset = 0;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    for line in content.lines() {
+    for (line_idx, line) in content.lines().enumerate() {
+        let Some(line_offset) = line_table.line_start(line_idx) else {
+            continue;
+        };
         let line_without_comment = strip_line_comment(line);
         let line_trimmed = line_without_comment.trim();
 
@@ -188,13 +190,11 @@ pub fn parse_go_mod_with_context(
 
         if let Some(opened) = GoBlock::opened_by(line_trimmed) {
             block = opened;
-            line_offset += line.len() + 1;
             continue;
         }
 
         if block != GoBlock::None && line_trimmed.contains(')') {
             block = GoBlock::None;
-            line_offset += line.len() + 1;
             continue;
         }
 
@@ -253,14 +253,6 @@ pub fn parse_go_mod_with_context(
                 dependencies.push(dep);
             }
         }
-
-        let line_end = line_offset + line.len();
-        let next_line_start = if content.as_bytes().get(line_end) == Some(&b'\n') {
-            line_end + 1
-        } else {
-            line_end
-        };
-        line_offset = next_line_start;
     }
 
     tracing::debug!(
@@ -1507,5 +1499,49 @@ require (
                 GoDirective::Exclude
             ]
         );
+    }
+
+    /// Module path range, version range and invalid-declaration ranges of a parse.
+    fn parsed_ranges(content: &str) -> (Vec<(Range, Option<Range>)>, Vec<Range>) {
+        let result = parse_go_mod(content, &test_uri()).unwrap();
+        (
+            result
+                .dependencies
+                .iter()
+                .map(|dep| (dep.module_path_range, dep.version_range))
+                .collect(),
+            result
+                .invalid_declarations
+                .iter()
+                .map(|occurrence| occurrence.range)
+                .collect(),
+        )
+    }
+
+    /// #2210: CRLF line endings must not shift any range.
+    #[test]
+    fn test_crlf_ranges_match_lf_ranges() {
+        let fixtures = [
+            "module m\n\ngo 1.22\n\nrequire github.com/pkg/errors v0.8.0\n",
+            "module m\n\nrequire (\n\texample.com/a v1.0.0\n\texample.com/broken\n\texample.com/b v1.0.0 // indirect\n)\n\nreplace (\n\texample.com/a v1.0.0 => example.com/c v1.1.0\n)\n\nexclude (\n\texample.com/d v0.1.0\n)\nrequire example.com/e v1.0.0",
+        ];
+        for lf in fixtures {
+            let crlf = lf.replace('\n', "\r\n");
+            let mixed = lf.replacen('\n', "\r\n", 3);
+            let expected = parsed_ranges(lf);
+            assert!(!expected.0.is_empty());
+            assert_eq!(parsed_ranges(&crlf), expected, "CRLF: {lf:?}");
+            assert_eq!(parsed_ranges(&mixed), expected, "mixed: {lf:?}");
+        }
+    }
+
+    #[test]
+    fn test_crlf_version_range_covers_the_version() {
+        let content = "module m\r\n\r\ngo 1.22\r\n\r\nrequire github.com/pkg/errors v0.8.0\r\n";
+        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let range = result.dependencies[0].version_range.unwrap();
+
+        assert_eq!((range.start.line, range.start.character), (4, 30));
+        assert_eq!((range.end.line, range.end.character), (4, 36));
     }
 }

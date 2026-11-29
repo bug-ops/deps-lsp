@@ -1127,6 +1127,43 @@ mod tests {
         assert!(err.is_not_found());
     }
 
+    /// #2212: the `npm:` arm keeps npm's cut publish-time marker, so a cooldown holds it.
+    #[tokio::test]
+    async fn test_deno_registry_npm_scheme_keeps_the_cut_publish_time_marker() {
+        let mut server = mockito::Server::new_async().await;
+        let _abbrev_mock = server
+            .mock("GET", "/pkg")
+            .match_header("accept", "application/vnd.npm.install-v1+json")
+            .with_status(200)
+            .with_body(r#"{"versions": {"1.0.0": {}}}"#)
+            .create_async()
+            .await;
+        let full_mock = server
+            .mock("GET", "/pkg")
+            .match_header("accept", "application/json")
+            .with_status(500)
+            .create_async()
+            .await;
+
+        let cache = Arc::new(HttpCache::new());
+        let npm = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), server.url());
+        let registry = DenoRegistry::with_npm(cache, npm);
+
+        let versions = Registry::get_versions_with(
+            &registry,
+            &PackageName::new("npm:pkg"),
+            FreshnessSettings::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            versions[0].missing_publish_time(),
+            Some(deps_core::MissingPublishTime::LookupCut)
+        );
+        full_mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_deno_registry_get_versions_dispatches_jsr_via_mock() {
         let mut server = mockito::Server::new_async().await;

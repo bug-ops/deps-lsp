@@ -272,6 +272,31 @@ struct UnroutedOpen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OpenEpoch(u64);
 
+/// The version the client last announced for a document, whether or not that text is committed
+/// yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReceivedVersion(i32);
+
+impl ReceivedVersion {
+    pub(crate) const fn new(version: i32) -> Self {
+        Self(version)
+    }
+}
+
+/// The committed document version a bulk edit was planned against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlannedVersion(i32);
+
+impl PlannedVersion {
+    pub(crate) const fn get(self) -> i32 {
+        self.0
+    }
+
+    const fn is_behind(self, received: ReceivedVersion) -> bool {
+        received.0 > self.0
+    }
+}
+
 /// Position of a commit among the commits of one open, advanced by every change or reparse
 /// commit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -953,6 +978,12 @@ impl DocumentState {
         self.version = version;
     }
 
+    /// The version a bulk edit planned from this state applies to; `None` without a client
+    /// version.
+    pub(crate) fn planned_version(&self) -> Option<PlannedVersion> {
+        self.version.map(PlannedVersion)
+    }
+
     /// Whether this document has everything `deps-lsp.updateAllOutdated` (and the code
     /// lens that surfaces it) need to safely act: version data isn't currently
     /// `Loading`, and the document has a known LSP version.
@@ -1262,6 +1293,9 @@ pub struct ServerState {
     /// concurrently with that open can capture the open it will land on (#2022); see
     /// [`Self::reserve_open`].
     opening: DashMap<Uri, OpenEpoch>,
+    /// Newest version the client announced per open document, recorded before the text is
+    /// parsed, so a command can tell that the committed document is about to be replaced (#2211).
+    received_versions: DashMap<Uri, ReceivedVersion>,
     /// Open documents keyed by canonical `Uri` (issue #1086): every `server.rs`
     /// `LanguageServer` trait method runs [`crate::lsp_types_interop::canonicalize_uri`]
     /// on a request's `textDocument.uri` before it ever reaches this map, so two requests
@@ -1578,6 +1612,7 @@ impl ServerState {
 
         Self {
             opening: DashMap::new(),
+            received_versions: DashMap::new(),
             documents: DashMap::new(),
             cache,
             osv,
@@ -2164,6 +2199,28 @@ impl ServerState {
 
     fn next_open_epoch(&self) -> OpenEpoch {
         OpenEpoch(self.open_epochs.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Records a version from `didOpen`/`didChange`; must run before the handler's first await,
+    /// so that any message dispatched afterwards observes it.
+    pub(crate) fn record_received_version(&self, uri: &Uri, version: ReceivedVersion) {
+        self.received_versions.insert(uri.clone(), version);
+    }
+
+    /// Drops the received version of a document the client closed.
+    pub(crate) fn forget_received_version(&self, uri: &Uri) {
+        self.received_versions.remove(uri);
+    }
+
+    /// Whether edits planned at `planned` still apply to the client's buffer: that version is
+    /// still the committed one and the client has announced no newer one.
+    pub(crate) fn is_plan_current(&self, uri: &Uri, planned: PlannedVersion) -> bool {
+        let committed = self.with_document(uri, DocumentState::planned_version);
+        committed.flatten() == Some(planned)
+            && self
+                .received_versions
+                .get(uri)
+                .is_none_or(|received| !planned.is_behind(*received))
     }
 
     /// Reserves the epoch the open of `uri` now starting will carry, before its parse runs.

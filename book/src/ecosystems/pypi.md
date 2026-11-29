@@ -10,7 +10,7 @@ pip's line-oriented requirements-file format from one crate.
 | Manifest files | `pyproject.toml` (PEP 621, PEP 735, Poetry, PEP 517/518 `build-system.requires`); `Pipfile` (`[packages]`, `[dev-packages]`); `requirements*.txt`, `*-requirements.txt`, `*.requirements.txt`, `constraints*.txt`; any `.txt` directly under a `requirements/` directory |
 | Lock file (in-use version) | `poetry.lock`, `uv.lock`, `pdm.lock` or `Pipfile.lock` |
 | Registry | PyPI — PEP 691 Simple API JSON (`pypi.org/simple/{package}/`) for version lookups, JSON API (`pypi.org/pypi/{package}/json`) for hover metadata |
-| Version syntax | PEP 440 version specifiers, parsed via `pep440_rs`; full PEP 508 requirement strings (extras, environment markers) via `pep508_rs` |
+| Version syntax | PEP 440 version specifiers, parsed via `pep440_rs`, plus [Poetry's shapes](#poetry-version-requirements); full PEP 508 requirement strings (extras, environment markers) via `pep508_rs` |
 
 ```toml
 [project]
@@ -41,6 +41,38 @@ form (see [Environment Markers](#environment-markers-pep-508) below). The same P
 machinery renders `requirements.txt` entries identically, so switching between `pyproject.toml`
 and a requirements file changes nothing about hover/diagnostic/completion behavior for an
 otherwise-identical requirement string.
+
+## Poetry Version Requirements
+
+Poetry's own spellings are read as version ranges, so a requirement that already admits the latest
+release is not reported as outdated:
+
+| Requirement | Meaning |
+|---|---|
+| `2.19.0` | exactly 2.19.0 |
+| `2.19.*` | any 2.19 release |
+| `*` | any version |
+| `^2.19` | `>=2.19,<3` |
+| `~2.19` | `>=2.19,<2.20` |
+
+Comma-separated clauses must all hold. `||` unions and space-separated clauses are not read this
+way.
+
+An update keeps a bare, `^` or `~` requirement in its own style. With a latest release of 3.1.4:
+
+```toml
+[tool.poetry.dependencies]
+requests = "2.19.0"  # becomes "3.1.4"
+flask = "^2.1"       # becomes "^3.1"
+click = "~2.1.0"     # becomes "~3.1.4"
+```
+
+`^` and `~` keep their precision. The full version is written when the shortened one would not
+admit the target (a pre-release, for example) or would repeat the current text, and for a security
+fix or a [release-age](../cross-ecosystem/version-diagnostics.md#release-age-holds) substitute.
+Other shapes, such as `2.19.*`, are rewritten as PEP 440 ranges.
+
+`Pipfile` strings are read the same way, so `"*"` is never outdated.
 
 ## Poetry Multiple Constraints
 

@@ -58,8 +58,8 @@ pub(in crate::update) use run::{Capped, ChildGuard, ProcessGroup, read_capped};
 use run::{SearchPath, ToolRunner};
 
 use super::{
-    CooldownFallbackNote, CurrentVersion, HeldEdit, LockfileState, Outcome, SkipReason,
-    UnfixableReason, UpdatePlan, UpdateRun,
+    CooldownFallbackNote, CurrentVersion, HeldEdit, HeldRelease, HoldCause, LockfileState, Outcome,
+    SkipReason, UnfixableReason, UpdatePlan, UpdateRun,
 };
 use crate::format::DryRun;
 
@@ -124,7 +124,7 @@ pub struct ManifestTarget<'a> {
     /// `file://` URI of [`Self::manifest_path`].
     pub uri: &'a Url,
     /// The manifest as it was before the plan's edits were written, so a run that finds an edit
-    /// resolving to a version inside the cooldown window can write the manifest back without it.
+    /// resolving to a version the cooldown holds can write the manifest back without it.
     pub original: OriginalManifest<'a>,
 }
 
@@ -245,7 +245,7 @@ pub enum PinResolution {
     Newer(ConcreteVersion),
 }
 
-/// A pin whose regenerated lock entry sits on a version inside the freshness cooldown window.
+/// A pin whose regenerated lock entry sits on a version the freshness cooldown holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldVersion {
     /// The package whose pin landed on the version.
@@ -254,6 +254,17 @@ pub struct HeldVersion {
     pub version: ConcreteVersion,
     /// The fix target of the pin.
     pub target: ConcreteVersion,
+    /// Why the cooldown holds [`Self::version`].
+    pub cause: HoldCause,
+}
+
+impl HeldVersion {
+    fn release(&self) -> HeldRelease {
+        HeldRelease {
+            version: self.version.clone(),
+            cause: self.cause,
+        }
+    }
 }
 
 fn more_held(rest: &[HeldVersion]) -> String {
@@ -284,8 +295,9 @@ pub enum NotApplicableReason {
     NoLockfileFormat,
     /// No lockfile exists for this manifest, and none is ever created.
     NoLockfilePresent,
-    /// The tool ran, but every fix resolved to a version inside the freshness cooldown window and
-    /// was withheld, so the lock files are as they were.
+    /// The tool ran, but every fix resolved to a version the freshness cooldown holds (inside the
+    /// window, or with a publish time that could not be checked) and was withheld, so the lock files
+    /// are as they were.
     AllWithheldByCooldown,
 }
 
@@ -434,16 +446,17 @@ pub enum RegenerationError {
         /// The lockfile's version for the package, if any.
         found: Option<ConcreteVersion>,
     },
-    /// The tool locked a newer in-range version inside the freshness cooldown window; the lock
+    /// The tool locked a newer in-range version the freshness cooldown holds; the lock
     /// files are restored.
     #[error(
-        "lockfile resolves {} to {}, which is inside the freshness cooldown window{}",
+        "lockfile resolves {} to {}, {}{}",
         first.package.as_str(),
         first.version,
+        first.cause.clause(),
         more_held(rest)
     )]
     CooldownHeldVersion {
-        /// The first pin that landed on a version inside the window.
+        /// The first pin that landed on a held version.
         first: HeldVersion,
         /// Every other pin that did.
         rest: Vec<HeldVersion>,
@@ -627,7 +640,7 @@ impl fmt::Display for NotApplicableReason {
             Self::NoLockfileFormat => "this ecosystem has no lockfile format",
             Self::NoLockfilePresent => "no lockfile present",
             Self::AllWithheldByCooldown => {
-                "every fix resolved to a version inside the freshness cooldown window and was withheld"
+                "every fix resolved to a version the freshness cooldown holds and was withheld"
             }
         })
     }
@@ -845,8 +858,8 @@ struct LockPin {
     normalized: NormalizedName,
     target: ConcreteVersion,
     cooldown_fallback: bool,
-    /// Versions inside the freshness cooldown window that the lock file must not end up on.
-    cooldown_held: Vec<ConcreteVersion>,
+    /// Versions the freshness cooldown holds, which the lock file must not end up on.
+    cooldown_held: Vec<HeldRelease>,
     origin: PinOrigin,
 }
 
@@ -865,10 +878,15 @@ impl LockPin {
         matches!(self.origin, PinOrigin::LockfileOnly { .. })
     }
 
-    fn is_held_at(&self, formatter: &dyn EcosystemFormatter, version: &ConcreteVersion) -> bool {
+    fn hold_cause_at(
+        &self,
+        formatter: &dyn EcosystemFormatter,
+        version: &ConcreteVersion,
+    ) -> Option<HoldCause> {
         self.cooldown_held
             .iter()
-            .any(|held| same_release(formatter, held, version))
+            .find(|held| same_release(formatter, &held.version, version))
+            .map(|held| held.cause)
     }
 }
 
@@ -1007,12 +1025,12 @@ fn withhold(plan: &mut UpdatePlan, held: &[HeldVersion], formatter: &dyn Ecosyst
             continue;
         };
         if let Some(entry) = held_entry(held, formatter, item.name.as_str(), target) {
-            item.lockfile_fix.lockfile = LockfileState::HeldByCooldown(entry.version.clone());
+            item.lockfile_fix.lockfile = LockfileState::HeldByCooldown(entry.release());
             item.outcome = match item.lockfile_fix.held_edit {
                 HeldEdit::Unfixable => {
                     Outcome::Unfixable(UnfixableReason::ResolvesWithinCooldown {
                         target: target.clone(),
-                        resolved: entry.version.clone(),
+                        resolved: entry.release(),
                     })
                 }
                 HeldEdit::Skip => Outcome::Skipped {
@@ -1026,14 +1044,14 @@ fn withhold(plan: &mut UpdatePlan, held: &[HeldVersion], formatter: &dyn Ecosyst
 }
 
 /// Records on each still-unsettled `RequiresLockfileUpdate` item named in `held` that the tool
-/// resolved it to a version inside the cooldown window.
+/// resolved it to a version the cooldown holds.
 fn mark_held(plan: &mut UpdatePlan, held: &[HeldVersion], formatter: &dyn EcosystemFormatter) {
     for item in &mut plan.items {
         let Outcome::RequiresLockfileUpdate { target, .. } = &item.outcome else {
             continue;
         };
         if let Some(entry) = held_entry(held, formatter, item.name.as_str(), target) {
-            item.lockfile_fix.lockfile = LockfileState::HeldByCooldown(entry.version.clone());
+            item.lockfile_fix.lockfile = LockfileState::HeldByCooldown(entry.release());
         }
     }
 }
@@ -1092,7 +1110,7 @@ fn interrupt_listener(
 /// A newer in-range version (npm and pnpm always pick the newest) is settled only when every
 /// captured advisory range says it is unaffected; anything else, including missing or
 /// undecidable ranges, keeps the item `RequiresLockfileUpdate` (exit 1) and records where the
-/// lock file now stands. A newer version inside the cooldown window never reaches this point:
+/// lock file now stands. A newer version the cooldown holds never reaches this point:
 /// verification fails the run with [`RegenerationError::CooldownHeldVersion`] and restores the
 /// lock files.
 fn settle_lockfile_only(
@@ -1787,14 +1805,16 @@ impl Session<'_> {
                 .iter()
                 .zip(&reports)
                 .filter_map(|(pin, report)| match &report.resolution {
-                    PinResolution::Newer(version) if pin.is_held_at(formatter, version) => {
-                        Some(HeldVersion {
-                            package: pin.package.clone(),
-                            version: version.clone(),
-                            target: pin.target.clone(),
-                        })
+                    PinResolution::Newer(version) => {
+                        pin.hold_cause_at(formatter, version)
+                            .map(|cause| HeldVersion {
+                                package: pin.package.clone(),
+                                version: version.clone(),
+                                target: pin.target.clone(),
+                                cause,
+                            })
                     }
-                    PinResolution::Newer(_) | PinResolution::Exact => None,
+                    PinResolution::Exact => None,
                 });
         match held.next() {
             Some(first) => Err(RegenerationError::CooldownHeldVersion {

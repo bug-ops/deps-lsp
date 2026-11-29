@@ -465,6 +465,7 @@ fn test_cooldown_held_error_counts_the_other_held_pins_in_its_message() {
     use super::{HeldVersion, RegenerationError};
 
     let held = |name: &str| HeldVersion {
+        cause: crate::update::HoldCause::InsideWindow,
         package: deps_core::PackageName::new(name),
         version: ConcreteVersion::from("1.0.1"),
         target: ConcreteVersion::from("1.0.0"),
@@ -1001,7 +1002,10 @@ mod shim_tools {
         let bin = FakeBin::new();
         two_step_npm(&bin, "16.1.0", "4.17.22");
         let mut plan = mixed_plan();
-        plan.items[1].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("4.17.22")];
+        plan.items[1].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("4.17.22"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
         plan.items[1].lockfile_fix.cooldown_window =
             Some(deps_core::CooldownWindow::from_secs(3 * 86_400));
 
@@ -1033,7 +1037,10 @@ mod shim_tools {
         );
         assert_eq!(
             run.plan.items[1].lockfile_fix.lockfile,
-            LockfileState::HeldByCooldown(ConcreteVersion::from("4.17.22"))
+            LockfileState::HeldByCooldown(crate::update::HeldRelease {
+                version: ConcreteVersion::from("4.17.22"),
+                cause: crate::update::HoldCause::InsideWindow
+            })
         );
         let reason = run.plan.items[1].reason();
         assert!(
@@ -1071,8 +1078,14 @@ mod shim_tools {
                 lockfile_only("lodash", "4.17.20", "4.17.21"),
             ],
         };
-        plan.items[0].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("16.2.0")];
-        plan.items[1].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("4.17.22")];
+        plan.items[0].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("16.2.0"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
+        plan.items[1].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("4.17.22"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
 
         let run = regenerate_run(EcosystemId::Npm, &manifest, plan, &bin.runner()).await;
 
@@ -1156,7 +1169,10 @@ mod shim_tools {
                 npm_two_lock("16.1.0", "4.17.20"),
             ),
         );
-        plan.items[1].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("4.17.22")];
+        plan.items[1].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("4.17.22"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
 
         let run = regenerate_run_from(
             EcosystemId::Npm,
@@ -1200,7 +1216,10 @@ mod shim_tools {
         let bin = FakeBin::new();
         two_step_npm(&bin, "16.2.0", "4.17.21");
         let mut plan = mixed_plan();
-        plan.items[0].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("16.2.0")];
+        plan.items[0].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("16.2.0"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
 
         let run = regenerate_run(EcosystemId::Npm, &manifest, plan, &bin.runner()).await;
 
@@ -1245,7 +1264,10 @@ mod shim_tools {
                 lockfile_only("lodash", "4.17.20", "4.17.21"),
             ],
         };
-        plan.items[0].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("16.2.0")];
+        plan.items[0].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("16.2.0"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
         plan.items[0].lockfile_fix.cooldown_window =
             Some(deps_core::CooldownWindow::from_secs(3 * 86_400));
         plan
@@ -1319,7 +1341,10 @@ mod shim_tools {
             ),
         );
         let mut held = lockfile_only("lodash", "4.17.20", "4.17.21");
-        held.lockfile_fix.cooldown_held = vec![ConcreteVersion::from("4.17.22")];
+        held.lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("4.17.22"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
         let plan = UpdatePlan {
             items: vec![held, lockfile_only("lodash", "4.17.20", "4.17.22")],
         };
@@ -1338,7 +1363,10 @@ mod shim_tools {
         );
         assert_eq!(
             run.plan.items[0].lockfile_fix.lockfile,
-            LockfileState::HeldByCooldown(ConcreteVersion::from("4.17.22"))
+            LockfileState::HeldByCooldown(crate::update::HeldRelease {
+                version: ConcreteVersion::from("4.17.22"),
+                cause: crate::update::HoldCause::InsideWindow
+            })
         );
         assert_matches!(
             &run.plan.items[1].outcome,
@@ -1367,6 +1395,70 @@ mod shim_tools {
         (project, run, bin)
     }
 
+    /// After a cut publish-date lookup no version is dated, so a regeneration that resolves a
+    /// version other than `latest` is still withheld.
+    #[cfg(feature = "npm")]
+    #[tokio::test]
+    async fn test_regenerate_run_cut_lookup_withholds_a_non_latest_resolution() {
+        let mut plan = react_edit_and_lodash_lock_only();
+        plan.items.truncate(1);
+        let held_edit = plan.items[0].lockfile_fix.held_edit;
+        let ecosystem = ecosystem(EcosystemId::Npm);
+        let key = deps_core::PackageKey::new(
+            &deps_core::PackageName::new("react"),
+            ecosystem.formatter(),
+        );
+        let available = ["17.0.0", "16.2.0", "16.1.0"].map(ConcreteVersion::from);
+        let versions = deps_core::PackageVersions::new(
+            ConcreteVersion::from("17.0.0"),
+            std::sync::Arc::from(available.to_vec()),
+        )
+        .with_missing_publish_time(deps_core::MissingPublishTime::LookupCut);
+        let analysis = crate::analyze::ManifestAnalysis {
+            parse_result: deps_core::test_util::stub_document(
+                deps_core::test_util::stub_parse_result(0),
+            ),
+            uri: deps_core::test_util::test_uri("/test/package.json"),
+            now: deps_core::PublishTime::now(),
+            ecosystem_id: EcosystemId::Npm,
+            cached_versions: std::iter::once((key.normalized().clone(), versions)).collect(),
+            resolved_versions: Default::default(),
+            resolved_version_candidates: Default::default(),
+            outcomes: deps_core::lsp_helpers::DependencyOutcomes::new(),
+            vulnerabilities: None,
+            latest_status: None,
+            fallback_status: None,
+            cooldown_fallback_view: None,
+            gossip_findings: Default::default(),
+            licenses: Default::default(),
+            license_policy: Default::default(),
+            license_source: Default::default(),
+            network: deps_core::NetworkMode::Online,
+            fetch_failed: Default::default(),
+            registry_unreachable: false,
+            license_fetch_incomplete: false,
+            probe_report: Default::default(),
+        };
+        plan.items[0].lockfile_fix.record_cooldown(
+            &analysis,
+            &key,
+            deps_core::FreshnessSettings::default(),
+            held_edit,
+        );
+
+        let (_project, run, _bin) = run_withheld(plan, "4.17.20").await;
+
+        assert_matches!(
+            &run.plan.items[0].outcome,
+            Outcome::Unfixable(crate::update::UnfixableReason::ResolvesWithinCooldown { .. })
+        );
+        let reason = run.plan.items[0].reason();
+        assert!(
+            reason.contains("whose publish time could not be checked"),
+            "{reason}"
+        );
+    }
+
     #[cfg(feature = "npm")]
     #[tokio::test]
     async fn test_regenerate_run_lone_held_manifest_edit_is_withheld_without_rerunning_the_tool() {
@@ -1393,7 +1485,7 @@ mod shim_tools {
             Outcome::Unfixable(crate::update::UnfixableReason::ResolvesWithinCooldown {
                 target,
                 resolved,
-            }) if target.as_str() == "16.1.0" && resolved.as_str() == "16.2.0"
+            }) if target.as_str() == "16.1.0" && resolved.version.as_str() == "16.2.0"
         );
         assert_eq!(update_exit_code(&run), EXIT_POLICY_VIOLATION);
     }
@@ -1402,7 +1494,10 @@ mod shim_tools {
     #[tokio::test]
     async fn test_regenerate_run_every_pin_held_withholds_all_and_leaves_manifest_and_lock_alone() {
         let mut plan = react_edit_and_lodash_lock_only();
-        plan.items[1].lockfile_fix.cooldown_held = vec![ConcreteVersion::from("4.17.22")];
+        plan.items[1].lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from("4.17.22"),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
 
         let (project, run, bin) = run_withheld(plan, "4.17.22").await;
 
@@ -1423,7 +1518,10 @@ mod shim_tools {
         );
         assert_eq!(
             run.plan.items[1].lockfile_fix.lockfile,
-            LockfileState::HeldByCooldown(ConcreteVersion::from("4.17.22"))
+            LockfileState::HeldByCooldown(crate::update::HeldRelease {
+                version: ConcreteVersion::from("4.17.22"),
+                cause: crate::update::HoldCause::InsideWindow
+            })
         );
         assert_eq!(update_exit_code(&run), EXIT_POLICY_VIOLATION);
     }
@@ -1539,7 +1637,10 @@ mod shim_tools {
             &format!("cat > Pipfile.lock <<'EOF'\n{}EOF", pipfile_lock("2.31.1")),
         );
         let mut item = lockfile_only("requests", "2.0.0", "2.31.0");
-        item.lockfile_fix.cooldown_held = vec![ConcreteVersion::from(held)];
+        item.lockfile_fix.cooldown_held = vec![crate::update::HeldRelease {
+            version: ConcreteVersion::from(held),
+            cause: crate::update::HoldCause::InsideWindow,
+        }];
         let plan = UpdatePlan { items: vec![item] };
 
         let outcome = regenerate(
@@ -1900,10 +2001,17 @@ mod newer_in_range {
         settle_with_cooldown_held(after, affected, vec![]).await
     }
 
+    fn held_inside_window(version: ConcreteVersion) -> crate::update::HeldRelease {
+        crate::update::HeldRelease {
+            version,
+            cause: crate::update::HoldCause::InsideWindow,
+        }
+    }
+
     async fn settle_with_cooldown_held(
         after: &str,
         affected: Vec<AffectedRanges>,
-        cooldown_held: Vec<ConcreteVersion>,
+        cooldown_held: Vec<crate::update::HeldRelease>,
     ) -> UpdateRun {
         let project = Project::new();
         let manifest = project.write("package.json", MANIFEST);
@@ -1934,6 +2042,28 @@ mod newer_in_range {
             &runner,
         )
         .await
+    }
+
+    /// A version held only because its publish time could not be checked says so, and does not
+    /// promise that waiting helps.
+    #[cfg(feature = "npm")]
+    #[tokio::test]
+    async fn test_regenerate_npm_pin_with_unchecked_publish_time_says_so() {
+        let run = settle_with_cooldown_held(
+            "4.17.22",
+            vec![ranges()],
+            vec![crate::update::HeldRelease {
+                version: ConcreteVersion::from("4.17.22"),
+                cause: crate::update::HoldCause::PublishTimeUnknown,
+            }],
+        )
+        .await;
+
+        assert_eq!(
+            run.plan.items[0].reason(),
+            "the tool resolved this dependency to 4.17.22, whose publish time could not be \
+             checked, so the fix was withheld"
+        );
     }
 
     /// Fixed in 4.17.21, re-introduced from 4.18.0 up to a fix in 4.18.5.
@@ -2007,7 +2137,7 @@ mod newer_in_range {
         let run = settle_with_cooldown_held(
             "4.17.22",
             vec![ranges()],
-            vec![ConcreteVersion::from("4.17.22")],
+            vec![held_inside_window(ConcreteVersion::from("4.17.22"))],
         )
         .await;
 
@@ -2023,7 +2153,10 @@ mod newer_in_range {
         );
         assert_eq!(
             run.plan.items[0].lockfile_fix.lockfile,
-            LockfileState::HeldByCooldown(ConcreteVersion::from("4.17.22"))
+            LockfileState::HeldByCooldown(crate::update::HeldRelease {
+                version: ConcreteVersion::from("4.17.22"),
+                cause: crate::update::HoldCause::InsideWindow
+            })
         );
         assert!(
             !run.plan.items[0].reason().contains("--lockfile regenerate"),
@@ -2039,7 +2172,7 @@ mod newer_in_range {
         let run = settle_with_cooldown_held(
             "4.17.22",
             vec![ranges()],
-            vec![ConcreteVersion::from("4.17.23")],
+            vec![held_inside_window(ConcreteVersion::from("4.17.23"))],
         )
         .await;
 
@@ -2055,7 +2188,7 @@ mod newer_in_range {
         let run = settle_with_cooldown_held(
             "4.17.21",
             vec![ranges()],
-            vec![ConcreteVersion::from("4.17.21")],
+            vec![held_inside_window(ConcreteVersion::from("4.17.21"))],
         )
         .await;
 

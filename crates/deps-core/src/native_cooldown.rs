@@ -917,6 +917,22 @@ impl<'a> NativeGate<'a> {
         self.cooldown.hold(published_at, version, now)
     }
 
+    /// Whether the window cannot be judged for `version` because its publish-date lookup was
+    /// cut (spec 099: fails closed). A locked or exempt version needs no date.
+    pub(crate) fn is_unverifiable(
+        &self,
+        published_at: Option<PublishTime>,
+        missing: Option<crate::MissingPublishTime>,
+        version: &ConcreteVersion,
+    ) -> bool {
+        match (published_at, missing) {
+            (None, Some(crate::MissingPublishTime::LookupCut)) => {
+                !self.is_locked(version) && !self.cooldown.exempt_versions.contains(version)
+            }
+            (Some(_), _) | (None, None) => false,
+        }
+    }
+
     /// Whether `version`, published at `published_at`, is held back at `now`.
     ///
     /// A missing publish time is eligible, matching Cargo. A future publish time counts as age

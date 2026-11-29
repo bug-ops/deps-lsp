@@ -6,8 +6,8 @@ use crate::edit::{FixTargetContext, replacement_text, requirement_is_placeholder
 use crate::freshness::format_relative_age;
 use crate::osv::ScanOutcome;
 use crate::{
-    ConcreteVersion, Dependency, PackageKey, PublishTime, Registry, TypedParseResult, Version,
-    VersionReq,
+    ConcreteVersion, Dependency, PackageKey, PublishTime, Registry, RewriteRestriction,
+    TypedParseResult, Version, VersionReq,
 };
 
 use super::exemption::ExemptionCheck;
@@ -283,9 +283,17 @@ where
     let missing = versions
         .cached_for(&key)
         .and_then(|cached| cached.missing_publish_time_of(&target));
-    let inside_window = crate::native_cooldown::NativeGate::for_dependency(dep, &key, &versions)
+    let native_gate = crate::native_cooldown::NativeGate::for_dependency(dep, &key, &versions);
+    let inside_window = native_gate
+        .as_ref()
         .filter(|gate| gate.excludes(published_at, &target, gate.now()))
         .map(|gate| format!("; inside {}", gate.cooldown()))
+        .or_else(|| {
+            native_gate
+                .as_ref()
+                .filter(|gate| gate.is_unverifiable(published_at, missing, &target))
+                .map(|_| "; publish time could not be checked".to_string())
+        })
         .or_else(|| {
             let by = freshness_blocker(&versions, &key, &target, published_at, missing, freshness)?;
             let published_at = match by {
@@ -612,6 +620,9 @@ where
     if version_req.as_str().is_empty() {
         return false;
     }
+    if forbids_picked_rewrite(dep) {
+        return false;
+    }
     if offered_replacement_name(dep, versions, formatter).is_some() {
         return true;
     }
@@ -936,6 +947,12 @@ struct ActionTarget<'a, D> {
     line_offsets: LineOffsetTable,
 }
 
+/// Whether no code action may rewrite `dep`.
+fn forbids_picked_rewrite(dep: &impl Dependency) -> bool {
+    dep.rewrite_restriction()
+        .is_some_and(RewriteRestriction::forbids_picked_rewrite)
+}
+
 /// The dependency at `position` whose version literal still sits at its recorded range, or
 /// `None` when no code action can safely target it.
 fn locate_action_target<'a, F: DependencyFormatter>(
@@ -947,6 +964,9 @@ fn locate_action_target<'a, F: DependencyFormatter>(
     let dep = deps
         .iter()
         .find(|d| formatter.is_position_on_dependency(d, position.into()))?;
+    if forbids_picked_rewrite(dep) {
+        return None;
+    }
     let version_range: Range = dep.version_range()?.into();
     let version_req = dep.version_requirement()?;
     if version_req.as_str().is_empty() {
@@ -1199,18 +1219,18 @@ where
                 .cached_for(&key)
                 .and_then(|cached| cached.missing_publish_time_of(&item.version))
         });
-        if native_gate
-            .as_ref()
-            .is_some_and(|gate| gate.excludes(published_at, &item.version, gate.now()))
-            || freshness_blocker(
-                versions,
-                &key,
-                &item.version,
-                published_at,
-                missing,
-                freshness,
-            )
-            .is_some()
+        if native_gate.as_ref().is_some_and(|gate| {
+            gate.excludes(published_at, &item.version, gate.now())
+                || gate.is_unverifiable(published_at, missing, &item.version)
+        }) || freshness_blocker(
+            versions,
+            &key,
+            &item.version,
+            published_at,
+            missing,
+            freshness,
+        )
+        .is_some()
         {
             continue;
         }

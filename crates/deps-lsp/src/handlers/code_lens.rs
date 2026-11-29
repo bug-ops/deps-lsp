@@ -6,7 +6,9 @@
 //! not here — it needs the raw `Vec<TextEdit>`, not the wrapped `CodeLens`.
 
 use crate::config::DepsConfig;
-use crate::document::{PrefetchVisibility, ServerState, SignalsSnapshot, load_document};
+use crate::document::{
+    PlannedVersion, PrefetchVisibility, ServerState, SignalsSnapshot, load_document,
+};
 use deps_core::lsp_helpers::SuppressionSet;
 use deps_core::policy_config::OsvChecks;
 use deps_core::{EcosystemId, FreshnessSettings, NetworkMode, ParsedManifest, VersionData};
@@ -61,7 +63,7 @@ pub(crate) struct UpdateAllInput {
     manifest: Arc<dyn ParsedManifest>,
     content: String,
     snapshot: SignalsSnapshot,
-    version: Option<i32>,
+    version: PlannedVersion,
 }
 
 impl UpdateAllInput {
@@ -84,7 +86,7 @@ impl UpdateAllInput {
                     manifest,
                     content: doc.content.clone(),
                     snapshot,
-                    version: doc.version,
+                    version: doc.planned_version()?,
                     policy,
                 })
             })
@@ -92,7 +94,7 @@ impl UpdateAllInput {
     }
 
     /// The document version the planned edits apply to.
-    pub(crate) const fn version(&self) -> Option<i32> {
+    pub(crate) const fn version(&self) -> PlannedVersion {
         self.version
     }
 

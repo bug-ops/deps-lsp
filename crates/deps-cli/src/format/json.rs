@@ -443,7 +443,7 @@ pub enum NotApplicableToken {
     NoLockfileFormat,
     /// No lockfile exists for the manifest.
     NoLockfilePresent,
-    /// Every fix resolved inside the freshness cooldown window and was withheld.
+    /// Every fix resolved to a version the freshness cooldown holds and was withheld.
     AllWithheldByCooldown,
 }
 
@@ -506,7 +506,7 @@ pub enum FailureKind {
     LockfileUnreadable,
     /// The regenerated lockfile does not hold the applied target.
     VersionMismatch,
-    /// The tool locked a newer version inside the freshness cooldown window.
+    /// The tool locked a newer version the freshness cooldown holds.
     CooldownHeldVersion,
     /// A lock file could not be snapshotted before the tool ran.
     SnapshotFailed,
@@ -791,12 +791,12 @@ impl MigrationDocument {
     }
 }
 
-/// One pin a regeneration left on a version inside the freshness cooldown window.
+/// One pin a regeneration left on a version the freshness cooldown holds.
 #[derive(Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct HeldPinDocument {
     /// The held package.
     pub package: String,
-    /// The version the lock file would hold, which is inside the window.
+    /// The version the lock file would hold, which the cooldown holds.
     pub found: String,
 }
 

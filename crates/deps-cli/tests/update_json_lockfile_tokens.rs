@@ -195,6 +195,7 @@ fn manifest_changed_token() {
 
 fn held(package: &str, version: &str) -> HeldVersion {
     HeldVersion {
+        cause: deps_cli::update::HoldCause::InsideWindow,
         package: PackageName::new(package),
         version: ConcreteVersion::from(version),
         target: ConcreteVersion::from("1.0.0"),

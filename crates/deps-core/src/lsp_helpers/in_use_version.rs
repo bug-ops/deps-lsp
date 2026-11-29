@@ -96,6 +96,9 @@ enum BareRequirementPolicy {
 ///   (`deps-deno/src/formatter.rs`, OSV has no JSR ecosystem) — that is an
 ///   independent, already-correct downstream filter.
 ///
+/// A bare PyPI requirement comes from Poetry or a `Pipfile` (PEP 508 always carries an
+/// operator), where it is exact, partial forms such as `1.2` included.
+///
 /// Every remaining ecosystem (Pypi, Go, Bundler, Dart, Maven, Gradle, Swift,
 /// NuGet) gets plain [`BareRequirementPolicy::Concrete`]. Gradle in
 /// particular: a bare coordinate version (e.g. `"2.14.1"`) is an exact match
@@ -2126,6 +2129,21 @@ mod tests {
             concrete_pin_version("2.14.1", EcosystemId::Maven),
             Some("2.14.1")
         );
+    }
+
+    /// Bare PyPI requirements reach this from Poetry and Pipfile strings.
+    #[test]
+    fn concrete_pin_version_reads_a_bare_pypi_version_as_exact() {
+        for pin in ["2.34.2", "1.2", "2.0.0rc1"] {
+            assert_eq!(concrete_pin_version(pin, EcosystemId::Pypi), Some(pin));
+        }
+        for range in ["*", "1.2.*", "^1.2", "~1.2", "1.0 || 2.0", "^1.2,<1.5"] {
+            assert_eq!(
+                concrete_pin_version(range, EcosystemId::Pypi),
+                None,
+                "{range}"
+            );
+        }
     }
 
     #[test]

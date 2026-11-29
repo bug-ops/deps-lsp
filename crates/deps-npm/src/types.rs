@@ -645,6 +645,10 @@ pub struct NpmVersion {
     /// freshness enabled — derived from the full packument's `time` map, never the
     /// abbreviated packument `get_versions` otherwise uses.
     pub published_at: Option<deps_core::PublishTime>,
+    /// Set when the publish-time lookup for this version was started and delivered nothing, so a
+    /// release cooldown must not treat it as old (#2212). A successful lookup that simply has no
+    /// entry for this version leaves it `None`.
+    pub missing_publish_time: Option<deps_core::MissingPublishTime>,
 }
 
 impl NpmVersion {
@@ -673,6 +677,7 @@ impl NpmVersion {
             version,
             deprecation,
             published_at: None,
+            missing_publish_time: None,
         }
     }
 
@@ -684,18 +689,35 @@ impl NpmVersion {
     }
 }
 
-// Uses `node_semver`'s prerelease detection instead of deps-core's hyphen-substring
-// heuristic (#322); parse failure (treated as not-prerelease) is unreachable in practice
-// since the registry enforces valid semver.
-deps_core::impl_version!(NpmVersion {
-    version: version,
-    status: |v: &NpmVersion| deps_core::RemovalStatus::from_advisory(v.deprecation.is_deprecated()),
-    published_at: published_at,
-    prerelease: |v: &NpmVersion| {
-        node_semver::Version::parse(v.version.as_str()).is_ok_and(|parsed| parsed.is_prerelease())
-    },
-    deprecation: |v: &NpmVersion| v.deprecation.payload(),
-});
+// Hand-written because `impl_version!` has no `missing_publish_time` arm.
+impl deps_core::Version for NpmVersion {
+    fn version_string(&self) -> &deps_core::ConcreteVersion {
+        &self.version
+    }
+
+    fn removal_status(&self) -> deps_core::RemovalStatus {
+        deps_core::RemovalStatus::from_advisory(self.deprecation.is_deprecated())
+    }
+
+    fn published_at(&self) -> Option<deps_core::PublishTime> {
+        self.published_at
+    }
+
+    fn missing_publish_time(&self) -> Option<deps_core::MissingPublishTime> {
+        self.missing_publish_time
+    }
+
+    // `node_semver` rather than deps-core's hyphen-substring heuristic (#322); a parse failure
+    // is unreachable in practice since the registry enforces valid semver.
+    fn is_prerelease(&self) -> bool {
+        node_semver::Version::parse(self.version.as_str())
+            .is_ok_and(|parsed| parsed.is_prerelease())
+    }
+
+    fn deprecation(&self) -> Option<&deps_core::Deprecation> {
+        self.deprecation.payload()
+    }
+}
 
 /// Package metadata from npm registry.
 ///
@@ -845,6 +867,7 @@ mod tests {
             version: "2.0.0".into(),
             deprecation: NpmDeprecation::Deprecated(None),
             published_at: None,
+            missing_publish_time: None,
         };
 
         assert_eq!(version.version_string(), "2.0.0");
@@ -866,6 +889,7 @@ mod tests {
                 replacement: None,
             })),
             published_at: None,
+            missing_publish_time: None,
         };
         assert_eq!(
             with_payload.deprecation().and_then(|d| d.reason.as_deref()),
@@ -876,6 +900,7 @@ mod tests {
             version: "1.0.0".into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         };
         assert!(without_payload.deprecation().is_none());
     }
@@ -909,11 +934,13 @@ mod tests {
             version: "18.0.0".into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         };
         let prerelease = NpmVersion {
             version: "18.0.0-beta.1".into(),
             deprecation: NpmDeprecation::Active,
             published_at: None,
+            missing_publish_time: None,
         };
 
         assert!(!stable.is_prerelease());

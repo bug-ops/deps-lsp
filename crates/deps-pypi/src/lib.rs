@@ -119,6 +119,7 @@ pub mod name;
 mod native;
 pub mod parser;
 pub mod registry;
+mod requirement;
 mod search;
 /// Domain types for PyPI dependencies (parsed manifest entries, PyPI JSON API versions).
 pub mod types;

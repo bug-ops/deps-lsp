@@ -121,13 +121,20 @@ async fn lockfile_only_item(freshness_enabled: bool) -> super::PlannedUpdateItem
         .expect("a lock-file-only item")
 }
 
+fn held_inside_window(version: &str) -> super::HeldRelease {
+    super::HeldRelease {
+        version: ConcreteVersion::from(version),
+        cause: super::HoldCause::InsideWindow,
+    }
+}
+
 #[tokio::test]
 async fn test_plan_security_updates_records_the_cooldown_held_versions_and_ecosystem() {
     let item = lockfile_only_item(true).await;
 
     assert_eq!(
         item.lockfile_fix.cooldown_held,
-        vec![ConcreteVersion::from("1.0.2")]
+        vec![held_inside_window("1.0.2")]
     );
     assert_matches!(
         item.outcome,

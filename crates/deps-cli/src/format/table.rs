@@ -245,7 +245,7 @@ mod tests {
         write_lockfile_lines(&mut out, &run.lockfile);
 
         assert!(
-            out.contains("lockfile: not applicable — every fix resolved to a version inside the freshness cooldown window"),
+            out.contains("lockfile: not applicable — every fix resolved to a version the freshness cooldown holds"),
             "{out}"
         );
     }

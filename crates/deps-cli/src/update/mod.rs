@@ -25,8 +25,8 @@ use deps_core::edit::{
     dedup_overlapping_edits, held_fallback_update,
 };
 use deps_core::lsp_helpers::{
-    CachedVersionsMap, CooldownBlocker, CooldownDisposition, EcosystemFormatter,
-    FormattedDependency, LatestVerdict, NewestEligible, cooldown_disposition,
+    CachedVersionsMap, CooldownBlocker, CooldownDisposition, CooldownPrecedence,
+    EcosystemFormatter, FormattedDependency, LatestVerdict, NewestEligible, cooldown_disposition,
 };
 use deps_core::{NormalizedName, PackageKey, PackageName};
 use std::collections::HashMap;
@@ -228,17 +228,47 @@ pub struct LockfileFix {
     /// package. Empty when they were not captured or are incomplete, which means no version
     /// other than the fix target itself can ever be cleared.
     pub affected: Vec<deps_core::osv::AffectedRanges>,
-    /// The published versions that were inside the cooldown window when the plan was made. A tool
-    /// that cannot pin an exact version may lock one of them; a regeneration that does fails and
-    /// restores the lock files. Empty when freshness is disabled or no publish times are known.
-    pub cooldown_held: Vec<deps_core::ConcreteVersion>,
+    /// The published versions the cooldown held when the plan was made, each with its
+    /// [`HoldCause`]. A tool that cannot pin an exact version may lock one of them; a regeneration
+    /// that does fails and restores the lock files. Empty when freshness is disabled or nothing
+    /// is held; after a cut publish-date lookup with no dates it lists every version.
+    pub cooldown_held: Vec<HeldRelease>,
     /// The cooldown window [`Self::cooldown_held`] was judged against; `None` when freshness is
     /// disabled.
     pub cooldown_window: Option<deps_core::CooldownWindow>,
-    /// What an `Applied` item becomes when a regeneration resolves it inside the cooldown window.
+    /// What an `Applied` item becomes when a regeneration resolves it to a held version.
     pub held_edit: HeldEdit,
     /// Where the regenerated lock file left the dependency.
     pub lockfile: LockfileState,
+}
+
+/// Why the cooldown holds a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldCause {
+    /// The release is inside the cooldown window.
+    InsideWindow,
+    /// The release's publish time could not be checked, so it may be inside the window. Waiting
+    /// does not necessarily clear it.
+    PublishTimeUnknown,
+}
+
+impl HoldCause {
+    /// The relative clause saying why a version is held.
+    pub(crate) fn clause(self) -> &'static str {
+        match self {
+            Self::InsideWindow => "which is inside the freshness cooldown window",
+            Self::PublishTimeUnknown => "whose publish time could not be checked",
+        }
+    }
+}
+
+/// A published version the cooldown holds, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldRelease {
+    /// The held version.
+    pub version: deps_core::ConcreteVersion,
+    /// Why it is held.
+    pub cause: HoldCause,
 }
 
 /// What a regeneration turns an `Applied` item into when the tool resolves it to a version inside
@@ -249,7 +279,7 @@ pub enum HeldEdit {
     #[default]
     Unfixable,
     /// Default mode: [`SkipReason::WithinFreshnessCooldown`], the same exit-0 pause the planner
-    /// reports for a release it sees inside the window.
+    /// reports for a release it sees held.
     Skip,
 }
 
@@ -262,30 +292,29 @@ pub enum LockfileState {
     /// The tool moved it to this newer in-range version, which could not be confirmed to lie
     /// outside the advisories' affected ranges.
     MovedTo(deps_core::ConcreteVersion),
-    /// The tool resolved it to this newer in-range version, which is inside the cooldown
-    /// window, so the lock file was not moved to it.
-    HeldByCooldown(deps_core::ConcreteVersion),
+    /// The tool resolved it to this newer in-range version, which the cooldown holds, so the
+    /// lock file was not moved to it.
+    HeldByCooldown(HeldRelease),
 }
 
-/// The published versions of `key` that are inside the cooldown window at `analysis.now`, by the
+/// The published versions of `key` that the cooldown holds at `analysis.now`, by the
 /// shared precedence rule (an active GOSSIP finding when the analysis has any, else the local
 /// window).
 ///
-/// A version without a known publish time is never held, matching the freshness signal elsewhere.
-/// Without per-version publish times only `latest` can be judged.
+/// A version without a known publish time is not held, matching the freshness signal elsewhere,
+/// unless its publish-date lookup was cut. Without per-version publish times only `latest` can be
+/// dated, so a cut lookup holds every version.
 pub(crate) fn cooldown_held_versions(
     analysis: &ManifestAnalysis,
     key: &PackageKey,
     freshness: deps_core::FreshnessSettings,
-) -> Vec<deps_core::ConcreteVersion> {
+) -> Vec<HeldRelease> {
     let Some(cooldown) = freshness.cooldown() else {
         return Vec::new();
     };
     let Some(versions) = analysis.cached_versions.get(key.normalized()) else {
         return Vec::new();
     };
-    // Only `latest` records a lost publish time: lookups are cut newest-first, so no lost
-    // version lies between a written target and `latest`.
     let published: Vec<_> = if versions.publish_times.len() == versions.available.len() {
         versions
             .available
@@ -293,44 +322,61 @@ pub(crate) fn cooldown_held_versions(
             .zip(versions.publish_times.iter().copied())
             .collect()
     } else {
-        vec![(&versions.latest, versions.published_at)]
+        std::iter::once(&versions.latest)
+            .chain(versions.available.iter().filter(|v| **v != versions.latest))
+            .map(|version| (version, versions.published_at_of(version)))
+            .collect()
     };
     published
         .into_iter()
-        .filter(|(version, published_at)| {
-            matches!(
-                deps_core::lsp_helpers::cooldown_precedence(
-                    Some(&analysis.gossip_findings),
-                    key.normalized(),
-                    version.as_str(),
-                    *published_at,
-                    versions.missing_publish_time_of(version),
-                    cooldown,
-                    analysis.now,
-                ),
-                deps_core::lsp_helpers::CooldownPrecedence::Blocked(_)
-            )
+        .filter_map(|(version, published_at)| {
+            let cause = match deps_core::lsp_helpers::cooldown_precedence(
+                Some(&analysis.gossip_findings),
+                key.normalized(),
+                version.as_str(),
+                published_at,
+                versions.missing_publish_time_of(version),
+                cooldown,
+                analysis.now,
+            ) {
+                CooldownPrecedence::Cleared => return None,
+                CooldownPrecedence::Blocked(CooldownBlocker::PublishTimeUnknown) => {
+                    HoldCause::PublishTimeUnknown
+                }
+                CooldownPrecedence::Blocked(
+                    CooldownBlocker::Gossip | CooldownBlocker::Local { .. },
+                ) => HoldCause::InsideWindow,
+            };
+            Some(HeldRelease {
+                version: version.clone(),
+                cause,
+            })
         })
-        .map(|(version, _)| version.clone())
         .collect()
 }
 
-/// Why a fix was withheld: the tool resolved `version`, which is inside the cooldown window.
-fn held_reason(
-    version: &deps_core::ConcreteVersion,
-    window: Option<deps_core::CooldownWindow>,
-) -> String {
-    let window = window.map_or_else(String::new, |window| {
-        format!(" ({})", deps_core::format_duration_bucket(window.as_secs()))
-    });
-    format!(
-        "the tool resolved this dependency to {version}, which is inside the freshness cooldown \
-         window{window}, so the fix was withheld; rerun once that version has cleared the window"
-    )
+/// Why a fix was withheld: the tool resolved a version the cooldown holds.
+fn held_reason(held: &HeldRelease, window: Option<deps_core::CooldownWindow>) -> String {
+    let HeldRelease { version, cause } = held;
+    let clause = cause.clause();
+    match cause {
+        HoldCause::InsideWindow => {
+            let window = window.map_or_else(String::new, |window| {
+                format!(" ({})", deps_core::format_duration_bucket(window.as_secs()))
+            });
+            format!(
+                "the tool resolved this dependency to {version}, {clause}{window}, so the fix was \
+                 withheld; rerun once that version has cleared the window"
+            )
+        }
+        HoldCause::PublishTimeUnknown => format!(
+            "the tool resolved this dependency to {version}, {clause}, so the fix was withheld"
+        ),
+    }
 }
 
 impl LockfileFix {
-    /// Records the versions of `key` inside the cooldown window and the window they were judged
+    /// Records the versions of `key` the cooldown holds and the window they were judged
     /// against.
     pub(crate) fn record_cooldown(
         &mut self,
@@ -353,7 +399,7 @@ impl LockfileFix {
                 "the lock file now resolves {version}, a newer in-range version that could not be \
                  confirmed outside the advisory's affected ranges; review it manually"
             ),
-            LockfileState::HeldByCooldown(version) => held_reason(version, self.cooldown_window),
+            LockfileState::HeldByCooldown(held) => held_reason(held, self.cooldown_window),
             LockfileState::Untouched => match regen::lockfile_only_tools_text(ecosystem) {
                 Some(tools) => {
                     format!("{base} (deps-cli can do it with --lockfile regenerate for {tools})")
@@ -505,6 +551,10 @@ pub enum SkipReason {
     /// `--group <name>` selected a group and this update falls outside it (spec 104 FR-017):
     /// a deliberate exclusion, exit-neutral.
     NotInGroup,
+    /// (`--security-only`) The declared version selects a specific release
+    /// ([`deps_core::RewriteRestriction::VersionSelector`], e.g. go.mod's `exclude`), so there
+    /// is no requirement to remediate: explained and skipped, exit-neutral.
+    VersionSelector,
 }
 
 /// Why a `--security-only` candidate could not be fixed.
@@ -563,14 +613,14 @@ pub enum UnfixableReason {
         target: ConcreteVersion,
     },
     /// (`--lockfile regenerate`, `--security-only`) Writing the fix edit made the package manager
-    /// resolve a newer version inside the freshness cooldown window, so the edit was withheld and
-    /// the manifest written back without it. Default mode reports the same hold as
+    /// resolve a newer version the freshness cooldown holds, so the edit was withheld and the
+    /// manifest written back without it. Default mode reports the same hold as
     /// [`SkipReason::WithinFreshnessCooldown`] instead.
     ResolvesWithinCooldown {
         /// The fix target whose edit was withheld.
         target: ConcreteVersion,
-        /// The version inside the window that the package manager resolved.
-        resolved: ConcreteVersion,
+        /// The held version the package manager resolved, and why it is held.
+        resolved: HeldRelease,
     },
 }
 
@@ -697,7 +747,8 @@ impl PlannedUpdateItem {
                 | SkipReason::PublishTimeUnknown
                 | SkipReason::WithinNativeCooldown
                 | SkipReason::OverlapsAnotherEdit
-                | SkipReason::NotInGroup => false,
+                | SkipReason::NotInGroup
+                | SkipReason::VersionSelector => false,
                 SkipReason::NotSafelyEditable(_) => true,
             },
             Outcome::RequiresLockfileUpdate { .. } | Outcome::Unfixable(_) => true,
@@ -806,6 +857,12 @@ impl PlannedUpdateItem {
                 reason: SkipReason::NotInGroup,
                 ..
             } => "outside the selected --group",
+            Outcome::Skipped {
+                reason: SkipReason::VersionSelector,
+                ..
+            } => {
+                "the declared version selects a specific release (for example go.mod's exclude or replace) and is never rewritten"
+            }
             Outcome::RequiresLockfileUpdate { .. } => {
                 "declared requirement already admits the fix target, but the lock file still resolves a vulnerable version; update the lock file"
             }
@@ -826,7 +883,7 @@ impl PlannedUpdateItem {
                 "the fix version has no matching release in the repository's complete tag/release list, so the commit pin cannot be rewritten — wait for a release or edit manually"
             }
             Outcome::Unfixable(UnfixableReason::ResolvesWithinCooldown { .. }) => {
-                "the fix edit was withheld: the package manager would resolve a version inside the freshness cooldown window"
+                "the fix edit was withheld: the package manager would resolve a version the freshness cooldown holds"
             }
         };
         let mut reason = self.outcome_reason(base);
@@ -1441,7 +1498,7 @@ fn osv_verdict_details(
     }
 }
 
-/// Records, on a default-mode `Applied` item, the versions inside the cooldown window that the
+/// Records, on a default-mode `Applied` item, the versions the cooldown holds that the
 /// package manager could still resolve past its target (#2115), so a regeneration rejects them.
 fn with_cooldown_held(
     mut item: PlannedUpdateItem,
@@ -1998,6 +2055,9 @@ mod tests {
     use deps_core::edit::writable_fallback_edit;
     use deps_core::licenses::LicensePolicy;
     use deps_core::lsp_helpers::DependencyFormatter;
+    use deps_core::native_cooldown::{
+        NativeCooldown, NativeCooldownSource, NativeLimit, TimeSpanValue, parse_time_span,
+    };
     use deps_core::parser::DependencySource;
     use deps_core::position::{Position, Range};
     use deps_core::test_util::stub_document_with;
@@ -2106,6 +2166,7 @@ mod tests {
         name: PackageName,
         version_req: deps_core::VersionReq,
         version_range: Range,
+        native_cooldown: Option<NativeCooldown>,
     }
     deps_core::impl_unprobed_dependency!(TestDep);
     impl Dependency for TestDep {
@@ -2123,6 +2184,9 @@ mod tests {
         }
         fn source(&self) -> DependencySource {
             DependencySource::Registry
+        }
+        fn native_cooldown(&self) -> Option<&NativeCooldown> {
+            self.native_cooldown.as_ref()
         }
     }
 
@@ -2154,7 +2218,51 @@ mod tests {
             name: PackageName::new(name),
             version_req: deps_core::VersionReq::new(req),
             version_range: range,
+            native_cooldown: None,
         }
+    }
+
+    /// Spec 099: a native window whose publish-date lookup was cut skips the update even with
+    /// freshness disabled.
+    #[test]
+    fn test_plan_updates_native_window_with_cut_lookup_is_skipped_without_freshness() {
+        let Ok(TimeSpanValue::Span(span)) = parse_time_span("7 days") else {
+            unreachable!("fixture span parses");
+        };
+        let mut dep = test_dep(
+            "serde",
+            "1.0.0",
+            Range::new(Position::new(0, 9), Position::new(0, 14)),
+        );
+        dep.native_cooldown = Some(NativeCooldown::new(
+            NativeLimit::MinAge(span),
+            NativeCooldownSource::NpmMinReleaseAge,
+        ));
+        let mut versions = cached("serde", "1.2.0");
+        versions.insert(
+            NormalizedName::for_test("serde"),
+            PackageVersions::latest_only("1.2.0")
+                .with_missing_publish_time(deps_core::MissingPublishTime::LookupCut),
+        );
+
+        let plan = plan_updates(
+            &test_analysis(vec![dep], versions),
+            "serde = \"1.0.0\"\n",
+            &never_reparse,
+            &[],
+            &IgnoreRules::empty(),
+            deps_core::FreshnessSettings::Disabled,
+            deps_core::PublishTime::now(),
+        );
+
+        assert_eq!(plan.items.len(), 1);
+        assert_matches!(
+            plan.items[0].outcome,
+            Outcome::Skipped {
+                reason: SkipReason::PublishTimeUnknown,
+                ..
+            }
+        );
     }
 
     /// Spec 076 T004/M6: a [`ManifestReparse`] stub that must never actually be called — for
@@ -2183,6 +2291,7 @@ mod tests {
                     Some(TestDep {
                         name: PackageName::new(name),
                         version_req: deps_core::VersionReq::new(version),
+                        native_cooldown: None,
                         version_range: Range::new(
                             start,
                             Position::new(
@@ -2373,7 +2482,10 @@ mod tests {
         assert_matches!(plan.items[0].outcome, Outcome::Applied { .. });
         assert_eq!(
             plan.items[0].lockfile_fix.cooldown_held,
-            vec![ConcreteVersion::from("1.0.2")]
+            vec![HeldRelease {
+                version: ConcreteVersion::from("1.0.2"),
+                cause: HoldCause::InsideWindow,
+            }]
         );
         assert_eq!(plan.items[0].lockfile_fix.cooldown_window, Some(window));
         assert_eq!(plan.items[0].lockfile_fix.held_edit, HeldEdit::Skip);

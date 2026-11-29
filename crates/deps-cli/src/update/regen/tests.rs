@@ -2922,6 +2922,7 @@ mod interrupted {
 
 fn held(package: &str) -> super::HeldVersion {
     super::HeldVersion {
+        cause: crate::update::HoldCause::InsideWindow,
         package: deps_core::PackageName::new(package),
         version: ConcreteVersion::from("1.0.1"),
         target: ConcreteVersion::from("1.0.0"),

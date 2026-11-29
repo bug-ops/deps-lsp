@@ -762,6 +762,205 @@ mod tests {
         );
     }
 
+    /// #2220: a caret constraint that admits the fix needs only a lock file update, also for
+    /// each of Poetry's multiple constraints, which must never be rewritten.
+    #[test]
+    fn test_multiple_caret_constraints_admitting_the_fix_need_no_rewrite() {
+        let content = r#"[tool.poetry.dependencies]
+requests = [
+  { version = "^2.19.0", python = ">=3.9" },
+  { version = "^2.19.0", python = "<3.9" },
+]
+"#;
+        let uri = url::Url::parse("file:///test/pyproject.toml").unwrap();
+        let parsed = crate::parser::PypiParser::new()
+            .parse_content(content, &uri)
+            .unwrap();
+        assert_eq!(parsed.dependencies.len(), 2);
+        for dep in &parsed.dependencies {
+            let current = dep.version_req.as_ref().unwrap().as_str();
+            let planned = deps_core::edit::plan_verified_fix(
+                dep,
+                dep.version_range.unwrap(),
+                current,
+                "2.33.0",
+                &PypiFormatter,
+            );
+            assert!(matches!(
+                planned,
+                Err(deps_core::edit::VulnFixSkip::RequirementAlreadyResolves)
+            ));
+        }
+    }
+
+    fn planned_poetry_fix(declared: &str, fix: &str) -> String {
+        let content = format!("[tool.poetry.dependencies]\nrequests = \"{declared}\"\n");
+        let uri = url::Url::parse("file:///test/pyproject.toml").unwrap();
+        let parsed = crate::parser::PypiParser::new()
+            .parse_content(&content, &uri)
+            .unwrap();
+        let dep = &parsed.dependencies[0];
+        deps_core::edit::plan_verified_fix(
+            dep,
+            dep.version_range.unwrap(),
+            dep.version_req.as_ref().unwrap().as_str(),
+            fix,
+            &PypiFormatter,
+        )
+        .unwrap_or_else(|skip| panic!("{declared}: {skip:?}"))
+        .edit
+        .new_text
+    }
+
+    #[test]
+    fn test_poetry_security_fix_is_planned_for_every_shape_not_admitting_it() {
+        for declared in ["2.19.*", ">=2.0 <2.20", "^2.19,<2.20"] {
+            assert_eq!(
+                planned_poetry_fix(declared, "2.33.0"),
+                ">=2.33.0,<3",
+                "{declared}"
+            );
+        }
+        // A security target keeps its whole version as the floor.
+        assert_eq!(planned_poetry_fix("~1", "2.33.0"), "~2.33.0");
+        assert_eq!(planned_poetry_fix("~2.19", "2.33.0"), "~2.33.0");
+        assert_eq!(planned_poetry_fix("2.19.0", "2.33.0"), "2.33.0");
+    }
+
+    async fn poetry_written_fallback(
+        declared: &str,
+        fallback: &str,
+        available: &[&str],
+    ) -> Option<String> {
+        let ecosystem = Arc::new(PypiEcosystem::new(Arc::new(deps_core::HttpCache::new())))
+            as Arc<dyn deps_core::Ecosystem>;
+        let content = format!("[tool.poetry.dependencies]\npkg = \"{declared}\"\n");
+        let uri = deps_core::test_util::test_uri("/test/pyproject.toml");
+        let parsed = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &uri)
+            .await
+            .unwrap();
+        let fallback = deps_core::ConcreteVersion::new(fallback);
+        let available: Vec<_> = available
+            .iter()
+            .map(|v| deps_core::ConcreteVersion::new(*v))
+            .collect();
+        let reparse = deps_core::edit::EcosystemReparse {
+            ecosystem: &ecosystem,
+            uri: &uri,
+        };
+
+        let mut written = None;
+        parsed.for_each_formatted_dependency(&mut |bound| {
+            let dep = bound.dependency();
+            let current = dep.version_requirement().unwrap().as_str();
+            let candidate = deps_core::edit::ManifestEdit {
+                range: dep.version_range().unwrap(),
+                new_text: bound.replacement_text(&fallback, current).unwrap(),
+            };
+            written = deps_core::edit::writable_fallback_edit(
+                &reparse,
+                &content,
+                bound,
+                &candidate,
+                &fallback,
+                &available,
+                &deps_core::PackageKey::new(dep.name(), &PypiFormatter),
+            )
+            .map(|edit| edit.new_text);
+        });
+        written
+    }
+
+    /// The held-release substitute names the whole fallback and is dropped if it still admits
+    /// the held release.
+    #[tokio::test]
+    async fn test_poetry_held_substitute_keeps_the_full_version() {
+        let outside = ["2.0.0", "1.2.0", "0.9.0"];
+        assert_eq!(
+            poetry_written_fallback("^0.9", "1.2.0", &outside).await,
+            Some("^1.2.0".to_string())
+        );
+        assert_eq!(
+            poetry_written_fallback("~0.9", "1.2.0", &outside).await,
+            Some("~1.2.0".to_string())
+        );
+        assert_eq!(
+            poetry_written_fallback("^0.9", "1.2.0", &["1.5.0", "1.2.0", "0.9.0"]).await,
+            None
+        );
+        assert_eq!(
+            poetry_written_fallback("~0", "1.2.0", &["1.2.5", "1.2.0", "0.9.0"]).await,
+            None
+        );
+    }
+
+    /// The Poetry shapes the formatter translates must never be read from PEP 621 or
+    /// `requirements.txt`, where they are not valid requirements.
+    #[test]
+    fn test_poetry_shapes_are_not_requirements_outside_poetry() {
+        let parser = crate::parser::PypiParser::new();
+        let url = url::Url::parse("file:///test/pyproject.toml").unwrap();
+        for spec in [
+            "requests 2.34.2",
+            "requests^2.34",
+            "requests~2.34",
+            "requests *",
+        ] {
+            let pep621 = format!("[project]\ndependencies = [\"{spec}\"]\n");
+            let parsed = parser.parse_content(&pep621, &url).unwrap();
+            assert!(parsed.dependencies.is_empty(), "{spec}");
+
+            let parsed = parser.parse_requirements(spec, &url, false).unwrap();
+            assert!(
+                parsed.dependencies.iter().all(|d| d.version_req.is_none()),
+                "{spec}"
+            );
+        }
+    }
+
+    async fn poetry_fallback_outcome(
+        declared: &str,
+        fallback: &str,
+        available: &[&str],
+    ) -> deps_core::lsp_helpers::FallbackEditVerdict {
+        let ecosystem = Arc::new(PypiEcosystem::new(Arc::new(deps_core::HttpCache::new())))
+            as Arc<dyn deps_core::Ecosystem>;
+        let content = format!("[tool.poetry.dependencies]\npkg = \"{declared}\"\n");
+        let uri = deps_core::test_util::test_uri("/test/pyproject.toml");
+        deps_core::test_util::fallback_edit_outcome(
+            &ecosystem,
+            &PypiFormatter,
+            &uri,
+            &content,
+            "pkg",
+            fallback,
+            available,
+        )
+        .await
+    }
+
+    /// A substitute for a held release must not be written in a shape that still admits it.
+    #[tokio::test]
+    async fn test_poetry_fallback_edit_admitting_the_held_release_is_rejected() {
+        use deps_core::lsp_helpers::{FallbackEditRejection, FallbackEditVerdict};
+
+        for (declared, available) in [
+            ("^0.9", ["1.5.0", "1.2.0", "0.9.0"]),
+            ("~0.9", ["1.2.5", "1.2.0", "0.9.0"]),
+        ] {
+            assert_eq!(
+                poetry_fallback_outcome(declared, "1.2.0", &available).await,
+                FallbackEditVerdict::Rejected(FallbackEditRejection::EditedAdmitsNewer),
+                "{declared}"
+            );
+        }
+        assert_eq!(
+            poetry_fallback_outcome("0.9.0", "1.2.0", &["2.0.0", "1.2.0", "0.9.0"]).await,
+            FallbackEditVerdict::Writable
+        );
+    }
+
     // #758: exact-value `Ecosystem` conformance, replacing the hand-written
     // test_ecosystem_id/test_ecosystem_display_name/test_ecosystem_manifest_filenames/
     // test_ecosystem_lockfile_filenames/test_as_any/test_registry_returns_arc family.
@@ -2133,6 +2332,66 @@ dependencies = []
                 Arc::new(deps_core::net_policy::RegistryAccessPolicy::default()),
             );
             (server, mock, ecosystem)
+        }
+
+        /// A rewrite of `~2.34` cut to its precision reads like the declared literal, which
+        /// the action list drops: the latest release must still be offered, and first.
+        #[tokio::test]
+        async fn test_code_actions_offer_latest_first_within_the_declared_precision() {
+            let mut server = mockito::Server::new_async().await;
+            let versions = ["2.33.1", "2.34.0.dev1", "2.34.2"];
+            let files: Vec<String> = versions
+                .iter()
+                .map(|v| format!(r#"{{"filename":"requests-{v}.tar.gz","yanked":false}}"#))
+                .collect();
+            let body = format!(
+                r#"{{"versions":{versions:?},"files":[{}]}}"#,
+                files.join(",")
+            );
+            let mock = server
+                .mock("GET", "/simple/requests/")
+                .with_status(200)
+                .with_body(body)
+                .create_async()
+                .await;
+
+            let registry = PypiRegistry::with_public_base_for_test(
+                Arc::new(deps_core::HttpCache::new()),
+                format!("{}/simple", server.url()),
+            );
+            let ecosystem = PypiEcosystem::with_policy(
+                Arc::new(registry),
+                Arc::new(deps_core::net_policy::RegistryAccessPolicy::default()),
+            );
+            let content = "[tool.poetry.dependencies]\nrequests = \"~2.34\"\n";
+            let uri = deps_core::test_util::test_uri("/test/pyproject.toml");
+            let parse_result = ecosystem.parse(content, &uri).await.unwrap();
+            let cached_versions = HashMap::new();
+            let resolved_versions = HashMap::new();
+
+            let actions = deps_core::ecosystem::code_actions(
+                &ecosystem,
+                ParsedView::new(&parse_result),
+                parse_result.dependencies[0].name_range.start.into(),
+                &uri,
+                VersionData::new(&cached_versions, &resolved_versions),
+                deps_core::FreshnessSettings::Disabled,
+                content,
+            )
+            .await;
+
+            mock.assert_async().await;
+            let written: Vec<String> = actions
+                .iter()
+                .filter_map(|action| action.edit.as_ref()?.changes.as_ref())
+                .flat_map(|changes| changes.values().flatten())
+                .map(|edit| edit.new_text.clone())
+                .collect();
+            assert_eq!(
+                written.first().map(String::as_str),
+                Some("~2.34.2"),
+                "{written:?}"
+            );
         }
 
         #[tokio::test]

@@ -21,7 +21,8 @@ use crate::osv::{
 };
 use crate::position::Range;
 use crate::{
-    ConcreteVersion, Dependency, EcosystemId, NormalizedName, PackageKey, VersionReq,
+    ConcreteVersion, Dependency, EcosystemId, NormalizedName, PackageKey, RewriteRestriction,
+    VersionReq,
     lsp_helpers::RequirementStatus,
     lsp_helpers::{CandidateTagSource, CommitRewrite},
 };
@@ -126,10 +127,10 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
 
     /// [`crate::edit::plan_verified_fix`] for a bulk writer, which rewrites no declaration
     /// carrying a [`Dependency::rewrite_restriction`]: where that function would plan a rewrite
-    /// of one, this returns [`VulnFixSkip::MultipleConstraints`] instead.
+    /// of one of several constraints, this returns [`VulnFixSkip::MultipleConstraints`] instead.
     ///
     /// Per-position code actions call [`crate::edit::plan_verified_fix`] directly instead, so a
-    /// user can still apply a fix to the one declaration they picked.
+    /// user can still apply a fix to the one constraint they picked.
     ///
     /// # Errors
     ///
@@ -335,10 +336,13 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
             self.formatter,
         )?;
         // Only a rewrite is refused: a declaration that needs none keeps its own reason.
-        if self.dep.rewrite_restriction().is_some() {
-            return Err(VulnFixSkip::MultipleConstraints);
+        match self.dep.rewrite_restriction() {
+            Some(RewriteRestriction::OneOfMultipleConstraints) => {
+                Err(VulnFixSkip::MultipleConstraints)
+            }
+            Some(RewriteRestriction::VersionSelector) => Err(VulnFixSkip::VersionSelector),
+            None => Ok(planned),
         }
-        Ok(planned)
     }
 
     fn latest_verdict(

@@ -3,11 +3,11 @@ use crate::document::keychain_refresh::{KeychainRefreshLifecycle, KeychainRefres
 use crate::document::republish::{self, RepublishLifecycle};
 use crate::document::tag_refresh::{TagRefreshLifecycle, TagRefreshSubscriptions};
 use crate::document::{
-    CLIENT_REFRESH_TIMEOUT, ChangeOutcome, ChangeTaskTriggerGates, CommitRefusal, RefreshKind,
-    ResolvedVersionMove, ServerState, change_task_triggers, handle_document_change_for_open,
-    handle_document_open, refresh_with_timeout, reload_resolved_versions,
-    rescan_after_resolved_version_change, run_license_prefetch, spawn_supervised,
-    tracked_ecosystem, trigger_gossip_prefetch_for_open_documents,
+    CLIENT_REFRESH_TIMEOUT, ChangeOutcome, ChangeTaskTriggerGates, CommitRefusal, PlannedVersion,
+    ReceivedVersion, RefreshKind, ResolvedVersionMove, ServerState, change_task_triggers,
+    handle_document_change_for_open, handle_document_open, refresh_with_timeout,
+    reload_resolved_versions, rescan_after_resolved_version_change, run_license_prefetch,
+    spawn_supervised, tracked_ecosystem, trigger_gossip_prefetch_for_open_documents,
     trigger_license_prefetch_for_open_documents, trigger_osv_rescan_for_open_documents,
     trigger_typosquat_prefetch_for_open_documents,
 };
@@ -1856,6 +1856,8 @@ impl LanguageServer for Backend {
         let version = params.text_document.version;
 
         tracing::info!("document opened: {:?}", uri);
+        self.state
+            .record_received_version(&uri, ReceivedVersion::new(version));
 
         self.handle_open(uri, content, version).await;
     }
@@ -1867,6 +1869,11 @@ impl LanguageServer for Backend {
 
         if let Some(change) = params.content_changes.first() {
             let content = change.text.clone();
+            // Before the first await: a command dispatched after this change must see it, even
+            // while the text is still being parsed. A change dropped later stays recorded, since
+            // the server's text is then stale.
+            self.state
+                .record_received_version(&uri, ReceivedVersion::new(version));
 
             // See `did_open`'s equivalent check for why `from_lsp_uri` returning `None`
             // is treated the same as "no ecosystem handles this file type".
@@ -1896,6 +1903,7 @@ impl LanguageServer for Backend {
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = crate::lsp_types_interop::canonicalize_uri(&params.text_document.uri);
         tracing::info!("document closed: {:?}", uri);
+        self.state.forget_received_version(&uri);
 
         crate::document::close_document(&self.state, &uri, |uri, cleared| {
             self.client.publish_diagnostics(uri, cleared, None)
@@ -2170,15 +2178,10 @@ impl LanguageServer for Backend {
 }
 
 impl Backend {
-    /// Warns the client that the "update all outdated" command was refused because the
-    /// document's dependency data isn't safely usable (see the three-condition cold-start
-    /// refusal below).
-    async fn warn_update_all_outdated_not_ready(&self) {
+    /// Warns the client that a bulk command refused to apply anything.
+    async fn warn_bulk_refused(&self, command: BulkCommand, refusal: BulkRefusal) {
         self.client
-            .show_message(
-                MessageType::WARNING,
-                "deps-lsp: dependency data is not ready for this document",
-            )
+            .show_message(MessageType::WARNING, command.refusal_message(refusal))
             .await;
     }
 
@@ -2203,22 +2206,20 @@ impl Backend {
     ///
     /// The edits are recomputed from the current document, not baked into the lens
     /// arguments, so a lens computed at T and clicked at T+n reflects the state at click
-    /// time. When the client advertises `workspace.workspaceEdit.documentChanges`, the
-    /// `WorkspaceEdit` also carries the document's LSP version, so the client rejects
-    /// the whole batch if its buffer moved between computation and apply — this closes
-    /// the remaining race for clients that support it. Clients that don't advertise the
-    /// capability get the plain `changes` map instead, which carries no version; for
-    /// those, the command refuses a document whose version moved while it was planning.
+    /// time. Applying them goes through [`Self::apply_batch_edit`], which refuses a plan the
+    /// document has moved past.
     async fn execute_update_all_outdated(&self, uri: Uri) {
         let policy = UpdateAllPolicy::from_config(&*self.config.read().await);
         let Some(input) = UpdateAllInput::read(&self.state, &uri, policy).map(Arc::new) else {
-            self.warn_update_all_outdated_not_ready().await;
+            self.warn_bulk_refused(BulkCommand::UpdateAllOutdated, BulkRefusal::NotReady)
+                .await;
             return;
         };
 
         let version = input.version();
         let Some(edits) = update_all_edits(input).await else {
-            self.warn_update_all_outdated_not_ready().await;
+            self.warn_bulk_refused(BulkCommand::UpdateAllOutdated, BulkRefusal::NotReady)
+                .await;
             return;
         };
 
@@ -2234,6 +2235,30 @@ impl Backend {
             return;
         }
 
+        self.apply_batch_edit(&uri, version, edits, BulkCommand::UpdateAllOutdated)
+            .await;
+    }
+
+    /// Applies `edits`, planned at `planned`, via `workspace/applyEdit`, warning the client
+    /// through `window/showMessage` on refusal, rejection, error, or timeout.
+    ///
+    /// Shared by [`Self::execute_update_all_outdated`] and (when the `github-actions`
+    /// feature is enabled) `execute_pin_all_to_sha` (issue #633): both bulk commands
+    /// recompute their own edits, but converge on identical apply/response handling.
+    /// `command` picks the wording of the user-facing messages (critic M2: they must not say
+    /// "dependency updates" for a command that updates nothing, e.g. `deps-lsp.pinAllToSha`).
+    ///
+    /// When the client advertises `workspace.workspaceEdit.documentChanges`, the edit carries
+    /// `planned`, so the client rejects it if its buffer moved. The plain `changes` map carries
+    /// no version, so the edit is refused, not delayed, once the committed version differs from
+    /// `planned` or the client has announced a newer one that is not committed yet (#2211).
+    async fn apply_batch_edit(
+        &self,
+        uri: &Uri,
+        planned: PlannedVersion,
+        edits: Vec<TextEdit>,
+        command: BulkCommand,
+    ) {
         let supports_document_changes = self
             .client_capabilities
             .read()
@@ -2244,29 +2269,21 @@ impl Backend {
             .and_then(|we| we.document_changes)
             .unwrap_or(false);
 
-        // The plain `changes` map carries no version, so a document that moved while the
-        // edits were planned is refused here.
-        if self.state.with_document(&uri, |doc| doc.version) != Some(version) {
-            self.warn_update_all_outdated_not_ready().await;
+        // After the last await before `apply_edit`.
+        if !self.state.is_plan_current(uri, planned) {
+            tracing::debug!(
+                ?uri,
+                ?command,
+                "document moved since the edits were planned"
+            );
+            self.warn_bulk_refused(command, BulkRefusal::DocumentChanged)
+                .await;
             return;
         }
 
-        let edit = build_batch_workspace_edit(&uri, version, edits, supports_document_changes);
-        self.apply_batch_edit(&uri, edit, "dependency updates")
-            .await;
-    }
-
-    /// Applies `edit` via `workspace/applyEdit`, warning the client through
-    /// `window/showMessage` on rejection, error, or timeout.
-    ///
-    /// Shared by [`Self::execute_update_all_outdated`] and (when the `github-actions`
-    /// feature is enabled) `execute_pin_all_to_sha` (issue #633): both bulk commands
-    /// recompute their own edits, but converge on identical apply/response handling.
-    /// `what` names the batch's contents for the user-facing failure messages (critic
-    /// M2: the messages must not say "dependency updates" for a command that updates
-    /// nothing, e.g. `deps-lsp.pinAllToSha`) — e.g. `"dependency updates"` or
-    /// `"SHA pins"`.
-    async fn apply_batch_edit(&self, uri: &Uri, edit: WorkspaceEdit, what: &str) {
+        let edit =
+            build_batch_workspace_edit(uri, Some(planned.get()), edits, supports_document_changes);
+        let what = command.batch_noun();
         match tokio::time::timeout(CLIENT_REFRESH_TIMEOUT, self.client.apply_edit(edit)).await {
             Ok(Ok(response)) if response.applied => {}
             Ok(Ok(response)) => {
@@ -2320,27 +2337,31 @@ impl Backend {
     #[allow(clippy::await_holding_invalid_type)]
     async fn execute_pin_all_to_sha(&self, uri: Uri) {
         let Some(doc) = self.state.get_document(&uri) else {
-            self.warn_update_all_outdated_not_ready().await;
+            self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
+                .await;
             return;
         };
 
         if !doc.is_ready_for_batch_update() {
             drop(doc);
-            self.warn_update_all_outdated_not_ready().await;
+            self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
+                .await;
             return;
         }
 
         let Some(ecosystem) = self.state.ecosystem_registry.get(doc.ecosystem) else {
             tracing::warn!("Unknown ecosystem for {:?}", uri);
             drop(doc);
-            self.warn_update_all_outdated_not_ready().await;
+            self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
+                .await;
             return;
         };
 
         let Some(manifest) = doc.manifest() else {
             tracing::warn!("No parse result for {:?}", uri);
             drop(doc);
-            self.warn_update_all_outdated_not_ready().await;
+            self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
+                .await;
             return;
         };
 
@@ -2349,8 +2370,13 @@ impl Backend {
             &doc.signals.resolved_versions,
         );
         let edits = manifest.collect_pin_all_to_sha_edits(versions);
-        let version = doc.version;
+        let version = doc.planned_version();
         drop(doc);
+        let Some(version) = version else {
+            self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
+                .await;
+            return;
+        };
 
         if edits.is_empty() {
             // M1 (#640): dispatched unconditionally for every ecosystem, so this log line
@@ -2369,19 +2395,53 @@ impl Backend {
             return;
         }
 
-        let supports_document_changes = self
-            .client_capabilities
-            .read()
-            .await
-            .as_ref()
-            .and_then(|c| c.workspace.as_ref())
-            .and_then(|w| w.workspace_edit.as_ref())
-            .and_then(|we| we.document_changes)
-            .unwrap_or(false);
-
-        let edit = build_batch_workspace_edit(&uri, version, edits, supports_document_changes);
-        self.apply_batch_edit(&uri, edit, "SHA pins").await;
+        self.apply_batch_edit(&uri, version, edits, BulkCommand::PinAllToSha)
+            .await;
     }
+}
+
+/// The two bulk-edit commands, so user-facing messages name what each one actually does.
+#[derive(Debug, Clone, Copy)]
+enum BulkCommand {
+    UpdateAllOutdated,
+    PinAllToSha,
+}
+
+impl BulkCommand {
+    /// What the command's batch contains.
+    const fn batch_noun(self) -> &'static str {
+        match self {
+            Self::UpdateAllOutdated => "dependency updates",
+            Self::PinAllToSha => "SHA pins",
+        }
+    }
+
+    /// The warning shown when the command refuses to apply anything.
+    const fn refusal_message(self, refusal: BulkRefusal) -> &'static str {
+        match (self, refusal) {
+            (Self::UpdateAllOutdated, BulkRefusal::NotReady) => {
+                "deps-lsp: dependency data is not ready for this document"
+            }
+            (Self::PinAllToSha, BulkRefusal::NotReady) => {
+                "deps-lsp: this document is not ready for SHA pinning"
+            }
+            (Self::UpdateAllOutdated, BulkRefusal::DocumentChanged) => {
+                "deps-lsp: the document changed, no dependency updates were applied; run the command again"
+            }
+            (Self::PinAllToSha, BulkRefusal::DocumentChanged) => {
+                "deps-lsp: the document changed, no SHA pins were applied; run the command again"
+            }
+        }
+    }
+}
+
+/// Why a bulk command refused to apply anything.
+#[derive(Debug, Clone, Copy)]
+enum BulkRefusal {
+    /// The document or its data cannot be planned from yet.
+    NotReady,
+    /// The document moved after the edits were planned.
+    DocumentChanged,
 }
 
 /// Arguments for `deps-lsp.updateAllOutdated` — the URI only. Ranges are recomputed at
@@ -2514,6 +2574,120 @@ mod tests {
         )
         .unwrap();
         params.message
+    }
+
+    /// An initialized server whose client advertises `capabilities` and answers every
+    /// `workspace/applyEdit`; the returned channel reports, in arrival order,
+    /// `"workspace/applyEdit"` or the text of each `window/showMessage`.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
+    async fn answering_client(
+        capabilities: tower_lsp_server::ls_types::ClientCapabilities,
+    ) -> (
+        tower_lsp_server::LspService<Backend>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use futures::{SinkExt as _, StreamExt as _};
+        use tower::Service as _;
+        let (mut service, socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let (mut requests, mut responses) = socket.split();
+        let (seen, methods) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(message) = requests.next().await {
+                let method = message.method().to_string();
+                if let Some(id) = message.id().cloned() {
+                    let reply = tower_lsp_server::jsonrpc::Response::from_ok(
+                        id,
+                        serde_json::json!({ "applied": true }),
+                    );
+                    responses.send(reply).await.unwrap();
+                }
+                match method.as_str() {
+                    "workspace/applyEdit" => {
+                        let _ = seen.send(method);
+                    }
+                    "window/showMessage" => {
+                        let _ = seen.send(show_message_text(&message));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let init = tower_lsp_server::jsonrpc::Request::build("initialize")
+            .id(1_i64)
+            .params(
+                serde_json::to_value(InitializeParams {
+                    capabilities,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .finish();
+        assert!(service.call(init).await.unwrap().is_some_and(|r| r.is_ok()));
+        (service, methods)
+    }
+
+    /// Runs `command` on the committed version 1, again while a `didChange` to version 2 has
+    /// been dispatched (polled once) but not committed, and again after a close and a reload.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
+    async fn assert_pending_change_refuses_command(
+        backend: &Backend,
+        methods: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        uri: &Uri,
+        command: ExecuteCommandParams,
+        refusal: &str,
+        reseed: impl Fn(),
+    ) {
+        use tower_lsp_server::ls_types::{
+            DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+            TextDocumentContentChangeEvent, TextDocumentIdentifier,
+            VersionedTextDocumentIdentifier,
+        };
+        async fn next(methods: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+            tokio::time::timeout(CLIENT_REFRESH_TIMEOUT * 2, methods.recv())
+                .await
+                .expect("no message from the server")
+                .expect("client drainer stopped")
+        }
+
+        reseed();
+        assert_eq!(backend.execute_command(command.clone()).await, Ok(None));
+        assert_eq!(next(methods).await, "workspace/applyEdit", "control");
+
+        let content = backend.state.get_document(uri).unwrap().content.clone();
+        let mut change = Box::pin(backend.did_change(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                uri: uri.clone(),
+                version: 2,
+            },
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: format!("\n\n{content}"),
+            }],
+        }));
+        assert_matches!(futures::poll!(change.as_mut()), std::task::Poll::Pending);
+        assert_eq!(
+            backend.state.get_document(uri).unwrap().version,
+            Some(1),
+            "premise: the change is not committed"
+        );
+
+        assert_eq!(backend.execute_command(command.clone()).await, Ok(None));
+        assert_eq!(next(methods).await, refusal);
+        drop(change);
+
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            })
+            .await;
+        reseed();
+        assert_eq!(backend.execute_command(command).await, Ok(None));
+        assert_eq!(
+            next(methods).await,
+            "workspace/applyEdit",
+            "a reopen at a lower version must not stay refused"
+        );
     }
 
     #[test]
@@ -6422,7 +6596,140 @@ let package = Package(
             let message = next_client_message(&mut socket).await;
             assert_eq!(
                 show_message_text(&message),
-                "deps-lsp: dependency data is not ready for this document"
+                "deps-lsp: the document changed, no dependency updates were applied; run the command again"
+            );
+        }
+
+        /// A loaded version 1 `Cargo.toml` whose one dependency has a verified newer release.
+        async fn outdated_serde_document(backend: &Backend, url: &url::Url) -> DocumentState {
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, url)
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            doc_state.update_cached_versions(
+                std::iter::once((
+                    NormalizedName::for_test("serde"),
+                    deps_core::PackageVersions::latest_only("2.0.0"),
+                ))
+                .collect(),
+            );
+            verify_latest(&mut doc_state, "serde", "2.0.0");
+            doc_state
+        }
+
+        /// #2211: a `didChange` that is received but still parsing leaves the committed version
+        /// unchanged, so the command must compare against the received one.
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_refuses_while_a_change_is_pending() {
+            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+            let (service, mut methods) = answering_client(Default::default()).await;
+            let backend = service.inner();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let doc_state = outdated_serde_document(backend, &url).await;
+
+            assert_pending_change_refuses_command(
+                backend,
+                &mut methods,
+                &uri,
+                command_params(&uri),
+                "deps-lsp: the document changed, no dependency updates were applied; run the command again",
+                || {
+                    backend
+                        .state
+                        .update_document(uri.clone(), doc_state.clone());
+                },
+            )
+            .await;
+        }
+
+        /// #2211: a client that could reject a stale versioned edit itself is refused the same
+        /// way, so the user gets one behaviour and one message.
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_refuses_a_document_changes_client() {
+            use tower_lsp_server::ls_types::{
+                ClientCapabilities, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
+            };
+
+            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+            let (service, mut methods) = answering_client(ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    workspace_edit: Some(WorkspaceEditClientCapabilities {
+                        document_changes: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+            let backend = service.inner();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let doc_state = outdated_serde_document(backend, &url).await;
+
+            assert_pending_change_refuses_command(
+                backend,
+                &mut methods,
+                &uri,
+                command_params(&uri),
+                "deps-lsp: the document changed, no dependency updates were applied; run the command again",
+                || {
+                    backend
+                        .state
+                        .update_document(uri.clone(), doc_state.clone());
+                },
+            )
+            .await;
+        }
+
+        /// #2211: `didOpen` records its version too, so a command refuses while the opened text
+        /// is still parsing over an older committed state.
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_refuses_while_an_open_is_pending() {
+            use tower_lsp_server::ls_types::{DidOpenTextDocumentParams, TextDocumentItem};
+
+            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+            let (service, mut methods) = answering_client(Default::default()).await;
+            let backend = service.inner();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let doc_state = outdated_serde_document(backend, &url).await;
+            let content = doc_state.content.clone();
+            backend.state.update_document(uri.clone(), doc_state);
+
+            let mut open = Box::pin(backend.did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "toml".into(),
+                    version: 2,
+                    text: format!("\n\n{content}"),
+                },
+            }));
+            assert_matches!(futures::poll!(open.as_mut()), std::task::Poll::Pending);
+            assert_eq!(
+                backend.state.get_document(&uri).unwrap().version,
+                Some(1),
+                "premise: the open is not committed"
+            );
+
+            assert_eq!(
+                backend.execute_command(command_params(&uri)).await,
+                Ok(None)
+            );
+            assert_eq!(
+                methods.recv().await.unwrap(),
+                "deps-lsp: the document changed, no dependency updates were applied; run the command again"
             );
         }
 
@@ -6634,8 +6941,9 @@ let package = Package(
         /// readiness-gate refusal branch (`!doc.is_ready_for_batch_update()`) had zero
         /// test coverage for this command before this test (tester finding).
         #[tokio::test]
+        #[cfg(not(windows))]
         async fn test_execute_command_pin_all_to_sha_loading_document_no_op() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
             let backend = service.inner();
             let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
                 "/repo/.github/workflows/ci.yml",
@@ -6668,6 +6976,10 @@ let package = Package(
 
             let result = backend.execute_command(command_params(&uri)).await;
             assert!(result.is_ok());
+            assert_eq!(
+                show_message_text(&next_client_message(&mut socket).await),
+                "deps-lsp: this document is not ready for SHA pinning"
+            );
             assert_eq!(
                 backend.state.get_document(&uri).unwrap().content,
                 content,
@@ -6814,6 +7126,58 @@ let package = Package(
             // being refused earlier.
             let result = backend.execute_command(command_params(&uri)).await;
             assert!(result.is_ok());
+        }
+
+        /// #2211: same as the update-all case, for the command that had no re-check at all.
+        #[tokio::test]
+        #[cfg(not(windows))]
+        async fn test_execute_command_pin_all_to_sha_refuses_while_a_change_is_pending() {
+            let (service, mut methods) = answering_client(Default::default()).await;
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.github/workflows/ci.yml",
+            ));
+            let content = "steps:\n  - uses: actions/checkout@v4\n";
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            seed_gha_tag_index(
+                ecosystem.as_ref(),
+                "actions/checkout",
+                "v4",
+                &"a".repeat(40),
+            );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gha_edit_count(parse_result.as_ref()), 1);
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.to_string(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+
+            assert_pending_change_refuses_command(
+                backend,
+                &mut methods,
+                &uri,
+                command_params(&uri),
+                "deps-lsp: the document changed, no SHA pins were applied; run the command again",
+                || {
+                    backend
+                        .state
+                        .update_document(uri.clone(), doc_state.clone());
+                },
+            )
+            .await;
         }
 
         /// Message-capture regression (issue #1199): `pinAllToSha` has the same

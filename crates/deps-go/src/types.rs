@@ -38,6 +38,19 @@ pub enum GoDirective {
     Retract,
 }
 
+impl GoDirective {
+    /// Only a `require` version is a requirement to keep current; the others name the one
+    /// release the directive acts on (#2226).
+    const fn rewrite_restriction(self) -> Option<deps_core::RewriteRestriction> {
+        match self {
+            Self::Require => None,
+            Self::Replace | Self::Exclude | Self::Retract => {
+                Some(deps_core::RewriteRestriction::VersionSelector)
+            }
+        }
+    }
+}
+
 /// Version information from proxy.golang.org.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -134,14 +147,36 @@ impl GoMetadata {
     }
 }
 
-deps_core::impl_dependency!(GoDependency {
-    name: module_path,
-    name_range: module_path_range,
-    version: version,
-    version_range: version_range,
-    source: source,
-    kind: deps_core::normal_kind,
-});
+// Hand-written: `impl_dependency!` has no `rewrite_restriction` arm.
+impl deps_core::ecosystem::Dependency for GoDependency {
+    fn name(&self) -> &deps_core::PackageName {
+        &self.module_path
+    }
+
+    fn name_range(&self) -> Range {
+        self.module_path_range
+    }
+
+    fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
+        self.version.as_ref()
+    }
+
+    fn version_range(&self) -> Option<Range> {
+        self.version_range
+    }
+
+    fn source(&self) -> DependencySource {
+        self.source.clone()
+    }
+
+    fn kind(&self) -> Option<deps_core::DependencyKind> {
+        deps_core::normal_kind(self)
+    }
+
+    fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+        self.directive.rewrite_restriction()
+    }
+}
 
 // Can't use impl_version! here: GoVersion's is_prerelease() has custom pseudo-version/+incompatible logic.
 impl deps_core::registry::Version for GoVersion {

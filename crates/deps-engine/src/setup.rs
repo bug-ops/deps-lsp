@@ -1328,11 +1328,12 @@ mod tests {
         /// a genuine partial-version requirement, which go.mod's `require` directive
         /// never actually contains (it is always a complete version). Only the
         /// ecosystems with a real bare-partial-is-a-range grammar (`AlwaysRange`'s Cargo
-        /// caret, `ConcreteIfFullVersion`'s X-range/moving-tag ecosystems) get `true`.
+        /// caret, `ConcreteIfFullVersion`'s X-range/moving-tag ecosystems) and PyPI, whose
+        /// bare partial is an exact pin, get `true`.
         Checked { test_partial: bool },
         /// The ecosystem's own comparator would disagree with `deps-core`'s verdict, but
         /// the parser can never actually emit a bare requirement in the first place, so the
-        /// divergence never reaches `concrete_pin_version` in practice (Swift, PyPI).
+        /// divergence never reaches `concrete_pin_version` in practice (Swift).
         LatentOnly,
         /// `deps-core` deliberately reports a bare requirement as a pin even though the
         /// ecosystem's own comparator disagrees — a documented approximation, not an
@@ -1403,10 +1404,9 @@ mod tests {
             // explicit range or exact pin, never a bare `"X.Y.Z"` — can't fire today.
             // Re-review if the parser ever changes to emit a bare form.
             deps_core::EcosystemId::Swift => LatentOnly,
-            // PyPI: the parser retains the pep440 comparator on every requirement (an exact
-            // pin parses to `"==1.2.3"`, never bare), so a bare requirement never reaches
-            // this check. Re-review if the parser ever changes to emit a bare form.
-            deps_core::EcosystemId::Pypi => LatentOnly,
+            // PyPI: PEP 621 and requirements.txt keep the pep440 comparator, but Poetry and
+            // Pipfile strings can be bare, where the formatter reads `1.2` as exactly `1.2`.
+            deps_core::EcosystemId::Pypi => Checked { test_partial: true },
             // NuGet (#669): a bare `Version="X"` is really an unbounded minimum floor under
             // `NuGetFormatter`'s comparator, but `deps-core` deliberately still reports it as
             // a pin (mirrors `is_requirement_up_to_date`) — see `bare_requirement_policy`'s

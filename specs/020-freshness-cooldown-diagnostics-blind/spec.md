@@ -175,7 +175,7 @@ overriding implementations (`deps-npm`, `deps-deno`, `deps-maven`,
 |----------|-------------------|
 | `freshness.enabled = false` | No behavior/request-count change — cooldown differentiation already suppressed per existing tests |
 | Registry with no `get_versions_with` override (10 of 15) | No behavior/request-count change |
-| Registry's extra freshness fetch fails/times out | Degrades to `published_at = None` per each registry's existing "never fails the caller" contract (e.g. `deps-npm`'s `fetch_publish_times` doc comment) — diagnostics falls back to the plain message, not an error |
+| Registry's extra freshness fetch fails/times out | The version list is kept ("never fails the caller"). For npm and Go a cut lookup is typed `MissingPublishTime::LookupCut` and fails closed: diagnostics says the publish time could not be checked, not an error ([[004-release-freshness-signal/spec|004]] FR-005) |
 | Live config reload shrinks `cooldown_secs` mid-session (already verified working for hover) | Diagnostics refresh (`workspace/diagnostic/refresh`, already implemented in `server.rs`) must reflect the new threshold on next pull/push, consistent with hover |
 
 ## 7. Success Criteria
