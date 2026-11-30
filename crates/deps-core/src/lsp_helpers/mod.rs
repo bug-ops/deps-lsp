@@ -122,7 +122,7 @@ pub use git_probe::{
 pub use git_ref::{
     CommitRewrite, CommitSha, CoreSchemaType, MAX_FALLBACK_SCAN_BYTES, MarkedScalar,
     PartialTagPolicy, PinResolution, ResolvedPin, ShaPinLookup, SiblingScope, SiblingTags,
-    TagIndex, TagName, TagPosition, UnpublishedRef, byte_span_to_range, extends_tag,
+    TagIndex, TagName, TagPosition, UnpublishedRef, byte_span_to_range, compare_tags, extends_tag,
     is_core_schema_tag, is_full_sha, is_null_tag, is_partial_semver_shaped, is_plain_null,
     is_tag_shaped, locate_value_span, marker_byte_offset, match_v_prefix_style, short_sha,
     tag_has_precedence, tag_pin_is_up_to_date,
@@ -340,6 +340,117 @@ pub enum CooldownBlocker {
     /// The registry has publish times but lost this version's one
     /// ([`MissingPublishTime`](crate::MissingPublishTime)), so it may be inside the window.
     PublishTimeUnknown,
+}
+
+/// Why the version a security fix writes is worth a release-age note.
+#[derive(Debug)]
+pub enum FixTargetAge {
+    /// The version is still inside the package manager's own publish-age window.
+    InsideNativeWindow {
+        /// The configured window.
+        cooldown: NativeCooldown,
+        /// How long the version stays held.
+        hold: crate::native_cooldown::NativeHold,
+    },
+    /// A window applies, but the version's publish time was lost.
+    PublishTimeUnchecked,
+    /// The version is still inside the freshness cooldown.
+    InsideCooldown {
+        /// When the version was published; `None` when only deps.dev/GOSSIP knows.
+        published_at: Option<crate::freshness::PublishTime>,
+    },
+}
+
+/// The release-age note for writing `target` of `dep`, shared by the editor and the CLI.
+///
+/// `None` when no window applies to `target`. The package manager's own window wins over a
+/// lost publish time, which wins over the freshness cooldown. The note never changes the fix
+/// target.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+///
+/// use deps_core::lsp_helpers::{FixTargetAge, fix_target_age};
+/// use deps_core::test_util::{StubDependency, package_key};
+/// use deps_core::{
+///     ConcreteVersion, FreshnessSettings, MissingPublishTime, NormalizedName, PackageVersions,
+///     VersionData,
+/// };
+///
+/// let cached = HashMap::from([(
+///     NormalizedName::for_test("pkg"),
+///     PackageVersions::latest_only("2.0.0")
+///         .with_missing_publish_time(MissingPublishTime::LookupCut),
+/// )]);
+/// let resolved = HashMap::new();
+/// let versions = VersionData::new(&cached, &resolved);
+///
+/// let note = fix_target_age(
+///     &StubDependency::new("pkg"),
+///     &package_key("pkg"),
+///     &versions,
+///     &ConcreteVersion::new("2.0.0"),
+///     FreshnessSettings::default(),
+/// );
+/// assert!(matches!(note, Some(FixTargetAge::PublishTimeUnchecked)));
+/// ```
+#[must_use]
+pub fn fix_target_age(
+    dep: &dyn crate::Dependency,
+    key: &crate::PackageKey,
+    versions: &VersionData<'_>,
+    target: &crate::ConcreteVersion,
+    freshness: crate::FreshnessSettings,
+) -> Option<FixTargetAge> {
+    let cached = versions.cached_for(key);
+    let published_at = cached.and_then(|cached| cached.published_at_of(target));
+    let missing = cached.and_then(|cached| cached.missing_publish_time_of(target));
+    if let Some(gate) = NativeGate::for_dependency(dep, key, versions) {
+        if let Some(hold) = gate.hold(published_at, target, gate.now()) {
+            return Some(FixTargetAge::InsideNativeWindow {
+                cooldown: gate.cooldown().clone(),
+                hold,
+            });
+        }
+        if gate.is_unverifiable(published_at, missing, target) {
+            return Some(FixTargetAge::PublishTimeUnchecked);
+        }
+    }
+    Some(
+        match freshness_blocker(versions, key, target, published_at, missing, freshness)? {
+            CooldownBlocker::Local { published_at } => FixTargetAge::InsideCooldown {
+                published_at: Some(published_at),
+            },
+            CooldownBlocker::Gossip => FixTargetAge::InsideCooldown { published_at },
+            CooldownBlocker::PublishTimeUnknown => FixTargetAge::PublishTimeUnchecked,
+        },
+    )
+}
+
+/// What the freshness cooldown (GOSSIP first, local heuristic otherwise) says about `version`;
+/// `None` when it is not held or freshness is disabled.
+fn freshness_blocker(
+    versions: &VersionData<'_>,
+    key: &crate::PackageKey,
+    version: &crate::ConcreteVersion,
+    published_at: Option<crate::freshness::PublishTime>,
+    missing: Option<crate::MissingPublishTime>,
+    freshness: crate::FreshnessSettings,
+) -> Option<CooldownBlocker> {
+    match cooldown_precedence(
+        versions.gossip_prefetch,
+        key.normalized(),
+        version.as_str(),
+        published_at,
+        missing,
+        freshness.cooldown()?,
+        versions.now,
+    ) {
+        CooldownPrecedence::Cleared => None,
+        CooldownPrecedence::Blocked(by) => Some(by),
+    }
 }
 
 /// Read-time-only outcome of [`cooldown_disposition`] — never stored on [`PackageVersions`].
@@ -1084,9 +1195,7 @@ fn check_original_requirement<'a>(
     // (`fallback` is not older than what R0, left unedited, already resolves to); `None`
     // (nothing evidences the floor at all, e.g. an unlisted declared pin) fails closed the same
     // as a floor strictly newer than `fallback`.
-    let r0_floor = available
-        .iter()
-        .rposition(|v| r0_matcher.matches(v) == Some(true));
+    let r0_floor = formatter::matcher_floor_index(r0_matcher.as_ref(), available);
     if r0_floor.is_none_or(|floor| floor < fallback_pos) {
         return Err(OriginalResolvesPastFallback);
     }
@@ -1249,9 +1358,9 @@ pub struct PackageVersions {
     /// when the freshness cooldown is enabled or a native window is in effect. See
     /// [`cooldown_disposition`] for the read-time pick.
     pub cooldown_candidates: CooldownCandidates,
-    /// Publish time of each entry of [`Self::available`], same order and length; empty when
-    /// unknown. Window-independent data read by the native publish-age gate.
-    pub publish_times: Arc<[Option<crate::freshness::PublishTime>]>,
+    /// Release age of each entry of [`Self::available`], same order and length; empty when no
+    /// version is dated. Window-independent data read by the publish-age gates.
+    pub publish_times: Arc<[crate::ReleaseAge]>,
 }
 
 impl PackageVersions {
@@ -1314,8 +1423,9 @@ impl PackageVersions {
 
     /// Why `version`'s publish time is unknown.
     ///
-    /// The mark is recorded for [`Self::latest`]; with no [`Self::publish_times`] at all, a cut
-    /// lookup left every version undated, so it answers for every version.
+    /// Read from the version's own entry of [`Self::publish_times`]; [`Self::latest`] is also
+    /// marked by [`Self::missing_publish_time`]. With no aligned [`Self::publish_times`], a cut
+    /// lookup left every version undated, so the package mark answers for every version.
     ///
     /// # Examples
     ///
@@ -1342,9 +1452,30 @@ impl PackageVersions {
         &self,
         version: &ConcreteVersion,
     ) -> Option<crate::MissingPublishTime> {
-        (*version == self.latest || self.publish_times.is_empty())
-            .then_some(self.missing_publish_time)
-            .flatten()
+        if !self.has_aligned_ages() {
+            return self.missing_publish_time;
+        }
+        match self.age_of(version) {
+            Some(crate::ReleaseAge::Missing(missing)) => Some(missing),
+            _ => (*version == self.latest)
+                .then_some(self.missing_publish_time)
+                .flatten(),
+        }
+    }
+
+    /// Whether [`Self::publish_times`] pairs up with [`Self::available`]; a list that does not
+    /// is ignored, since its positions cannot be trusted.
+    fn has_aligned_ages(&self) -> bool {
+        !self.publish_times.is_empty() && self.publish_times.len() == self.available.len()
+    }
+
+    /// The aligned [`Self::publish_times`] entry of `version`, if it has one.
+    fn age_of(&self, version: &ConcreteVersion) -> Option<crate::ReleaseAge> {
+        if !self.has_aligned_ages() {
+            return None;
+        }
+        let index = self.available.iter().position(|v| v == version)?;
+        self.publish_times.get(index).copied()
     }
 
     /// Attaches the version a GOSSIP cooldown finding excluded from being [`Self::latest`].
@@ -1355,13 +1486,32 @@ impl PackageVersions {
         self
     }
 
-    /// Attaches per-version publish times. See [`Self::publish_times`].
+    /// Attaches per-version publish times, none of them marked as lost. See
+    /// [`Self::publish_times`].
     #[must_use]
     pub fn with_publish_times(
         mut self,
         publish_times: Arc<[Option<crate::freshness::PublishTime>]>,
     ) -> Self {
-        self.publish_times = publish_times;
+        self.publish_times = publish_times
+            .iter()
+            .copied()
+            .map(crate::ReleaseAge::from)
+            .collect();
+        self
+    }
+
+    /// Attaches the age of each entry of [`Self::available`], same order and length (or empty).
+    ///
+    /// Unlike [`Self::with_publish_times`], this keeps which versions lost their publish time,
+    /// so a cut lookup is not read as "published long ago".
+    #[must_use]
+    pub fn with_release_ages(mut self, release_ages: Arc<[crate::ReleaseAge]>) -> Self {
+        debug_assert!(
+            release_ages.is_empty() || release_ages.len() == self.available.len(),
+            "release ages must pair up with the version list"
+        );
+        self.publish_times = release_ages;
         self
     }
 
@@ -1421,14 +1571,13 @@ impl PackageVersions {
         &self,
         version: &ConcreteVersion,
     ) -> Option<crate::freshness::PublishTime> {
-        if self.publish_times.len() == self.available.len()
-            && let Some(index) = self.available.iter().position(|v| v == version)
-        {
-            return self.publish_times.get(index).copied().flatten();
+        match self.age_of(version) {
+            Some(crate::ReleaseAge::Dated(published_at)) => Some(published_at),
+            Some(crate::ReleaseAge::Undated | crate::ReleaseAge::Missing(_)) => None,
+            None => (*version == self.latest)
+                .then_some(self.published_at)
+                .flatten(),
         }
-        (*version == self.latest)
-            .then_some(self.published_at)
-            .flatten()
     }
 
     /// Attaches the candidates that may stand in for a held `latest`.

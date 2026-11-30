@@ -47,6 +47,11 @@ fn generate_large_cargo(num_deps: usize) -> String {
     content
 }
 
+/// A state that cannot reach the developer's disk cache.
+fn isolated_state() -> ServerState {
+    ServerState::from_env_source(&deps_core::net_policy::MapEnv::new())
+}
+
 /// Create dummy client for benchmarks.
 ///
 /// Since we're benchmarking handler logic that doesn't actually use the client
@@ -55,7 +60,8 @@ fn create_dummy_client() -> Client {
     use deps_lsp::server::Backend;
     use tower_lsp_server::LspService;
 
-    let (service, _socket) = LspService::build(Backend::new).finish();
+    let (service, _socket) =
+        LspService::build(|client| Backend::with_state(client, isolated_state())).finish();
     service.inner().client().clone()
 }
 
@@ -97,7 +103,7 @@ fn bench_completion_handler(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("completion_handler");
 
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated_state());
     let client = create_dummy_client();
     let config = create_test_config();
 
@@ -173,7 +179,7 @@ fn bench_inlay_hints_handler(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("inlay_hints_handler");
 
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated_state());
     let client = create_dummy_client();
     let config_arc = create_test_config();
 
@@ -262,7 +268,7 @@ fn bench_hover_handler(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("hover_handler");
 
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated_state());
     let client = create_dummy_client();
     let config = create_test_config();
 
@@ -323,7 +329,7 @@ fn bench_document_state_access(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("document_state");
 
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated_state());
 
     for i in 0..10 {
         let uri = Uri::from_file_path(format!("/bench/doc{i}/Cargo.toml")).unwrap();
@@ -378,7 +384,7 @@ fn bench_cold_start_loading(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter(|| {
                 rt.block_on(async {
-                    let state = ServerState::new();
+                    let state = isolated_state();
                     let uri = url::Url::from_file_path("/bench/cold/Cargo.toml").unwrap();
 
                     let ecosystem = state

@@ -3,6 +3,9 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 mod log_capture;
 
 use std::assert_matches;
@@ -41,12 +44,12 @@ async fn opened_at_v1() -> Harness {
     let slot = std::sync::Mutex::new(None);
     let (_service, _socket) = LspService::new(|client| {
         *slot.lock().unwrap() = Some(client.clone());
-        Backend::new(client)
+        Backend::with_state(client, isolated::isolated_state())
     });
     let h = Harness {
         uri: to_lsp_uri(&url::Url::from_file_path(&path).unwrap()),
         _dir: dir,
-        state: Arc::new(ServerState::new()),
+        state: Arc::new(isolated::isolated_state()),
         client: slot.into_inner().unwrap().unwrap(),
         config: Arc::new(RwLock::new(DepsConfig::default())),
     };
@@ -205,7 +208,9 @@ async fn superseded_did_change_is_not_logged_as_a_dropped_change() {
     std::fs::write(&path, manifest(1)).unwrap();
     let uri = to_lsp_uri(&url::Url::from_file_path(&path).unwrap());
 
-    let (mut service, _socket) = LspService::build(Backend::new).finish();
+    let (mut service, _socket) =
+        LspService::build(|client| Backend::with_state(client, isolated::isolated_state()))
+            .finish();
     let init = tower_lsp_server::jsonrpc::Request::build("initialize")
         .id(1_i64)
         .params(serde_json::to_value(InitializeParams::default()).unwrap())

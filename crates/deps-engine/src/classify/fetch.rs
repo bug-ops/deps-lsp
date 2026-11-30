@@ -854,10 +854,13 @@ async fn fetch_and_classify_package(
                 .iter()
                 .map(|v| v.version_string().clone())
                 .collect();
-            // Per-version publish times parallel to `available`; empty when none is known.
-            let publish_times: Arc<[Option<deps_core::PublishTime>]> =
+            // Per-version release ages parallel to `available`; empty when no version is dated.
+            let release_ages: Arc<[deps_core::ReleaseAge]> =
                 if versions.iter().any(|v| v.published_at().is_some()) {
-                    versions.iter().map(|v| v.published_at()).collect()
+                    versions
+                        .iter()
+                        .map(|v| deps_core::ReleaseAge::of(v.as_ref()))
+                        .collect()
                 } else {
                     Arc::from(Vec::new())
                 };
@@ -1015,7 +1018,7 @@ async fn fetch_and_classify_package(
                 }) => {
                     let mut versions = PackageVersions::new(version, available)
                         .with_yanked(yanked_list)
-                        .with_publish_times(publish_times);
+                        .with_release_ages(release_ages);
                     if let Some(published_at) = published_at {
                         versions = versions.with_published_at(published_at);
                     }
@@ -2368,6 +2371,46 @@ mod tests {
         assert_eq!(
             versions.missing_publish_time,
             Some(deps_core::MissingPublishTime::LookupCut)
+        );
+    }
+
+    /// A partial cut (dated `latest`, a lost older version) must keep the mark per version,
+    /// not only for `latest` (#2228).
+    #[tokio::test]
+    async fn test_fetch_latest_versions_parallel_carries_a_partial_publish_time_cut() {
+        use deps_core::test_util::MockVersion;
+        use deps_core::{ConcreteVersion, MissingPublishTime, PublishTime, Registry};
+
+        let registry: Arc<dyn Registry> = Arc::new(
+            deps_core::test_util::MockRegistry::new().with_versions(vec![
+                MockVersion::new("1.1.0").with_published_at(PublishTime::from_unix_secs(1)),
+                MockVersion::new("1.0.0").with_missing_publish_time(MissingPublishTime::LookupCut),
+            ]),
+        );
+
+        let result = fetch_latest_versions_parallel(
+            deps_core::EcosystemId::Go,
+            registry,
+            with_registry_source(vec![PackageName::new("serde")]),
+            &HashMap::new(),
+            None,
+            deps_core::freshness::FreshnessSettings::default(),
+            deps_core::PublishTimeDemand::NotRequired,
+            secs(10),
+            conc(10),
+            &SelectionContext::none(),
+            None,
+        )
+        .await;
+
+        let versions = &result.versions[&NormalizedName::for_test("serde")];
+        assert_eq!(
+            versions.missing_publish_time_of(&ConcreteVersion::new("1.0.0")),
+            Some(MissingPublishTime::LookupCut)
+        );
+        assert_eq!(
+            versions.missing_publish_time_of(&ConcreteVersion::new("1.1.0")),
+            None
         );
     }
 

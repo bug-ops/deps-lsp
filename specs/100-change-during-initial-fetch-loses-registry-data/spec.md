@@ -104,6 +104,12 @@ OR the "not checked" notice is shown for the dependencies without an outcome
 | FR-008 | WHEN a change commit leaves at least one dependency without a committed registry outcome THE SYSTEM SHALL call `set_loading()` right after that commit, so `Unknown package` is not emitted for a dependency whose lookup has not been attempted or committed | should |
 | FR-009 | THE SYSTEM SHALL apply FR-001 to FR-008 identically for every ecosystem through shared lifecycle code, with no per-ecosystem branch | must |
 
+### Code actions of a superseded document
+
+WHEN the document was changed, closed or reopened while code actions were being generated THE SYSTEM SHALL return no code actions. Known gap (#2239): a snapshot without a client version does not see a `didOpen` that is still being parsed.
+
+Change record: [[100-change-during-initial-fetch-loses-registry-data/changes/archive/2026-11-30-stale-code-actions-dropped|delta, 2026-11-30]] (PR #2248).
+
 ## 4. Non-Functional Requirements
 
 | ID | Category | Requirement |

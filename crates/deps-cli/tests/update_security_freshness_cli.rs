@@ -123,6 +123,7 @@ async fn run_update() -> Run {
         .env("PATH", path)
         .env("DEPS_OSV_BASE_URL", osv.url())
         .env("DEPS_CLI_TEST_NPM_PUBLIC_BASE", registry.url())
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run deps-cli");
     Run {
@@ -163,6 +164,7 @@ fn an_unusable_npm_public_base_is_reported_and_ignored() {
         .args(["update", "--offline", "--dry-run", "package.json"])
         .current_dir(dir.path())
         .env("DEPS_CLI_TEST_NPM_PUBLIC_BASE", "not a url")
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run deps-cli");
 

@@ -2,6 +2,20 @@
 set -uo pipefail
 
 args=(check --format sarif)
+
+# An image can bundle a deps-cli older than the disk cache, which rejects the flag below. Fail
+# closed: guessing "unsupported" would let a newer binary write into the runner's mounted home.
+help_text="$(deps-cli check --help)"
+help_code=$?
+if [ "$help_code" -ne 0 ] || [[ $help_text != *--offline* ]]; then
+	[ "$help_code" -ne 0 ] || help_code=2
+	echo "exit-code=$help_code" >>"$GITHUB_OUTPUT"
+	echo "::error::cannot read 'deps-cli check --help' (exit $help_code), so deps-cli was not run." >&2
+	exit 1
+fi
+# The container is ephemeral and its mounted home belongs to the runner, so nothing is cached on disk.
+[[ $help_text != *--cache-persistence* ]] || args+=(--cache-persistence memory)
+
 [ -n "${DEPS_CLI_FAIL_ON:-}" ] && args+=(--fail-on "$DEPS_CLI_FAIL_ON")
 [ -n "${DEPS_CLI_COOLDOWN:-}" ] && args+=(--cooldown "$DEPS_CLI_COOLDOWN")
 [ -n "${DEPS_CLI_CONFIG:-}" ] && args+=(--config "$DEPS_CLI_CONFIG")

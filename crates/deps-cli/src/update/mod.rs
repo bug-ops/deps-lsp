@@ -206,9 +206,10 @@ pub struct PlannedUpdateItem {
     /// release tags of the version's commit, the tags it matched (#1767). Never set for a
     /// `--security-only` row without a verified fix, which reports no verdict of its own.
     pub osv_sibling_match: Option<deps_core::lsp_helpers::SiblingMatchNote>,
-    /// The package manager's own publish-age hold that kept `latest` out of this item
-    /// (spec 099), set on [`SkipReason::WithinNativeCooldown`] items only.
-    pub native_hold: Option<NativeHoldNote>,
+    /// The release-age note of this item: the package manager's own hold that kept `latest`
+    /// out (spec 099, on [`SkipReason::WithinNativeCooldown`] items), or, under
+    /// `--security-only`, what is known about the age of the written fix target.
+    pub release_age_note: Option<ReleaseAgeNote>,
     /// The dependency's role in its manifest; `None` when unknown.
     pub dependency_kind: Option<deps_core::DependencyKind>,
     /// Evidence for regenerating and settling a [`Outcome::RequiresLockfileUpdate`] item; written
@@ -271,8 +272,10 @@ pub struct HeldRelease {
     pub cause: HoldCause,
 }
 
-/// What a regeneration turns an `Applied` item into when the tool resolves it to a version inside
-/// the freshness cooldown window, set by the planner that made the item.
+/// What a regeneration turns an `Applied` item into when the tool resolves it to a held version.
+///
+/// Held means inside the freshness cooldown window, or with a publish time that could not be
+/// checked. Set by the planner that made the item.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HeldEdit {
     /// `--security-only`: [`UnfixableReason::ResolvesWithinCooldown`], which fails the run.
@@ -319,7 +322,10 @@ pub(crate) fn cooldown_held_versions(
         versions
             .available
             .iter()
-            .zip(versions.publish_times.iter().copied())
+            .zip(versions.publish_times.iter().map(|age| match age {
+                deps_core::ReleaseAge::Dated(published_at) => Some(*published_at),
+                deps_core::ReleaseAge::Undated | deps_core::ReleaseAge::Missing(_) => None,
+            }))
             .collect()
     } else {
         std::iter::once(&versions.latest)
@@ -410,13 +416,23 @@ impl LockfileFix {
     }
 }
 
-/// The native publish-age window that holds a package's `latest`, and how long until it clears.
+/// What a plan item says about the release age of the version it concerns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeHoldNote {
-    /// The configured window that excludes `latest`.
-    pub cooldown: deps_core::native_cooldown::NativeCooldown,
-    /// How long `latest` stays held.
-    pub hold: deps_core::native_cooldown::NativeHold,
+pub enum ReleaseAgeNote {
+    /// The package manager's own publish-age window covers the version.
+    Held {
+        /// The configured window that excludes the version.
+        cooldown: deps_core::native_cooldown::NativeCooldown,
+        /// How long the version stays held.
+        hold: deps_core::native_cooldown::NativeHold,
+    },
+    /// A window applies, but the version's publish time was lost (`--security-only`).
+    PublishTimeUnknown,
+    /// The version is still inside the freshness cooldown (`--security-only`).
+    InsideCooldown {
+        /// Seconds since publication; `None` when only deps.dev/GOSSIP knows.
+        published_age_secs: Option<u64>,
+    },
 }
 
 /// Why [`PlannedUpdateItem::cooldown_fallback`] is set (spec 075 FR-013) — mirrors
@@ -692,7 +708,7 @@ impl PlannedUpdateItem {
             gossip_excluded_version,
             cooldown_fallback,
             osv_sibling_match: None,
-            native_hold: None,
+            release_age_note: None,
             dependency_kind: None,
             lockfile_fix: LockfileFix::default(),
         }
@@ -708,10 +724,10 @@ impl PlannedUpdateItem {
         self
     }
 
-    /// Attaches the native publish-age hold ([`Self::native_hold`]).
+    /// Attaches the release-age note ([`Self::release_age_note`]).
     #[must_use]
-    pub fn with_native_hold(mut self, native_hold: Option<NativeHoldNote>) -> Self {
-        self.native_hold = native_hold;
+    pub fn with_release_age_note(mut self, release_age_note: Option<ReleaseAgeNote>) -> Self {
+        self.release_age_note = release_age_note;
         self
     }
 
@@ -921,17 +937,29 @@ impl PlannedUpdateItem {
         if let Some(note) = &self.osv_sibling_match {
             reason.push_str(&format!(" ({note})"));
         }
-        if let Some(hold) = &self.native_hold {
-            match &self.outcome {
+        match &self.release_age_note {
+            Some(ReleaseAgeNote::Held { cooldown, hold }) => match &self.outcome {
                 Outcome::Applied { .. } | Outcome::AppliedViaLockfile { .. } => {
-                    reason.push_str(&format!(" (inside {})", hold.cooldown));
+                    reason.push_str(&format!(" (inside {cooldown})"));
                 }
                 _ => reason.push_str(&format!(
-                    " (excluded by {}; {})",
-                    hold.cooldown,
-                    hold.hold.eligibility_clause()
+                    " (excluded by {cooldown}; {})",
+                    hold.eligibility_clause()
                 )),
+            },
+            Some(ReleaseAgeNote::PublishTimeUnknown) => {
+                reason.push_str(" (publish time could not be checked)");
             }
+            Some(ReleaseAgeNote::InsideCooldown {
+                published_age_secs: Some(age),
+            }) => reason.push_str(&format!(
+                " (inside the release cooldown, published {})",
+                deps_core::format_relative_age(*age)
+            )),
+            Some(ReleaseAgeNote::InsideCooldown {
+                published_age_secs: None,
+            }) => reason.push_str(" (inside the release cooldown (deps.dev/GOSSIP))"),
+            None => {}
         }
         reason
     }
@@ -1613,14 +1641,14 @@ fn resolve_occurrence(
             now,
         )
     });
-    let native_hold_note = match (&disposition, &native_gate, package_versions) {
+    let age_note = match (&disposition, &native_gate, package_versions) {
         (CooldownDisposition::NativeHeld { cooldown, .. }, Some(gate), Some(versions)) => gate
             .hold(
                 versions.published_at_of(&versions.latest),
                 &versions.latest,
                 gate.now(),
             )
-            .map(|hold| NativeHoldNote {
+            .map(|hold| ReleaseAgeNote::Held {
                 cooldown: (*cooldown).clone(),
                 hold,
             }),
@@ -1691,7 +1719,7 @@ fn resolve_occurrence(
             Vec::new(),
             None,
         )
-        .with_native_hold(native_hold_note.clone())
+        .with_release_age_note(age_note.clone())
     };
 
     match disposition {
@@ -3216,7 +3244,7 @@ mod tests {
                 gossip_excluded_version: None,
                 cooldown_fallback: None,
                 osv_sibling_match: None,
-                native_hold: None,
+                release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
             }],
@@ -3257,7 +3285,7 @@ mod tests {
                 gossip_excluded_version: None,
                 cooldown_fallback: None,
                 osv_sibling_match: None,
-                native_hold: None,
+                release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
             }],
@@ -3298,7 +3326,7 @@ mod tests {
                 gossip_excluded_version: None,
                 cooldown_fallback: None,
                 osv_sibling_match: None,
-                native_hold: None,
+                release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
             }],
@@ -3336,7 +3364,7 @@ mod tests {
                 gossip_excluded_version: None,
                 cooldown_fallback: None,
                 osv_sibling_match: None,
-                native_hold: None,
+                release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
             }],
@@ -3374,7 +3402,7 @@ mod tests {
             gossip_excluded_version: None,
             cooldown_fallback: None,
             osv_sibling_match: None,
-            native_hold: None,
+            release_age_note: None,
             dependency_kind: None,
             lockfile_fix: LockfileFix::default(),
         }

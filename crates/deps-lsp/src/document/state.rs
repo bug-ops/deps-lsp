@@ -3,6 +3,7 @@ use super::lifecycle::DocumentUnavailable;
 use dashmap::DashMap;
 use deps_core::HttpCache;
 use deps_core::NormalizeName;
+use deps_core::cache::{CacheDir, PersistenceTarget};
 use deps_core::ecosystem::ClaimBound;
 use deps_core::lockfile::LockFileCache;
 use deps_core::lsp_helpers::InteractiveFetchGate;
@@ -10,8 +11,8 @@ use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::osv::{OsvClient, VulnerabilityMap};
 use deps_core::policy_config::{
-    AtomicToggle, GossipChecks, NativeCooldownMode, OsvChecks, PolicyConfig, TyposquatChecks,
-    UserProfileSources,
+    AtomicToggle, CachePersistence, GossipChecks, NativeCooldownMode, OsvChecks, PolicyConfig,
+    TyposquatChecks, UserProfileSources,
 };
 use deps_core::{
     CachedVersionsMap, DependencyOutcomes, DepsDevClient, EcosystemId, EcosystemRegistry,
@@ -1304,6 +1305,10 @@ pub struct ServerState {
     pub documents: DashMap<Uri, DocumentState>,
     /// HTTP cache for registry requests
     pub cache: Arc<HttpCache>,
+    /// The disk cache directory resolved from the construction environment, `None` when there
+    /// is none. A config change only switches between it and memory, never reads the
+    /// environment again.
+    persistence_dir: Option<CacheDir>,
     /// OSV.dev vulnerability scan client, shared server-lifetime so every
     /// open document's scan benefits from the same query/record cache.
     pub osv: Arc<OsvClient>,
@@ -1549,16 +1554,37 @@ struct PendingReparse {
 impl ServerState {
     /// Creates a new server state with default configuration, reading the registry environment
     /// (private-registry allowlist, guarded-egress opt-in, system proxy) from the process once.
+    ///
+    /// In this crate's unit-test builds the registry cache is memory-only.
     pub fn new() -> Self {
-        Self::from_env_source(&deps_core::net_policy::ProcessEnv)
+        Self::from_env_source(&deps_core::net_policy::ProcessEnv).detach_user_cache_in_tests()
     }
 
-    /// Creates a new server state whose registry environment is read from `source`.
+    #[cfg(test)]
+    fn detach_user_cache_in_tests(mut self) -> Self {
+        self.persistence_dir = None;
+        self.cache.set_persistence(PersistenceTarget::Memory);
+        self
+    }
+
+    #[cfg(not(test))]
+    const fn detach_user_cache_in_tests(self) -> Self {
+        self
+    }
+
+    /// Creates a new server state whose registry environment and cache directory are read from
+    /// `source`.
+    ///
+    /// Persistence of registry responses starts at its default (disk), without any
+    /// configuration and without disk I/O here.
     ///
     /// The test seam for a state with a specific allowlist or egress, since tests must not
     /// mutate the process environment.
     pub fn from_env_source(source: &impl deps_core::net_policy::EnvSource) -> Self {
-        Self::with_registry_environment(deps_core::net_policy::RegistryEnvironment::read(source))
+        Self::with_registry_environment(
+            deps_core::net_policy::RegistryEnvironment::read(source),
+            PersistenceTarget::from_config(CachePersistence::default(), source),
+        )
     }
 
     /// Creates a new server state whose private-registry reach and egress are bounded by
@@ -1567,8 +1593,9 @@ impl ServerState {
     /// The environment is fixed for the server's lifetime: no setting can widen it, which is
     /// what keeps a repository-supplied `registries.workspace_registries = "all"` from reaching
     /// private hosts.
-    pub fn with_registry_environment(
+    fn with_registry_environment(
         registry_environment: deps_core::net_policy::RegistryEnvironment,
+        persistence: PersistenceTarget,
     ) -> Self {
         // `EcosystemRuntime::from_policy` (issue #1058 T009) replaces this constructor's own
         // hand-built `EcosystemRuntime::new(...)` call; `PolicyConfig::default()` reproduces
@@ -1589,6 +1616,11 @@ impl ServerState {
         // issue #455's workspace-tier connect-time guard needs the live policy, not a
         // default-initialized copy.
         let cache = Arc::new(HttpCache::with_policy(Arc::clone(&registry_policy)));
+        let persistence_dir = match &persistence {
+            PersistenceTarget::Disk(dir) => Some(dir.clone()),
+            PersistenceTarget::Memory => None,
+        };
+        cache.set_persistence(persistence);
         let osv = Arc::new(OsvClient::new(Arc::clone(&cache)));
         let deps_dev = Arc::new(DepsDevClient::new(Arc::clone(&cache)));
         let lockfile_cache = Arc::new(LockFileCache::new());
@@ -1615,6 +1647,7 @@ impl ServerState {
             received_versions: DashMap::new(),
             documents: DashMap::new(),
             cache,
+            persistence_dir,
             osv,
             deps_dev,
             interactive_fetch: InteractiveFetchGate::new(LSP_DISPATCH_CONCURRENCY),
@@ -2199,6 +2232,17 @@ impl ServerState {
 
     fn next_open_epoch(&self) -> OpenEpoch {
         OpenEpoch(self.open_epochs.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Applies the `cache.persistence` setting to the cache.
+    pub(crate) fn set_cache_persistence(&self, persistence: CachePersistence) {
+        let target = match (persistence, &self.persistence_dir) {
+            (CachePersistence::Disk, Some(dir)) => PersistenceTarget::Disk(dir.clone()),
+            (CachePersistence::Disk, None) | (CachePersistence::Memory, _) => {
+                PersistenceTarget::Memory
+            }
+        };
+        self.cache.set_persistence(target);
     }
 
     /// Records a version from `didOpen`/`didChange`; must run before the handler's first await,

@@ -166,12 +166,22 @@ pub(crate) struct LspClient {
     unanswered_refresh_requests: u64,
     /// `workspace/diagnostic/refresh` requests auto-answered so far.
     diagnostic_refresh_requests: u64,
+    /// The server's cache root, so it neither reads nor writes the user's disk cache.
+    _cache: tempfile::TempDir,
 }
 
 impl LspClient {
     /// Spawn the deps-lsp binary.
     pub(crate) fn spawn() -> Self {
+        let cache = tempfile::tempdir().expect("temporary cache root");
+        // macOS resolves its cache from `HOME` alone. The home is shared between spawns because
+        // a fresh one makes certificate verification slow enough to break timing assertions.
+        let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("lsp-home");
+        std::fs::create_dir_all(&home).expect("server home");
         let mut process = Command::new(env!("CARGO_BIN_EXE_deps-lsp"))
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("LOCALAPPDATA", cache.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -191,6 +201,7 @@ impl LspClient {
             respond_to_refresh_requests: true,
             unanswered_refresh_requests: 0,
             diagnostic_refresh_requests: 0,
+            _cache: cache,
         }
     }
 

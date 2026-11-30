@@ -10,7 +10,9 @@ use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
 use deps_core::EgressTier;
 use deps_core::RegistryEndpoint;
-use deps_core::cache::{BodyLimit, CredentialHeader, HttpCache, RequestAuth, RevalidationFailure};
+use deps_core::cache::{
+    BodyLimit, CredentialHeader, HttpCache, PageRole, RequestAuth, RevalidationFailure,
+};
 use deps_core::error::{DepsError, RateLimitEvidence, Result};
 use deps_core::lsp_helpers::{COMPARE_BODY_LIMIT, CommitSha, ProbeRef};
 use deps_core::rate_limit::{ProbeCredential, QuotaHeaders, QuotaMeter};
@@ -302,8 +304,14 @@ impl GitlabApiClient {
             host.origin(),
             git_ref.as_path_segment()
         );
-        self.fetch_pinned_with(host, &url, COMPARE_BODY_LIMIT, RevalidationFailure::Fail)
-            .await
+        self.fetch_pinned_with(
+            host,
+            &url,
+            COMPARE_BODY_LIMIT,
+            RevalidationFailure::Fail,
+            None,
+        )
+        .await
     }
 
     /// Asks for the merge base of `first` and `pin`:
@@ -327,8 +335,14 @@ impl GitlabApiClient {
             "{}/api/v4/projects/{enc}/repository/merge_base?refs%5B%5D={first}&refs%5B%5D={pin}",
             host.origin()
         );
-        self.fetch_pinned_with(host, &url, COMPARE_BODY_LIMIT, RevalidationFailure::Fail)
-            .await
+        self.fetch_pinned_with(
+            host,
+            &url,
+            COMPARE_BODY_LIMIT,
+            RevalidationFailure::Fail,
+            None,
+        )
+        .await
     }
 
     /// Fetches one page of `host`'s repository-tags API for `project_path`.
@@ -358,13 +372,13 @@ impl GitlabApiClient {
             host.origin()
         );
         if self.degraded_order_by_hosts.contains(host.origin()) {
-            return self.fetch_pinned(host, &fallback_url).await;
+            return self.fetch_listing_page(host, &fallback_url).await;
         }
         let url = format!(
             "{}/api/v4/projects/{enc}/repository/tags?per_page=100&page={page}&order_by=version&sort=desc",
             host.origin()
         );
-        match self.fetch_pinned(host, &url).await {
+        match self.fetch_listing_page(host, &url).await {
             Err(DepsError::HttpStatus { status: 400, .. }) => {
                 tracing::debug!(
                     host = host.host(),
@@ -374,7 +388,7 @@ impl GitlabApiClient {
                 );
                 self.degraded_order_by_hosts
                     .insert(host.origin().to_string());
-                self.fetch_pinned(host, &fallback_url).await
+                self.fetch_listing_page(host, &fallback_url).await
             }
             other => other,
         }
@@ -403,22 +417,24 @@ impl GitlabApiClient {
             "{}/api/v4/projects/{enc}/releases?per_page=100&page={page}",
             host.origin()
         );
-        self.fetch_pinned(host, &url).await
+        self.fetch_listing_page(host, &url).await
     }
 
-    /// Fetches `url` through the origin-pinned transport [`Self::route_for`] picks, attaching
-    /// `PRIVATE-TOKEN` only when `host` is the env-bound token host.
-    async fn fetch_pinned(&self, host: &GitlabHost, url: &str) -> Result<Bytes> {
+    /// Fetches one page of a listing, which the disk tier may keep, through the origin-pinned
+    /// transport [`Self::route_for`] picks, attaching `PRIVATE-TOKEN` only when `host` is the
+    /// env-bound token host.
+    async fn fetch_listing_page(&self, host: &GitlabHost, url: &str) -> Result<Bytes> {
         self.fetch_pinned_with(
             host,
             url,
             BodyLimit::DEFAULT,
             RevalidationFailure::ServeStale,
+            Some(PageRole::ListingPage),
         )
         .await
     }
 
-    /// [`Self::fetch_pinned`] with an explicit body cap and revalidation policy. Every live
+    /// Fetches `url` with an explicit body cap, revalidation policy and listing role. Every live
     /// response feeds `host`'s [`QuotaMeter`], whichever transport tier carried it.
     async fn fetch_pinned_with(
         &self,
@@ -426,6 +442,7 @@ impl GitlabApiClient {
         url: &str,
         limit: BodyLimit,
         on_revalidation_failure: RevalidationFailure,
+        page_role: Option<PageRole>,
     ) -> Result<Bytes> {
         let prefix = host.trusted_prefix();
         let meter = self.quota_meter(host);
@@ -441,16 +458,32 @@ impl GitlabApiClient {
                         )
                     })
                     .with_quota_meter(&meter);
-                self.cache
-                    .get_cached_trusted_origin_limited(
-                        url,
-                        prefix,
-                        auth,
-                        None,
-                        on_revalidation_failure,
-                        limit,
-                    )
-                    .await?
+                match page_role {
+                    Some(role) => {
+                        self.cache
+                            .get_cached_trusted_origin_paged(
+                                url,
+                                prefix,
+                                auth,
+                                on_revalidation_failure,
+                                limit,
+                                role,
+                            )
+                            .await?
+                    }
+                    None => {
+                        self.cache
+                            .get_cached_trusted_origin_limited(
+                                url,
+                                prefix,
+                                auth,
+                                None,
+                                on_revalidation_failure,
+                                limit,
+                            )
+                            .await?
+                    }
+                }
             }
             GitlabTransport::WorkspaceDeclared => {
                 self.cache

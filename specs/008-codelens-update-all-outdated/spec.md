@@ -151,6 +151,12 @@ THEN the CodeLens title format, aggregate-count logic, and update-all command be
 | FR-007 | THE SYSTEM SHALL route the update-all command through the existing `execute_command` handler pathway (`crates/deps-lsp/src/server.rs`, around line 450-460) rather than introducing a parallel execution mechanism | should |
 | FR-008 | WHEN a manifest is edited after CodeLens was computed (e.g., a dependency version line changes) THE SYSTEM SHALL recompute the CodeLens on the next `textDocument/codeLens` request rather than serving stale counts | must |
 
+### Non-registry sources are skipped
+
+`update`, update lenses and inlay hints SHALL NOT act on a dependency whose source the registry cannot resolve (a local path or other non-registry source), even when the same package name is also declared from the registry in the same manifest.
+
+Change record: [[008-codelens-update-all-outdated/changes/archive/2026-11-30-skip-non-registry-sources|delta, 2026-11-30]] (PR #2248).
+
 ## 4. Non-Functional Requirements
 
 | ID | Category | Requirement |

@@ -50,6 +50,7 @@ mod entries;
 mod errors;
 mod guard;
 mod offline;
+mod persistence;
 mod proxy;
 mod quota;
 mod redirect;
@@ -101,6 +102,7 @@ fn dummy_response(size: usize) -> CachedResponse {
         last_modified: None,
         link: None,
         fetched_at: Instant::now(),
+        origin: crate::cache::persist::EntryOrigin::Network,
     }
 }
 

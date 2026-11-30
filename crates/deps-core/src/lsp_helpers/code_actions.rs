@@ -11,15 +11,16 @@ use crate::{
 };
 
 use super::exemption::ExemptionCheck;
+use super::formatter::{matcher_floor_index, pin_ahead_for_offers};
 use super::{
-    BoundedVersionReq, CooldownBlocker, CooldownDisposition, CooldownPrecedence,
-    DEPRECATED_DIAGNOSTIC_CODE, DependencyFormatter, EcosystemFormatter, FetchContext,
-    InteractiveFetch, InteractiveFetchRequest, LatestVerdict, LineOffsetTable, NoLiveList,
-    RequirementGate, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData, await_interactive_versions,
-    candidate_verdict, cooldown_disposition, cooldown_precedence, is_safe_version_string,
-    latest_verdict, literal_span_matches, requirement_is_unsatisfiable,
-    requirement_len_exceeds_cap, resolve_latest_status, resolve_scan_outcome, single_file_edit,
-    slice_for_range, strip_whitespace, warn_rejected_value,
+    BoundedVersionReq, CooldownDisposition, DEPRECATED_DIAGNOSTIC_CODE, DependencyFormatter,
+    EcosystemFormatter, FetchContext, FixTargetAge, InteractiveFetch, InteractiveFetchRequest,
+    LatestVerdict, LineOffsetTable, NoLiveList, RequirementGate, UNSATISFIABLE_DIAGNOSTIC_CODE,
+    VersionData, await_interactive_versions, candidate_verdict, cooldown_disposition,
+    fix_target_age, freshness_blocker, is_safe_version_string, latest_verdict,
+    literal_span_matches, requirement_is_unsatisfiable, requirement_len_exceeds_cap,
+    resolve_latest_status, resolve_scan_outcome, single_file_edit, slice_for_range,
+    strip_whitespace, warn_rejected_value,
 };
 
 /// Whether REFACTOR "Update to X" items may offer pre-release versions (#1885).
@@ -277,43 +278,22 @@ where
     // The fix target never changes because of a release-age window; the title only says when the
     // written version is still inside one. The native window wins when both apply.
     let target = ConcreteVersion::new(version_native.as_str());
-    let published_at = versions
-        .cached_for(&key)
-        .and_then(|cached| cached.published_at_of(&target));
-    let missing = versions
-        .cached_for(&key)
-        .and_then(|cached| cached.missing_publish_time_of(&target));
-    let native_gate = crate::native_cooldown::NativeGate::for_dependency(dep, &key, &versions);
-    let inside_window = native_gate
-        .as_ref()
-        .filter(|gate| gate.excludes(published_at, &target, gate.now()))
-        .map(|gate| format!("; inside {}", gate.cooldown()))
-        .or_else(|| {
-            native_gate
-                .as_ref()
-                .filter(|gate| gate.is_unverifiable(published_at, missing, &target))
-                .map(|_| "; publish time could not be checked".to_string())
-        })
-        .or_else(|| {
-            let by = freshness_blocker(&versions, &key, &target, published_at, missing, freshness)?;
-            let published_at = match by {
-                CooldownBlocker::Local { published_at } => Some(published_at),
-                CooldownBlocker::Gossip => published_at,
-                CooldownBlocker::PublishTimeUnknown => {
-                    return Some("; publish time could not be checked".to_string());
-                }
-            };
-            Some(published_at.map_or_else(
-                || "; inside the release cooldown (deps.dev/GOSSIP)".to_string(),
-                |published_at| {
-                    format!(
-                        "; published {}, inside the release cooldown",
-                        format_relative_age(published_at.age_secs_from(versions.now))
-                    )
-                },
-            ))
-        })
-        .unwrap_or_default();
+    let inside_window = match fix_target_age(dep, &key, &versions, &target, freshness) {
+        Some(FixTargetAge::InsideNativeWindow { cooldown, .. }) => format!("; inside {cooldown}"),
+        Some(FixTargetAge::PublishTimeUnchecked) => {
+            "; publish time could not be checked".to_string()
+        }
+        Some(FixTargetAge::InsideCooldown { published_at: None }) => {
+            "; inside the release cooldown (deps.dev/GOSSIP)".to_string()
+        }
+        Some(FixTargetAge::InsideCooldown {
+            published_at: Some(published_at),
+        }) => format!(
+            "; published {}, inside the release cooldown",
+            format_relative_age(published_at.age_secs_from(versions.now))
+        ),
+        None => String::new(),
+    };
     let title = if lockfile_hit {
         format!(
             "Update to {version_native} (fixes {fixes}; update lockfile to apply{inside_window})"
@@ -351,30 +331,6 @@ where
             ..Default::default()
         },
     })
-}
-
-/// What the freshness cooldown (GOSSIP first, local heuristic otherwise) says about `version`;
-/// `None` when it is not held or freshness is disabled.
-fn freshness_blocker(
-    versions: &VersionData<'_>,
-    key: &PackageKey,
-    version: &ConcreteVersion,
-    published_at: Option<PublishTime>,
-    missing: Option<crate::MissingPublishTime>,
-    freshness: crate::freshness::FreshnessSettings,
-) -> Option<CooldownBlocker> {
-    match cooldown_precedence(
-        versions.gossip_prefetch,
-        key.normalized(),
-        version.as_str(),
-        published_at,
-        missing,
-        freshness.cooldown()?,
-        versions.now,
-    ) {
-        CooldownPrecedence::Cleared => None,
-        CooldownPrecedence::Blocked(by) => Some(by),
-    }
 }
 
 /// The unsatisfiable-requirement quickfix built by [`build_unsatisfiable_fix_action`],
@@ -947,6 +903,41 @@ struct ActionTarget<'a, D> {
     line_offsets: LineOffsetTable,
 }
 
+/// The releases of the newest-first `live` list that are newer than the pin `requirement` writes.
+///
+/// A matcher gives the pin's floor in the list (a pin the list does not hold proves nothing
+/// newer); without one the releases are ordered against the written text, and an unordered one is
+/// not newer.
+///
+/// Shares one notion with `formatter::pinned_ahead_of_latest`: floor = oldest admitted entry of
+/// newest-first `available` (`matcher_floor_index`).
+fn releases_newer_than_pin<'a, F: DependencyFormatter>(
+    formatter: &F,
+    requirement: &VersionReq,
+    live: &'a [Box<dyn Version>],
+) -> HashSet<&'a str> {
+    let releases = live.iter().map(|v| v.version_string());
+    let Some(bounded) = BoundedVersionReq::new(requirement) else {
+        return HashSet::new();
+    };
+    if let Some(matcher) = formatter.compile_bounded_requirement(bounded) {
+        let listed: Vec<ConcreteVersion> = releases.cloned().collect();
+        let floor = matcher_floor_index(matcher.as_ref(), &listed).unwrap_or(0);
+        return live
+            .iter()
+            .take(floor)
+            .map(|v| v.version_string().as_str())
+            .collect();
+    }
+    let pin = ConcreteVersion::new(bounded.as_str());
+    releases
+        .filter(|release| {
+            formatter.pin_precedence(release, &pin) == Some(std::cmp::Ordering::Greater)
+        })
+        .map(ConcreteVersion::as_str)
+        .collect()
+}
+
 /// Whether no code action may rewrite `dep`.
 fn forbids_picked_rewrite(dep: &impl Dependency) -> bool {
     dep.rewrite_restriction()
@@ -1182,6 +1173,12 @@ where
     // the first action must never edit the manifest to it (#1940).
     display_items.sort_by_key(|item| !item.is_latest);
 
+    // A pin ahead of `latest` is only offered what is newer than it, so never a downgrade.
+    let newer_than_pin: Option<HashSet<&str>> = versions
+        .cached_for(&key)
+        .is_some_and(|cached| pin_ahead_for_offers(formatter, dep, version_req, cached))
+        .then(|| releases_newer_than_pin(formatter, version_req, registry_versions));
+
     // Judged on live publish times so a release newer than the last fetch is covered too.
     let native_gate = crate::native_cooldown::NativeGate::for_dependency(dep, &key, versions);
     let live_publish_data: HashMap<&str, (Option<PublishTime>, Option<crate::MissingPublishTime>)> =
@@ -1197,6 +1194,12 @@ where
 
     let mut targets = Vec::new();
     for item in display_items {
+        if newer_than_pin
+            .as_ref()
+            .is_some_and(|newer| !newer.contains(item.version.as_str()))
+        {
+            continue;
+        }
         if !is_safe_version_string(item.version.as_str()) {
             warn_rejected_value(
                 "is_safe_version_string",
@@ -2378,8 +2381,13 @@ mod tests {
     /// withheld for one proven ahead of the latest release.
     #[tokio::test]
     async fn test_generate_code_actions_withholds_update_for_a_proven_ahead_pin() {
-        for (proven, offered) in [(false, true), (true, false)] {
-            let (dep, version_range, content) = vulnerable_dep("1.0.0");
+        // A pseudo-version sorts below every release although its commit may be ahead.
+        for (requirement, proven, offered) in [
+            ("1.0.0", false, true),
+            ("1.0.0", true, false),
+            ("v0.0.0-20230101000000-abcdefabcdef", true, false),
+        ] {
+            let (dep, version_range, content) = vulnerable_dep(requirement);
             let parse_result = MockParseResult {
                 deps: vec![dep],
                 uri: crate::test_util::test_uri("/test/Cargo.toml"),
@@ -2387,7 +2395,7 @@ mod tests {
             let cached = HashMap::new();
             let resolved = HashMap::new();
             let registry = FixedVersionRegistry {
-                versions: vec![("1.2.0", false), ("1.1.0", false)],
+                versions: vec![("1.3.0-rc.1", false), ("1.2.0", false), ("1.1.0", false)],
             };
 
             let actions = generate_code_actions(
@@ -2409,6 +2417,7 @@ mod tests {
                 "proven={proven}: {titles:?}"
             );
             if proven {
+                assert!(titles.is_empty(), "the whole list is hidden: {titles:?}");
                 assert!(
                     actions.iter().all(|a| a.is_preferred != Some(true)),
                     "no preferred update for a proven pin"

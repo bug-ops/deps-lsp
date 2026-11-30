@@ -9,13 +9,13 @@
 use crate::config::DeclaredNpmRegistry;
 use crate::types::{NpmDeprecation, NpmPackage, NpmVersion};
 use dashmap::DashMap;
-use deps_core::net_policy::RegistryTrust;
+use deps_core::net_policy::{RegistryTrust, TrustedPrefix};
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
-    DepsError, EcosystemId, EgressTier, HOVER_RECENT_VERSIONS, HttpCache, MissingPublishTime,
-    PublishTime, PublishTimeDemand, RegistryEndpoint, RequestHeader, Result, SafePathSegment,
-    SegmentedPathName, not_found_or as core_not_found_or,
+    BodyLimit, DepsError, EcosystemId, EgressTier, FetchDeadline, HOVER_RECENT_VERSIONS, HttpCache,
+    MissingPublishTime, PublishTime, PublishTimeDemand, RegistryEndpoint, RequestHeader, Result,
+    SafePathSegment, SegmentedPathName, SingleFlight, not_found_or as core_not_found_or,
     parser::DependencySource,
     registry::{KeyShape, register_capped_with_occupied},
 };
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 const REGISTRY_BASE: &str = "https://registry.npmjs.org";
 
@@ -72,30 +73,51 @@ const PUBLISH_TIMES_TRANSIENT_CUT_TTL: Duration = Duration::from_mins(5);
 /// a small constant size.
 const PUBLISH_TIMES_MAX_ENTRIES: usize = 256;
 
-/// Per-request timeout for the full-packument fetch inside
-/// [`NpmRegistry::fetch_publish_times`].
+/// Response limit for the public registry's full packument, which carries every release's
+/// publish time and passes [`BodyLimit::DEFAULT`] for long-lived packages (#2227).
 ///
-/// Unlike the abbreviated packument `get_versions` uses, the full packument this fetches
-/// (for `published_at`/freshness) can be multi-MB and has no timeout of its own beyond
-/// `HttpCache`'s generic client timeout. Since #339 routes this through the bulk
-/// diagnostics-cache-population pass (`deps-lsp`'s `fetch_latest_versions_parallel`), a
-/// slow full-packument response now shares the same outer per-package
-/// `tokio::time::timeout` (10s default) as the abbreviated fetch it runs alongside —
-/// without a tighter inner cap, a hanging full-packument request could consume that
-/// entire outer budget and lose the package's whole version list ("Registry lookup
-/// failed") where it previously succeeded. Mirrors `deps-swift`'s
-/// `RELEASE_DATES_FETCH_TIMEOUT` pattern: elapsing this timeout is treated the same as
-/// any other fetch failure — [`PublishTimes::LookupCut`], never propagated as an error.
+/// Only the public tier gets it, with the request's origin pinned: a declared registry keeps the
+/// default limit.
+const PUBLIC_FULL_PACKUMENT_MAX_BYTES: BodyLimit = BodyLimit::new(96 * 1024 * 1024);
+
+/// How long the shared, detached full-packument download may run.
 ///
-/// This is a mitigation, not a structural bound: it is a fixed, independent cap, not
-/// derived from whatever outer budget remains after the abbreviated fetch that runs first
-/// in the same `get_versions_with` call. `fetch_timeout_secs` is user-configurable down to
-/// 1s (`deps-lsp`'s `FetchTimeout::DEFAULT`/config bounds), and even at the 10s
-/// default a slow-but-under-cap abbreviated fetch plus a full 5s of this timeout can still
-/// exceed the outer budget. Deriving this from the remaining outer time would close that
-/// gap but needs threading the outer deadline into this call — left as a known limitation
-/// rather than a blocking fix.
+/// Longer than any caller waits: the download is not abandoned with its first caller, so its
+/// result is there for the next one.
+const PUBLISH_TIMES_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a caller without a [`FetchDeadline`] of its own waits for that download.
+///
+/// Callers with one wait until [`FetchDeadline::return_by`] instead, so a slow download never
+/// costs them the version list.
 const PUBLISH_TIMES_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounds the memory held by concurrent full-packument downloads, each up to 96 MiB.
+static FULL_PACKUMENT_DOWNLOADS: Semaphore = Semaphore::const_new(MAX_FULL_PACKUMENT_DOWNLOADS);
+
+/// How many full packuments are downloaded at once, process-wide: a memory bound.
+const MAX_FULL_PACKUMENT_DOWNLOADS: usize = 8;
+
+/// How many of those one registry may hold, so a hanging registry cannot starve the others.
+const PER_REGISTRY_DOWNLOADS: usize = 6;
+
+/// How long a caller waits for the shared publish-time download.
+#[derive(Debug, Clone, Copy)]
+enum PublishTimeWait {
+    /// [`PUBLISH_TIMES_FETCH_TIMEOUT`] from when the wait starts.
+    Default,
+    /// Until the given instant, taken from the caller's [`FetchDeadline`].
+    Until(tokio::time::Instant),
+}
+
+impl PublishTimeWait {
+    fn budget(self) -> Duration {
+        match self {
+            Self::Default => PUBLISH_TIMES_FETCH_TIMEOUT,
+            Self::Until(instant) => instant.saturating_duration_since(tokio::time::Instant::now()),
+        }
+    }
+}
 
 /// Display name for the npm registry used in not-found and API-response
 /// error messages.
@@ -232,10 +254,13 @@ enum CutCause {
 
 impl CutCause {
     const fn of_fetch_error(error: &DepsError) -> Self {
-        if matches!(error, DepsError::ResponseTooLarge { .. }) {
-            Self::Permanent
-        } else {
-            Self::Transient
+        match error {
+            // A 3xx reaches the caller only when the origin pin stopped the redirect.
+            DepsError::ResponseTooLarge { .. }
+            | DepsError::HttpStatus {
+                status: 300..=399, ..
+            } => Self::Permanent,
+            _ => Self::Transient,
         }
     }
 }
@@ -260,7 +285,7 @@ impl PublishTimes {
 }
 
 /// A TTL'd, derived `{version -> PublishTime}` map built from one package's full packument,
-/// plus the top-8 version set it was built against.
+/// plus the version set it was built against.
 ///
 /// `top_seen` is what [`NpmRegistry::publish_times`]'s invalidation predicate compares the
 /// *current* top-8 set to — comparing the map's own contents instead (e.g. "is a top-8
@@ -273,6 +298,8 @@ struct CachedTimes {
     fetched_at: Instant,
     times: PublishTimes,
     top_seen: Box<[String]>,
+    /// [`known_versions_fingerprint`] of the version list the map was filtered against.
+    known: u64,
 }
 
 /// Client for interacting with the npm registry.
@@ -292,12 +319,19 @@ pub struct NpmRegistry {
     /// URL text, which the gate would otherwise redo for every lookup).
     endpoint: deps_core::CachedEndpoint,
     /// Derived publish-time maps, keyed by package name. Separate from `cache`: the full
-    /// packument body itself is never retained anywhere (fetched via
-    /// `HttpCache::get_transport_only_with_headers`, which bypasses the entry-map cache) —
+    /// packument body itself is never retained anywhere (fetched through `HttpCache`'s
+    /// transport-only methods, which bypass the entry-map cache) —
     /// only the small `{version: date}` map this holds survives past one call. Each
     /// alternate-registry instance gets its own map — sharing one across registries would
     /// let a public package's publish times satisfy a lookup for a same-named private one.
     publish_times: Arc<DashMap<String, CachedTimes>>,
+    /// One detached full-packument download per package name. Per instance, like
+    /// `publish_times`, so a public download is never joined by a private package.
+    publish_flights: Arc<SingleFlight<String>>,
+    /// This registry's share of [`FULL_PACKUMENT_DOWNLOADS`], acquired before it.
+    download_slots: Arc<Semaphore>,
+    /// Response limit of the public tier's full-packument download.
+    publish_times_limit: BodyLimit,
     /// Which transport [`Self::get_versions`]/[`Self::search`] fetch through (spec FR-008).
     tier: NpmRegistryTier,
     /// Resolved alternate-registry clients, keyed by [`DeclaredNpmRegistry::as_str`] on both
@@ -361,9 +395,19 @@ impl NpmRegistry {
             registry_base,
             endpoint: deps_core::CachedEndpoint::default(),
             publish_times: Arc::new(DashMap::new()),
+            publish_flights: Arc::default(),
+            download_slots: Arc::new(Semaphore::new(PER_REGISTRY_DOWNLOADS)),
+            publish_times_limit: PUBLIC_FULL_PACKUMENT_MAX_BYTES,
             tier,
             alternates: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Lowers the public full-packument limit, so a test need not serve 96 MiB.
+    #[cfg(test)]
+    const fn with_publish_times_limit(mut self, limit: BodyLimit) -> Self {
+        self.publish_times_limit = limit;
+        self
     }
 
     /// Registers (or reuses an existing registration for) `index` as an alternate registry
@@ -515,78 +559,135 @@ impl NpmRegistry {
         freshness: deps_core::FreshnessSettings,
         demand: PublishTimeDemand,
     ) -> Result<Vec<NpmVersion>> {
+        self.versions_waiting(name, freshness, demand, PublishTimeWait::Default)
+            .await
+    }
+
+    async fn versions_waiting(
+        &self,
+        name: &str,
+        freshness: deps_core::FreshnessSettings,
+        demand: PublishTimeDemand,
+        wait: PublishTimeWait,
+    ) -> Result<Vec<NpmVersion>> {
         let mut versions = self.get_versions(name).await?;
         let freshness_wants_times = freshness.is_enabled() && !self.tier.is_declared();
         if freshness_wants_times || demand == PublishTimeDemand::NativeWindow {
             let all_versions: Vec<String> =
                 versions.iter().map(|v| v.version.to_string()).collect();
             let top8 = top_n(&versions, HOVER_RECENT_VERSIONS);
-            let times = self.publish_times(name, &all_versions, &top8).await;
+            let times = self.publish_times(name, &all_versions, &top8, wait).await;
             attach_publish_times(&mut versions, &times);
         }
         Ok(versions)
     }
 
-    /// Returns a TTL'd, derived `{version -> PublishTime}` map for `name`, refetching the
-    /// full packument only when the cached entry is TTL-expired or `current_top8` differs
-    /// from the top-8 set it was last built against (see [`CachedTimes`]).
+    /// Returns a TTL'd, derived `{version -> PublishTime}` map for `name`, downloading the full
+    /// packument only when the cached entry is stale (see [`publish_times_stale`]).
     ///
-    /// `all_versions` is the package's full, registry-authoritative version list (from the
-    /// abbreviated packument already fetched via [`Self::get_versions`]) — it bounds what
-    /// [`Self::fetch_publish_times`] retains from the `time` field (security S-2), so npm
-    /// coverage is not limited to the top-8 window the way `current_top8`-based invalidation
-    /// is. `current_top8` is used *only* for the TTL-invalidation predicate and `top_seen`,
-    /// never for retention.
+    /// The download runs detached and shared: concurrent callers join one flight, and a caller
+    /// that stops waiting leaves it running for the next one. `all_versions` is the package's
+    /// registry-authoritative version list (from the abbreviated packument), which bounds what
+    /// [`Self::fetch_publish_times`] retains from the `time` field (security S-2).
     ///
-    /// Never fails the caller: a fetch or parse error yields [`PublishTimes::LookupCut`], logged
-    /// at `debug` — the version list (already fetched via [`Self::get_versions`]) is kept and a
-    /// cooldown holds it.
+    /// Never fails the caller: a fetch or parse error yields [`PublishTimes::LookupCut`], as does
+    /// a wait that ends first or a flight built for another version list. Neither of the last two
+    /// is cached, so the version list is kept and a cooldown holds it until the times arrive.
     async fn publish_times(
         &self,
         name: &str,
         all_versions: &[String],
         current_top8: &[String],
+        wait: PublishTimeWait,
     ) -> PublishTimes {
-        if let Some(cached) = self.publish_times.get(name)
-            && !publish_times_stale(&cached, Instant::now(), current_top8)
-        {
-            return cached.times.clone();
+        let known = known_versions_fingerprint(all_versions);
+        if let Some(times) = self.cached_publish_times(name, current_top8, known) {
+            return times;
         }
 
+        let leader = self.clone();
+        let leader_name = name.to_string();
+        let versions = all_versions.to_vec();
+        let top_seen: Box<[String]> = current_top8.into();
+        let flight = self
+            .publish_flights
+            .start_or_join(name.to_string(), async move {
+                leader
+                    .store_publish_times(leader_name, &versions, top_seen, known)
+                    .await;
+            });
+        let end = flight.wait(wait.budget()).await;
+        self.cached_publish_times(name, current_top8, known)
+            .unwrap_or_else(|| {
+                tracing::debug!(
+                    package = %deps_core::net_policy::redact_declaration_key(name),
+                    flight = ?end,
+                    "publish times not available to this caller"
+                );
+                PublishTimes::LookupCut(CutCause::Transient)
+            })
+    }
+
+    /// The cached outcome for `name`, unless it is stale for this version list.
+    fn cached_publish_times(
+        &self,
+        name: &str,
+        current_top8: &[String],
+        known: u64,
+    ) -> Option<PublishTimes> {
+        self.publish_times
+            .get(name)
+            .filter(|cached| !publish_times_stale(cached, Instant::now(), current_top8, known))
+            .map(|cached| cached.times.clone())
+    }
+
+    /// The flight's work: downloads the times and records the outcome, cut or not.
+    async fn store_publish_times(
+        &self,
+        name: String,
+        all_versions: &[String],
+        top_seen: Box<[String]>,
+        known: u64,
+    ) {
+        // Both are taken before the download's own timeout starts and held until it is parsed.
+        // Always this registry's first, so no global permit is held while waiting for it.
+        // Neither semaphore is ever closed.
+        let Ok(_slot) = self.download_slots.acquire().await else {
+            return;
+        };
+        let Ok(_permit) = FULL_PACKUMENT_DOWNLOADS.acquire().await else {
+            return;
+        };
+        let times = self.fetch_publish_times(&name, all_versions).await;
         if self.publish_times.len() >= PUBLISH_TIMES_MAX_ENTRIES {
             self.evict_publish_times();
         }
-
-        let times = self.fetch_publish_times(name, all_versions).await;
         self.publish_times.insert(
-            name.to_string(),
+            name,
             CachedTimes {
                 fetched_at: Instant::now(),
-                times: times.clone(),
-                top_seen: current_top8.to_vec().into_boxed_slice(),
+                times,
+                top_seen,
+                known,
             },
         );
-        times
     }
 
-    /// Fetches the full packument (bypassing `HttpCache`'s entry map via
-    /// `get_transport_only_with_headers`, so the multi-MB body is never retained in the
-    /// shared cache budget) and derives a `{version -> PublishTime}` map from its `time`
-    /// field, retaining only entries whose version is in `known_versions`.
+    /// Fetches the full packument (bypassing `HttpCache`'s entry map, so the multi-MB body is
+    /// never retained in the shared cache budget) and derives a `{version -> PublishTime}` map
+    /// from its `time` field, retaining only entries whose version is in `known_versions`.
+    ///
+    /// The public tier pins the request's origin and allows
+    /// [`PUBLIC_FULL_PACKUMENT_MAX_BYTES`]; a declared registry keeps [`BodyLimit::DEFAULT`],
+    /// and a trusted one may still redirect off its origin (#1856).
     ///
     /// The `known_versions` filter (security S-2) bounds the retained map to the package's
     /// actual published-version count regardless of how many keys a pathological or
-    /// malicious `time` object carries — without it, a crafted full packument could retain up
-    /// to `MAX_RESPONSE_BYTES` (32 MiB) worth of entries per package across
-    /// `PUBLISH_TIMES_MAX_ENTRIES` cached packages. It also drops the `created`/`modified`
-    /// pseudo-entries, which are never queried (lookups are always by a real version
-    /// string), for free. Callers pass the package's full version list here, not just the
-    /// top-8 window, so npm's coverage has no NuGet-style tail gap.
+    /// malicious `time` object carries. It also drops the `created`/`modified`
+    /// pseudo-entries, which are never queried, for free.
     async fn fetch_publish_times(&self, name: &str, known_versions: &[String]) -> PublishTimes {
-        // Only reachable from `get_versions_with`, after `get_versions` already validated
-        // `name` via `safe_name_segments` — an error here is unreachable in practice, but
-        // still degrades to the same cut-lookup outcome as any other fetch failure
-        // rather than panicking.
+        // `get_versions` already validated `name`, so an error here is unreachable in practice,
+        // but still degrades to a cut lookup rather than panicking.
         let Ok(segments) = safe_name_segments(name) else {
             return PublishTimes::LookupCut(CutCause::Permanent);
         };
@@ -594,7 +695,25 @@ impl NpmRegistry {
         let headers = [RequestHeader::Accept("application/json")];
         let fetch = async {
             match self.tier {
-                NpmRegistryTier::Public | NpmRegistryTier::Declared(RegistryTrust::Trusted) => {
+                NpmRegistryTier::Public => match TrustedPrefix::parse(&self.registry_base) {
+                    Ok(origin) => {
+                        self.cache
+                            .get_transport_only_with_headers_limited_trusted_origin(
+                                &url,
+                                &headers,
+                                self.publish_times_limit,
+                                &origin,
+                            )
+                            .await
+                    }
+                    // The public base is a fixed URL; only a broken test override lands here.
+                    Err(_) => {
+                        self.cache
+                            .get_transport_only_with_headers(&url, &headers)
+                            .await
+                    }
+                },
+                NpmRegistryTier::Declared(RegistryTrust::Trusted) => {
                     self.cache
                         .get_transport_only_with_headers(&url, &headers)
                         .await
@@ -606,7 +725,7 @@ impl NpmRegistry {
                 }
             }
         };
-        let body = match tokio::time::timeout(PUBLISH_TIMES_FETCH_TIMEOUT, fetch).await {
+        let body = match tokio::time::timeout(PUBLISH_TIMES_DOWNLOAD_DEADLINE, fetch).await {
             Ok(Ok(body)) => body,
             Ok(Err(e)) => {
                 tracing::debug!(package = %deps_core::net_policy::redact_declaration_key(name), error = %e, "full packument fetch failed, publish times unavailable");
@@ -615,17 +734,28 @@ impl NpmRegistry {
             Err(_) => {
                 tracing::debug!(
                     package = %deps_core::net_policy::redact_declaration_key(name),
-                    timeout_secs = PUBLISH_TIMES_FETCH_TIMEOUT.as_secs(),
+                    timeout_secs = PUBLISH_TIMES_DOWNLOAD_DEADLINE.as_secs(),
                     "full packument fetch timed out, publish times unavailable"
                 );
                 return PublishTimes::LookupCut(CutCause::Transient);
             }
         };
 
-        match parse_package_times(&body, known_versions) {
-            Ok(times) => PublishTimes::Known(Arc::new(times)),
-            Err(e) => {
+        // Off the async workers: a packument can be tens of megabytes of JSON.
+        let known = known_versions.to_vec();
+        match tokio::task::spawn_blocking(move || parse_package_times(&body, &known)).await {
+            Ok(Ok(times)) => PublishTimes::Known(Arc::new(times)),
+            Ok(Err(e)) => {
                 tracing::debug!(package = %deps_core::net_policy::redact_declaration_key(name), error = %e, "full packument parse failed, publish times unavailable");
+                PublishTimes::LookupCut(CutCause::Permanent)
+            }
+            // The runtime is shutting down.
+            Err(e) if e.is_cancelled() => {
+                tracing::debug!(package = %deps_core::net_policy::redact_declaration_key(name), "full packument parse cancelled");
+                PublishTimes::LookupCut(CutCause::Transient)
+            }
+            Err(e) => {
+                tracing::warn!(package = %deps_core::net_policy::redact_declaration_key(name), error = %e, "full packument parse task failed, publish times unavailable");
                 PublishTimes::LookupCut(CutCause::Permanent)
             }
         }
@@ -841,8 +971,16 @@ fn top_n(versions: &[NpmVersion], n: usize) -> Box<[String]> {
         .collect()
 }
 
-/// Whether a [`CachedTimes`] entry must be refetched: expired by its outcome's TTL, **or** the
-/// top-8 set it was built against no longer matches `current_top8`.
+/// Order-independent fingerprint of a package's version list.
+fn known_versions_fingerprint(versions: &[String]) -> u64 {
+    let mut sorted: Vec<&str> = versions.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    deps_core::hash::fnv1a64(sorted.join("\n").as_bytes())
+}
+
+/// Whether a [`CachedTimes`] entry must be refetched: expired by its outcome's TTL, **or** built
+/// against another top-8 set than `current_top8` or another version list than `known` (so a
+/// release outside the top 8 is not read as undated).
 ///
 /// Deliberately never reads the cached map's contents (only the outcome kind, for its TTL):
 /// comparing the *input* set this way is what makes the predicate self-limiting. An earlier
@@ -851,9 +989,15 @@ fn top_n(versions: &[NpmVersion], n: usize) -> Box<[String]> {
 /// on every call, restamping `fetched_at` only clears the TTL half of the `||`, and the result
 /// is an unbounded refetch loop on the per-keystroke completion path. This predicate cannot
 /// regress into that shape because it never looks inside the map.
-fn publish_times_stale(cached: &CachedTimes, now: Instant, current_top8: &[String]) -> bool {
+fn publish_times_stale(
+    cached: &CachedTimes,
+    now: Instant,
+    current_top8: &[String],
+    known: u64,
+) -> bool {
     now.saturating_duration_since(cached.fetched_at) >= cached.times.ttl()
         || current_top8 != &*cached.top_seen
+        || known != cached.known
 }
 
 /// Parses a full packument's `time` field into a `{version -> PublishTime}` map, retaining
@@ -1078,6 +1222,36 @@ fn parse_search_response(data: &[u8]) -> Result<Vec<NpmPackage>> {
         .collect())
 }
 
+impl NpmRegistry {
+    /// Routes `source` to its registry and fetches the version list from it.
+    fn routed_versions<'a>(
+        &'a self,
+        name: &'a deps_core::PackageName,
+        source: &'a DependencySource,
+        freshness: deps_core::FreshnessSettings,
+        demand: PublishTimeDemand,
+        wait: PublishTimeWait,
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
+        Box::pin(async move {
+            let alternate;
+            let routed: &Self = match self.route(source) {
+                NpmRoute::Alternate(client) => {
+                    alternate = client;
+                    &alternate
+                }
+                NpmRoute::Public => self,
+                NpmRoute::Unregistered => {
+                    return Err(deps_core::registry::alternate_not_registered(name));
+                }
+            };
+            routed
+                .versions_waiting(name.as_str(), freshness, demand, wait)
+                .await
+                .map(boxed_versions)
+        })
+    }
+}
+
 // Implement Registry trait for NpmRegistry
 impl deps_core::Registry for NpmRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
@@ -1112,23 +1286,23 @@ impl deps_core::Registry for NpmRegistry {
         freshness: deps_core::FreshnessSettings,
         demand: PublishTimeDemand,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
-        Box::pin(async move {
-            let alternate;
-            let routed: &Self = match self.route(source) {
-                NpmRoute::Alternate(client) => {
-                    alternate = client;
-                    &alternate
-                }
-                NpmRoute::Public => self,
-                NpmRoute::Unregistered => {
-                    return Err(deps_core::registry::alternate_not_registered(name));
-                }
-            };
-            routed
-                .get_versions_with_demand(name.as_str(), freshness, demand)
-                .await
-                .map(boxed_versions)
-        })
+        self.routed_versions(name, source, freshness, demand, PublishTimeWait::Default)
+    }
+
+    /// As `get_versions_from_with_demand`, waiting for publish times no longer than
+    /// [`FetchDeadline::return_by`]; times not there by then are marked as not checked and
+    /// the version list is returned without them.
+    fn get_versions_within<'a>(
+        &'a self,
+        name: &'a deps_core::PackageName,
+        source: &'a DependencySource,
+        freshness: deps_core::FreshnessSettings,
+        demand: PublishTimeDemand,
+        deadline: FetchDeadline,
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
+        // The download runs elsewhere and nothing is awaited after the wait, so it may be long.
+        let wait = PublishTimeWait::Until(deadline.return_by());
+        self.routed_versions(name, source, freshness, demand, wait)
     }
 
     fn endpoint_for(
@@ -2468,6 +2642,7 @@ mod tests {
             fetched_at: Instant::now(),
             times: PublishTimes::Known(Arc::default()),
             top_seen: top_seen.iter().map(|s| (*s).to_string()).collect(),
+            known: 7,
         }
     }
 
@@ -2475,7 +2650,7 @@ mod tests {
     fn test_publish_times_stale_fresh_and_unchanged_top8_is_not_stale() {
         let cached = cached_times(&["2.0.0", "1.0.0"]);
         let current = vec!["2.0.0".to_string(), "1.0.0".to_string()];
-        assert!(!publish_times_stale(&cached, Instant::now(), &current));
+        assert!(!publish_times_stale(&cached, Instant::now(), &current, 7));
     }
 
     #[test]
@@ -2485,14 +2660,34 @@ mod tests {
             .checked_sub(PUBLISH_TIMES_TTL + Duration::from_secs(1))
             .unwrap();
         let current = vec!["2.0.0".to_string(), "1.0.0".to_string()];
-        assert!(publish_times_stale(&cached, Instant::now(), &current));
+        assert!(publish_times_stale(&cached, Instant::now(), &current, 7));
     }
 
     #[test]
     fn test_publish_times_stale_top8_changed_is_stale_even_within_ttl() {
         let cached = cached_times(&["2.0.0", "1.0.0"]);
         let current = vec!["3.0.0".to_string(), "2.0.0".to_string()];
-        assert!(publish_times_stale(&cached, Instant::now(), &current));
+        assert!(publish_times_stale(&cached, Instant::now(), &current, 7));
+    }
+
+    #[test]
+    fn test_publish_times_stale_when_the_version_list_changed_outside_the_top8() {
+        let cached = cached_times(&["2.0.0", "1.0.0"]);
+        let current = vec!["2.0.0".to_string(), "1.0.0".to_string()];
+        assert!(publish_times_stale(&cached, Instant::now(), &current, 8));
+    }
+
+    #[test]
+    fn test_known_versions_fingerprint_ignores_order_but_not_content() {
+        let list = |versions: &[&str]| -> Vec<String> {
+            versions.iter().map(|v| (*v).to_string()).collect()
+        };
+        let base = known_versions_fingerprint(&list(&["2.0.0", "1.0.0"]));
+        assert_eq!(base, known_versions_fingerprint(&list(&["1.0.0", "2.0.0"])));
+        assert_ne!(
+            base,
+            known_versions_fingerprint(&list(&["2.0.0", "1.0.0", "1.5.0"]))
+        );
     }
 
     #[test]
@@ -2506,7 +2701,7 @@ mod tests {
         let current = vec!["9.0.0-missing".to_string(), "1.0.0".to_string()];
         // Repeated calls, as completion would issue on every keystroke: never stale.
         for _ in 0..10 {
-            assert!(!publish_times_stale(&cached, Instant::now(), &current));
+            assert!(!publish_times_stale(&cached, Instant::now(), &current, 7));
         }
     }
 
@@ -2523,6 +2718,7 @@ mod tests {
                     .unwrap(),
                 times: PublishTimes::Known(Arc::default()),
                 top_seen: Box::new([]),
+                known: 0,
             },
         );
         registry.publish_times.insert(
@@ -2531,6 +2727,7 @@ mod tests {
                 fetched_at: Instant::now(),
                 times: PublishTimes::Known(Arc::default()),
                 top_seen: Box::new([]),
+                known: 0,
             },
         );
 
@@ -2550,6 +2747,7 @@ mod tests {
                     fetched_at: Instant::now(),
                     times: PublishTimes::Known(Arc::default()),
                     top_seen: Box::new([]),
+                    known: 0,
                 },
             );
         }
@@ -2579,26 +2777,19 @@ mod tests {
                 fetched_at: Instant::now(),
                 times: PublishTimes::Known(Arc::clone(&times)),
                 top_seen: vec!["1.0.0".to_string()].into_boxed_slice(),
+                known: known_versions_fingerprint(&["1.0.0".to_string()]),
             },
         );
 
         let current_top8 = vec!["1.0.0".to_string()];
-        let result = registry
-            .publish_times("widget", &current_top8, &current_top8)
-            .await;
+        let result = lookup(&registry, &current_top8).await;
 
         assert_matches!(result, PublishTimes::Known(cached) if Arc::ptr_eq(&cached, &times));
     }
 
-    /// H1: `fetch_publish_times`'s internal timeout must stay strictly tighter than the
-    /// bulk fetch loop's outer per-package timeout (10s default, `deps-lsp`'s
-    /// `FetchTimeout::DEFAULT`) — otherwise a hanging full-packument request could
-    /// consume the entire outer budget and lose the abbreviated fetch's own result too,
-    /// reproducing the "Registry lookup failed" regression #339 introduced by routing
-    /// this fetch through the bulk diagnostics-cache-population pass. A live
-    /// elapsed-timeout test is deliberately not included here (mockito has no built-in
-    /// response-delay primitive in this workspace, and sleeping for real seconds in a
-    /// unit test would slow the suite); this asserts the invariant the fix exists for.
+    /// H1: a caller without a deadline must wait less than the bulk fetch loop's outer
+    /// per-package timeout (10s default), or a slow full packument would consume it and lose
+    /// the version list too (#339). Callers with a deadline stop at its lookup cutoff.
     #[test]
     fn test_publish_times_fetch_timeout_is_tighter_than_default_outer_fetch_timeout() {
         assert!(PUBLISH_TIMES_FETCH_TIMEOUT < Duration::from_secs(10));
@@ -2606,6 +2797,13 @@ mod tests {
 
     // --- publish_times / get_versions_with: end-to-end via mockito (S3 — the mandatory
     // plan §5 hit-count regression guards) ---
+
+    /// A lookup by a caller with no deadline, whose version list is its newest eight.
+    async fn lookup(registry: &NpmRegistry, versions: &[String]) -> PublishTimes {
+        registry
+            .publish_times("widget", versions, versions, PublishTimeWait::Default)
+            .await
+    }
 
     fn known(times: PublishTimes) -> Arc<HashMap<String, PublishTime>> {
         match times {
@@ -2651,7 +2849,7 @@ mod tests {
         ];
 
         for _ in 0..10 {
-            let times = known(registry.publish_times("widget", &top8, &top8).await);
+            let times = known(lookup(&registry, &top8).await);
             assert!(!times.contains_key("3.0.0-missing"));
             assert!(times.contains_key("2.0.0"));
         }
@@ -2673,6 +2871,7 @@ mod tests {
                 fetched_at: Instant::now(),
                 times: PublishTimes::Known(Arc::default()),
                 top_seen: vec!["1.0.0".to_string()].into_boxed_slice(),
+                known: known_versions_fingerprint(&["1.0.0".to_string()]),
             },
         );
 
@@ -2691,12 +2890,12 @@ mod tests {
 
         let new_top8 = vec!["2.0.0".to_string(), "1.0.0".to_string()];
 
-        let first = known(registry.publish_times("widget", &new_top8, &new_top8).await);
+        let first = known(lookup(&registry, &new_top8).await);
         assert!(first.contains_key("2.0.0"));
 
         // Repeated calls with the now-current top8: no further refetch.
         for _ in 0..5 {
-            registry.publish_times("widget", &new_top8, &new_top8).await;
+            lookup(&registry, &new_top8).await;
         }
 
         mock.assert_async().await;
@@ -2850,6 +3049,9 @@ mod tests {
 
     // --- #2212: a cut publish-time lookup fails the cooldown closed ---
 
+    /// A public full-packument limit small enough to exceed in a test.
+    const SMALL_LIMIT: BodyLimit = BodyLimit::new(1024);
+
     /// Versions `2.0.0`/`1.0.0` from a mock registry whose full packument answers
     /// `full_status` with `full_body`.
     async fn versions_with_full_packument(
@@ -2861,7 +3063,8 @@ mod tests {
 
         let mut server = mockito::Server::new_async().await;
         let registry =
-            NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url());
+            NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url())
+                .with_publish_times_limit(SMALL_LIMIT);
         let _abbrev_mock = server
             .mock("GET", "/widget")
             .match_header("accept", ABBREVIATED_ACCEPT)
@@ -2910,7 +3113,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cut_publish_time_lookup_marks_every_version_and_holds_latest() {
-        let oversized = " ".repeat(32 * 1024 * 1024 + 1);
+        let oversized = " ".repeat(SMALL_LIMIT.bytes() + 1);
         for (status, body) in [(500, ""), (200, oversized.as_str()), (200, "not json")] {
             let versions =
                 versions_with_full_packument(status, body, deps_core::FreshnessSettings::default())
@@ -2948,33 +3151,42 @@ mod tests {
         let current = vec!["1.0.0".to_string()];
         let mut cached = cached_times(&["1.0.0"]);
         let later = cached.fetched_at + PUBLISH_TIMES_TRANSIENT_CUT_TTL;
-        assert!(!publish_times_stale(&cached, later, &current));
+        assert!(!publish_times_stale(&cached, later, &current, 7));
 
         cached.times = PublishTimes::LookupCut(CutCause::Permanent);
-        assert!(!publish_times_stale(&cached, later, &current));
+        assert!(!publish_times_stale(&cached, later, &current, 7));
         assert!(publish_times_stale(
             &cached,
             cached.fetched_at + PUBLISH_TIMES_TTL,
-            &current
+            &current,
+            7
         ));
 
         cached.times = PublishTimes::LookupCut(CutCause::Transient);
-        assert!(publish_times_stale(&cached, later, &current));
-        assert!(!publish_times_stale(&cached, cached.fetched_at, &current));
+        assert!(publish_times_stale(&cached, later, &current, 7));
+        assert!(!publish_times_stale(
+            &cached,
+            cached.fetched_at,
+            &current,
+            7
+        ));
     }
 
     #[tokio::test]
     async fn test_fetch_publish_times_types_the_cut_cause() {
-        let oversized = " ".repeat(32 * 1024 * 1024 + 1);
+        let oversized = " ".repeat(SMALL_LIMIT.bytes() + 1);
         for (status, body, expected) in [
             (500, "", CutCause::Transient),
             (404, "", CutCause::Transient),
             (200, oversized.as_str(), CutCause::Permanent),
             (200, "not json", CutCause::Permanent),
+            // A redirect the origin pin stops: retrying would be stopped again.
+            (302, "", CutCause::Permanent),
         ] {
             let mut server = mockito::Server::new_async().await;
             let registry =
-                NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url());
+                NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), server.url())
+                    .with_publish_times_limit(SMALL_LIMIT);
             let _mock = server
                 .mock("GET", "/widget")
                 .with_status(status)
@@ -3008,7 +3220,7 @@ mod tests {
             let top8 = vec!["1.0.0".to_string()];
 
             for _ in 0..3 {
-                let times = registry.publish_times("widget", &top8, &top8).await;
+                let times = lookup(&registry, &top8).await;
                 assert_matches!(times, PublishTimes::LookupCut(_));
             }
 
@@ -3016,18 +3228,38 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_hung_full_packument_times_out_as_a_transient_cut() {
-        // Never accepted: the connection completes in the backlog and no response ever comes.
+    /// A server that reads one request, reports it, and never answers.
+    fn silent_server() -> (String, tokio::sync::oneshot::Receiver<()>) {
+        use std::io::Read;
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let (received, request) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _read = stream.read(&mut [0_u8; 4096]).unwrap();
+            received.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(120));
+        });
+        (base, request)
+    }
+
+    #[tokio::test]
+    async fn test_hung_full_packument_times_out_as_a_transient_cut() {
+        let (base, request) = silent_server();
         let registry = NpmRegistry::with_public_base_for_test(Arc::new(HttpCache::new()), base);
-        let started = tokio::time::Instant::now();
+        let lookup = tokio::spawn(async move { registry.fetch_publish_times("widget", &[]).await });
+        // Paused only once connected: on a paused clock the connect timeout would outrun the
+        // real connect.
+        request.await.unwrap();
+        tokio::time::pause();
+        let paused = tokio::time::Instant::now();
 
-        let times = registry.fetch_publish_times("widget", &[]).await;
+        let times = lookup.await.unwrap();
 
-        assert!(started.elapsed() >= PUBLISH_TIMES_FETCH_TIMEOUT);
-        assert!(started.elapsed() < PUBLISH_TIMES_FETCH_TIMEOUT + Duration::from_secs(1));
+        // Short of the deadline by the real time spent connecting, far past the connect timeout.
+        assert!(paused.elapsed() + Duration::from_secs(10) > PUBLISH_TIMES_DOWNLOAD_DEADLINE);
+        assert!(paused.elapsed() <= PUBLISH_TIMES_DOWNLOAD_DEADLINE + Duration::from_secs(1));
         assert_matches!(times, PublishTimes::LookupCut(CutCause::Transient));
     }
 
@@ -3073,6 +3305,266 @@ mod tests {
         );
         abbrev_mock.assert_async().await;
         full_mock.assert_async().await;
+    }
+
+    // --- get_versions_within: how long a caller with a deadline waits for the download ---
+
+    /// `get_versions_within` under a `timeout_secs` deadline while the shared download lands
+    /// after `landing`. The version list comes from the offline cache and the download is a
+    /// stand-in flight, so paused time is exact.
+    async fn versions_with_download_landing_after(
+        timeout_secs: u64,
+        landing: Duration,
+    ) -> (Vec<Box<dyn deps_core::Version>>, NpmRegistry) {
+        use deps_core::policy_config::FetchTimeout;
+        use deps_core::{FreshnessSettings, PackageName, Registry};
+
+        let mut server = mockito::Server::new_async().await;
+        let cache = Arc::new(HttpCache::new());
+        let registry = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), server.url());
+        let _abbrev_mock = server
+            .mock("GET", "/widget")
+            .with_status(200)
+            .with_body(r#"{"versions": {"1.0.0": {}}}"#)
+            .create_async()
+            .await;
+        registry.get_versions("widget").await.unwrap();
+        cache.set_offline(deps_core::NetworkMode::Offline);
+        tokio::time::pause();
+
+        let leader = registry.clone();
+        drop(
+            registry
+                .publish_flights
+                .start_or_join("widget".to_string(), async move {
+                    tokio::time::sleep(landing).await;
+                    let listed = vec!["1.0.0".to_string()];
+                    let published = PublishTime::from_unix_secs(1_000);
+                    leader.publish_times.insert(
+                        "widget".to_string(),
+                        CachedTimes {
+                            fetched_at: Instant::now(),
+                            times: PublishTimes::Known(Arc::new(HashMap::from([(
+                                "1.0.0".to_string(),
+                                published,
+                            )]))),
+                            known: known_versions_fingerprint(&listed),
+                            top_seen: listed.into(),
+                        },
+                    );
+                }),
+        );
+
+        let timeout = FetchTimeout::try_from_secs(timeout_secs).unwrap();
+        let name = PackageName::new("widget");
+        let versions = tokio::time::timeout(
+            timeout.as_duration(),
+            Registry::get_versions_within(
+                &registry,
+                &name,
+                &DependencySource::Registry,
+                FreshnessSettings::default(),
+                PublishTimeDemand::NotRequired,
+                FetchDeadline::starting_now(timeout),
+            ),
+        )
+        .await
+        .expect("the version list beats the caller's timeout")
+        .unwrap();
+        (versions, registry)
+    }
+
+    #[tokio::test]
+    async fn test_get_versions_within_uses_a_download_landing_before_return_by() {
+        for (timeout_secs, millis) in [(5, 4_500), (1, 700)] {
+            let (versions, _) =
+                versions_with_download_landing_after(timeout_secs, Duration::from_millis(millis))
+                    .await;
+            tokio::time::resume();
+
+            assert!(
+                versions[0].published_at().is_some(),
+                "{timeout_secs}s timeout, landing after {millis} ms"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_versions_within_returns_an_uncached_cut_after_return_by() {
+        for (timeout_secs, millis) in [(5, 4_900), (1, 900)] {
+            let (versions, registry) =
+                versions_with_download_landing_after(timeout_secs, Duration::from_millis(millis))
+                    .await;
+
+            assert_eq!(
+                versions[0].missing_publish_time(),
+                Some(MissingPublishTime::LookupCut),
+                "{timeout_secs}s timeout, landing after {millis} ms"
+            );
+            assert!(registry.publish_times.get("widget").is_none());
+            tokio::time::resume();
+        }
+    }
+
+    /// A server of full packuments that records how many requests it held at once.
+    fn counting_packument_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (in_flight, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let observed = Arc::clone(&peak);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (in_flight, peak) = (Arc::clone(&in_flight), Arc::clone(&peak));
+                std::thread::spawn(move || {
+                    let mut request = [0_u8; 4096];
+                    let _read = stream.read(&mut request).unwrap();
+                    peak.fetch_max(
+                        in_flight.fetch_add(1, Ordering::SeqCst) + 1,
+                        Ordering::SeqCst,
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let body = r#"{"time": {"1.0.0": "2020-01-01T00:00:00Z"}}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        (base, observed)
+    }
+
+    #[tokio::test]
+    async fn test_full_packument_downloads_are_bounded_across_registries_and_all_land() {
+        let (base, peak) = counting_packument_server();
+        let cache = Arc::new(HttpCache::new());
+        let registries = [(); 2]
+            .map(|()| NpmRegistry::with_public_base_for_test(Arc::clone(&cache), base.clone()));
+        let listed = vec!["1.0.0".to_string()];
+        let wait = PublishTimeWait::Until(tokio::time::Instant::now() + Duration::from_secs(30));
+
+        let mut lookups = tokio::task::JoinSet::new();
+        for registry in &registries {
+            for index in 0..PER_REGISTRY_DOWNLOADS {
+                let (registry, listed) = (registry.clone(), listed.clone());
+                lookups.spawn(async move {
+                    registry
+                        .publish_times(&format!("pkg-{index}"), &listed, &listed, wait)
+                        .await
+                });
+            }
+        }
+        let outcomes = lookups.join_all().await;
+
+        assert!(
+            outcomes
+                .iter()
+                .all(|times| matches!(times, PublishTimes::Known(_))),
+            "{outcomes:?}"
+        );
+        assert!(
+            registries
+                .iter()
+                .all(|registry| registry.publish_times.len() == PER_REGISTRY_DOWNLOADS)
+        );
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_FULL_PACKUMENT_DOWNLOADS
+        );
+    }
+
+    /// A server whose `/stuck-*` packuments answer after `stall`; every other one at once.
+    fn stalling_packument_server(stall: Duration) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let mut request = [0_u8; 4096];
+                    let read = stream.read(&mut request).unwrap();
+                    let stuck = request
+                        .get(..read)
+                        .is_some_and(|head| head.starts_with(b"GET /stuck-"));
+                    if stuck {
+                        std::thread::sleep(stall);
+                    }
+                    let body = r#"{"time": {"1.0.0": "2020-01-01T00:00:00Z"}}"#;
+                    // An abandoned client may be gone by now.
+                    drop(write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    ));
+                });
+            }
+        });
+        base
+    }
+
+    async fn lookup_within(registry: &NpmRegistry, name: &str, millis: u64) -> PublishTimes {
+        let listed = vec!["1.0.0".to_string()];
+        let wait =
+            PublishTimeWait::Until(tokio::time::Instant::now() + Duration::from_millis(millis));
+        registry.publish_times(name, &listed, &listed, wait).await
+    }
+
+    /// Fills every download slot of `registry` with a stalled packument nobody waits for.
+    async fn abandon_stuck_downloads(registry: &NpmRegistry) {
+        let mut stuck = tokio::task::JoinSet::new();
+        for index in 0..PER_REGISTRY_DOWNLOADS {
+            let registry = registry.clone();
+            stuck.spawn(
+                async move { lookup_within(&registry, &format!("stuck-{index}"), 200).await },
+            );
+        }
+        stuck.join_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_a_hanging_registry_does_not_starve_another_one() {
+        let cache = Arc::new(HttpCache::new());
+        let base = stalling_packument_server(Duration::from_secs(60));
+        let hanging = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), base.clone());
+        let public = NpmRegistry::with_public_base_for_test(cache, base);
+
+        abandon_stuck_downloads(&hanging).await;
+
+        assert_matches!(
+            lookup_within(&public, "quick", 2_000).await,
+            PublishTimes::Known(_)
+        );
+    }
+
+    /// The documented limit: within one registry, stuck downloads delay its other lookups until
+    /// a slot frees. The cut is not cached, so the next call gets the times.
+    #[tokio::test]
+    async fn test_stuck_downloads_within_one_registry_make_others_wait_for_a_free_slot() {
+        let registry = NpmRegistry::with_public_base_for_test(
+            Arc::new(HttpCache::new()),
+            stalling_packument_server(Duration::from_millis(1_500)),
+        );
+
+        abandon_stuck_downloads(&registry).await;
+
+        assert_matches!(
+            lookup_within(&registry, "quick", 200).await,
+            PublishTimes::LookupCut(CutCause::Transient)
+        );
+        assert!(registry.publish_times.get("quick").is_none());
+        assert_matches!(
+            lookup_within(&registry, "quick", 5_000).await,
+            PublishTimes::Known(_)
+        );
     }
 
     // --- #312: clone shares publish_times/HttpCache, which DenoRegistry::with_npm relies
@@ -3154,11 +3646,19 @@ mod tests {
         let registry = NpmRegistry::new(Arc::new(HttpCache::new()));
         let top8 = vec!["4.18.2".to_string()];
 
-        let first = known(registry.publish_times("express", &top8, &top8).await);
+        let first = known(
+            registry
+                .publish_times("express", &top8, &top8, PublishTimeWait::Default)
+                .await,
+        );
         assert!(!first.is_empty());
 
         // Within TTL and unchanged top-8: must return the identical Arc, not refetch.
-        let second = known(registry.publish_times("express", &top8, &top8).await);
+        let second = known(
+            registry
+                .publish_times("express", &top8, &top8, PublishTimeWait::Default)
+                .await,
+        );
         assert!(Arc::ptr_eq(&first, &second));
     }
 

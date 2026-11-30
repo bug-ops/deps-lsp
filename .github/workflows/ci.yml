@@ -1012,6 +1012,16 @@ jobs:
         with:
           tool: nextest
 
+      # Spec 051 NFR-007: no test may write to the runner's real cache directory. The directory
+      # must exist for the guard to mean anything, since the disk cache never creates a root that
+      # is not directly under HOME. Ubuntu only: macOS ignores XDG_CACHE_HOME and Windows has no
+      # equivalent override, so neither has a guard.
+      - name: Isolate the cache directory
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -m 700 -p "$RUNNER_TEMP/xdg-cache"
+          echo "XDG_CACHE_HOME=$RUNNER_TEMP/xdg-cache" >> "$GITHUB_ENV"
+
       - name: Run tests
         run: cargo nextest run --workspace --all-features --no-fail-fast --profile ci ${{ matrix.shards > 1 && format('--partition count:{0}/{1}', matrix.shard, matrix.shards) || '' }}
 
@@ -1047,6 +1057,10 @@ jobs:
         # in PRs shard 1 has no trybuild and takes the doctests to even out the Windows legs (#2059).
         if: matrix.shard == (github.event_name == 'pull_request' && 1 || matrix.shards)
         run: cargo test --workspace --doc --all-features
+
+      - name: Check that no test wrote to the cache directory
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: test ! -e "$XDG_CACHE_HOME/deps-lsp"
 
   test-aarch64-linux:
     name: Test (aarch64 Linux)

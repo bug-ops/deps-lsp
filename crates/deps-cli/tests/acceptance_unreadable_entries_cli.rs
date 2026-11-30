@@ -42,6 +42,7 @@ fn unchecked_messages(file: &str, content: &str) -> Vec<String> {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
         .args(["check", "--offline", "--format", "json", file])
         .current_dir(&root)
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run deps-cli");
     let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {

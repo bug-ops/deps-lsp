@@ -44,6 +44,14 @@ cargo install deps-lsp
 deps-lsp --stdio
 ```
 
+## Disk cache
+
+Public registry responses are kept in the OS cache directory (`deps-lsp/`) and reused for up to 10
+minutes after their last validation, also across restarts. Stored responses, which name the packages
+you looked up, are not used after 7 days; expired entries are removed only when the cache is next
+read or written. Never cache or restore the directory across trust boundaries. Set `cache.persistence` to `"memory"` in `initializationOptions` to turn it off.
+See [Disk cache](https://bug-ops.github.io/deps-lsp/configuration.html#disk-cache).
+
 ## Feature flags
 
 All ecosystems are enabled by default. Disable unused ones to reduce binary size:

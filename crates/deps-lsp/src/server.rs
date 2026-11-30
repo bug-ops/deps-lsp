@@ -426,6 +426,9 @@ async fn warn_if_gitlab_instance_host_invalid(
     }
 }
 
+/// How long `shutdown` waits for queued disk cache writes.
+const PERSISTENCE_FLUSH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Snapshot of the resolved config values [`Backend::apply_resolved_config`] applies.
 ///
 /// `DepsConfig` has no `Clone`, and `did_change_configuration` moves it into its write
@@ -437,6 +440,7 @@ struct ConfigSideEffects {
     native_cooldown: deps_core::policy_config::NativeCooldownMode,
     network: deps_core::NetworkMode,
     cache: deps_core::CacheMode,
+    persistence: deps_core::policy_config::CachePersistence,
     cold_start_min_interval: std::time::Duration,
     license_policy: deps_core::LicensePolicy,
     typosquat_checks: TyposquatChecks,
@@ -467,6 +471,7 @@ impl ConfigSideEffects {
             native_cooldown: config.policy.freshness.honor_native_cooldown,
             network: deps_core::NetworkMode::from_offline_flag(config.policy.network.offline),
             cache: deps_core::CacheMode::from_enabled_flag(config.policy.cache.enabled),
+            persistence: config.policy.cache.persistence,
             cold_start_min_interval: std::time::Duration::from_millis(
                 config.cold_start.rate_limit_ms,
             ),
@@ -649,6 +654,7 @@ impl Backend {
             effects.registries.gitlab_instance_host;
         self.state.cache.set_offline(effects.network);
         self.state.cache.set_cache_enabled(effects.cache);
+        self.state.set_cache_persistence(effects.persistence);
         self.state
             .cold_start_limiter
             .set_min_interval(effects.cold_start_min_interval);
@@ -1840,7 +1846,12 @@ impl LanguageServer for Backend {
         self.stop_tag_refresh_listeners();
         self.stop_keychain_refresh_listener();
         self.stop_republish_worker();
-        std::future::ready(Ok(()))
+        let cache = Arc::clone(&self.state.cache);
+        async move {
+            let outcome = cache.flush_persistence(PERSISTENCE_FLUSH_DEADLINE).await;
+            tracing::debug!(?outcome, "flushed the disk cache");
+            Ok(())
+        }
     }
 
     // Every `#[tracing::instrument(fields(uri = ...))]` on this and the other trait
@@ -6071,6 +6082,68 @@ let package = Package(
             ));
             assert_eq!(handle.get(), KeychainCredentials::Disabled);
             assert_ne!(handle.generation(), after_enable);
+        }
+
+        /// #2208: `cache.persistence` is applied live, and returning to the default restores the
+        /// directory resolved at construction.
+        #[tokio::test]
+        async fn cache_persistence_setting_toggles_the_disk_tier() {
+            use deps_core::cache::PersistenceTarget;
+            use deps_core::net_policy::MapEnv;
+            use deps_core::policy_config::CachePersistence;
+
+            let home = tempfile::tempdir().expect("temp home");
+            let path = home.path().display().to_string();
+            let env = MapEnv::new()
+                .with_var("HOME", &path)
+                .with_var("LOCALAPPDATA", &path);
+            let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                Backend::with_state(client, ServerState::from_env_source(&env))
+            })
+            .finish();
+            let backend = service.inner();
+            let disk = PersistenceTarget::from_config(CachePersistence::Disk, &env);
+            assert_eq!(backend.state.cache.persistence_target(), disk);
+
+            let mut memory = DepsConfig::default();
+            memory.policy.cache.persistence = CachePersistence::Memory;
+            for (config, expected) in [
+                (memory, PersistenceTarget::Memory),
+                (DepsConfig::default(), disk),
+            ] {
+                backend.apply_resolved_config(ConfigSideEffects::from_config(
+                    &config,
+                    backend.state.private_registries(),
+                ));
+                assert_eq!(backend.state.cache.persistence_target(), expected);
+            }
+        }
+
+        /// #2208: `shutdown` waits for queued disk cache writes.
+        #[tokio::test]
+        async fn shutdown_flushes_the_disk_cache() {
+            use deps_core::net_policy::MapEnv;
+
+            let home = tempfile::tempdir().expect("temp home");
+            let path = home.path().display().to_string();
+            let env = MapEnv::new()
+                .with_var("HOME", &path)
+                .with_var("LOCALAPPDATA", &path);
+            let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                Backend::with_state(client, ServerState::from_env_source(&env))
+            })
+            .finish();
+
+            let output = deps_core::test_util::capture_tracing_output_async_at(
+                tracing::Level::DEBUG,
+                async {
+                    service.inner().shutdown().await.expect("shutdown");
+                },
+            )
+            .await;
+
+            assert!(output.contains("flushed the disk cache"), "{output}");
+            assert!(output.contains("Drained"), "{output}");
         }
 
         /// Issue #592 S1 regression: two rapid `didChangeConfiguration` notifications, each

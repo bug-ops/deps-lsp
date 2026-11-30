@@ -13,10 +13,12 @@
 
 use crate::config::{GoEnvConfig, GoParseContext, GoProxyChain, GoSettingSource};
 use crate::types::{GoDependency, GoDirective};
-use deps_core::Result;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
+use deps_core::parser::DependencySource;
 use deps_core::position::Range;
+use deps_core::{Result, VersionReq};
 use regex::Regex;
+use std::collections::HashMap;
 use url::Url;
 
 /// Result of parsing a go.mod file.
@@ -264,29 +266,15 @@ pub fn parse_go_mod_with_context(
 
     let go_config = crate::config::resolve_with_context(ctx);
 
-    // C1 (#1202): a filesystem `replace` target's `Path` classification must propagate to
-    // every directive sharing its module path, not just the `Replace` entry's own dependency.
-    // A malformed go.mod with two `replace` directives for the same module silently keeps
-    // whichever this `HashMap` collects last, with no diagnostic — accepted edge case.
-    let path_replacements: std::collections::HashMap<String, deps_core::parser::DependencySource> =
-        dependencies
-            .iter()
-            .filter(|dep| dep.directive == GoDirective::Replace)
-            .filter_map(|dep| match &dep.source {
-                deps_core::parser::DependencySource::Path { .. } => {
-                    Some((dep.module_path.as_str().to_string(), dep.source.clone()))
-                }
-                _ => None,
-            })
-            .collect();
+    let replacements = Replacements::new(&dependencies);
 
     // Only a dependency that actually fell back to `CustomRegistry` was affected by the
     // blocked/rejected chain — a `GOPRIVATE`-matched module bypasses `GOPROXY` entirely and
     // keeps resolving via `AlternateRegistry`, so it must not be listed.
     let mut affected_ranges = Vec::new();
     for dep in &mut dependencies {
-        if let Some(path_source) = path_replacements.get(dep.module_path.as_str()) {
-            dep.source = path_source.clone();
+        if let Some(path_source) = replacements.path_source(dep) {
+            dep.source = path_source;
             continue;
         }
         dep.source = go_config.resolve_source_for(dep.module_path.as_str());
@@ -311,6 +299,45 @@ pub fn parse_go_mod_with_context(
         dependency_truncation: budget.truncation(),
         invalid_declarations,
     })
+}
+
+/// The `replace` directives of one `go.mod`, to find the one in effect for a declaration.
+///
+/// A directive naming a version replaces that version only and wins over one naming none, which
+/// replaces every version. A filesystem target's `Path` source then applies to each declaration
+/// of the replaced version, not just to the `replace` entry (#1202). Of two directives for the
+/// same module and version the last one wins.
+struct Replacements {
+    /// Per module and replaced version; `None` as a value is a replacement by another module.
+    by_module: HashMap<(String, Option<VersionReq>), Option<DependencySource>>,
+}
+
+impl Replacements {
+    fn new(dependencies: &[GoDependency]) -> Self {
+        let by_module = dependencies
+            .iter()
+            .filter(|dep| dep.directive == GoDirective::Replace)
+            .map(|dep| {
+                let path =
+                    matches!(dep.source, DependencySource::Path { .. }).then(|| dep.source.clone());
+                (
+                    (dep.module_path.as_str().to_string(), dep.version.clone()),
+                    path,
+                )
+            })
+            .collect();
+        Self { by_module }
+    }
+
+    /// The `Path` source `dep` takes from the directive in effect for its version, if any.
+    fn path_source(&self, dep: &GoDependency) -> Option<DependencySource> {
+        let module = dep.module_path.as_str().to_string();
+        self.by_module
+            .get(&(module.clone(), dep.version.clone()))
+            .or_else(|| self.by_module.get(&(module, None)))
+            .cloned()
+            .flatten()
+    }
 }
 
 /// Builds the blocked/rejected-registry occurrences for a `GOPROXY` that failed closed.
@@ -853,6 +880,71 @@ require github.com/gin-gonic/gin v1.9.1
             "the require entry sharing the replaced module path must also classify as Path"
         );
         assert_eq!(replace.source, expected);
+    }
+
+    /// The source of every `require` entry, in order, as `true` for a filesystem path.
+    fn required_from_path(content: &str) -> Vec<bool> {
+        parse_go_mod(content, &test_uri())
+            .unwrap()
+            .dependencies
+            .iter()
+            .filter(|dep| dep.directive == GoDirective::Require)
+            .map(|dep| matches!(dep.source, deps_core::parser::DependencySource::Path { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn test_versioned_replace_applies_to_that_required_version_only() {
+        for (required, replaced, from_path) in [
+            ("v1.7.0", "v1.7.0", true),
+            ("v1.7.0", "v1.6.3", false),
+            ("v2.0.0+incompatible", "v2.0.0+incompatible", true),
+            ("v2.0.0+incompatible", "v2.0.0", false),
+            (
+                "v0.0.0-20191109021931-daa7c04131f5",
+                "v0.0.0-20191109021931-daa7c04131f5",
+                true,
+            ),
+            (
+                "v0.0.0-20191109021931-daa7c04131f5",
+                "v0.0.0-20200101000000-abcdefabcdef",
+                false,
+            ),
+        ] {
+            let content = format!(
+                "require example.com/mod {required}\n\nreplace example.com/mod {replaced} => ../local\n"
+            );
+            assert_eq!(
+                required_from_path(&content),
+                [from_path],
+                "require {required}, replace {replaced}"
+            );
+        }
+    }
+
+    /// A versioned `replace` wins over an unversioned one for its version.
+    #[test]
+    fn test_versioned_and_unversioned_replace_of_one_module() {
+        for (content, from_path) in [
+            (
+                "require example.com/mod v1.7.0\n\nreplace example.com/mod => ../local\n",
+                true,
+            ),
+            (
+                "require example.com/mod v1.7.0\n\nreplace (\n\texample.com/mod => ../local\n\texample.com/mod v1.7.0 => example.com/fork v1.7.1\n)\n",
+                false,
+            ),
+            (
+                "require example.com/mod v1.7.0\n\nreplace (\n\texample.com/mod => example.com/fork v1.7.1\n\texample.com/mod v1.7.0 => ../local\n)\n",
+                true,
+            ),
+            (
+                "require example.com/mod v1.7.0\n\nreplace (\n\texample.com/mod v1.6.3 => ../local\n\texample.com/mod => example.com/fork v1.7.1\n)\n",
+                false,
+            ),
+        ] {
+            assert_eq!(required_from_path(content), [from_path], "{content}");
+        }
     }
 
     /// A module->module replace (no local path involved) must keep resolving through the

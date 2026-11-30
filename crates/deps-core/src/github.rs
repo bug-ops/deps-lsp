@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use crate::EcosystemId;
 use crate::cache::{
-    CredentialHeader, HttpCache, RateLimitRevocation, RequestAuth, RevalidationFailure,
+    BodyLimit, CredentialHeader, HttpCache, PageRole, RateLimitRevocation, RequestAuth,
+    RevalidationFailure,
 };
 use crate::net_policy::TrustedPrefix;
 
@@ -450,7 +451,17 @@ impl GithubTagsClient {
             "{}/repos/{name}/tags?per_page=100&page={page}",
             self.api_base
         );
-        self.fetch_authenticated(&url).await
+        self.cache
+            .get_cached_trusted_origin_paged(
+                &url,
+                &self.trusted_origin,
+                self.auth(),
+                RevalidationFailure::ServeStale,
+                BodyLimit::DEFAULT,
+                PageRole::ListingPage,
+            )
+            .await
+            .map(|response| response.body)
     }
 
     /// Asks whether `name` (`owner/repo`, already validated) has a branch called `git_ref`:
@@ -518,13 +529,13 @@ impl GithubTagsClient {
             self.api_base
         );
         self.cache
-            .get_cached_trusted_origin_limited(
+            .get_cached_trusted_origin_paged(
                 &url,
                 &self.trusted_origin,
                 self.auth(),
-                None,
                 RevalidationFailure::Fail,
                 COMPARE_BODY_LIMIT,
+                PageRole::Standalone,
             )
             .await
             .map(|response| response.body)

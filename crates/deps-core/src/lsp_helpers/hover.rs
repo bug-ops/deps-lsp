@@ -4,6 +4,7 @@ use std::time::Duration;
 use tower_lsp_server::ls_types::Position;
 
 use crate::deps_dev::DepsDevScope;
+use crate::ecosystem::declares_checked_version;
 use crate::edit::requirement_is_placeholder_for;
 use crate::hover::Hover;
 use crate::licenses::resolve_license_entries_for_display;
@@ -154,7 +155,9 @@ where
     let mut markdown = HoverMarkdown::new();
     push_header_hover_section(&mut markdown, dep, url.as_deref());
 
-    let resolved = current_version_text(dep, &key, &versions, formatter);
+    // A version selector is not a version in use: no `Current`, cooldown, hold or OSV verdict.
+    let checked = declares_checked_version(dep);
+    let resolved = current_version_text(dep, &key, &versions, formatter).filter(|_| checked);
     push_current_or_requirement_hover_section(&mut markdown, dep, resolved);
     push_provenance_hover_section(&mut markdown, formatter.hover_provenance(dep).as_ref());
 
@@ -172,8 +175,9 @@ where
     let cached_latest = resolvable.then(|| versions.cached_for(&key)).flatten();
     let latest_line = latest.latest_line(available_versions.as_deref(), cached_latest);
     let missing = latest.latest_missing_publish_time(available_versions.as_deref(), cached_latest);
+    let checked_latest = latest_line.filter(|_| checked);
     let precedence =
-        latest_cooldown_precedence(freshness, latest_line, missing, &versions, &key, now);
+        latest_cooldown_precedence(freshness, checked_latest, missing, &versions, &key, now);
     // #394 S2: version-qualified key so a hover on one occurrence of a duplicated name never
     // shows another occurrence's OSV result. Computed before `push_latest_hover_section` (issue
     // #1517) so that section's own OSV latest-verdict lookup can use it too.
@@ -181,7 +185,7 @@ where
     // Issue #1517: computed once here (not inside `push_latest_hover_section`) since the
     // `Cmd+.` footer below also needs it to decide whether to advertise the update action.
     let latest_verdict_result =
-        latest_line.map_or(LatestVerdict::NotApplicable, |(latest_ver, _)| {
+        checked_latest.map_or(LatestVerdict::NotApplicable, |(latest_ver, _)| {
             latest_verdict(
                 versions.latest_status,
                 dep,
@@ -202,7 +206,7 @@ where
     );
     push_native_hold_hover_section(
         &mut markdown,
-        native_hold(dep, &key, &versions, latest_line),
+        native_hold(dep, &key, &versions, checked_latest),
         &latest_verdict_result,
     );
 

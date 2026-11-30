@@ -3,6 +3,9 @@
 #![cfg(feature = "gradle")]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use std::assert_matches;
 use std::sync::Arc;
 
@@ -39,13 +42,13 @@ fn harness() -> Harness {
     let slot = std::sync::Mutex::new(None);
     let (_service, _socket) = LspService::new(|client| {
         *slot.lock().unwrap() = Some(client.clone());
-        Backend::new(client)
+        Backend::with_state(client, isolated::isolated_state())
     });
     Harness {
         declared: to_lsp_uri(&url::Url::from_file_path(root.join("gradle/deps.toml")).unwrap()),
         undeclared: to_lsp_uri(&url::Url::from_file_path(root.join("other.toml")).unwrap()),
         _dir: dir,
-        state: Arc::new(ServerState::new()),
+        state: Arc::new(isolated::isolated_state()),
         client: slot.into_inner().unwrap().unwrap(),
         config: Arc::new(RwLock::new(DepsConfig::default())),
     }

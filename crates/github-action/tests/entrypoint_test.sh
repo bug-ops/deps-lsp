@@ -27,9 +27,19 @@ new_case() {
 	: >"$ERR"
 }
 
+# Lines of `deps-cli check --help` the entrypoint looks for, before and after the disk cache.
+OLD_HELP="      --offline"
+NEW_HELP="      --offline
+      --cache-persistence <CACHE_PERSISTENCE>"
+
+# write_stub BODY [HELP]: a deps-cli that prints HELP for `check --help` and runs BODY otherwise.
 write_stub() {
 	cat >"$BIN/deps-cli" <<STUB
 #!/usr/bin/env bash
+if [ "\$*" = "check --help" ]; then
+	printf '%s\n' "${2-$NEW_HELP}"
+	exit 0
+fi
 $1
 STUB
 	chmod +x "$BIN/deps-cli"
@@ -244,6 +254,58 @@ if grep -qF -- "--advisory-exemptions" "$WORK/argv"; then
 else
 	pass "case 11: flag absent when the input is empty"
 fi
+
+# --- Case 12: a deps-cli with a disk cache is told to keep it in memory (#2208). ---
+new_case
+write_stub "printf '%s\\n' \"\$@\" >\"$WORK/argv\"
+$(valid_sarif_stub)
+exit 0"
+run_entrypoint
+TESTS_RUN=$((TESTS_RUN + 1))
+if grep -A1 -xF -- "--cache-persistence" "$WORK/argv" | grep -qxF "memory"; then
+	pass "case 12: --cache-persistence memory is passed"
+else
+	fail "case 12: expected --cache-persistence memory in argv, got: $(cat "$WORK/argv")"
+fi
+
+# --- Case 13: a deps-cli without the flag (older release in a self-built image) still runs. ---
+new_case
+write_stub "printf '%s\\n' \"\$@\" >\"$WORK/argv\"
+$(valid_sarif_stub)
+exit 0" "$OLD_HELP"
+run_entrypoint
+ec=$?
+assert_exit_zero "$ec" "case 13: older deps-cli run succeeds"
+TESTS_RUN=$((TESTS_RUN + 1))
+if grep -qF -- "--cache-persistence" "$WORK/argv"; then
+	fail "case 13: unsupported flag was passed: $(cat "$WORK/argv")"
+else
+	pass "case 13: --cache-persistence is not passed to an older deps-cli"
+fi
+
+# --- Cases 14 and 15: support cannot be determined -> fail closed, deps-cli never scans. ---
+for probe in "exit 3" "echo unexpected; exit 0"; do
+	new_case
+	cat >"$BIN/deps-cli" <<STUB
+#!/usr/bin/env bash
+if [ "\$*" = "check --help" ]; then
+	$probe
+fi
+touch "$WORK/scanned"
+STUB
+	chmod +x "$BIN/deps-cli"
+	run_entrypoint
+	ec=$?
+	assert_exit_nonzero "$ec" "unreadable help ($probe) fails the entrypoint step"
+	assert_output_not_contains "$OUT" "sarif-file=" "unreadable help ($probe) sets no sarif-file"
+	assert_stderr_contains "$ERR" "was not run" "unreadable help ($probe) is reported"
+	TESTS_RUN=$((TESTS_RUN + 1))
+	if [ -e "$WORK/scanned" ]; then
+		fail "unreadable help ($probe): deps-cli was still run"
+	else
+		pass "unreadable help ($probe): deps-cli was not run"
+	fi
+done
 
 echo
 echo "$TESTS_RUN tests run, $((TESTS_RUN - TESTS_FAILED)) passed, $TESTS_FAILED failed"

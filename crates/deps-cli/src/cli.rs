@@ -3,6 +3,7 @@
 use crate::report::FailOnToken;
 use crate::walk::{GitignorePolicy, SymlinkPolicy};
 use clap::{Parser, Subcommand, ValueEnum};
+use deps_core::policy_config::CachePersistence;
 use std::path::PathBuf;
 
 /// Upper bound on a `--cooldown` value, mirroring
@@ -100,6 +101,12 @@ pub struct CheckArgs {
     #[arg(long)]
     pub offline: bool,
 
+    /// Where registry responses are kept: `disk` also reuses them across runs for up to 10
+    /// minutes after their last validation, `memory` touches no cache directory. Overrides
+    /// `cache.persistence`.
+    #[arg(long, value_enum)]
+    pub cache_persistence: Option<CachePersistenceArg>,
+
     /// Overrides `freshness.cooldown_secs` for this run. Accepts a bare number of seconds
     /// or a suffixed duration (`30m`, `12h`, `3d`).
     #[arg(long, value_parser = parse_cooldown)]
@@ -186,6 +193,37 @@ impl CheckArgs {
     }
 }
 
+/// The `--cache-persistence` value, kept apart from [`CachePersistence`] so `deps-core` needs no
+/// `clap`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::cli::CachePersistenceArg;
+/// use deps_core::policy_config::CachePersistence;
+///
+/// assert_eq!(
+///     CachePersistence::from(CachePersistenceArg::Memory),
+///     CachePersistence::Memory
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CachePersistenceArg {
+    /// Keep registry responses in process memory only.
+    Memory,
+    /// Also keep them in the per-user cache directory.
+    Disk,
+}
+
+impl From<CachePersistenceArg> for CachePersistence {
+    fn from(value: CachePersistenceArg) -> Self {
+        match value {
+            CachePersistenceArg::Memory => Self::Memory,
+            CachePersistenceArg::Disk => Self::Disk,
+        }
+    }
+}
+
 /// Output format for an `update` run.
 ///
 /// A separate enum from [`OutputFormat`] (not `sarif`-capable, per NFR-005's "duplicate,
@@ -246,6 +284,12 @@ pub struct UpdateArgs {
     /// Serve only already-cached registry data; never make a new outbound request.
     #[arg(long)]
     pub offline: bool,
+
+    /// Where registry responses are kept: `disk` also reuses them across runs for up to 10
+    /// minutes after their last validation, `memory` touches no cache directory. Overrides
+    /// `cache.persistence`.
+    #[arg(long, value_enum)]
+    pub cache_persistence: Option<CachePersistenceArg>,
 
     /// Overrides `freshness.cooldown_secs` for this run. Accepts a bare number of seconds
     /// or a suffixed duration (`30m`, `12h`, `3d`). No effect under `--security-only`

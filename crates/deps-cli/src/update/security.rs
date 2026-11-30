@@ -11,6 +11,7 @@ use deps_core::edit::{
     FixTargetContext, VulnFixSkip, resolve_recommended_fix, resolve_verified_fix,
 };
 use deps_core::lsp_helpers::CommitRewrite;
+use deps_core::lsp_helpers::{FixTargetAge, fix_target_age};
 use deps_core::lsp_helpers::{FormattedDependency, RequirementGate, resolve_scan_outcome};
 use deps_core::osv::{OsvClient, OsvId, ScanOutcome};
 
@@ -223,6 +224,7 @@ pub async fn plan_security_updates(
                 current,
                 ignore_rules,
             );
+            item = annotate_release_age(item, bound.dependency(), &key, analysis, freshness);
             if matches!(item.outcome, Outcome::RequiresLockfileUpdate { .. }) {
                 item.lockfile_fix.affected = targets
                     .iter()
@@ -443,7 +445,6 @@ fn classify_vulnerable_dependency(
         // and `cooldown_fallback` both stay `None` (PlannedUpdateItem::new's defaults).
         Ok(planned) => {
             let target = deps_core::ConcreteVersion::new(version_native);
-            let native_hold = native_hold_of(dep, key, analysis, &target);
             PlannedUpdateItem::new(
                 dep.name().as_str().to_string(),
                 current,
@@ -456,7 +457,6 @@ fn classify_vulnerable_dependency(
                 None,
                 None,
             )
-            .with_native_hold(native_hold)
             .with_dependency_kind(dep.kind())
         }
         // #1344/#1350: `RequirementAlreadyResolves` (the declared requirement already resolves
@@ -574,27 +574,45 @@ fn classify_vulnerable_dependency(
     }
 }
 
-/// The native publish-age window `target` is still inside, if any.
+/// Attaches the release-age note to an `Applied` item; no other outcome writes a version.
+fn annotate_release_age(
+    item: PlannedUpdateItem,
+    dep: &dyn deps_core::Dependency,
+    key: &PackageKey,
+    analysis: &ManifestAnalysis,
+    freshness: deps_core::FreshnessSettings,
+) -> PlannedUpdateItem {
+    let Outcome::Applied { target, .. } = &item.outcome else {
+        return item;
+    };
+    let note = release_age_note_of(dep, key, analysis, target, freshness);
+    item.with_release_age_note(note)
+}
+
+/// What to say about the release age of the fix `target`, matching the editor quick fix.
 ///
-/// `--security-only` never lets the window change the fix target; the note only tells the user
-/// the written version is younger than their package manager would normally accept.
-fn native_hold_of(
+/// `--security-only` never lets a window change the fix target; the note only tells the user the
+/// written version is younger than a window accepts, or that its age could not be checked.
+fn release_age_note_of(
     dep: &dyn deps_core::Dependency,
     key: &PackageKey,
     analysis: &ManifestAnalysis,
     target: &deps_core::ConcreteVersion,
-) -> Option<super::NativeHoldNote> {
+    freshness: deps_core::FreshnessSettings,
+) -> Option<super::ReleaseAgeNote> {
     let version_data = analysis.version_data();
-    let gate = deps_core::native_cooldown::NativeGate::for_dependency(dep, key, &version_data)?;
-    let published_at = analysis
-        .cached_versions
-        .get(key.normalized())
-        .and_then(|versions| versions.published_at_of(target));
-    let hold = gate.hold(published_at, target, gate.now())?;
-    Some(super::NativeHoldNote {
-        cooldown: gate.cooldown().clone(),
-        hold,
-    })
+    match fix_target_age(dep, key, &version_data, target, freshness)? {
+        FixTargetAge::InsideNativeWindow { cooldown, hold } => {
+            Some(super::ReleaseAgeNote::Held { cooldown, hold })
+        }
+        FixTargetAge::PublishTimeUnchecked => Some(super::ReleaseAgeNote::PublishTimeUnknown),
+        FixTargetAge::InsideCooldown { published_at } => {
+            Some(super::ReleaseAgeNote::InsideCooldown {
+                published_age_secs: published_at
+                    .map(|published_at| published_at.age_secs_from(analysis.now)),
+            })
+        }
+    }
 }
 
 /// The note naming the sibling release tags `dv`'s verdict holds through, when it holds through
@@ -2479,6 +2497,62 @@ mod tests {
         assert_eq!(affected_ranges(&dv_of(2), &package, eco), None);
     }
 
+    /// Only an `Applied` item writes a version, so only it says how old that version is.
+    #[test]
+    fn test_only_an_applied_item_gets_a_release_age_note() {
+        let dep = MockDep {
+            name: PackageName::new("lodash"),
+            version_req: None,
+            version_range: None,
+            restriction: None,
+        };
+        let key = PackageKey::new(&dep.name, &NO_COMPILE_REQUIREMENT_FORMATTER);
+        let mut analysis = test_analysis(HashMap::new(), HashSet::new());
+        analysis.cached_versions.insert(
+            key.normalized().clone(),
+            PackageVersions::latest_only("1.0.1")
+                .with_missing_publish_time(deps_core::MissingPublishTime::LookupCut),
+        );
+        let note_for = |outcome: Outcome| {
+            let item = PlannedUpdateItem::new(
+                "lodash".to_string(),
+                CurrentVersion::Unknown,
+                outcome,
+                Vec::new(),
+                false,
+                None,
+                None,
+            );
+            annotate_release_age(
+                item,
+                &dep,
+                &key,
+                &analysis,
+                deps_core::FreshnessSettings::default(),
+            )
+            .release_age_note
+        };
+        let target = || ConcreteVersion::new("1.0.1");
+
+        assert_eq!(
+            note_for(crate::update::group_tests::applied("1.0.1")),
+            Some(crate::update::ReleaseAgeNote::PublishTimeUnknown)
+        );
+        for outcome in [
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::VersionSelector,
+                target: Some(target()),
+            },
+            Outcome::Unfixable(UnfixableReason::Yanked { target: target() }),
+            Outcome::RequiresLockfileUpdate {
+                target: target(),
+                ecosystem: EcosystemId::Cargo,
+            },
+        ] {
+            assert_eq!(note_for(outcome.clone()), None, "{outcome:?}");
+        }
+    }
+
     fn analysis_with_publish_times() -> (ManifestAnalysis, PackageKey) {
         let name = PackageName::new("lodash");
         let key = PackageKey::new(&name, &NO_COMPILE_REQUIREMENT_FORMATTER);
@@ -2581,6 +2655,40 @@ mod tests {
         assert_eq!(versions, available);
         assert_eq!(causes, [crate::update::HoldCause::PublishTimeUnknown; 2]);
         assert!(held(undated).is_empty());
+    }
+
+    /// A partial cut holds exactly the version whose publish time was lost (#2228).
+    #[test]
+    fn test_cooldown_held_versions_holds_the_lost_version_of_a_partial_cut() {
+        let key = PackageKey::new(
+            &PackageName::new("lodash"),
+            &NO_COMPILE_REQUIREMENT_FORMATTER,
+        );
+        let mut analysis = test_analysis(HashMap::new(), HashSet::new());
+        let old =
+            deps_core::PublishTime::from_unix_secs(analysis.now.as_unix_secs() - 100 * 86_400);
+        let versions = PackageVersions::new(
+            ConcreteVersion::new("1.0.1"),
+            std::sync::Arc::from(vec![
+                ConcreteVersion::new("1.0.1"),
+                ConcreteVersion::new("1.0.0"),
+            ]),
+        )
+        .with_release_ages(std::sync::Arc::from(vec![
+            deps_core::ReleaseAge::Dated(old),
+            deps_core::ReleaseAge::Missing(deps_core::MissingPublishTime::LookupCut),
+        ]));
+        analysis
+            .cached_versions
+            .insert(key.normalized().clone(), versions);
+
+        assert_eq!(
+            cooldown_held_versions(&analysis, &key, deps_core::FreshnessSettings::default()),
+            vec![crate::update::HeldRelease {
+                version: ConcreteVersion::new("1.0.0"),
+                cause: crate::update::HoldCause::PublishTimeUnknown,
+            }]
+        );
     }
 
     /// Without per-version times an active GOSSIP finding still holds a non-latest version.

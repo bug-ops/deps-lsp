@@ -1205,7 +1205,7 @@ mod tests {
             gossip_excluded_version: None,
             cooldown_fallback: None,
             osv_sibling_match: None,
-            native_hold: None,
+            release_age_note: None,
             dependency_kind: None,
             lockfile_fix: crate::update::LockfileFix::default(),
         }

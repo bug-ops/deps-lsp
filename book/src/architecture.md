@@ -252,11 +252,11 @@ worker.
 ## Caching architecture
 
 **`HttpCache`** (`deps-core::cache`) is the one registry-response cache, shared for the server's
-lifetime by every ecosystem's registry client. Today it lives only in process memory: it starts
-empty on every server (or `deps-cli`) start and is discarded on exit.
+lifetime by every ecosystem's registry client. It lives in process memory, with an optional disk
+tier behind it.
 
-- **Revalidate on every read.** There is no freshness window or TTL on an entry. A repeat request
-  for a stored URL always goes to the network as a conditional request (RFC 7232:
+- **Revalidate on every read.** An entry fetched by the current process has no freshness window or
+  TTL. A repeat request for a stored URL always goes to the network as a conditional request (RFC 7232:
   `If-None-Match` from the stored `ETag`, `If-Modified-Since` from `Last-Modified`). A `304 Not
   Modified` serves the stored body without re-downloading it; a `200` replaces the entry. An entry
   stored without either validator is re-fetched in full.
@@ -281,6 +281,13 @@ empty on every server (or `deps-cli`) start and is discarded on exit.
   origin-pinned requests, and workspace-declared registries (partitioned by the active
   `registries.workspace_registries` policy), so a body fetched under one trust state is never
   served under another.
+- **Disk tier.** `HttpCache::new()` is memory-only; `deps-lsp` and `deps-cli` call
+  `set_persistence` with the resolved [`cache.persistence`](configuration.md#disk-cache). The
+  directory is opened by the first eligible request, a memory miss reads through to disk with
+  bounded waits, and writes are queued and flushed on shutdown (`flush_persistence`). Only
+  anonymous baseline-tier `https` responses from a closed host list are eligible. A restored entry
+  is served without a request for 10 minutes after its file's modification time, then takes the
+  revalidation path above. Every disk failure degrades to the memory behavior.
 
 **`dependency_cap`** bounds how many dependencies one open document tracks at all:
 `MAX_DEPENDENCIES_PER_DOCUMENT` (5000) — hardcoded, not a config option, mirroring the 10 MB

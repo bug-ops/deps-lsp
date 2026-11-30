@@ -17,6 +17,7 @@ fn check(dir: &Path, args: &[&str]) -> Output {
         .args(["check", "--offline"])
         .args(args)
         .current_dir(dir)
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary")
 }

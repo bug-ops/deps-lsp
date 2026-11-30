@@ -64,7 +64,7 @@ can still turn out to be unselectable by the ecosystem's own rules (e.g. an in-u
 or yanked version); if that happens, `deps-cli` falls back to the pre-GOSSIP pick rather than
 ever accepting an even-older release below the floor. So `latest` can never regress below
 what's already declared — a manifest already pinned to the flagged version is left untouched,
-`update` can never be pointed at a downgrade, and an `Outdated` finding is attributed to
+GOSSIP can never point `update` at a downgrade, and an `Outdated` finding is attributed to
 GOSSIP in its message only when the exclusion actually changed the pick. When no in-use
 version can be resolved at all (a fresh dependency add, or any range requirement with no
 lock file — the common case for a bare Cargo requirement, which is a range, not an exact pin,

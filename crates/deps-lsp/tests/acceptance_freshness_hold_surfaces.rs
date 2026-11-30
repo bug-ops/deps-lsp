@@ -5,6 +5,9 @@
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -189,7 +192,7 @@ async fn fixture(
     let slot = std::sync::Mutex::new(None);
     let (service, _socket) = LspService::new(|client| {
         *slot.lock().expect("slot") = Some(client.clone());
-        Backend::new(client)
+        Backend::with_state(client, isolated::isolated_state())
     });
     let client = slot.into_inner().expect("slot").expect("client");
     let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("file url"));

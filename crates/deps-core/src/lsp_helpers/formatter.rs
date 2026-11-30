@@ -12,8 +12,8 @@ use crate::package::strip_build_metadata;
 use crate::position::Position;
 
 use super::{
-    BoundedVersionReq, CandidateSet, RequirementMatcher, RequirementStatus, is_same_major_minor,
-    position_in_range,
+    BoundedVersionReq, CandidateSet, PackageVersions, RequirementMatcher, RequirementStatus,
+    is_same_major_minor, position_in_range,
 };
 use crate::package::NormalizedName;
 use crate::{
@@ -1722,6 +1722,32 @@ pub trait RequirementResolution: Send + Sync {
         None
     }
 
+    /// Release order of two pins, for never-downgrade decisions only.
+    ///
+    /// `None` means unordered, and the caller treats that as not ahead and not newer. Differs
+    /// from [`Self::compare_versions`] only where the latter deliberately stays `None` (git tag
+    /// formatters).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::RequirementResolution;
+    /// use deps_core::ConcreteVersion;
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// let (a, b) = (ConcreteVersion::new("v5"), ConcreteVersion::new("v4.3.1"));
+    /// assert_eq!(DefaultFormatter.pin_precedence(&a, &b), None);
+    /// ```
+    fn pin_precedence(
+        &self,
+        a: &ConcreteVersion,
+        b: &ConcreteVersion,
+    ) -> Option<std::cmp::Ordering> {
+        self.compare_versions(a, b)
+    }
+
     /// Whether `requirement` opts in to pre-releases through this ecosystem's own grammar:
     /// a pre-release named on an exact or lower bound, or a stability flag. Lets the REFACTOR
     /// "Update to X" items keep offering pre-releases for shapes the shared SemVer-text
@@ -3234,6 +3260,135 @@ pub trait DependencyGate: DependencyFormatter + dependency_gate_sealed::Sealed {
         requirement: &VersionReq,
         latest: &ConcreteVersion,
     ) -> RequirementStatus;
+
+    /// Like [`Self::requirement_status_for`] against `versions.latest`, but a requirement whose
+    /// oldest admitted listed version is newer than `latest` is
+    /// [`RequirementStatus::UpToDate`]: a pin on a pre-release ahead of the latest stable must
+    /// never be reported outdated or rewritten downwards.
+    ///
+    /// A requirement the ecosystem compiles no matcher for counts as ahead when it is an exact
+    /// version [`RequirementResolution::compare_versions`] orders above `latest`. Any other
+    /// requirement admitting no listed version is judged as by `requirement_status_for`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use deps_core::lsp_helpers::{DependencyGate, RequirementStatus};
+    /// use deps_core::test_util::{StubDependency, StubFormatter};
+    /// use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
+    ///
+    /// let versions = PackageVersions::new(
+    ///     ConcreteVersion::new("1.0.0"),
+    ///     Arc::from(vec![ConcreteVersion::new("2.0.0-rc.1"), ConcreteVersion::new("1.0.0")]),
+    /// );
+    /// // `StubFormatter` compiles no requirement, so nothing proves the pin is ahead and the
+    /// // verdict is that of `requirement_status_for`.
+    /// let status = StubFormatter::DEFAULT.requirement_status_against(
+    ///     &StubDependency::new("serde"),
+    ///     &VersionReq::new("2.0.0-rc.1"),
+    ///     &versions,
+    /// );
+    /// assert_eq!(status, RequirementStatus::Outdated);
+    /// ```
+    fn requirement_status_against(
+        &self,
+        dep: &Self::Dep,
+        requirement: &VersionReq,
+        versions: &PackageVersions,
+    ) -> RequirementStatus;
+}
+
+/// The index in `available` (newest-first) of the oldest version `matcher` admits: the floor of
+/// its requirement. `None` when it admits nothing listed.
+pub(super) fn matcher_floor_index(
+    matcher: &dyn RequirementMatcher,
+    available: &[ConcreteVersion],
+) -> Option<usize> {
+    available
+        .iter()
+        .rposition(|v| matcher.matches(v) == Some(true))
+}
+
+fn is_yanked(versions: &PackageVersions, version: &ConcreteVersion) -> bool {
+    versions
+        .yanked
+        .iter()
+        .any(|(listed, status)| listed == version && status.blocks_resolution())
+}
+
+/// Whether `requirement` only admits versions newer than `versions.latest`, so moving to `latest`
+/// would be a downgrade.
+///
+/// With a matcher, that is every listed version it admits (`false` if it admits none or `latest`
+/// is not listed). Without one, the requirement is read as an exact version and ordered by
+/// [`RequirementResolution::compare_versions`], which answers only for text it can parse as one:
+/// a Go pseudo-version is never listed, yet may well be ahead of the latest tag.
+///
+/// A yanked version never holds a pin ahead: it cannot be resolved, so keeping it would be worse
+/// than the downgrade.
+///
+/// Shares one notion with `code_actions::releases_newer_than_pin`: floor = oldest admitted entry
+/// of newest-first `available` ([`matcher_floor_index`]). Ahead means the floor sits before
+/// `latest`, asked here without computing its index.
+pub(super) fn pinned_ahead_of_latest<F: RequirementResolution + ?Sized>(
+    formatter: &F,
+    requirement: &VersionReq,
+    versions: &PackageVersions,
+) -> bool {
+    let Some(requirement) = BoundedVersionReq::new(requirement) else {
+        return false;
+    };
+    let yanked = |version: &ConcreteVersion| is_yanked(versions, version);
+    let Some(matcher) = formatter.compile_bounded_requirement(requirement) else {
+        let pin = ConcreteVersion::new(requirement.as_str());
+        return !yanked(&pin)
+            && formatter.compare_versions(&pin, &versions.latest)
+                == Some(std::cmp::Ordering::Greater);
+    };
+    let Some(latest_at) = versions
+        .available
+        .iter()
+        .position(|v| *v == versions.latest)
+    else {
+        return false;
+    };
+    let admits = |v: &ConcreteVersion| matcher.matches(v) == Some(true);
+    let (newer, from_latest) = versions.available.split_at(latest_at);
+    // `latest` and what follows come first: an up-to-date requirement admits `latest` itself.
+    !from_latest.iter().any(admits) && newer.iter().any(|v| admits(v) && !yanked(v))
+}
+
+/// Whether the "Update to" list of `dep` must hold back releases not newer than its pin.
+///
+/// [`pinned_ahead_of_latest`], or a requirement with no matcher that
+/// [`RequirementResolution::pin_precedence`] orders above `latest` (a git tag ahead of the latest
+/// release). The status is asked first because git formatters judge a SHA pin against the tag
+/// index: an [`RequirementStatus::Outdated`] answer means the comment text, which is all
+/// `pin_precedence` sees, must not be trusted.
+///
+/// The `pin_precedence` branch is for matcher-less ecosystems only; with a matcher the listed
+/// floor decides.
+#[cfg(feature = "lsp-responses")]
+pub(super) fn pin_ahead_for_offers<F: DependencyFormatter>(
+    formatter: &F,
+    dep: &F::Dep,
+    requirement: &VersionReq,
+    versions: &PackageVersions,
+) -> bool {
+    if pinned_ahead_of_latest(formatter, requirement, versions) {
+        return true;
+    }
+    let Some(bounded) = BoundedVersionReq::new(requirement) else {
+        return false;
+    };
+    let pin = ConcreteVersion::new(bounded.as_str());
+    formatter.compile_bounded_requirement(bounded).is_none()
+        && !is_yanked(versions, &pin)
+        && formatter.requirement_status_for(dep, requirement, &versions.latest)
+            != RequirementStatus::Outdated
+        && formatter.pin_precedence(&pin, &versions.latest) == Some(std::cmp::Ordering::Greater)
 }
 
 impl<T: DependencyFormatter> DependencyGate for T {
@@ -3246,6 +3401,19 @@ impl<T: DependencyFormatter> DependencyGate for T {
         BoundedVersionReq::new(requirement).map_or(RequirementStatus::Unresolved, |requirement| {
             self.classify_requirement_status_for(dep, requirement, latest)
         })
+    }
+
+    fn requirement_status_against(
+        &self,
+        dep: &Self::Dep,
+        requirement: &VersionReq,
+        versions: &PackageVersions,
+    ) -> RequirementStatus {
+        if pinned_ahead_of_latest(self, requirement, versions) {
+            RequirementStatus::UpToDate
+        } else {
+            self.requirement_status_for(dep, requirement, &versions.latest)
+        }
     }
 }
 
@@ -4900,5 +5068,154 @@ mod tests {
             MOCK_FORMATTER.non_public_route(&dep_at("serde")),
             NonPublicRoute::Private
         );
+    }
+}
+
+#[cfg(test)]
+mod pinned_ahead_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::RemovalStatus;
+    use crate::lsp_helpers::test_support::{ExactMatchFormatter, MockUnresolvedFormatter};
+
+    fn ahead<F: RequirementResolution>(formatter: &F, requirement: &str) -> bool {
+        let versions = PackageVersions::new(
+            ConcreteVersion::new("2.0.1"),
+            Arc::from(
+                ["2.1.0.dev1", "2.0.1", "2.0.0"]
+                    .map(ConcreteVersion::new)
+                    .to_vec(),
+            ),
+        );
+        pinned_ahead_of_latest(formatter, &VersionReq::new(requirement), &versions)
+    }
+
+    #[test]
+    fn only_a_requirement_admitting_nothing_up_to_latest_is_ahead() {
+        assert!(ahead(&ExactMatchFormatter, "2.1.0.dev1"), "ahead");
+        assert!(!ahead(&ExactMatchFormatter, "2.0.1"), "equal");
+        assert!(!ahead(&ExactMatchFormatter, "2.0.0"), "below");
+        assert!(!ahead(&ExactMatchFormatter, "9.9.9"), "unlisted");
+        assert!(
+            !ahead(&MockUnresolvedFormatter, "2.1.0.dev1"),
+            "uncompilable"
+        );
+    }
+
+    /// Orders versions as text and compiles no matcher, as for a Go pseudo-version.
+    struct OrderOnlyFormatter;
+
+    impl RequirementResolution for OrderOnlyFormatter {
+        fn compare_versions(
+            &self,
+            a: &ConcreteVersion,
+            b: &ConcreteVersion,
+        ) -> Option<std::cmp::Ordering> {
+            Some(a.as_str().cmp(b.as_str()))
+        }
+    }
+
+    fn with_yanked(yanked: &[&str]) -> PackageVersions {
+        PackageVersions::new(
+            ConcreteVersion::new("2.0.1"),
+            Arc::from(
+                ["2.2.0", "2.1.0", "2.0.1", "2.0.0"]
+                    .map(ConcreteVersion::new)
+                    .to_vec(),
+            ),
+        )
+        .with_yanked(
+            yanked
+                .iter()
+                .map(|v| (ConcreteVersion::new(*v), RemovalStatus::Yanked))
+                .collect(),
+        )
+    }
+
+    /// The ahead verdict and [`matcher_floor_index`] answer from the same floor.
+    #[test]
+    fn the_ahead_verdict_agrees_with_the_floor_index() {
+        let cases: [(&str, &[&str]); 6] = [
+            ("2.1.0", &[]),
+            ("2.0.1", &[]),
+            ("2.0.0", &[]),
+            ("9.9.9", &[]),
+            ("2.1.0", &["2.1.0"]),
+            (">=2.1.0", &["2.1.0"]),
+        ];
+        for (requirement, yanked) in cases {
+            let versions = with_yanked(yanked);
+            let requirement = VersionReq::new(requirement);
+            let matcher = SemverFloorFormatter
+                .compile_bounded_requirement(BoundedVersionReq::new(&requirement).unwrap())
+                .unwrap();
+            let latest_at = versions
+                .available
+                .iter()
+                .position(|v| *v == versions.latest)
+                .unwrap();
+            let floor = matcher_floor_index(matcher.as_ref(), &versions.available);
+            let admits_installable_newer = versions.available[..latest_at]
+                .iter()
+                .any(|v| matcher.matches(v) == Some(true) && !is_yanked(&versions, v));
+
+            if pinned_ahead_of_latest(&SemverFloorFormatter, &requirement, &versions) {
+                assert!(
+                    floor.is_some_and(|floor| floor < latest_at),
+                    "{requirement:?}"
+                );
+            } else {
+                assert!(
+                    !admits_installable_newer || floor.is_some_and(|floor| floor >= latest_at),
+                    "{requirement:?}, yanked {yanked:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_yanked_version_does_not_hold_a_pin_ahead() {
+        let ahead = |formatter: &dyn RequirementResolution, yanked: &[&str]| {
+            pinned_ahead_of_latest(formatter, &VersionReq::new("2.1.0"), &with_yanked(yanked))
+        };
+
+        for formatter in [
+            &ExactMatchFormatter as &dyn RequirementResolution,
+            &OrderOnlyFormatter,
+        ] {
+            assert!(ahead(formatter, &[]));
+            assert!(ahead(formatter, &["2.2.0"]));
+            assert!(!ahead(formatter, &["2.1.0"]));
+        }
+    }
+
+    #[test]
+    fn a_newer_installable_admitted_version_keeps_a_pin_ahead() {
+        let at_least = SemverFloorFormatter;
+        let requirement = VersionReq::new(">=2.1.0");
+
+        assert!(pinned_ahead_of_latest(
+            &at_least,
+            &requirement,
+            &with_yanked(&["2.1.0"])
+        ));
+        assert!(!pinned_ahead_of_latest(
+            &at_least,
+            &requirement,
+            &with_yanked(&["2.1.0", "2.2.0"])
+        ));
+    }
+
+    /// Compiles a semver requirement, so one requirement can admit several versions.
+    struct SemverFloorFormatter;
+
+    impl RequirementResolution for SemverFloorFormatter {
+        fn compile_bounded_requirement(
+            &self,
+            requirement: BoundedVersionReq<'_>,
+        ) -> Option<Box<dyn RequirementMatcher>> {
+            crate::lsp_helpers::compile_semver_requirement(requirement.get())
+        }
     }
 }

@@ -908,7 +908,9 @@ impl deps_core::Registry for PypiRegistry {
             // does not recognize PyPI's unhyphenated prerelease spellings like
             // "1.0.0rc1" and would silently treat them as stable.
             Version::from_str(v.version_string().as_str()).is_ok_and(|ver| {
-                specs.contains(&ver) && !v.removal_status().blocks_resolution() && !ver.is_pre()
+                specs.contains(&ver)
+                    && !v.removal_status().blocks_resolution()
+                    && !ver.any_prerelease()
             })
         })
     }

@@ -120,6 +120,9 @@ runs; neither `sarif-file` nor `exit-code` is set in that case.
 > container, so check the scanned repository out with `path:` and keep the file elsewhere in the
 > workspace (for example a trusted checkout of a separate repository), as advised for `config`.
 
+The action runs `deps-cli` with `--cache-persistence memory`, so it writes no registry cache to
+disk (from the next image release).
+
 ## Outputs
 
 | Output | Description |

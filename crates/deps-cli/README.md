@@ -72,6 +72,12 @@ version-requirement edits to one manifest.
   malware is never exemptible. A missing or malformed file exits 2
 - **Offline mode** — `--offline` serves only already-cached registry data, useful for
   air-gapped CI runners or fast local iteration
+- **Disk cache** — public registry responses are kept in the OS cache directory and reused for up
+  to 10 minutes after their last validation. Expired entries (7 days) are removed only when the
+  cache is next read or written. Never cache or restore the directory across trust boundaries;
+  use `--cache-persistence memory` in CI.
+  `--cache-persistence memory` (on `check` and `update`) or `[cache] persistence = "memory"` turns
+  it off. See [Disk cache](https://bug-ops.github.io/deps-lsp/configuration.html#disk-cache)
 
 ## Installation
 
@@ -248,7 +254,7 @@ deps-cli update --lockfile regenerate Cargo.toml
 ```
 
 Flags: `--package <NAME>` (repeatable), `--security-only`, `--dry-run`, `--format
-table|json`, `--config <PATH>`, `--offline`, `--lockfile skip|regenerate` (default `skip`), and
+table|json`, `--config <PATH>`, `--offline`, `--cache-persistence memory|disk`, `--lockfile skip|regenerate` (default `skip`), and
 `--cooldown <DURATION>` (under `--security-only` it does not change the fix target, but with `--lockfile regenerate` it rejects a lock-file-only move to a version inside the window), `--open-pr
 github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
 

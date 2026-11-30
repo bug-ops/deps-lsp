@@ -132,6 +132,12 @@ impl CommitEvidence { pub fn proven_ahead(&self) -> Option<AheadProof> } // Some
 
 `AheadProof { ahead_by: Option<u32>, latest_tag: String }` feeds the status override, the update-all exclusion and the hover line.
 
+### Refs ahead of the latest release
+
+For GitHub Actions, GitLab CI and pre-commit, a ref ordered above the latest release (such as `v5.0.0-beta` while the latest is `v4.3.1`) SHALL be offered only newer releases by "Update to", never older tags, unless the pinned version is yanked. A SHA pin is judged by the tags of its commit, not by its comment. A commit proven ahead (FR-004) still hides the whole list.
+
+Change record: [[087-commit-lineage-membership-probe/changes/archive/2026-11-30-refs-ahead-no-older-tags|delta, 2026-11-30]] (PR #2248).
+
 ## 6. Edge Cases
 
 | Scenario | Expected |

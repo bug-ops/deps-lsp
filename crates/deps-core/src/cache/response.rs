@@ -1,5 +1,6 @@
 //! Cached response entries with their validators and credential partitions.
 
+use super::persist::EntryOrigin;
 use bytes::Bytes;
 use reqwest::header;
 use std::hash::Hash;
@@ -65,6 +66,7 @@ impl ResponseValidators {
             last_modified: self.last_modified,
             link: self.link,
             fetched_at: Instant::now(),
+            origin: EntryOrigin::Network,
         }
     }
 }
@@ -134,6 +136,8 @@ pub struct CachedResponse {
     pub link: Option<String>,
     /// Local time the response was fetched, used for TTL expiry checks.
     pub fetched_at: Instant,
+    /// Whether the entry was received by this process or restored from disk.
+    pub(super) origin: EntryOrigin,
 }
 
 impl CachedResponse {
@@ -161,6 +165,7 @@ impl CachedResponse {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: EntryOrigin::Network,
         }
     }
 

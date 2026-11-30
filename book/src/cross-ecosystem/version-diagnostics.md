@@ -229,6 +229,23 @@ such sections are reported. `deps-cli check` reports the same text as an `other`
 
 A dependency name that is an unexpanded template placeholder (Maven/Gradle `$grp:x` or `${grp}`, NuGet `$(Pkg)`, npm `${pkg}`) is not a real package name in any ecosystem: it gets no registry link, no registry request and no OSV claim.
 
+## Pins Ahead of the Latest Release
+
+A dependency can be newer than the release shown as latest, most often because you pinned a
+pre-release: `==2.1.0.dev1` or `==7.0.0rc3` in Python, `3.0.0-beta.1` in npm or Cargo. In every
+ecosystem such a pin is kept unless it is yanked: it is not reported as outdated, and no update
+moves it back to the older release. The "Update to" actions list only releases newer than the pin.
+
+**Yanked pins are the exception.** A yanked version cannot be resolved, so the diagnostic reports it
+as yanked, and `deps-cli update` and the "Update to" actions offer the latest release even though it
+is older. A version that is only marked deprecated and still installs is not an exception.
+
+For GitHub Actions, pre-commit and GitLab CI/CD, a ref newer than the latest release (such as
+`v5.0.0-beta` while the latest is `v4.3.1`) likewise gets only newer releases under "Update to". A
+SHA pin is judged by the tags of its commit, not by its comment. A ref that names no published tag,
+and a commit ahead of the latest release, have their own rules, see
+[Tag pins and release ordering](../ecosystems/github-actions.md#tag-pins-and-release-ordering).
+
 ## Release-Age Holds
 
 A new release is often not the one you want to adopt on its first day. The newest version

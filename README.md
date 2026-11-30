@@ -206,6 +206,17 @@ hover/diagnostic text conventions — is documented in the book's
 [**Configuration**](https://bug-ops.github.io/deps-lsp/configuration.html#configuration-reference)
 chapter.
 
+### Disk cache
+
+Public registry responses are kept in your OS cache directory and reused for up to 10 minutes after
+their last validation, so reopening the editor or re-running `deps-cli` right away does not spend
+your request quota again. Stored responses are not used after 7 days, but the files, which name the public
+packages you looked up, are removed only when the cache is next read or written. Never cache or
+restore this directory across trust boundaries, and use `--cache-persistence memory` in CI.
+To keep everything in memory, set `{ "cache": { "persistence": "memory" } }`, or pass
+`--cache-persistence memory` to `deps-cli`. See
+[Disk cache](https://bug-ops.github.io/deps-lsp/configuration.html#disk-cache).
+
 ### GitHub API token
 
 Some ecosystems (Swift, GitHub Actions) resolve versions via the GitHub API, which is limited to

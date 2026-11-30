@@ -14,6 +14,7 @@ pub use body::BodyLimit;
 use dashmap::DashMap;
 #[doc(hidden)]
 pub use persist::persistable_hosts;
+pub use persist::{CacheDir, FlushOutcome, PageRole, PersistenceTarget};
 pub use response::{CachedResponse, CredentialPartition, RevalidationFailure};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -270,6 +271,9 @@ pub struct HttpCache {
     /// entirely (see `get_cached_via`). Overridden to effectively `true`
     /// whenever `offline` is set — see [`Self::set_offline`]'s docs.
     cache_enabled: AtomicBool,
+    /// The optional disk tier below `entries`; memory-only until
+    /// [`Self::set_persistence`] says otherwise.
+    persistence: persist::Persistence,
 }
 
 impl HttpCache {
@@ -319,6 +323,7 @@ impl HttpCache {
             workspace_rebuilds: AtomicUsize::new(0),
             offline: AtomicBool::new(false),
             cache_enabled: AtomicBool::new(true),
+            persistence: persist::Persistence::default(),
         }
     }
 
@@ -348,6 +353,13 @@ impl HttpCache {
     pub fn set_cache_enabled(&self, mode: CacheMode) {
         self.cache_enabled
             .store(mode == CacheMode::Enabled, Ordering::Relaxed);
+    }
+
+    /// The mode last set by [`Self::set_cache_enabled`].
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn cache_mode(&self) -> CacheMode {
+        CacheMode::from_enabled_flag(self.cache_enabled.load(Ordering::Relaxed))
     }
 
     /// Returns `Err(DepsError::Offline)` when `network.offline` is set, without making any

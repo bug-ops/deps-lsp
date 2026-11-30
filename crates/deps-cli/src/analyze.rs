@@ -318,22 +318,23 @@ impl ManifestAnalysis {
     ) -> bool {
         let dep = bound.dependency();
         let key = deps_core::PackageKey::new(dep.name(), formatter);
-        if !crate::update::is_requested(package_filter, key.normalized(), formatter)
+        // A version selector or a non-registry source is never written, so it cannot be left
+        // unverified.
+        if !deps_core::ecosystem::declares_checked_version(dep)
+            || !formatter.can_resolve_source(&dep.source())
+            || !crate::update::is_requested(package_filter, key.normalized(), formatter)
             || ignore_rules.matches_name(key.normalized())
         {
             return false;
         }
-        let Some(latest) = self
-            .cached_versions
-            .get(key.normalized())
-            .map(|v| &v.latest)
-        else {
+        let Some(cached) = self.cached_versions.get(key.normalized()) else {
             return false;
         };
+        let latest = &cached.latest;
         let Some(version_req) = dep.version_requirement() else {
             return false;
         };
-        if bound.requirement_status_for(version_req, latest)
+        if bound.requirement_status_against(version_req, cached)
             != deps_core::lsp_helpers::RequirementStatus::Outdated
         {
             return false;
@@ -723,6 +724,8 @@ mod has_unverified_latest_check_tests {
         name: PackageName,
         version_req: VersionReq,
         version_range: Range,
+        restriction: Option<deps_core::RewriteRestriction>,
+        source: DependencySource,
     }
     deps_core::impl_unprobed_dependency!(MockDep);
     impl Dependency for MockDep {
@@ -739,7 +742,10 @@ mod has_unverified_latest_check_tests {
             Some(self.version_range)
         }
         fn source(&self) -> DependencySource {
-            DependencySource::Registry
+            self.source.clone()
+        }
+        fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+            self.restriction
         }
     }
 
@@ -771,6 +777,13 @@ mod has_unverified_latest_check_tests {
     /// set to `Some(&empty map)` — the exact pre-phase-B/never-checked state `latest_verdict`
     /// treats as `Unverified` (fail closed).
     fn analysis_with_one_outdated_unverified_dep() -> ManifestAnalysis {
+        analysis_with_one_dep(None, DependencySource::Registry)
+    }
+
+    fn analysis_with_one_dep(
+        restriction: Option<deps_core::RewriteRestriction>,
+        source: DependencySource,
+    ) -> ManifestAnalysis {
         let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
         let mut cached_versions = HashMap::new();
         cached_versions.insert(
@@ -785,6 +798,8 @@ mod has_unverified_latest_check_tests {
                         name: PackageName::new("serde"),
                         version_req: VersionReq::new("1.0.0"),
                         version_range: Range::new(Position::new(0, 9), Position::new(0, 14)),
+                        restriction,
+                        source,
                     }],
                     uri: uri.clone(),
                 },
@@ -820,6 +835,28 @@ mod has_unverified_latest_check_tests {
     fn true_for_outdated_unverified_dependency_in_scope() {
         let analysis = analysis_with_one_outdated_unverified_dep();
         assert!(analysis.has_unverified_latest_check(&[], &IgnoreRules::empty(),));
+    }
+
+    /// A version selector gets no upgrade check, so it must never abort `update` (#2234).
+    #[test]
+    fn false_for_a_version_selector() {
+        let analysis = analysis_with_one_dep(
+            Some(deps_core::RewriteRestriction::VersionSelector),
+            DependencySource::Registry,
+        );
+        assert!(!analysis.has_unverified_latest_check(&[], &IgnoreRules::empty()));
+    }
+
+    /// A path dependency is never written, whatever another declaration cached under its name.
+    #[test]
+    fn false_for_a_path_dependency() {
+        let analysis = analysis_with_one_dep(
+            None,
+            DependencySource::Path {
+                path: "../serde".into(),
+            },
+        );
+        assert!(!analysis.has_unverified_latest_check(&[], &IgnoreRules::empty()));
     }
 
     /// Issue #1517 critique S4: a `--package` filter that does not name the unverified

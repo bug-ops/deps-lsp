@@ -1,5 +1,6 @@
 use tower_lsp_server::ls_types::{InlayHint, InlayHintKind, InlayHintLabel, InlayHintTooltip};
 
+use crate::ecosystem::declares_checked_version;
 use crate::error::FetchFailure;
 use crate::osv::{MatchOrigin, ScanOutcome};
 use crate::{
@@ -8,6 +9,7 @@ use crate::{
 
 use super::diagnostics::{MAX_VERSION_DIAGNOSTIC_CHARS, flagged_detail, in_use_version_is};
 use super::exemption::ExemptionCheck;
+use super::formatter::pinned_ahead_of_latest;
 use super::{
     CooldownBlocker, CooldownDisposition, DependencyFormatter, DependencyGate, EcosystemFormatter,
     HeldOutcome, LatestVerdict, LookupMiss, PackageSuppression, RequirementStatus,
@@ -316,6 +318,9 @@ fn inlay_hint_for<F: DependencyFormatter>(
     dep: &F::Dep,
     ctx: &HintContext<'_, F>,
 ) -> Option<InlayHint> {
+    if !declares_checked_version(dep) {
+        return None;
+    }
     let key = PackageKey::new(dep.name(), ctx.formatter);
     let suppression = ctx.suppression.for_package(key.normalized());
     let advisory_state = in_use_advisory_state(dep, &key, ctx);
@@ -408,7 +413,11 @@ fn base_hint_for<F: DependencyFormatter>(
     let version_range: tower_lsp_server::ls_types::Range = dep.version_range()?.into();
 
     let key = PackageKey::new(dep.name(), *formatter);
-    let latest_version = versions.cached_for(&key).map(|v| &v.latest);
+    // Versions are cached by name, so another declaration of it may have filled the entry.
+    let latest_version = formatter
+        .can_resolve_source(&dep.source())
+        .then(|| versions.cached_for(&key).map(|v| &v.latest))
+        .flatten();
     let resolved_version: Option<ConcreteVersion> =
         if (*formatter).manifest_requirement_is_resolved_version(dep) {
             dep.version_requirement()
@@ -462,10 +471,17 @@ fn base_hint_for<F: DependencyFormatter>(
         return hint_without_latest(dep, &key, resolved_version.as_ref(), position, ctx);
     };
 
+    let cached = versions.cached_for(&key);
+    // A pin ahead of `latest` must not be hinted as outdated.
+    let ahead = dep
+        .version_requirement()
+        .zip(cached)
+        .is_some_and(|(req, cached)| pinned_ahead_of_latest(*formatter, req, cached));
     let status = if let Some(resolved) = &resolved_version {
-        if formatter
-            .build_metadata_policy()
-            .versions_equal(resolved.as_str(), latest.as_str())
+        if ahead
+            || formatter
+                .build_metadata_policy()
+                .versions_equal(resolved.as_str(), latest.as_str())
         {
             RequirementStatus::UpToDate
         } else {
@@ -473,10 +489,12 @@ fn base_hint_for<F: DependencyFormatter>(
         }
     } else {
         match dep.version_requirement() {
-            // `requirement_status_for`, matching `diagnostics.rs`'s `apply_outdated_rule`
+            // `requirement_status_against`, matching `diagnostics.rs`'s `apply_outdated_rule`
             // (#907): lets e.g. `GithubActionsFormatter` prefer a SHA pin's
             // registry-confirmed tag over trusting its own comment text.
-            Some(version_req) => (*formatter).requirement_status_for(dep, version_req, latest),
+            Some(version_req) => cached.map_or(RequirementStatus::Unresolved, |cached| {
+                (*formatter).requirement_status_against(dep, version_req, cached)
+            }),
             // No declared requirement at all (e.g. a dangling alias/reference the
             // parser couldn't resolve to any string) — nothing was verified.
             None => RequirementStatus::Unresolved,

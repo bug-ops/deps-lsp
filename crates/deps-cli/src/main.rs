@@ -10,7 +10,9 @@
 use clap::Parser;
 use deps_cli::MAX_MANIFEST_FILE_SIZE;
 use deps_cli::analyze::analyze_manifest;
-use deps_cli::cli::{Cli, Command, OutputFormat, UpdateArgs, UpdateOutputFormat};
+use deps_cli::cli::{
+    CachePersistenceArg, Cli, Command, OutputFormat, UpdateArgs, UpdateOutputFormat,
+};
 use deps_cli::config::{self, CliConfig};
 use deps_cli::exit::{ExecutionOutcome, exit_code};
 use deps_cli::report::{CheckContext, CheckReport, CoverageGate, FailOnPolicy, check_manifest};
@@ -20,6 +22,7 @@ use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::pr;
 use deps_cli::update::regen::{LockfileMode, LockfileOutcome};
 use deps_cli::{format, walk};
+use deps_core::cache::{CacheMode, PersistenceTarget};
 use deps_core::ecosystem::ClaimBound;
 use deps_core::net_policy::{EnvSource, ProcessEnv, RegistryEnvironment};
 use deps_core::osv::{OSV_BASE_URL_ENV, OsvClient, OsvEndpoint};
@@ -30,6 +33,7 @@ use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -120,6 +124,22 @@ struct RuntimeHandles {
     ecosystem_registry: EcosystemRegistry,
 }
 
+/// How long a command waits for queued disk cache writes before it exits.
+const PERSISTENCE_FLUSH_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Writes queued disk cache entries before the runtime goes away; never fails the command.
+async fn flush_disk_cache(cache: &HttpCache) {
+    let outcome = cache.flush_persistence(PERSISTENCE_FLUSH_DEADLINE).await;
+    tracing::debug!(?outcome, "flushed the disk cache");
+}
+
+/// Applies `--cache-persistence` over the configured value.
+fn override_cache_persistence(config: &mut CliConfig, flag: Option<CachePersistenceArg>) {
+    if let Some(flag) = flag {
+        config.policy.cache.persistence = flag.into();
+    }
+}
+
 /// The startup warnings about a registry setup that does not do what it says: an ineffective
 /// `workspace_registries` setting, then a system proxy that guarded registries bypass.
 fn startup_warnings(policy: &PolicyConfig, environment: &RegistryEnvironment) -> Vec<String> {
@@ -191,9 +211,14 @@ fn build_runtime_handles(
     let cache = Arc::new(HttpCache::with_policy(Arc::clone(
         &ecosystem_runtime.policy,
     )));
+    cache.set_cache_enabled(CacheMode::from_enabled_flag(policy.cache.enabled));
     // FR-013/SC-004: offline gate lives at the shared cache, so callers degrade to
     // cached-only data without their own per-call short-circuit.
     cache.set_offline(NetworkMode::from_offline_flag(policy.network.offline));
+    cache.set_persistence(PersistenceTarget::from_config(
+        policy.cache.persistence,
+        source,
+    ));
     let ecosystem_registry = EcosystemRegistry::new();
     let _workspace_registry_ecosystems =
         register_ecosystems(&ecosystem_registry, Arc::clone(&cache), &ecosystem_runtime);
@@ -224,7 +249,7 @@ fn run_check_command(
         });
         manifest_claimed_without_policy(default, bound.as_ref())
     });
-    let cli_config = match config::load_for_check(args.config.as_deref(), &config_lookup) {
+    let mut cli_config = match config::load_for_check(args.config.as_deref(), &config_lookup) {
         Ok(config) => config::apply_overrides(
             config,
             NetworkMode::from_offline_flag(args.offline),
@@ -235,6 +260,8 @@ fn run_check_command(
             return ExitCode::from(2);
         }
     };
+
+    override_cache_persistence(&mut cli_config, args.cache_persistence);
 
     let advisory_exemptions = match load_advisory_exemptions(args.advisory_exemptions.as_deref()) {
         Ok(exemptions) => exemptions,
@@ -493,6 +520,8 @@ async fn run_check(
         }
     }
 
+    flush_disk_cache(&handles.cache).await;
+
     (
         CheckReport { findings },
         had_execution_error,
@@ -516,7 +545,7 @@ fn run_update_command(
     args: &UpdateArgs,
     osv_endpoint: &OsvEndpoint,
 ) -> ExitCode {
-    let cli_config = match load_update_config(args.config.as_deref()) {
+    let mut cli_config = match load_update_config(args.config.as_deref()) {
         Ok(config) => config::apply_overrides(
             config,
             NetworkMode::from_offline_flag(args.offline),
@@ -527,6 +556,7 @@ fn run_update_command(
             return ExitCode::from(2);
         }
     };
+    override_cache_persistence(&mut cli_config, args.cache_persistence);
     let policy = cli_config.policy;
 
     // FR-014 (M6: covers both clauses in one check, not just `--cooldown`): a non-default
@@ -956,6 +986,21 @@ async fn run_update<'a>(
     repo: Option<&'a pr::RepoContext>,
 ) -> Result<UpdateOutput<'a>, String> {
     let handles = build_runtime_handles(&policy, &ProcessEnv, osv_endpoint);
+    let outcome =
+        plan_and_apply_update(args, policy, ignore_config, group_rule, &handles, repo).await;
+    flush_disk_cache(&handles.cache).await;
+    outcome
+}
+
+/// The body of [`run_update`], whose early returns leave the flush to the caller.
+async fn plan_and_apply_update<'a>(
+    args: &UpdateArgs,
+    policy: PolicyConfig,
+    ignore_config: Option<Vec<config::IgnoreRule>>,
+    group_rule: Option<(config::GroupName, config::GroupRule)>,
+    handles: &RuntimeHandles,
+    repo: Option<&'a pr::RepoContext>,
+) -> Result<UpdateOutput<'a>, String> {
     let _egress_notice = EgressNoticeOnExit(Arc::clone(handles.cache.registry_policy()));
 
     let walk_outcome = walk::walk(
@@ -1013,7 +1058,7 @@ async fn run_update<'a>(
         cache: Arc::clone(&handles.cache),
         osv: Arc::clone(&handles.osv),
         deps_dev: Arc::clone(&handles.deps_dev),
-        lockfile_cache: handles.lockfile_cache,
+        lockfile_cache: Arc::clone(&handles.lockfile_cache),
         advisory_exemptions: Arc::new(deps_core::lsp_helpers::exemption::OperatorExemptions::none()),
         policy,
     };
@@ -1176,6 +1221,27 @@ async fn regenerate(
             deps_cli::update::regen::regenerate_lockfile_unlistened(plan, target, gate, root).await
         }
         None => deps_cli::update::regen::regenerate_lockfile(plan, target, gate).await,
+    }
+}
+
+#[cfg(test)]
+mod runtime_handles_tests {
+    use super::*;
+    use deps_core::net_policy::MapEnv;
+    use deps_core::policy_config::CachePersistence;
+
+    /// `cache.enabled = false` reaches the shared cache, whatever the persistence setting.
+    #[tokio::test]
+    async fn cache_enabled_setting_reaches_the_http_cache() {
+        for (enabled, expected) in [(false, CacheMode::Disabled), (true, CacheMode::Enabled)] {
+            let mut policy = PolicyConfig::default();
+            policy.cache.enabled = enabled;
+            policy.cache.persistence = CachePersistence::Disk;
+
+            let handles = build_runtime_handles(&policy, &MapEnv::new(), &OsvEndpoint::Public);
+
+            assert_eq!(handles.cache.cache_mode(), expected);
+        }
     }
 }
 

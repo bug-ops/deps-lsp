@@ -16,6 +16,9 @@
 #![cfg(any(feature = "cargo", feature = "npm", feature = "github-actions"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use deps_cli::report::{CheckContext, CheckFinding, check_manifest};
 use deps_cli::walk::{self, DiscoveredManifest};
 use deps_core::net_policy::{MapEnv, RegistryEnvironment};
@@ -146,7 +149,7 @@ fn test_client() -> (LspService<Backend>, Client) {
     let slot = std::sync::Mutex::new(None);
     let (service, _socket) = LspService::new(|client| {
         *slot.lock().expect("client slot") = Some(client.clone());
-        Backend::new(client)
+        Backend::with_state(client, isolated::isolated_state())
     });
     let client = slot
         .into_inner()

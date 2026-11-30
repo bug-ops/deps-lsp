@@ -69,6 +69,13 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
         latest: &ConcreteVersion,
     ) -> RequirementStatus;
 
+    /// See [`DependencyGate::requirement_status_against`].
+    fn requirement_status_against(
+        &self,
+        requirement: &VersionReq,
+        versions: &crate::lsp_helpers::PackageVersions,
+    ) -> RequirementStatus;
+
     /// See [`crate::osv::non_public_skip_reason`].
     fn non_public_skip_reason(&self) -> StructuralSkipReason;
 
@@ -247,6 +254,15 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
     ) -> RequirementStatus {
         self.formatter
             .requirement_status_for(self.dep, requirement, latest)
+    }
+
+    fn requirement_status_against(
+        &self,
+        requirement: &VersionReq,
+        versions: &crate::lsp_helpers::PackageVersions,
+    ) -> RequirementStatus {
+        self.formatter
+            .requirement_status_against(self.dep, requirement, versions)
     }
 
     fn non_public_skip_reason(&self) -> StructuralSkipReason {

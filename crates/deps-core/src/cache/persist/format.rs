@@ -17,6 +17,10 @@ const MAGIC: &[u8; 8] = b"DEPSLSPC";
 const FORMAT_VERSION: u16 = 1;
 const MAX_HEADER_LEN: usize = 64 * 1024;
 
+/// Largest entry file worth reading: prefix, header cap and body cap.
+pub(super) const MAX_ENTRY_FILE_BYTES: usize =
+    PREFIX_LEN + MAX_HEADER_LEN + MAX_CACHEABLE_ENTRY_BYTES;
+
 /// Why a persisted entry was rejected.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DecodeError {
@@ -52,6 +56,38 @@ pub(super) enum DecodeError {
     Io(#[source] io::Error),
 }
 
+impl DecodeError {
+    /// The variant's name, the only part of the error that is safe to log (#2142).
+    pub(super) const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::BadMagic => "BadMagic",
+            Self::ForeignVersion => "ForeignVersion",
+            Self::HeaderTooLarge => "HeaderTooLarge",
+            Self::Truncated => "Truncated",
+            Self::Header(_) => "Header",
+            Self::Checksum => "Checksum",
+            Self::UrlMismatch => "UrlMismatch",
+            Self::AcceptMismatch => "AcceptMismatch",
+            Self::Oversized => "Oversized",
+            Self::Io(_) => "Io",
+        }
+    }
+
+    /// Whether the file itself is unusable, as opposed to belonging to another request.
+    pub(super) const fn is_corruption(&self) -> bool {
+        match self {
+            Self::BadMagic
+            | Self::ForeignVersion
+            | Self::HeaderTooLarge
+            | Self::Truncated
+            | Self::Header(_)
+            | Self::Checksum
+            | Self::Oversized => true,
+            Self::UrlMismatch | Self::AcceptMismatch | Self::Io(_) => false,
+        }
+    }
+}
+
 /// Why an entry cannot be built: it could never be decoded again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum EncodeError {
@@ -81,6 +117,15 @@ pub(super) struct StoredHeaders<'a> {
     pub(super) etag: Option<&'a str>,
     pub(super) last_modified: Option<&'a str>,
     pub(super) link: Option<&'a str>,
+}
+
+/// The response a stored entry restores.
+#[derive(Debug)]
+pub(super) struct ResponseParts {
+    pub(super) etag: Option<String>,
+    pub(super) last_modified: Option<String>,
+    pub(super) link: Option<String>,
+    pub(super) body: Vec<u8>,
 }
 
 /// A cache entry in its persisted form: key, validators and body.
@@ -188,12 +233,22 @@ impl PersistedEntry {
     pub(super) fn body(&self) -> &[u8] {
         &self.body
     }
+
+    /// Splits the entry into its stored headers and body.
+    #[must_use]
+    pub(super) fn into_response_parts(self) -> ResponseParts {
+        ResponseParts {
+            etag: self.header.etag,
+            last_modified: self.header.last_modified,
+            link: self.header.link,
+            body: self.body,
+        }
+    }
 }
 
 /// Header-only identity of an entry: key, validators, body length and checksum.
 ///
-/// Lets a restamp confirm a file still holds the entry it was decided on
-/// without reading the body.
+/// Lets a restamp reject another entry's file before it reads the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EntryFingerprint(Header);
 
@@ -212,12 +267,14 @@ impl EntryFingerprint {
     }
 
     /// The recorded body length in bytes.
+    #[cfg(test)]
     #[must_use]
     pub(super) const fn body_len(&self) -> u64 {
         self.0.body_len
     }
 
     /// The recorded FNV-1a 64 checksum of the body.
+    #[cfg(test)]
     #[must_use]
     pub(super) const fn body_fnv1a64(&self) -> u64 {
         self.0.body_fnv1a64
