@@ -2955,9 +2955,19 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
         self.format_version_replacing_for(dep, version, current)
     }
 
-    /// An extra line explaining where `dep`'s data comes from, shown in its hover (a SHA pin
-    /// proven newer than the latest release, a source dependency served by a registry
-    /// identity).
+    /// How `version`, a vulnerability-fix target taken from an advisory, is spelled for `dep`.
+    /// Fix planning shows and writes the result, so an override must return the same version in
+    /// the spelling the manifest accepts.
+    ///
+    /// Default: unchanged.
+    fn spell_fix_target(&self, dep: &Self::Dep, version: ConcreteVersion) -> ConcreteVersion {
+        let _ = dep;
+        version
+    }
+
+    /// An extra hover line about `dep`: where its data comes from (a SHA pin proven newer than
+    /// the latest release, a source dependency served by a registry identity) or why its
+    /// declared version is not the one in use.
     ///
     /// Default: `None`, no extra line.
     fn hover_provenance(&self, dep: &Self::Dep) -> Option<crate::lsp_helpers::HoverProvenance> {

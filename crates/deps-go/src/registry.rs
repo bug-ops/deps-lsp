@@ -235,10 +235,10 @@ enum GoRoute {
 }
 
 /// Maximum allowed module path length to prevent DoS
-const MAX_MODULE_PATH_LENGTH: usize = 500;
+pub(crate) const MAX_MODULE_PATH_LENGTH: usize = 500;
 
 /// Maximum allowed version string length
-const MAX_VERSION_LENGTH: usize = 128;
+pub(crate) const MAX_VERSION_LENGTH: usize = 128;
 
 /// How long after the start of a fetch publish-date requests stop (`/@v/list` included) when
 /// the caller states no [`FetchDeadline`].

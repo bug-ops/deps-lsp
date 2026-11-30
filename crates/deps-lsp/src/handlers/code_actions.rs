@@ -1,15 +1,13 @@
 //! Code actions handler using ecosystem trait delegation.
 
 use crate::config::DepsConfig;
-use crate::document::{
-    DocumentState, OpenEpoch, PlannedVersion, PrefetchVisibility, ServerState, load_document,
-};
+use crate::document::{PrefetchVisibility, ServerState, load_document};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, NumberOrString,
-    Range, Uri,
+    Range,
 };
 
 /// Handles code action requests using trait-based delegation.
@@ -48,7 +46,7 @@ pub async fn handle_code_actions(
     // Release the DashMap shard `Ref` before awaiting `generate_code_actions`'s registry
     // fetch — holding it across the await would block a concurrent `documents.get_mut` on
     // the same shard (#319); `with_document` makes this structural rather than a convention (#333).
-    let Some((ecosystem_id, manifest, content, snapshot, epoch, planned)) = state
+    let Some((ecosystem_id, manifest, content, snapshot, revision)) = state
         .with_document(uri, |doc| {
             let manifest = doc.manifest_arc()?;
             let snapshot = doc
@@ -66,8 +64,7 @@ pub async fn handle_code_actions(
                 manifest,
                 doc.content.clone(),
                 snapshot,
-                doc.open_epoch(),
-                doc.planned_version(),
+                doc.revision(),
             ))
         })
         .flatten()
@@ -94,7 +91,7 @@ pub async fn handle_code_actions(
         .generate_code_actions(position, &domain_uri, version_data, freshness, &content)
         .await;
 
-    if !is_still_current(&state, uri, epoch, planned) {
+    if !state.is_revision_current(uri, revision) {
         tracing::debug!("document superseded during generation, dropping code actions");
         return vec![];
     }
@@ -110,23 +107,6 @@ pub async fn handle_code_actions(
         .into_iter()
         .map(CodeActionOrCommand::CodeAction)
         .collect()
-}
-
-/// Whether edits computed from the document captured as (`epoch`, `planned`) still apply.
-///
-/// A closed document never does.
-fn is_still_current(
-    state: &ServerState,
-    uri: &Uri,
-    epoch: OpenEpoch,
-    planned: Option<PlannedVersion>,
-) -> bool {
-    // TODO(#2239): a version-less snapshot misses a `didOpen` that is still parsing.
-    state.capture_open_epoch(uri) == Some(epoch)
-        && match planned {
-            Some(version) => state.is_plan_current(uri, version),
-            None => state.with_document(uri, DocumentState::planned_version) == Some(None),
-        }
 }
 
 /// Binds a code action to the client-supplied diagnostics it resolves, so editors can
@@ -610,29 +590,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// #2229: without a client version, a change committed during generation moves the document
-    /// to a versioned one under the same open epoch.
-    #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn versionless_snapshot_is_superseded_by_a_committed_change() {
-        let (state, uri) = crate::test_utils::test_helpers::advisory_state().await;
-        let (epoch, planned) = state
-            .with_document(&uri, |doc| (doc.open_epoch(), doc.planned_version()))
-            .expect("document is tracked");
-        assert_eq!(planned, None);
-        assert!(is_still_current(&state, &uri, epoch, planned));
-
-        state
-            .documents
-            .get_mut(&uri)
-            .expect("document is tracked")
-            .set_version(Some(2));
-        assert!(!is_still_current(&state, &uri, epoch, planned));
-
-        state.remove_document(&uri);
-        assert!(!is_still_current(&state, &uri, epoch, planned));
     }
 
     #[cfg(feature = "cargo")]

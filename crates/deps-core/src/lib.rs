@@ -28,16 +28,16 @@
 //! wildcard is wanted and stays exhaustive when a future variant should instead be a
 //! compile error downstream; see the individual enum's own doc comment for which applies.
 //!
-//! A few pre-1.0 dependency types remain visible in public signatures as a deliberate
-//! semver commitment rather than an oversight:
+//! A few dependency types remain visible in public signatures as a deliberate semver
+//! commitment rather than an oversight:
 //! - [`error::SanitizedRegistryError`] implements `From<reqwest::Error>` — a `reqwest`
 //!   major bump that reshapes `Error` is a breaking change for this crate too.
 //! - [`parser::yaml_scalar_string`] takes `&yaml_rust2::Yaml`; `yaml_rust2` is re-exported
 //!   from the crate root so callers can name the type without their own direct dependency,
 //!   and a `yaml-rust2` major bump is likewise a breaking change here.
 //! - `deps-gitlab-ci`'s `gitlab_version_req` (`crates/deps-gitlab-ci/src/component.rs`)
-//!   returns `semver::VersionReq` directly — low risk since `semver` is unusually stable
-//!   pre-1.0, but the same commitment applies.
+//!   returns `semver::VersionReq` directly — low risk since `semver` is unusually stable,
+//!   but the same commitment applies.
 //! - [`cache_policy`] takes/returns `&dashmap::DashMap<K, V>` in its public functions; this
 //!   is not new coupling — [`registry::register_capped_with_occupied`] already exposes
 //!   `&DashMap` publicly without a `pub use dashmap` — so a `dashmap` major bump is already
@@ -47,9 +47,9 @@
 //!
 //! `tower-lsp-server` is pinned pre-1.0, so a `tower-lsp-server` minor bump (e.g. 0.23 →
 //! 0.24) is not an implementation detail this crate can absorb silently — it forces a
-//! breaking release of `deps-core`: a minor version bump while `deps-core` itself remains
-//! pre-1.0, a major version bump once `deps-core` reaches 1.0. This section describes which
-//! parts of the public API still carry that coupling.
+//! breaking release of `deps-core`, which takes a major version bump like any other
+//! breaking change to a published crate's public API. This section describes which parts of
+//! the public API still carry that coupling.
 //!
 //! As of issue #1071, a dependency's own *domain* data never carried it in the first place:
 //! [`ecosystem::Dependency`]'s range accessors return [`position::Range`], and
@@ -266,8 +266,8 @@ pub use ecosystem::{
     DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
     InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource, OwnerReach, ParseResult,
     ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass,
-    RewriteRestriction, TypedEcosystem, UserHome, WatchedConfig, WatchedConfigEffect, normal_kind,
-    parse_manifest_blocking, parse_manifest_now,
+    RewriteRestriction, TypedEcosystem, UserHome, VersionOverride, WatchedConfig,
+    WatchedConfigEffect, normal_kind, parse_manifest_blocking, parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{

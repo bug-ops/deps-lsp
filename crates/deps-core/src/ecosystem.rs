@@ -725,6 +725,22 @@ pub const fn normal_kind<T: ?Sized>(_dependency: &T) -> Option<DependencyKind> {
     Some(DependencyKind::Normal)
 }
 
+/// What the build uses instead of a declared version.
+///
+/// Exhaustive by design: adding a variant must break every `match` on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VersionOverride {
+    /// Another module version is built in its place.
+    Replaced {
+        /// The module that is built.
+        module: crate::PackageName,
+        /// The version of that module that is built.
+        version: crate::VersionReq,
+    },
+    /// The declared version is excluded from the build.
+    Excluded,
+}
+
 /// Why a writer must not rewrite a dependency's declared requirement.
 ///
 /// Reported through [`Dependency::rewrite_restriction`];
@@ -735,13 +751,36 @@ pub enum RewriteRestriction {
     /// environment (Poetry multiple constraints); writing one version into it would collapse
     /// the split.
     OneOfMultipleConstraints,
-    /// The declared version names one specific release for the manifest to act on (go.mod's
-    /// `exclude` and the left side of `replace`), not a requirement to keep current; moving it
-    /// would change what the directive applies to.
+    /// The declared version is not the version in use: a go.mod `exclude` or `replace` selects
+    /// or overrides it. This covers the version an `exclude` or the left side of a `replace`
+    /// names, and a `require` that such a directive overrides.
     VersionSelector,
+    /// The declared version pins what a module is replaced with (the right side of a go.mod
+    /// `replace`). It is the version in use, so it is checked, but only a per-position action
+    /// may move it: a bulk update would change a pin the author chose deliberately.
+    ReplacementPin,
 }
 
 impl RewriteRestriction {
+    /// Whether the declaration reaches the bulk planner, which may still report it as
+    /// unplannable. One that does not is left out of bulk updates altogether.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::RewriteRestriction;
+    ///
+    /// assert!(RewriteRestriction::OneOfMultipleConstraints.is_bulk_candidate());
+    /// assert!(!RewriteRestriction::ReplacementPin.is_bulk_candidate());
+    /// ```
+    #[must_use]
+    pub const fn is_bulk_candidate(self) -> bool {
+        match self {
+            Self::OneOfMultipleConstraints => true,
+            Self::VersionSelector | Self::ReplacementPin => false,
+        }
+    }
+
     /// Whether even a per-position code action, where the user picks the single occurrence,
     /// must leave the declaration alone. Bulk writers never rewrite a restricted declaration.
     ///
@@ -756,7 +795,7 @@ impl RewriteRestriction {
     #[must_use]
     pub const fn forbids_picked_rewrite(self) -> bool {
         match self {
-            Self::OneOfMultipleConstraints => false,
+            Self::OneOfMultipleConstraints | Self::ReplacementPin => false,
             Self::VersionSelector => true,
         }
     }
@@ -764,8 +803,8 @@ impl RewriteRestriction {
     /// Whether the declared version is a version in use, so it is worth checking for
     /// vulnerabilities and newer releases.
     ///
-    /// A version selector only names the release a directive acts on, so reporting it as
-    /// outdated or vulnerable would blame a version the build never uses.
+    /// A version selector is not in use, so reporting it as outdated or vulnerable would blame
+    /// a version the build never uses.
     ///
     /// # Examples
     ///
@@ -778,7 +817,7 @@ impl RewriteRestriction {
     #[must_use]
     pub const fn checks_declared_version(self) -> bool {
         match self {
-            Self::OneOfMultipleConstraints => true,
+            Self::OneOfMultipleConstraints | Self::ReplacementPin => true,
             Self::VersionSelector => false,
         }
     }

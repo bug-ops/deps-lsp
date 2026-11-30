@@ -1141,6 +1141,35 @@ impl HttpCache {
         url: &str,
         extra_headers: &[RequestHeader],
     ) -> Result<Bytes> {
+        self.get_transport_only_workspace_with_headers_limited(
+            url,
+            extra_headers,
+            BodyLimit::DEFAULT,
+        )
+        .await
+    }
+
+    /// Same as [`Self::get_transport_only_workspace_with_headers`], but takes an explicit
+    /// [`BodyLimit`] instead of [`BodyLimit::DEFAULT`].
+    ///
+    /// For a repository-declared registry whose legitimate payload exceeds the default cap.
+    /// Every redirect hop is still re-classified against the live
+    /// [`crate::net_policy::RegistryAccessPolicy`], and the body is never entry-cached.
+    ///
+    /// # Security
+    ///
+    /// **This method must never carry a credential**, for the reason given on
+    /// [`Self::get_transport_only_workspace_with_headers`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_transport_only_with_headers`].
+    pub async fn get_transport_only_workspace_with_headers_limited(
+        &self,
+        url: &str,
+        extra_headers: &[RequestHeader],
+        limit: BodyLimit,
+    ) -> Result<Bytes> {
         #[expect(
             clippy::expect_used,
             reason = "poisoned only if another thread already panicked holding the lock — \
@@ -1151,7 +1180,7 @@ impl HttpCache {
             .read()
             .expect("workspace transport lock poisoned")
             .clone();
-        self.transport_only_via(url, extra_headers, BodyLimit::DEFAULT, &transport)
+        self.transport_only_via(url, extra_headers, limit, &transport)
             .await
     }
 
@@ -1159,9 +1188,9 @@ impl HttpCache {
     /// stops any redirect hop that does not match `trusted_origin` via
     /// [`crate::net_policy::is_trusted_prefix`]
     /// (see [`Self::get_cached_trusted_origin`], which applies the identical policy
-    /// to the entry-cached path). For a caller carrying a materially larger
-    /// [`BodyLimit`] than [`BodyLimit::DEFAULT`] — the bigger the budget, the more
-    /// worth pinning the origin an arbitrary cross-host redirect could point it at.
+    /// to the entry-cached path). For a caller whose origin is fixed and carries a
+    /// [`BodyLimit`] above [`BodyLimit::DEFAULT`]: nothing legitimate redirects it elsewhere.
+    /// A caller fetching from a declared registry keeps that tier's redirect rule instead.
     ///
     /// # Errors
     ///

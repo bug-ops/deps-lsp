@@ -21,10 +21,19 @@ const FUTURE_SKEW_TOLERANCE: Duration = Duration::from_mins(1);
 /// Taken from the modification time of the entry file, so a restamp after a
 /// `304` extends freshness without rewriting the body.
 ///
-/// This relies on the filesystem keeping a modification time it is given. That
-/// is not verified on NFS and SMB mounts (#2177): a client there may drop,
-/// round or cache the stamp. Set `cache.persistence = "memory"` when the cache
-/// directory lives on a network mount.
+/// This relies on the filesystem keeping a modification time it is given.
+/// Measured (#2241) with Linux `7.0.14-linuxkit` clients, servers on the same
+/// kernel and clock, and default attribute caching:
+///
+/// - NFSv3 and NFSv4.2 against `knfsd`: stamps read back exactly, also from a
+///   second client.
+/// - SMB 3.1.1 against Samba 4.22.11: a restamp is kept, but the stamp set while
+///   writing a new entry is replaced by the server's write time, and a second
+///   client can briefly read the previous stamp. With default mount modes the
+///   disk tier disables itself.
+///
+/// Set `cache.persistence = "memory"` on SMB and on any network mount not listed
+/// as exact above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::cache) struct ValidatedAt(SystemTime);
 

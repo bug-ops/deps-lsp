@@ -1,5 +1,5 @@
 use super::config_epoch::{ConfigApplyGuard, ConfigEpoch, ConfigEpochCell};
-use super::lifecycle::DocumentUnavailable;
+use super::lifecycle::{DocumentUnavailable, OPEN_LANDING_POLL};
 use dashmap::DashMap;
 use deps_core::HttpCache;
 use deps_core::NormalizeName;
@@ -296,6 +296,23 @@ impl PlannedVersion {
     const fn is_behind(self, received: ReceivedVersion) -> bool {
         received.0 > self.0
     }
+}
+
+/// The text of a document that a response was computed from: which open, and which committed
+/// client version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentRevision {
+    epoch: OpenEpoch,
+    planned: Option<PlannedVersion>,
+}
+
+/// Outcome of [`ServerState::settle_pending_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingChange {
+    /// The committed text is the newest the client announced.
+    Settled,
+    /// A received change was still uncommitted when the wait ran out.
+    TimedOut,
 }
 
 /// Position of a commit among the commits of one open, advanced by every change or reparse
@@ -983,6 +1000,14 @@ impl DocumentState {
     /// version.
     pub(crate) fn planned_version(&self) -> Option<PlannedVersion> {
         self.version.map(PlannedVersion)
+    }
+
+    /// The identity of this text, to check later with [`ServerState::is_revision_current`].
+    pub(crate) fn revision(&self) -> DocumentRevision {
+        DocumentRevision {
+            epoch: self.open_epoch(),
+            planned: self.planned_version(),
+        }
     }
 
     /// Whether this document has everything `deps-lsp.updateAllOutdated` (and the code
@@ -2265,6 +2290,42 @@ impl ServerState {
                 .received_versions
                 .get(uri)
                 .is_none_or(|received| !planned.is_behind(*received))
+    }
+
+    /// Whether edits computed from the text captured as `revision` still apply.
+    ///
+    /// A closed document never does.
+    pub(crate) fn is_revision_current(&self, uri: &Uri, revision: DocumentRevision) -> bool {
+        // TODO(#2239): a version-less snapshot misses a `didOpen` that is still parsing.
+        self.capture_open_epoch(uri) == Some(revision.epoch)
+            && match revision.planned {
+                Some(version) => self.is_plan_current(uri, version),
+                None => self.with_document(uri, DocumentState::planned_version) == Some(None),
+            }
+    }
+
+    /// Waits, at most `timeout`, until the committed text of `uri` is the newest one received.
+    ///
+    /// Returns without suspending when it already is. A change that was recorded and then
+    /// dropped never settles.
+    pub(crate) async fn settle_pending_change(
+        &self,
+        uri: &Uri,
+        timeout: Duration,
+    ) -> PendingChange {
+        let is_current = || {
+            self.with_document(uri, DocumentState::revision)
+                .is_some_and(|revision| self.is_revision_current(uri, revision))
+        };
+        let settled = async {
+            while !is_current() {
+                tokio::time::sleep(OPEN_LANDING_POLL).await;
+            }
+        };
+        match tokio::time::timeout(timeout, settled).await {
+            Ok(()) => PendingChange::Settled,
+            Err(_) => PendingChange::TimedOut,
+        }
     }
 
     /// Reserves the epoch the open of `uri` now starting will carry, before its parse runs.
@@ -4343,6 +4404,123 @@ mod tests {
 
             assert_eq!(doc_state.ecosystem, EcosystemId::Go);
             assert!(doc_state.parse_result().is_some());
+        }
+    }
+
+    mod revision_currency {
+        use super::*;
+
+        const WAIT: Duration = Duration::from_millis(200);
+
+        fn state_at_version(version: Option<i32>) -> (ServerState, Uri) {
+            let state = ServerState::new();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let mut doc =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            doc.set_version(version);
+            state.update_document(uri.clone(), doc);
+            (state, uri)
+        }
+
+        fn revision(state: &ServerState, uri: &Uri) -> DocumentRevision {
+            state
+                .with_document(uri, DocumentState::revision)
+                .expect("document is tracked")
+        }
+
+        fn commit_version(state: &ServerState, uri: &Uri, version: i32) {
+            state
+                .documents
+                .get_mut(uri)
+                .expect("document is tracked")
+                .set_version(Some(version));
+        }
+
+        /// #2229: without a client version, a committed change moves the document to a
+        /// versioned one under the same open epoch.
+        #[test]
+        fn versionless_revision_is_superseded_by_a_commit_or_close() {
+            let (state, uri) = state_at_version(None);
+            let captured = revision(&state, &uri);
+            assert!(state.is_revision_current(&uri, captured));
+
+            commit_version(&state, &uri, 2);
+            assert!(!state.is_revision_current(&uri, captured));
+
+            state.remove_document(&uri);
+            assert!(!state.is_revision_current(&uri, captured));
+        }
+
+        #[test]
+        fn revision_is_superseded_by_a_received_version_or_a_reopen() {
+            let (state, uri) = state_at_version(Some(1));
+            let captured = revision(&state, &uri);
+
+            state.record_received_version(&uri, ReceivedVersion::new(1));
+            assert!(state.is_revision_current(&uri, captured));
+            state.record_received_version(&uri, ReceivedVersion::new(2));
+            assert!(!state.is_revision_current(&uri, captured));
+
+            state.forget_received_version(&uri);
+            let mut reopened =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            reopened.set_version(Some(1));
+            state.update_document(uri.clone(), reopened);
+            assert!(!state.is_revision_current(&uri, captured));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_current_document_settles_without_waiting() {
+            let (state, uri) = state_at_version(Some(1));
+            let started = tokio::time::Instant::now();
+
+            let outcome = state.settle_pending_change(&uri, WAIT).await;
+
+            assert_eq!(outcome, PendingChange::Settled);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_change_that_never_commits_times_out() {
+            let (state, uri) = state_at_version(Some(1));
+            state.record_received_version(&uri, ReceivedVersion::new(2));
+            let started = tokio::time::Instant::now();
+
+            let outcome = state.settle_pending_change(&uri, WAIT).await;
+
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert!(started.elapsed() >= WAIT);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_document_closed_during_the_wait_times_out() {
+            let (state, uri) = state_at_version(Some(1));
+            state.record_received_version(&uri, ReceivedVersion::new(2));
+            let started = tokio::time::Instant::now();
+
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                state.remove_document(&uri);
+                state.forget_received_version(&uri);
+            });
+
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert!(started.elapsed() >= WAIT);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_change_committed_during_the_wait_settles() {
+            let (state, uri) = state_at_version(Some(1));
+            state.record_received_version(&uri, ReceivedVersion::new(2));
+
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                commit_version(&state, &uri, 2);
+            });
+
+            assert_eq!(outcome, PendingChange::Settled);
         }
     }
 }

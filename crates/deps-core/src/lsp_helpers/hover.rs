@@ -31,6 +31,7 @@ use super::{
     escape_markdown, in_use_version, latest_verdict, markdown_code_span, position_in_range,
     resolve_in_use_version, resolve_scan_outcome,
 };
+use crate::VersionOverride;
 use crate::github::normalize_tag;
 
 /// Bounds how long [`generate_hover`] *waits* for the spawned deps.dev trust-signal
@@ -155,7 +156,8 @@ where
     let mut markdown = HoverMarkdown::new();
     push_header_hover_section(&mut markdown, dep, url.as_deref());
 
-    // A version selector is not a version in use: no `Current`, cooldown, hold or OSV verdict.
+    // A version selector is not a version in use: no `Current`, `Latest`, cooldown, hold or
+    // OSV verdict. A `Latest` without its verdict could advertise a flagged release.
     let checked = declares_checked_version(dep);
     let resolved = current_version_text(dep, &key, &versions, formatter).filter(|_| checked);
     push_current_or_requirement_hover_section(&mut markdown, dep, resolved);
@@ -197,7 +199,7 @@ where
         });
     push_latest_hover_section(
         &mut markdown,
-        latest_line,
+        checked_latest,
         freshness,
         now,
         precedence,
@@ -926,6 +928,16 @@ fn push_provenance_hover_section(
             markdown.push_static(" (from ");
             markdown.push_code(scm.as_ref(), FieldKind::Name);
             markdown.push_static(")\n\n");
+        }
+        Some(HoverProvenance::Overridden(VersionOverride::Replaced { module, version })) => {
+            markdown.push_static("Replaced by ");
+            markdown.push_code(module.as_str(), FieldKind::Name);
+            markdown.push_static(" ");
+            markdown.push_code(version.as_str(), FieldKind::Version);
+            markdown.push_static("\n\n");
+        }
+        Some(HoverProvenance::Overridden(VersionOverride::Excluded)) => {
+            markdown.push_static("Excluded: the build does not use this version\n\n");
         }
     }
 }

@@ -1,13 +1,16 @@
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
+    HoverProvenance, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
+    RequirementResolution, SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
 };
 use deps_core::osv::NonPublicRoute;
 use deps_core::parser::DependencySource;
-use deps_core::{ConcreteVersion, InvalidPackageName, PackageName};
+use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName};
 
 use crate::types::{GoDependency, GoDirective};
+
+/// The suffix of a v2 or later module version whose module has no `go.mod`.
+const INCOMPATIBLE: &str = "+incompatible";
 
 /// Exact/pseudo-version comparison shared by `version_satisfies_requirement` and
 /// [`GoFormatter::compile_bounded_requirement`]'s matcher — Go module requirements are exact pins
@@ -67,6 +70,20 @@ impl VersionGrammar for GoGrammar {
     /// pre-release exclusion semantics to opt into (#299).
     fn strict_prerelease_exclusion(&self, _: &String) -> bool {
         false
+    }
+}
+
+/// A module required as `+incompatible` stays one on its next v2+ version, which an OSV
+/// `fixed` event may name without the marker; `go` rejects the bare spelling.
+fn keep_incompatible_marker(version: String, current: &str) -> String {
+    if !current.ends_with(INCOMPATIBLE) || version.contains('+') {
+        return version;
+    }
+    let marked = format!("{version}{INCOMPATIBLE}");
+    if deps_core::lsp_helpers::concrete_pin_version(&marked, EcosystemId::Go).is_some() {
+        marked
+    } else {
+        version
     }
 }
 
@@ -226,6 +243,25 @@ impl OsvNaming for GoFormatter {
 impl DependencyFormatter for GoFormatter {
     type Dep = GoDependency;
 
+    fn format_version_replacing_for(
+        &self,
+        _dep: &GoDependency,
+        version: &ConcreteVersion,
+        current: &str,
+    ) -> String {
+        keep_incompatible_marker(self.format_version_for_text_edit(version), current)
+    }
+
+    fn spell_fix_target(&self, dep: &GoDependency, version: ConcreteVersion) -> ConcreteVersion {
+        match &dep.version {
+            Some(current) => ConcreteVersion::new(keep_incompatible_marker(
+                version.into_string(),
+                current.as_str(),
+            )),
+            None => version,
+        }
+    }
+
     fn manifest_requirement_is_resolved_version(&self, dep: &GoDependency) -> bool {
         // go.mod's `require` line is already the module version selected by
         // Go's MVS, never a range — unlike Cargo/npm. go.sum, by contrast,
@@ -234,13 +270,25 @@ impl DependencyFormatter for GoFormatter {
         // a downgrade can still be recorded there and win naive
         // last-occurrence-wins parsing (#235).
         //
-        // Restricted to `GoDirective::Require`: `exclude`/`replace`
-        // directives are also surfaced as dependencies, but their
-        // `version_requirement()` is not an in-use version (the excluded
-        // version, or the replaced-from version) — treating those as
-        // resolved would fabricate a "current version" claim for a
-        // dependency that isn't actually pinned there (#235 review).
-        dep.directive == GoDirective::Require
+        // Restricted to the versions the build uses: treating an excluded or replaced
+        // version as resolved would fabricate a "current version" claim (#235 review).
+        matches!(
+            dep.directive,
+            GoDirective::Require | GoDirective::ReplaceTarget
+        )
+    }
+
+    fn hover_provenance(&self, dep: &GoDependency) -> Option<HoverProvenance> {
+        match &dep.directive {
+            GoDirective::OverriddenRequire(overridden) => {
+                Some(HoverProvenance::Overridden(overridden.clone()))
+            }
+            GoDirective::Require
+            | GoDirective::ReplaceTarget
+            | GoDirective::Replace
+            | GoDirective::Exclude
+            | GoDirective::Retract => None,
+        }
     }
 
     /// A fail-closed `CustomRegistry` (every `GOPROXY` hop rejected) is an unverified route
@@ -297,6 +345,31 @@ mod tests {
         "v1.2",
         "v1.2.3.4",
     ];
+
+    #[test]
+    fn rewriting_an_incompatible_version_keeps_the_marker_go_requires() {
+        let dep = go_dep(GoDirective::Require, "v3.2.1+incompatible");
+        for (version, current, expected) in [
+            ("v3.2.2", "v3.2.1+incompatible", "v3.2.2+incompatible"),
+            (
+                "v4.0.0+incompatible",
+                "v3.2.1+incompatible",
+                "v4.0.0+incompatible",
+            ),
+            ("v1.9.0", "v3.2.1+incompatible", "v1.9.0"),
+            ("v3.2.2", "v3.2.1", "v3.2.2"),
+        ] {
+            assert_eq!(
+                GoFormatter.format_version_replacing_for(
+                    &dep,
+                    &ConcreteVersion::new(version),
+                    current
+                ),
+                expected,
+                "{current} -> {version}"
+            );
+        }
+    }
 
     #[test]
     fn candidate_set_agrees_with_the_matcher() {

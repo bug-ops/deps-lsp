@@ -124,7 +124,8 @@ pub fn exit_code(
 /// it out of this exemption list regressed a scenario that exited clean before that change) —
 /// [`Outcome::Skipped`] with reason [`SkipReason::NotInGroup`], an update `--group` left out
 /// on purpose — or [`Outcome::Skipped`] with reason [`SkipReason::VersionSelector`], a
-/// declaration that is never rewritten (go.mod's `exclude` and `replace`).
+/// version that is not in use, or [`SkipReason::ReplacementPin`], a go.mod `replace` target
+/// that bulk updates never move.
 /// `1` if at least one item is
 /// [`Outcome::Skipped`] with reason [`SkipReason::NotSafelyEditable`],
 /// [`Outcome::RequiresLockfileUpdate`], or [`Outcome::Unfixable`] — these represent something

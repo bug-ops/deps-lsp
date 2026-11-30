@@ -698,7 +698,8 @@ pub enum UpdateCandidate {
 ///
 /// A dependency that is [`RewriteRestriction::OneOfMultipleConstraints`] is reported as
 /// [`UnplannableReason::MultipleConstraints`] and never planned; a
-/// [`RewriteRestriction::VersionSelector`] one is not a candidate at all.
+/// [`RewriteRestriction::VersionSelector`] or [`RewriteRestriction::ReplacementPin`] one is not
+/// a candidate at all.
 #[must_use]
 pub fn collect_update_candidates<P, F>(
     parse_result: &P,
@@ -902,8 +903,10 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             Some(RewriteRestriction::OneOfMultipleConstraints) => {
                 return unplannable(key, UnplannableReason::MultipleConstraints);
             }
-            // Nothing to bring up to date, so not a candidate at all.
-            Some(RewriteRestriction::VersionSelector) => return None,
+            // Nothing a bulk update may move, so not a candidate at all.
+            Some(RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin) => {
+                return None;
+            }
             None => {}
         }
 
@@ -1392,9 +1395,12 @@ pub enum VulnFixSkip {
     /// applying it. [`plan_verified_fix`] and [`plan_vulnerability_fix`] never return this: a
     /// per-position code action may still apply the fix.
     MultipleConstraints,
-    /// The declared version is a [`RewriteRestriction::VersionSelector`], which no writer
-    /// rewrites.
+    /// The declared version is a [`RewriteRestriction::VersionSelector`], not the version in
+    /// use (a go.mod `exclude` or `replace` selects or overrides it), so no writer rewrites it.
     VersionSelector,
+    /// The declared version is a [`RewriteRestriction::ReplacementPin`], which a bulk writer
+    /// never moves.
+    ReplacementPin,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -1942,7 +1948,7 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
         return Err(VulnFixSkip::UnresolvedPlaceholder);
     }
 
-    let fix_concrete = ConcreteVersion::new(version_native);
+    let fix_concrete = formatter.spell_fix_target(dep, ConcreteVersion::new(version_native));
     let requirement_already_resolves_to_fix =
         dep.version_requirement().is_some_and(|version_req| {
             formatter.requirement_already_resolves_to(version_req, &fix_concrete)
@@ -1979,7 +1985,7 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
         // above, not a resolved pinned version — `PlannedUpdate::current` documents only the
         // latter, so this caller has none to report.
         current: PlannedCurrent::Unresolved,
-        target: ConcreteVersion::new(version_native),
+        target: fix_concrete,
         edit: ManifestEdit {
             range: version_range,
             new_text,

@@ -529,8 +529,8 @@ View the HTML report at `target/criterion/report/index.html`.
 `EcosystemFormatter`) — and its public `lsp_helpers` / `completion` helper functions — are typed
 directly against `tower_lsp_server::ls_types` types. `tower-lsp-server` is pinned pre-1.0, so a
 `tower-lsp-server` minor bump (e.g. 0.23 → 0.24) is not an implementation detail `deps-core` can
-absorb silently — it forces a breaking release of `deps-core`: a minor version bump while
-`deps-core` itself remains pre-1.0, a major version bump once `deps-core` reaches 1.0.
+absorb silently — it forces a breaking release of `deps-core`, which takes a major version bump
+like any other breaking change to a published crate's public API.
 
 If you implement `Ecosystem` outside this workspace, depend on the exact matching
 `tower-lsp-server` version via `deps_core::tower_lsp_server` rather than adding your own separate

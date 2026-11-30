@@ -654,7 +654,8 @@ impl AheadProof {
     }
 }
 
-/// An extra, provenance-explaining line of a dependency's hover.
+/// An extra hover line explaining where a dependency's data comes from, or why its declared
+/// version is not the one in use.
 ///
 /// Returned by
 /// [`DependencyFormatter::hover_provenance`](super::DependencyFormatter::hover_provenance). The
@@ -676,6 +677,8 @@ pub enum HoverProvenance {
         /// The source-control URL as written, credential-redacted.
         scm: crate::redact::RedactedUrl,
     },
+    /// A declared version the build does not use, with what it uses instead.
+    Overridden(crate::VersionOverride),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

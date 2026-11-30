@@ -51,17 +51,11 @@ status: active
    secret-holding type never exposes a plain string accessor, and `Debug`
    always redacts.
 
-7. **Pre-1.0 means clean breaks.** Before v1.0.0, correctness and clarity win
-   over backward compatibility — breaking changes are made directly and
-   documented in `CHANGELOG.md`, not hidden behind deprecation shims. This
-   principle is historical once v1.0.0 ships and applies only to changes made
-   before that release.
+7. **Retired.** The number is not reused, so references to other principles stay valid.
 
-8. **Post-1.0 breaking-change policy.** Starting with the v1.0.0 release and
-   every release after it, this project's 16 published crates (`deps-core` + 14
-   `deps-<ecosystem>` crates + `deps-lsp`) are a compatibility contract with
-   downstream consumers, and a breaking change is no longer a same-version
-   edit:
+8. **Breaking-change policy.** This project's 16 published crates (`deps-core` +
+   14 `deps-<ecosystem>` crates + `deps-lsp`) are a compatibility contract with
+   downstream consumers, and a breaking change is not a same-version edit:
    - Any breaking change to a published crate's public API requires a major
      version bump (standard semver) for that crate.
    - Breaking changes are documented in `CHANGELOG.md` under a clearly

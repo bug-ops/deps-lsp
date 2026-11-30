@@ -567,10 +567,14 @@ pub enum SkipReason {
     /// `--group <name>` selected a group and this update falls outside it (spec 104 FR-017):
     /// a deliberate exclusion, exit-neutral.
     NotInGroup,
-    /// (`--security-only`) The declared version selects a specific release
-    /// ([`deps_core::RewriteRestriction::VersionSelector`], e.g. go.mod's `exclude`), so there
-    /// is no requirement to remediate: explained and skipped, exit-neutral.
+    /// (`--security-only`) The declared version is not the version in use
+    /// ([`deps_core::RewriteRestriction::VersionSelector`]: a go.mod `exclude` or `replace`
+    /// selects or overrides it), so there is nothing to remediate: skipped, exit-neutral.
     VersionSelector,
+    /// (`--security-only`) The vulnerable version pins the target of a go.mod `replace`
+    /// ([`deps_core::RewriteRestriction::ReplacementPin`]), which bulk updates never move: the
+    /// item carries the fix version for a manual edit, exit-neutral.
+    ReplacementPin,
 }
 
 /// Why a `--security-only` candidate could not be fixed.
@@ -764,7 +768,8 @@ impl PlannedUpdateItem {
                 | SkipReason::WithinNativeCooldown
                 | SkipReason::OverlapsAnotherEdit
                 | SkipReason::NotInGroup
-                | SkipReason::VersionSelector => false,
+                | SkipReason::VersionSelector
+                | SkipReason::ReplacementPin => false,
                 SkipReason::NotSafelyEditable(_) => true,
             },
             Outcome::RequiresLockfileUpdate { .. } | Outcome::Unfixable(_) => true,
@@ -876,8 +881,12 @@ impl PlannedUpdateItem {
             Outcome::Skipped {
                 reason: SkipReason::VersionSelector,
                 ..
+            } => "not the version in use: a go.mod exclude or replace selects or overrides it",
+            Outcome::Skipped {
+                reason: SkipReason::ReplacementPin,
+                ..
             } => {
-                "the declared version selects a specific release (for example go.mod's exclude or replace) and is never rewritten"
+                "pins the module of a go.mod replace directive; bulk updates never move it: edit the replace line (or use the editor's per-line action)"
             }
             Outcome::RequiresLockfileUpdate { .. } => {
                 "declared requirement already admits the fix target, but the lock file still resolves a vulnerable version; update the lock file"
