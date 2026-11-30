@@ -257,7 +257,7 @@ impl PypiVersion {
         self
     }
 
-    /// Check if this version is a prerelease (alpha, beta, rc).
+    /// Check if this version is a prerelease (alpha, beta, rc, or development release).
     ///
     /// Uses PEP 440 version parsing for accurate prerelease detection.
     ///
@@ -270,11 +270,13 @@ impl PypiVersion {
     /// let alpha = PypiVersion::available("1.0.0a1".into());
     /// let beta = PypiVersion::available("1.0.0b2".into());
     /// let rc = PypiVersion::available("1.0.0rc1".into());
+    /// let dev = PypiVersion::available("1.0.0.dev1".into());
     ///
     /// assert!(!stable.is_prerelease());
     /// assert!(alpha.is_prerelease());
     /// assert!(beta.is_prerelease());
     /// assert!(rc.is_prerelease());
+    /// assert!(dev.is_prerelease());
     /// ```
     ///
     /// Do not rename or remove this method without updating the
@@ -286,7 +288,7 @@ impl PypiVersion {
         use std::str::FromStr;
 
         Version::from_str(self.version.as_str())
-            .map(|v| v.is_pre())
+            .map(|v| v.any_prerelease())
             .unwrap_or(false)
     }
 }
