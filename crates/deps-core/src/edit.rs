@@ -904,6 +904,7 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             }
             // Nothing to bring up to date, so not a candidate at all.
             Some(RewriteRestriction::VersionSelector) => return None,
+            Some(RewriteRestriction::ReplacementPin) => todo!(),
             None => {}
         }
 
@@ -1395,6 +1396,9 @@ pub enum VulnFixSkip {
     /// The declared version is a [`RewriteRestriction::VersionSelector`], which no writer
     /// rewrites.
     VersionSelector,
+    /// The declared version is a [`RewriteRestriction::ReplacementPin`], which a bulk writer
+    /// never moves.
+    ReplacementPin,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories

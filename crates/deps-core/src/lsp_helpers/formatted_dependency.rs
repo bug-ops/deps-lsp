@@ -357,6 +357,7 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
                 Err(VulnFixSkip::MultipleConstraints)
             }
             Some(RewriteRestriction::VersionSelector) => Err(VulnFixSkip::VersionSelector),
+            Some(RewriteRestriction::ReplacementPin) => todo!(),
             None => Ok(planned),
         }
     }

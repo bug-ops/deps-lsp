@@ -266,8 +266,8 @@ pub use ecosystem::{
     DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
     InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource, OwnerReach, ParseResult,
     ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass,
-    RewriteRestriction, TypedEcosystem, UserHome, WatchedConfig, WatchedConfigEffect, normal_kind,
-    parse_manifest_blocking, parse_manifest_now,
+    RewriteRestriction, TypedEcosystem, UserHome, VersionOverride, WatchedConfig,
+    WatchedConfigEffect, normal_kind, parse_manifest_blocking, parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{

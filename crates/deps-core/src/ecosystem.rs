@@ -725,6 +725,22 @@ pub const fn normal_kind<T: ?Sized>(_dependency: &T) -> Option<DependencyKind> {
     Some(DependencyKind::Normal)
 }
 
+/// What the build uses instead of a declared version.
+///
+/// Exhaustive by design: adding a variant must break every `match` on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VersionOverride {
+    /// Another module version is built in its place.
+    Replaced {
+        /// The module that is built.
+        module: crate::PackageName,
+        /// The version of that module that is built.
+        version: crate::VersionReq,
+    },
+    /// The declared version is excluded from the build.
+    Excluded,
+}
+
 /// Why a writer must not rewrite a dependency's declared requirement.
 ///
 /// Reported through [`Dependency::rewrite_restriction`];
@@ -739,9 +755,17 @@ pub enum RewriteRestriction {
     /// `exclude` and the left side of `replace`), not a requirement to keep current; moving it
     /// would change what the directive applies to.
     VersionSelector,
+    /// The declared version pins what a module is replaced with.
+    ReplacementPin,
 }
 
 impl RewriteRestriction {
+    /// Whether the declaration reaches the bulk planner.
+    #[must_use]
+    pub const fn is_bulk_candidate(self) -> bool {
+        todo!()
+    }
+
     /// Whether even a per-position code action, where the user picks the single occurrence,
     /// must leave the declaration alone. Bulk writers never rewrite a restricted declaration.
     ///
@@ -758,6 +782,7 @@ impl RewriteRestriction {
         match self {
             Self::OneOfMultipleConstraints => false,
             Self::VersionSelector => true,
+            Self::ReplacementPin => todo!(),
         }
     }
 
@@ -780,6 +805,7 @@ impl RewriteRestriction {
         match self {
             Self::OneOfMultipleConstraints => true,
             Self::VersionSelector => false,
+            Self::ReplacementPin => todo!(),
         }
     }
 }

@@ -676,6 +676,8 @@ pub enum HoverProvenance {
         /// The source-control URL as written, credential-redacted.
         scm: crate::redact::RedactedUrl,
     },
+    /// The build does not use the declared version.
+    Overridden(crate::VersionOverride),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

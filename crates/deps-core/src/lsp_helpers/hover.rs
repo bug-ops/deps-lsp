@@ -927,6 +927,7 @@ fn push_provenance_hover_section(
             markdown.push_code(scm.as_ref(), FieldKind::Name);
             markdown.push_static(")\n\n");
         }
+        Some(HoverProvenance::Overridden(_)) => todo!(),
     }
 }
 

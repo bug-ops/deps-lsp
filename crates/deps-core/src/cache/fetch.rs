@@ -1155,6 +1155,30 @@ impl HttpCache {
             .await
     }
 
+    /// Same as [`Self::get_transport_only_workspace_with_headers`], but takes an explicit
+    /// [`BodyLimit`] instead of [`BodyLimit::DEFAULT`].
+    ///
+    /// For a repository-declared registry whose legitimate payload exceeds the default cap.
+    /// Every redirect hop is still re-classified against the live
+    /// [`crate::net_policy::RegistryAccessPolicy`], and the body is never entry-cached.
+    ///
+    /// # Security
+    ///
+    /// **This method must never carry a credential**, for the reason given on
+    /// [`Self::get_transport_only_workspace_with_headers`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_transport_only_with_headers`].
+    pub async fn get_transport_only_workspace_with_headers_limited(
+        &self,
+        _url: &str,
+        _extra_headers: &[RequestHeader],
+        _limit: BodyLimit,
+    ) -> Result<Bytes> {
+        todo!("#2240")
+    }
+
     /// Same as [`Self::get_transport_only_with_headers_limited`], but additionally
     /// stops any redirect hop that does not match `trusted_origin` via
     /// [`crate::net_policy::is_trusted_prefix`]

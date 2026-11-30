@@ -1582,7 +1582,11 @@ require (
         let content = "replace (\n\texample.com/a => ../a\n)\nrequire example.com/b v1.0.0\nexclude example.com/c v0.1.0\n";
         let result = parse_go_mod(content, &test_uri()).unwrap();
 
-        let directives: Vec<_> = result.dependencies.iter().map(|d| d.directive).collect();
+        let directives: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.directive.clone())
+            .collect();
         assert_eq!(
             directives,
             [

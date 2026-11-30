@@ -545,6 +545,7 @@ fn classify_vulnerable_dependency(
         }
         // #1779: a commit pin whose fix version has no release tag in a complete tag list is
         // never a lockfile-only update — the requirement does not already admit the fix.
+        Err(VulnFixSkip::ReplacementPin) => todo!(),
         Err(VulnFixSkip::NoReleaseTagForFix) => unfixable_item(
             dep,
             current,
