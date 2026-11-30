@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **behavior**: `deps-lsp` and `deps-cli` persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it (#2208, #2248)
 - **deps-core**, **deps-cli**: `PackageVersions::publish_times` is `Arc<[ReleaseAge]>`, and `update::NativeHoldNote` is replaced by `ReleaseAgeNote` in `PlannedUpdateItem::release_age_note` (#2228, #2248)
 - **deps-lsp**: `ServerState::with_registry_environment` is no longer public; use `ServerState::from_env_source` (#2208, #2248)
+- **deps-cli**: `CheckArgs` and `UpdateArgs` gain the public field `cache_persistence`, breaking struct-literal construction outside the crate (#2208, #2248)
+- **deps-core**: the `DependencyGate` trait gains `requirement_status_against` (#2228, #2248)
 - **deps-core**, **deps-cli**: `RewriteRestriction`, `edit::VulnFixSkip` and `update::SkipReason` gain `VersionSelector` (#2226, #2237)
 - **deps-cli**: `LockfileFix::cooldown_held`, `LockfileState::HeldByCooldown` and `UnfixableReason::ResolvesWithinCooldown` carry `HeldRelease`, and `HeldVersion` gains `cause` (#2212, #2237)
 - **deps-core**: `collect_update_all_edits` takes `reparse`, `update_all_lens` replaces the `generate_code_lenses`/`code_lenses` path, `collect_update_edits` is removed, and `UnplannableReason` and `VulnFixSkip` gain `MultipleConstraints` (#2192, #2196, #2224)
