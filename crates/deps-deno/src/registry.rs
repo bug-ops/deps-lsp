@@ -10,9 +10,9 @@
 use crate::specifier::{Scheme, is_dot_prefixed, split_scheme, split_scoped};
 use crate::types::{DenoMetadata, JsrPackage, JsrVersion};
 use deps_core::{
-    DependencySource, DepsError, EgressTier, FreshnessSettings, HttpCache, Metadata, PackageName,
-    Registry, RegistryEndpoint, Result, Version, VersionReq, lsp_helpers::warn_rejected_value,
-    not_found_or as core_not_found_or,
+    DependencySource, DepsError, EgressTier, FetchDeadline, FreshnessSettings, HttpCache, Metadata,
+    PackageName, PublishTimeDemand, Registry, RegistryEndpoint, Result, Version, VersionReq,
+    lsp_helpers::warn_rejected_value, not_found_or as core_not_found_or,
 };
 use deps_npm::NpmRegistry;
 use serde::Deserialize;
@@ -620,6 +620,30 @@ impl Registry for DenoRegistry {
                     Registry::get_versions_from(&self.npm, &bare, source, freshness).await
                 }
                 DenoRoute::Jsr { .. } => self.get_versions_with(name, freshness).await,
+            }
+        })
+    }
+
+    /// Forwards `npm:` names to [`NpmRegistry`] so its publish-time wait honors `deadline`
+    /// (#2227). `demand` is passed through too, though no `deno.json` dependency raises one.
+    /// `jsr:` has nothing optional to cut short and keeps `get_versions_from`.
+    fn get_versions_within<'a>(
+        &'a self,
+        name: &'a PackageName,
+        source: &'a deps_core::DependencySource,
+        freshness: FreshnessSettings,
+        demand: PublishTimeDemand,
+        deadline: FetchDeadline,
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
+        Box::pin(async move {
+            match route(name)? {
+                DenoRoute::Npm { bare } => {
+                    Registry::get_versions_within(
+                        &self.npm, &bare, source, freshness, demand, deadline,
+                    )
+                    .await
+                }
+                DenoRoute::Jsr { .. } => self.get_versions_from(name, source, freshness).await,
             }
         })
     }
