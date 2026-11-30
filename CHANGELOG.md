@@ -53,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: std-only Windows `CacheDir::open` for the disk cache, relying on the per-user `%LOCALAPPDATA%` ACL (#2145, #2149)
 
 ### Fixed
+- **deps-core**: the disk cache keeps the validation time of new entries on Linux SMB mounts (#2254, #2255, #2262)
+- **deps-core**: the disk cache announces itself once per process and target, also after toggling `cache.persistence` (#2244, #2262)
+- **deps-core**: response bodies are no longer copied and hashed on async workers when written to the disk cache (#2243, #2262)
+- **deps-npm**: the freshness cooldown also dates releases from registries you declare yourself, such as in `~/.npmrc`, and holds them when that lookup fails (#2252, #2262)
 - **deps-go**: `go.mod` findings describe the version the build selects: `replace` targets are checked and left out of bulk updates, and replaced or excluded requirements are not judged (#2242, #2257)
 - **deps-npm**: registries declared in `~/.npmrc` or by a project read full packuments up to 96 MiB, like the public registry (#2240, #2257)
 - **deps-lsp**: completion no longer returns edits computed for text superseded by a pending `didChange` (#2238, #2257)

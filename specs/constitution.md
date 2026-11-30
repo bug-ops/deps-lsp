@@ -24,7 +24,7 @@ status: active
    is treated as incomplete, not merely a follow-up.
 
 2. **`EcosystemId` matches are exhaustive.** Code that branches on ecosystem
-   identity must match `EcosystemId` exhaustively so adding a 15th ecosystem
+   identity must match `EcosystemId` exhaustively so adding a new ecosystem
    is a compile error at every call site, not a silent fallthrough — an
    incomplete match on ecosystem identity was a real bug class (issue #118).
    Whether any *other* enum should be exhaustive or `#[non_exhaustive]` is a
@@ -53,9 +53,10 @@ status: active
 
 7. **Retired.** The number is not reused, so references to other principles stay valid.
 
-8. **Breaking-change policy.** This project's 16 published crates (`deps-core` +
-   14 `deps-<ecosystem>` crates + `deps-lsp`) are a compatibility contract with
-   downstream consumers, and a breaking change is not a same-version edit:
+8. **Breaking-change policy.** All of this project's published crates (every
+   workspace crate with `publish = true` in its `Cargo.toml`) are a
+   compatibility contract with downstream consumers, and a breaking change is
+   not a same-version edit:
    - Any breaking change to a published crate's public API requires a major
      version bump (standard semver) for that crate.
    - Breaking changes are documented in `CHANGELOG.md` under a clearly

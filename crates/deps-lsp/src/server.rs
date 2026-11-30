@@ -2637,6 +2637,29 @@ mod tests {
         (service, methods)
     }
 
+    /// A current-thread runtime with one blocking thread, so [`hold_blocking_pool`] can stall
+    /// every parse offloaded after it.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
+    fn run_with_one_blocking_thread(test: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    /// Occupies that thread until the returned sender is dropped. Without it, a parse can finish
+    /// before the first poll of its handle, and the future under test is never seen pending.
+    /// Release it right after that poll: an unpolled future cannot commit, and the command under
+    /// test needs the pool.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
+    fn hold_blocking_pool() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        drop(tokio::task::spawn_blocking(move || held.recv()));
+        release
+    }
+
     /// Runs `command` on the committed version 1, again while a `didChange` to version 2 has
     /// been dispatched (polled once) but not committed, and again after a close and a reload.
     #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
@@ -2665,6 +2688,7 @@ mod tests {
         assert_eq!(next(methods).await, "workspace/applyEdit", "control");
 
         let content = backend.state.get_document(uri).unwrap().content.clone();
+        let parse_held = hold_blocking_pool();
         let mut change = Box::pin(backend.did_change(DidChangeTextDocumentParams {
             text_document: VersionedTextDocumentIdentifier {
                 uri: uri.clone(),
@@ -2677,6 +2701,7 @@ mod tests {
             }],
         }));
         assert_matches!(futures::poll!(change.as_mut()), std::task::Poll::Pending);
+        drop(parse_held);
         assert_eq!(
             backend.state.get_document(uri).unwrap().version,
             Some(1),
@@ -6702,108 +6727,118 @@ let package = Package(
 
         /// #2211: a `didChange` that is received but still parsing leaves the committed version
         /// unchanged, so the command must compare against the received one.
-        #[tokio::test]
-        async fn test_execute_command_update_all_outdated_refuses_while_a_change_is_pending() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let (service, mut methods) = answering_client(Default::default()).await;
-            let backend = service.inner();
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let doc_state = outdated_serde_document(backend, &url).await;
+        #[test]
+        fn test_execute_command_update_all_outdated_refuses_while_a_change_is_pending() {
+            run_with_one_blocking_thread(async {
+                let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+                let (service, mut methods) = answering_client(Default::default()).await;
+                let backend = service.inner();
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let doc_state = outdated_serde_document(backend, &url).await;
 
-            assert_pending_change_refuses_command(
-                backend,
-                &mut methods,
-                &uri,
-                command_params(&uri),
-                "deps-lsp: the document changed, no dependency updates were applied; run the command again",
-                || {
-                    backend
-                        .state
-                        .update_document(uri.clone(), doc_state.clone());
-                },
-            )
-            .await;
+                assert_pending_change_refuses_command(
+                    backend,
+                    &mut methods,
+                    &uri,
+                    command_params(&uri),
+                    "deps-lsp: the document changed, no dependency updates were applied; run the command again",
+                    || {
+                        backend
+                            .state
+                            .update_document(uri.clone(), doc_state.clone());
+                    },
+                )
+                .await;
+            });
         }
 
         /// #2211: a client that could reject a stale versioned edit itself is refused the same
         /// way, so the user gets one behaviour and one message.
-        #[tokio::test]
-        async fn test_execute_command_update_all_outdated_refuses_a_document_changes_client() {
-            use tower_lsp_server::ls_types::{
-                ClientCapabilities, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
-            };
+        #[test]
+        fn test_execute_command_update_all_outdated_refuses_a_document_changes_client() {
+            run_with_one_blocking_thread(async {
+                use tower_lsp_server::ls_types::{
+                    ClientCapabilities, WorkspaceClientCapabilities,
+                    WorkspaceEditClientCapabilities,
+                };
 
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let (service, mut methods) = answering_client(ClientCapabilities {
-                workspace: Some(WorkspaceClientCapabilities {
-                    workspace_edit: Some(WorkspaceEditClientCapabilities {
-                        document_changes: Some(true),
+                let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+                let (service, mut methods) = answering_client(ClientCapabilities {
+                    workspace: Some(WorkspaceClientCapabilities {
+                        workspace_edit: Some(WorkspaceEditClientCapabilities {
+                            document_changes: Some(true),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .await;
-            let backend = service.inner();
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let doc_state = outdated_serde_document(backend, &url).await;
+                })
+                .await;
+                let backend = service.inner();
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let doc_state = outdated_serde_document(backend, &url).await;
 
-            assert_pending_change_refuses_command(
-                backend,
-                &mut methods,
-                &uri,
-                command_params(&uri),
-                "deps-lsp: the document changed, no dependency updates were applied; run the command again",
-                || {
-                    backend
-                        .state
-                        .update_document(uri.clone(), doc_state.clone());
-                },
-            )
-            .await;
+                assert_pending_change_refuses_command(
+                    backend,
+                    &mut methods,
+                    &uri,
+                    command_params(&uri),
+                    "deps-lsp: the document changed, no dependency updates were applied; run the command again",
+                    || {
+                        backend
+                            .state
+                            .update_document(uri.clone(), doc_state.clone());
+                    },
+                )
+                .await;
+            });
         }
 
         /// #2211: `didOpen` records its version too, so a command refuses while the opened text
         /// is still parsing over an older committed state.
-        #[tokio::test]
-        async fn test_execute_command_update_all_outdated_refuses_while_an_open_is_pending() {
-            use tower_lsp_server::ls_types::{DidOpenTextDocumentParams, TextDocumentItem};
+        #[test]
+        fn test_execute_command_update_all_outdated_refuses_while_an_open_is_pending() {
+            run_with_one_blocking_thread(async {
+                use tower_lsp_server::ls_types::{DidOpenTextDocumentParams, TextDocumentItem};
 
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let (service, mut methods) = answering_client(Default::default()).await;
-            let backend = service.inner();
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let doc_state = outdated_serde_document(backend, &url).await;
-            let content = doc_state.content.clone();
-            backend.state.update_document(uri.clone(), doc_state);
+                let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+                let (service, mut methods) = answering_client(Default::default()).await;
+                let backend = service.inner();
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let doc_state = outdated_serde_document(backend, &url).await;
+                let content = doc_state.content.clone();
+                backend.state.update_document(uri.clone(), doc_state);
 
-            let mut open = Box::pin(backend.did_open(DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri: uri.clone(),
-                    language_id: "toml".into(),
-                    version: 2,
-                    text: format!("\n\n{content}"),
-                },
-            }));
-            assert_matches!(futures::poll!(open.as_mut()), std::task::Poll::Pending);
-            assert_eq!(
-                backend.state.get_document(&uri).unwrap().version,
-                Some(1),
-                "premise: the open is not committed"
-            );
+                let parse_held = hold_blocking_pool();
 
-            assert_eq!(
-                backend.execute_command(command_params(&uri)).await,
-                Ok(None)
-            );
-            assert_eq!(
-                methods.recv().await.unwrap(),
-                "deps-lsp: the document changed, no dependency updates were applied; run the command again"
-            );
+                let mut open = Box::pin(backend.did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: "toml".into(),
+                        version: 2,
+                        text: format!("\n\n{content}"),
+                    },
+                }));
+                assert_matches!(futures::poll!(open.as_mut()), std::task::Poll::Pending);
+                drop(parse_held);
+                assert_eq!(
+                    backend.state.get_document(&uri).unwrap().version,
+                    Some(1),
+                    "premise: the open is not committed"
+                );
+
+                assert_eq!(
+                    backend.execute_command(command_params(&uri)).await,
+                    Ok(None)
+                );
+                assert_eq!(
+                    methods.recv().await.unwrap(),
+                    "deps-lsp: the document changed, no dependency updates were applied; run the command again"
+                );
+            });
         }
 
         /// Regression coverage for issue #1382: `apply_batch_edit`'s
@@ -7202,55 +7237,57 @@ let package = Package(
         }
 
         /// #2211: same as the update-all case, for the command that had no re-check at all.
-        #[tokio::test]
+        #[test]
         #[cfg(not(windows))]
-        async fn test_execute_command_pin_all_to_sha_refuses_while_a_change_is_pending() {
-            let (service, mut methods) = answering_client(Default::default()).await;
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.github/workflows/ci.yml",
-            ));
-            let content = "steps:\n  - uses: actions/checkout@v4\n";
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            seed_gha_tag_index(
-                ecosystem.as_ref(),
-                "actions/checkout",
-                "v4",
-                &"a".repeat(40),
-            );
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(gha_edit_count(parse_result.as_ref()), 1);
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
+        fn test_execute_command_pin_all_to_sha_refuses_while_a_change_is_pending() {
+            run_with_one_blocking_thread(async {
+                let (service, mut methods) = answering_client(Default::default()).await;
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/repo/.github/workflows/ci.yml",
+                ));
+                let content = "steps:\n  - uses: actions/checkout@v4\n";
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                seed_gha_tag_index(
+                    ecosystem.as_ref(),
+                    "actions/checkout",
+                    "v4",
+                    &"a".repeat(40),
+                );
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(
+                        content,
+                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(gha_edit_count(parse_result.as_ref()), 1);
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.set_version(Some(1));
+                doc_state.set_loaded();
 
-            assert_pending_change_refuses_command(
-                backend,
-                &mut methods,
-                &uri,
-                command_params(&uri),
-                "deps-lsp: the document changed, no SHA pins were applied; run the command again",
-                || {
-                    backend
-                        .state
-                        .update_document(uri.clone(), doc_state.clone());
-                },
-            )
-            .await;
+                assert_pending_change_refuses_command(
+                    backend,
+                    &mut methods,
+                    &uri,
+                    command_params(&uri),
+                    "deps-lsp: the document changed, no SHA pins were applied; run the command again",
+                    || {
+                        backend
+                            .state
+                            .update_document(uri.clone(), doc_state.clone());
+                    },
+                )
+                .await;
+            });
         }
 
         /// Message-capture regression (issue #1199): `pinAllToSha` has the same

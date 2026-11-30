@@ -5,12 +5,13 @@
 
 use super::dir::{CacheDir, DiskTierError};
 use super::file_store::{FileStore, WriteResult};
-use super::format::PersistedEntry;
+use super::format::{PendingEntry, PersistedEntry};
 use super::freshness::ValidatedAt;
 use super::key::PersistKey;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -21,6 +22,7 @@ use super::file_store::StoreSeams;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const READ_PERMITS: usize = 8;
 pub(super) const QUEUE_OPS: usize = 256;
+/// Cap on the body bytes of queued operations, which share their buffers with the memory cache.
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const STALE_KEYS_CAP: usize = 4096;
 const BREAKER_LIMIT: u32 = 8;
@@ -41,13 +43,13 @@ pub(super) enum DiskOp {
     /// A `200` response.
     Put {
         key: PersistKey,
-        entry: PersistedEntry,
+        entry: PendingEntry,
         validated_at: ValidatedAt,
     },
     /// A `304`: the entry is unchanged and validated again.
     Validated {
         key: PersistKey,
-        entry: PersistedEntry,
+        entry: PendingEntry,
         validated_at: ValidatedAt,
     },
     /// The disk copy must not be served any more.
@@ -112,6 +114,23 @@ impl StaleKeys {
     }
 }
 
+/// Directories already named by the "using the disk cache" message.
+///
+/// Owned by the `HttpCache` persistence state and shared with every tier it creates, so a
+/// target is announced once even when persistence is toggled off and on.
+#[derive(Debug, Default)]
+pub(super) struct AnnouncedTargets(Mutex<HashSet<PathBuf>>);
+
+impl AnnouncedTargets {
+    fn announce(&self, root: &Path) {
+        let mut targets = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !targets.contains(root) {
+            targets.insert(root.to_path_buf());
+            tracing::info!(path = %root.display(), "using the disk cache");
+        }
+    }
+}
+
 /// What the tier and its writer task share.
 #[derive(Debug)]
 struct Shared {
@@ -119,7 +138,7 @@ struct Shared {
     state: watch::Sender<TierState>,
     queued_bytes: AtomicUsize,
     stale: Mutex<StaleKeys>,
-    announced: AtomicBool,
+    announced: Arc<AnnouncedTargets>,
     #[cfg(test)]
     seams: Arc<StoreSeams>,
 }
@@ -158,9 +177,7 @@ impl Shared {
     }
 
     fn announce(&self) {
-        if !self.announced.swap(true, Ordering::Relaxed) {
-            tracing::info!(path = %self.root.as_path().display(), "using the disk cache");
-        }
+        self.announced.announce(self.root.as_path());
     }
 
     fn open_blocking(&self) -> Result<FileStore, DiskTierError> {
@@ -182,14 +199,14 @@ pub(in crate::cache) struct DiskTier {
 
 impl DiskTier {
     /// A tier rooted at `root`; performs no I/O.
-    pub(super) fn new(root: CacheDir) -> Self {
+    pub(super) fn new(root: CacheDir, announced: Arc<AnnouncedTargets>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 root,
                 state: watch::Sender::new(TierState::Unopened),
                 queued_bytes: AtomicUsize::new(0),
                 stale: Mutex::default(),
-                announced: AtomicBool::new(false),
+                announced,
                 #[cfg(test)]
                 seams: Arc::default(),
             }),
@@ -414,7 +431,7 @@ enum ApplyError {
     Write(io::Error),
 }
 
-fn apply(store: &FileStore, op: &DiskOp, prune: bool) -> Result<Option<WriteResult>, ApplyError> {
+fn apply(store: &FileStore, op: DiskOp, prune: bool) -> Result<Option<WriteResult>, ApplyError> {
     store.verify().map_err(ApplyError::Directory)?;
     if prune {
         prune_quietly(store);
@@ -424,16 +441,18 @@ fn apply(store: &FileStore, op: &DiskOp, prune: bool) -> Result<Option<WriteResu
             key,
             entry,
             validated_at,
-        } => store.put_if_newer(key, entry, *validated_at).map(Some),
+        } => store
+            .put_if_newer(&key, &entry.seal(), validated_at)
+            .map(Some),
         DiskOp::Validated {
             key,
             entry,
             validated_at,
         } => store
-            .restamp_if_matches(key, entry, *validated_at)
+            .restamp_if_matches(&key, &entry.seal(), validated_at)
             .map(Some),
         DiskOp::Remove { key, validated_at } => {
-            store.remove_if_not_newer(key, *validated_at).map(|()| None)
+            store.remove_if_not_newer(&key, validated_at).map(|()| None)
         }
     }
     .map_err(ApplyError::Write)
@@ -474,7 +493,7 @@ async fn write_loop(shared: Arc<Shared>, mut queue: mpsc::Receiver<Queued>) {
         let prune = puts.is_multiple_of(PRUNE_EVERY_PUTS);
         puts = puts.wrapping_add(1);
         let key = op.key().clone();
-        let task = tokio::task::spawn_blocking(move || apply(&store, &op, prune));
+        let task = tokio::task::spawn_blocking(move || apply(&store, *op, prune));
         match task.await {
             Ok(Ok(result)) => {
                 failures = 0;

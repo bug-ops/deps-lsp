@@ -333,8 +333,8 @@ deps-cli check --cache-persistence memory
 
 `--cache-persistence <memory|disk>` works on `check` and `update` and overrides
 `cache.persistence`. Use `memory` in CI, when a run must see a release published in the last few
-minutes, or when the cache directory is on an SMB share or an unverified network filesystem (see
-the network filesystem notes in [Configuration](configuration.md)).
+minutes, or when the cache directory is on a macOS SMB share or an unverified network filesystem
+(see the network filesystem notes in [Configuration](configuration.md#disk-cache)).
 
 > **Warning:** never cache or restore the cache directory across trust boundaries, for example with
 > `actions/cache` in a `pull_request_target` workflow. A restored file is trusted as if this

@@ -10,6 +10,7 @@
 use super::key::PersistKey;
 use crate::cache::MAX_CACHEABLE_ENTRY_BYTES;
 use crate::hash::fnv1a64;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
@@ -125,57 +126,112 @@ pub(super) struct ResponseParts {
     pub(super) etag: Option<String>,
     pub(super) last_modified: Option<String>,
     pub(super) link: Option<String>,
-    pub(super) body: Vec<u8>,
+    pub(super) body: Bytes,
 }
 
 /// A cache entry in its persisted form: key, validators and body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PersistedEntry {
     header: Header,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
-impl PersistedEntry {
-    /// Builds an entry, recording the body length and checksum.
+/// A [`PersistedEntry`] whose caps are checked but whose body is not hashed yet.
+///
+/// Building one copies only the headers and shares the body, so the request path does no work
+/// per body byte; [`Self::seal`] does that work and belongs on a blocking thread (#2243).
+#[derive(Debug, Clone)]
+pub(super) struct PendingEntry {
+    url: String,
+    accept: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    link: Option<String>,
+    body: Bytes,
+}
+
+impl PendingEntry {
+    /// Collects the headers of an entry around a shared body.
     ///
     /// # Errors
     ///
     /// Returns [`EncodeError::Oversized`] when `body` exceeds the cacheable cap and
-    /// [`EncodeError::HeaderTooLarge`] when the serialized header would exceed the 64 KiB cap,
-    /// so every entry that exists can be decoded again.
+    /// [`EncodeError::HeaderTooLarge`] when the serialized header could exceed the 64 KiB cap,
+    /// so every entry that is sealed can be decoded again.
     pub(super) fn new(
         key: &PersistKey,
         headers: StoredHeaders<'_>,
-        body: Vec<u8>,
+        body: Bytes,
     ) -> Result<Self, EncodeError> {
         if body.len() > MAX_CACHEABLE_ENTRY_BYTES {
             return Err(EncodeError::Oversized);
         }
-        let body_len = u64::try_from(body.len()).map_err(|_| EncodeError::Oversized)?;
-        let header = Header {
+        let pending = Self {
             url: key.url().to_owned(),
             accept: key.accept().to_owned(),
             etag: headers.etag.map(str::to_owned),
             last_modified: headers.last_modified.map(str::to_owned),
             link: headers.link.map(str::to_owned),
-            body_len,
-            body_fnv1a64: fnv1a64(&body),
+            body,
         };
-        if serialize_header(&header).len() > MAX_HEADER_LEN {
+        // The longest checksum gives an upper bound on the sealed header.
+        if serialize_header(&pending.header(u64::MAX)).len() > MAX_HEADER_LEN {
             return Err(EncodeError::HeaderTooLarge);
         }
-        Ok(Self { header, body })
+        Ok(pending)
+    }
+
+    /// Hashes the body, completing the entry.
+    #[must_use]
+    pub(super) fn seal(self) -> PersistedEntry {
+        let header = self.header(fnv1a64(&self.body));
+        PersistedEntry {
+            header,
+            body: self.body,
+        }
+    }
+
+    /// The response body.
+    #[must_use]
+    pub(super) fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    fn header(&self, body_fnv1a64: u64) -> Header {
+        Header {
+            url: self.url.clone(),
+            accept: self.accept.clone(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            link: self.link.clone(),
+            // Bounded by MAX_CACHEABLE_ENTRY_BYTES in `new`.
+            body_len: self.body.len() as u64,
+            body_fnv1a64,
+        }
+    }
+}
+
+impl PersistedEntry {
+    /// [`PendingEntry::new`] and [`PendingEntry::seal`] in one step.
+    #[cfg(test)]
+    pub(super) fn new(
+        key: &PersistKey,
+        headers: StoredHeaders<'_>,
+        body: Vec<u8>,
+    ) -> Result<Self, EncodeError> {
+        PendingEntry::new(key, headers, Bytes::from(body)).map(PendingEntry::seal)
     }
 
     /// Serializes the entry into the on-disk layout.
     ///
-    /// [`Self::new`] guarantees the header and body fit their caps, so the output always decodes.
+    /// [`PendingEntry::new`] guarantees the header and body fit their caps, so the output always
+    /// decodes.
     #[must_use]
     pub(super) fn encode(&self) -> Vec<u8> {
         let header = serialize_header(&self.header);
         #[expect(
             clippy::expect_used,
-            reason = "Self::new bounds the header at MAX_HEADER_LEN, far below u32::MAX"
+            reason = "PendingEntry::new bounds the header at MAX_HEADER_LEN, far below u32::MAX"
         )]
         let header_len = u32::try_from(header.len()).expect("header length fits u32");
         let mut out = Vec::with_capacity(PREFIX_LEN + header.len() + self.body.len());
@@ -218,7 +274,7 @@ impl PersistedEntry {
         }
         Ok(Self {
             header,
-            body: body.to_vec(),
+            body: Bytes::copy_from_slice(body),
         })
     }
 
