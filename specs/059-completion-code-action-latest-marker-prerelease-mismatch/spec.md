@@ -227,6 +227,12 @@ THEN the same non-pre-release-aware `(latest)` selection logic applies,
 | FR-005 | WHEN the entry marked `is_latest` per FR-001 is not at index `0` (i.e. one or more pre-releases sort above it in fetch order) THE SYSTEM SHALL still render those higher-indexed pre-release entries in the returned list with their normal (non-latest) label and `is_latest = false`, not omit them | must |
 | FR-006 | WHEN the fix is implemented THE SYSTEM SHALL apply uniformly across all ecosystem crates that feed `versions` into `prepare_version_display_items` (deps-cargo, deps-npm, deps-pypi, deps-go, deps-bundler, deps-dart, deps-maven, deps-composer, deps-gradle, deps-swift, deps-nuget, deps-github-actions, deps-gitlab-ci, deps-deno-jsr where applicable) without per-ecosystem special-casing, since the bug and its fix are both in shared `deps-core` code | must |
 
+### PyPI development releases
+
+A PyPI development release (`.devN`) SHALL count as a pre-release, like `rcN`: it is not chosen as the latest stable version, not marked `(latest)` while a stable release is available, and not offered as an update target on that basis.
+
+Change record: [[059-completion-code-action-latest-marker-prerelease-mismatch/changes/archive/2026-11-30-pypi-dev-releases-are-prereleases|delta, 2026-11-30]] (PR TBD).
+
 ## 4. Non-Functional Requirements
 
 | ID | Category | Requirement |

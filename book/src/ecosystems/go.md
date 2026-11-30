@@ -36,17 +36,14 @@ exclude github.com/google/uuid v1.0.0                   // never rewritten
 replace github.com/google/uuid v1.6.0 => github.com/example/uuid v1.6.1   // v1.6.0 is never rewritten
 ```
 
-- The update lens, code actions (including security quick fixes) and `deps-cli update` leave these
-  versions as they are.
-- `deps-cli update --security-only` reports a vulnerable one as `skipped`, and the skip does not
-  fail the run.
+Those versions are also not checked, because they are not versions your build uses:
 
-> **Known limitation:** these versions are still checked like requirements, so they can be reported
-> as outdated and as vulnerable, even when you exclude a release because it is vulnerable. Such a
-> finding makes `deps-cli check` exit non-zero when its category is in `--fail-on` (`vulnerable`
-> is [in the default set](../cli.md#--fail-on-categories-and-exit-codes)), and `deps-cli update`
-> does not clear it. This is tracked in issue
-> [#2234](https://github.com/bug-ops/deps-lsp/issues/2234).
+- no dependency diagnostic of any kind on those lines (outdated, vulnerability, unknown module,
+  failed lookup, deprecation, typosquat, license and so on), no inlay hint and no hover verdict;
+- no finding from `deps-cli check`, and no line for them in `deps-cli update --security-only`;
+- the update lens, code actions and `deps-cli update` leave them as they are.
+
+The `require` line of the same module is checked as usual.
 
 ## Release Dates and the Freshness Cooldown
 
@@ -98,6 +95,10 @@ Set `freshness.enabled` to `false` to send no extra requests. See
 
 ## `replace` Directives to a Filesystem Path
 
+A `replace` directive with a version on the left (`replace acme.com/mod v1.2.0 => ./local/mod`)
+applies to that version only, and takes precedence over a `replace` of the same module without
+one. A `require` of any other version is checked as usual.
+
 A module `replace`d to a local filesystem path (`replace acme.com/mod => ./local/mod`) is
 classified as a non-registry dependency rather than defaulting to `proxy.golang.org` — the
 classification applies to the module's `require` entry too, not only the `replace` line
@@ -107,8 +108,8 @@ proxy, drops its pkg.go.dev hover link, and is excluded from OSV vulnerability s
 against the public module path (resolves #1202). A `replace` to a remote module at a
 pinned version (not a filesystem path) is unaffected and remains registry-resolvable.
 
-**Known limitation**: two `replace` directives for the same module path (a malformed or
-mid-edit `go.mod`) collapse to whichever is parsed last, with no diagnostic.
+**Known limitation**: two `replace` directives for the same module path and version (a malformed
+or mid-edit `go.mod`) collapse to whichever is parsed last, with no diagnostic.
 
 ## GOPROXY/GOPRIVATE Support
 

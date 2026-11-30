@@ -9,7 +9,7 @@ tags:
   - caching
   - performance
 created: 2026-09-09
-status: draft
+status: implemented
 related:
   - "[[plan]]"
   - "[[tasks]]"
@@ -21,15 +21,15 @@ related:
 
 > [!info] Metadata
 > **Author**: continuous-improvement cycle (research finding), decisions finalized with the team lead
-> **Branch**: `feat/700-disk-persisted-registry-cache`
+> **Branch**: `feat/2234-registry-ages-disk-cache`
 > **Issue**: #700
 > **Priority**: P4 (enhancement)
-> **Phase**: plan and tasks written, zero open clarification items
+> **Phase**: implemented (PR TBD), zero open clarification items
 
 > [!abstract] Decisions fixed by the user (not re-litigated here)
 > - **R2 freshness**: a restored entry is served without a request for 10 minutes after its last validation (a 200 or a 304, restamped on 304).
 > - **Enabled by default** and disableable: `cache.persistence = "disk"` (default) or `"memory"` (no disk I/O at all); deps-cli flag `--cache-persistence`; the GitHub Action is pinned to `memory`.
-> - **Delivery** as 3 stacked PRs opened together and merged back to back (PR-A primitives, PR-B `HttpCache` wiring with production still `memory`, PR-C default-on flip with docs and the only `Closes #700`).
+> - **Delivery** (changed): the primitives landed first (#2144); the wiring and the default-on flip ship in one PR (PR TBD) together with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208 (tracking parent #700), instead of the originally planned stacked PRs.
 
 ## 1. Overview
 
@@ -183,7 +183,7 @@ WHEN a request carries a credential, a partitioned key or any header other than 
 
 ### FR-010
 
-THE SYSTEM SHALL expose `cache.persistence` as a typed `CachePersistence { Memory, Disk }` enum (lowercase serde, unknown variants rejected, default `Disk`) through the existing `parse_config` and `did_change_configuration` path, applied live (`memory` stops reads and writes at once; files stay), plus a deps-cli flag `--cache-persistence <memory|disk>` on `check` and `update` that overrides config, and the GitHub Action entrypoint SHALL pass `--cache-persistence memory`.
+THE SYSTEM SHALL expose `cache.persistence` as a typed `CachePersistence { Memory, Disk }` enum (lowercase serde, unknown variants rejected, default `Disk`) through the existing `parse_config` and `did_change_configuration` path, applied live (`memory` stops reads and writes at once; files stay), plus a deps-cli flag `--cache-persistence <memory|disk>` on `check` and `update` that overrides config, and the GitHub Action entrypoint SHALL pass `--cache-persistence memory` when the bundled `deps-cli check --help` lists the flag, and SHALL fail without scanning when that help cannot be read. deps-cli SHALL also honour `cache.enabled = false`, under which nothing is read from or written to disk (offline mode still forces the cache on).
 
 **Priority**: must
 
@@ -198,7 +198,7 @@ WHEN `ServerState::from_env_source(source)` is constructed THE SYSTEM SHALL reso
 
 ### FR-012
 
-WHEN persisting a put or a 304 restamp THE SYSTEM SHALL carry the op's `validated_at`, drop an op older than the file's mtime, restamp (set mtime) only through one handle that also verified the header fingerprint (`etag`, `last_modified`, `accept`, `body_len`, `body_fnv1a64`) of the entry that was validated, and otherwise write the full entry with mtime equal to `validated_at`; keys known to be older on disk (`stale_on_disk`) SHALL always enqueue a full put and SHALL NOT be read through.
+WHEN persisting a put or a 304 restamp THE SYSTEM SHALL carry the op's `validated_at`, drop an op older than the file's mtime, restamp (set mtime) only through one handle that also verified that the stored header and the stored body both equal the revalidated response, and otherwise write the full entry with mtime equal to `validated_at`. A file that is not trusted (FIFO, symlink, group- or world-writable) SHALL NOT be read, restamped or removed by the writer, and a full put SHALL replace its name; keys known to be older on disk (`stale_on_disk`) SHALL always enqueue a full put and SHALL NOT be read through.
 
 **Priority**: must
 
@@ -216,7 +216,7 @@ WHEN opening the cache directory on Unix THE SYSTEM SHALL: obtain the probe uid 
 
 ### FR-015
 
-WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per process and target naming path and reason, report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory.
+WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per process and target naming path and reason, report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (both messages are once per disk tier instance, so a live `memory` then `disk` toggle can repeat them).
 
 **Priority**: must
 
@@ -270,7 +270,7 @@ CI guard: the ubuntu `test` job SHALL run nextest with `XDG_CACHE_HOME` set to a
 
 ### NFR-008
 
-Privacy: the public package names a user looked up stay in the OS cache directory for up to 7 days; the README and book SHALL state this and how to disable it.
+Privacy: the public package names a user looked up stay in the OS cache directory. A stored response SHALL NOT be used 7 days or more after its last validation, but an expired file is removed only by a later cache operation (a read of that entry, or the prune that runs while writes are applied), so a file stays longer when the cache is not used. The README and book SHALL state this and how to disable it.
 
 ### NFR-009
 
@@ -338,7 +338,7 @@ Dependency-tree guard: no new `test-util` surface; test admission of loopback ho
 - Create a directory or file not owned by the probe uid, or create the root outside the FR-014 conditions.
 - Make `HttpCache::new()` default to disk; put loopback admission behind `feature = "test-util"`.
 - Edit `book/` (only the `tech-writer` agent) or `crates/deps-zed`.
-- Close #700 from PR-A or PR-B.
+- Treat the task groups as separate PRs (delivery is one PR).
 
 ## 9. Open Questions
 
@@ -346,7 +346,7 @@ None. All clarification items from the research draft are resolved below.
 
 | # | Original item | Decision |
 |---|---------------|----------|
-| D-1 | Backend crate | std + `serde_json` + `fs_probe`, no new dependency (flat files, not a database). Rejected: `rusqlite`/SQLite (SQLite file locks via `fcntl` are unreliable on NFS/SMB and WAL does not work there at all, while atomic rename is safe on both for write integrity (whether the mtime freshness stamp survives on network filesystems is still being verified, #2177), the same reason `File::lock` is rejected; a corrupt entry file is one miss but a corrupt database file means recreating the whole store; NFR-005/NFR-006 and Ask First forbid a new dependency; the store is small and bounded per FR-016/FR-004 (2048 entries, 64 MiB, 8 MiB per entry, closed `PersistableHost` enum of 16 hosts), read-mostly and accessed by key only, so queries and transactions buy nothing), `redb` and `fjall` (exclusive process lock breaks US-003), `sled` (unmaintained), `cacache` (heavy tree). A C build and cross targets are not a reason: `aws-lc-sys` (C + cmake) already builds via `reqwest`/`rustls` on every release target (musl, win-arm64, i686), `wasm32-wasip1` concerns only `deps-zed`, which `deps-core` does not link, and `unsafe_code = "forbid"` covers workspace crates only, not a dependency with FFI |
+| D-1 | Backend crate | std + `serde_json` + `fs_probe`, no new dependency (flat files, not a database). Rejected: `rusqlite`/SQLite (SQLite file locks via `fcntl` are unreliable on NFS/SMB and WAL does not work there at all, while atomic rename is safe on both for write integrity (whether the mtime freshness stamp survives on network filesystems is not verified: a documented limit, #2177, with a real-mount check as follow-up #2241), the same reason `File::lock` is rejected; a corrupt entry file is one miss but a corrupt database file means recreating the whole store; NFR-005/NFR-006 and Ask First forbid a new dependency; the store is small and bounded per FR-016/FR-004 (2048 entries, 64 MiB, 8 MiB per entry, closed `PersistableHost` enum of 16 hosts), read-mostly and accessed by key only, so queries and transactions buy nothing), `redb` and `fjall` (exclusive process lock breaks US-003), `sled` (unmaintained), `cacache` (heavy tree). A C build and cross targets are not a reason: `aws-lc-sys` (C + cmake) already builds via `reqwest`/`rustls` on every release target (musl, win-arm64, i686), `wasm32-wasip1` concerns only `deps-zed`, which `deps-core` does not link, and `unsafe_code = "forbid"` covers workspace crates only, not a dependency with FFI |
 | D-1a | Backend measurement | APFS, 2048 entries x 16 KiB: scan+stat+sort 5.5 ms (files) vs 1.0 ms (SQLite), read 15 vs 6 µs, write 0.15 vs 0.09 ms; at 16384 entries 42 vs 7 ms. At the current limits the difference is invisible next to a network request, so it does not change D-1 |
 | D-2 | Directory | OS cache directory via env-resolved `CacheDir::user_default(env)` + `deps-lsp/http/v1`; rejected workspace `.deps-lsp/` and a configurable path |
 | D-3 | `Instant` vs wall clock | File mtime is the wall-clock last-validation stamp (R2); `Instant` untouched |
@@ -366,7 +366,7 @@ D-1 is revisited, and a move to `rusqlite` (bundled; WAL, `synchronous=NORMAL`, 
 - [ ] (c) A query other than get-by-key is needed (invalidation by host or prefix, statistics).
 - [ ] (d) The two-process tests (T012) find FR-012 races that need atomicity across several keys.
 - [ ] (e) After #2173, two or more further filesystem or Windows defects are found in `fs_probe`.
-- [ ] (f) #2177 confirms that the mtime stamp is unreliable on NFS/SMB and there is no acceptable workaround without a database (a freshness field in the header, or a memory-only mode on network filesystems, is considered first).
+- [ ] (f) #2241 confirms that the mtime stamp is unreliable on NFS/SMB and there is no acceptable workaround without a database (a freshness field in the header, or a memory-only mode on network filesystems, is considered first).
 
 > [!note] Migration cost
 > The migration is cheap because this is a cache: the `v1` directory can be discarded ([[spec#NFR-003]]) and there is no data to carry over. `redb` and `fjall` stay unsuitable (exclusive process lock, US-003). `turso` stays unsuitable until proven otherwise: its multi-process access readiness has not been verified (unverified, not rejected on evidence).
@@ -374,7 +374,7 @@ D-1 is revisited, and a move to `rusqlite` (bundled; WAL, `synchronous=NORMAL`, 
 ## 10. See Also
 
 - [[plan]] — technical plan with contracts
-- [[tasks]] — implementation tasks per stacked PR
+- [[tasks]] — implementation tasks
 - [[constitution]] — project principles (active; compliance checked in [[plan]] §10)
 - [[MOC-specs]] — all specifications
 - [[031-github-actions-sha-pin-diagnostic/spec]] and [[039-github-rate-limit-actionable-diagnostic/spec]] — rate-limit motivation

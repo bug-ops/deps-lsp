@@ -100,7 +100,10 @@ translates into the equivalent `deps-cli check` flag:
 | `config` | `DEPS_CLI_CONFIG` | `--config` |
 | `advisory-exemptions` | `DEPS_CLI_ADVISORY_EXEMPTIONS` | `--advisory-exemptions` |
 
-The entrypoint always runs `deps-cli check --format sarif`, redirecting the output to
+The entrypoint always runs `deps-cli check --format sarif --cache-persistence memory`. The
+container is thrown away after the run, so no [disk cache](configuration.md#disk-cache) is written
+into the runner's mounted home (from the next image release; there is no input to change it). The
+entrypoint redirects the output to
 `deps-lsp-results.sarif` in the scanned checkout. That output path is removed before every
 run — including a pre-existing regular file left by a prior step or a symlink placed there by
 the scanned checkout itself — so a stale or hostile file never leaks into the result; a

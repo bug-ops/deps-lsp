@@ -7,7 +7,7 @@ tags:
   - caching
   - performance
 created: 2026-11-24
-status: draft
+status: implemented
 related:
   - "[[spec]]"
   - "[[tasks]]"
@@ -19,7 +19,7 @@ related:
 > [!info] References
 > **Spec**: [[spec]]
 > **Issue**: #700
-> **Delivery**: 3 stacked PRs (A, B, C), opened together, merged back to back
+> **Delivery**: primitives in #2144; wiring and default-on in one PR (PR TBD, tracking parent #700)
 
 ## 1. Architecture
 
@@ -29,7 +29,7 @@ Add an opt-out disk tier beneath `HttpCache`'s in-memory `DashMap`, inside `deps
 
 - **Read**: lazy read-through on an in-memory miss for an eligible key (`get_cached_via`, before the network fetch). The read runs in `spawn_blocking` behind an 8-permit semaphore, bounded by 250 ms; while the tier is `Opening` the read awaits the transition under the same bound (never opens eagerly: 356 `ServerState::new()` sites read the real `HOME`).
 - **Decode and classify**: an entry becomes `Fresh`, `Revalidate`, `Expired` or `FromFuture` from its file mtime (last validation). `Fresh` is served with no request; `Revalidate` joins the existing cached branch (conditional request online, served offline). The promoted in-memory value records `EntryOrigin::Restored { validated_at }`; the window applies only to such entries.
-- **Write**: write-behind from `store_entry` (200) and from a 304 on an eligible key through a bounded mpsc queue (256 ops, 16 MiB) and one lazily spawned writer applying ops via `spawn_blocking` + `fs_probe`. A 304 enqueues `Validated` (restamp) or a full `Put` when the header does not match.
+- **Write**: write-behind from `store_entry` (200) and from a 304 on an eligible key through a bounded mpsc queue (256 ops, 16 MiB) and one lazily spawned writer applying ops via `spawn_blocking` + `fs_probe`. A 304 enqueues `Validated`, which restamps only when the stored header and body equal the revalidated response and rewrites the entry otherwise.
 - **Concurrency**: per-key atomic rename; the mtime of a file always equals the `validated_at` of the op that last wrote or restamped it, and an op older than the mtime is dropped.
 - **Defaults**: `CachePersistence::default() == Disk`, resolved once in `ServerState::from_env_source` and in deps-cli `build_runtime_handles`; `HttpCache::new()` stays `Memory`.
 
@@ -60,8 +60,8 @@ graph TD
 | Freshness | R2: 10-min window from last validation, restored entries only | Anonymous 304 spends GitHub quota (live-confirmed); only a window saves requests | R1 always revalidate (zero request savings) |
 | Stamp | File mtime = last validation, restamped on 304 | One stat gives age; survives restart; prune order = least recently validated | Header `fetched_at` (not restampable without rewrite) |
 | Backend | One file per entry, magic + version + JSON header + body, behind a single `FileStore` module (no trait) | No lock, no new dependency, torn-read safe; one storage boundary keeps a later backend swap cheap | `rusqlite` (SQLite `fcntl` locks unreliable on NFS/SMB and WAL unsupported there, whereas atomic rename is safe; a corrupt DB file loses the whole store versus one entry; NFR-005/006 forbid a new dependency; scale is bounded by FR-016 and access is by key only, so queries and transactions are not needed), `redb`/`fjall` (process lock breaks multi-window), `sled` (unmaintained), `cacache` (heavy tree). C build and cross targets are not a reason: `aws-lc-sys` already builds via `reqwest`/`rustls` on all release targets. APFS measurement (2048 x 16 KiB: scan 5.5 ms vs 1.0 ms, read 15 vs 6 µs, write 0.15 vs 0.09 ms; 16384 entries 42 vs 7 ms) shows no visible difference at current limits. Revisit triggers: [[spec#Backend revisit triggers]] |
-| Storage boundary | Concrete `FileStore` in `persist/file_store.rs` over `StoreDir` and `fs_probe`; surface `get(&PersistKey) -> Option<(PersistedEntry, ValidatedAt)>`, `put_if_newer(&PersistKey, PersistedEntry, ValidatedAt)`, `restamp_if_matches(&PersistKey, &EntryFingerprint, ValidatedAt)`, `remove(&PersistKey)`, `prune(now)`. `DiskTier` and the writer never touch mtime, handles or paths | The FR-012 semantics (drop a stale op, restamp only on fingerprint match, `stale_on_disk`) become CAS-style methods, testable in isolation and the only code a backend swap would replace | A storage trait (a trait with one implementation is premature abstraction; extract one only when a second backend exists) |
-| Concurrency | Atomic rename, newest validation wins | Simple; atomic rename is NFS/SMB-safe for write integrity, but the mtime as a freshness stamp is not verified on network mounts (#2177) | `File::lock` (hangs on NFS/SMB), single snapshot file (lost updates) |
+| Storage boundary | Concrete `FileStore` in `persist/file_store.rs` over `StoreDir` and `fs_probe`; surface `get(&PersistKey) -> Option<(PersistedEntry, ValidatedAt)>`, `put_if_newer(&PersistKey, PersistedEntry, ValidatedAt)`, `restamp_if_matches(&PersistKey, &PersistedEntry, ValidatedAt)`, `remove_if_not_newer(&PersistKey, ValidatedAt)`, `prune(now)`. `DiskTier` and the writer never touch mtime, handles or paths | The FR-012 semantics (drop a stale op, restamp only when header and body match, `stale_on_disk`) become CAS-style methods, testable in isolation and the only code a backend swap would replace | A storage trait (a trait with one implementation is premature abstraction; extract one only when a second backend exists) |
+| Concurrency | Atomic rename, newest validation wins | Simple; atomic rename keeps writes whole; the mtime freshness stamp on NFS and SMB mounts is an unverified, documented limit (#2177, real-mount check #2241), so a network cache directory should use `memory` | `File::lock` (hangs on NFS/SMB), single snapshot file (lost updates) |
 | Eligibility | Typed `PersistKey` over closed `PersistableHost` and `PersistableQueryKey` | No path- or query-borne token can reach disk; admits GitHub tags/compare/releases and gitlab.com | `RedactedUrl` equality (rejects every query URL) |
 | Pagination | `PageRole::{ListingPage, Standalone}` declared by the caller; page-1 anchoring for `ListingPage` only | Stops mixed-age pages dropping an existing tag; compare probes stay fresh | Sibling `Remove` (misses another process's late put), URL inference |
 | Directory trust | Probe uid from `temp_dir()`; root ownership only; owned `$HOME` for creation; per-file owner check | Never creates foreign-owned dirs under `sudo`/containers; planted files cannot be owned by us | Mode check on root (breaks umask-002 homes), gid exception (macOS inherits parent gid) |
@@ -84,7 +84,7 @@ crates/deps-core/src/
 │   │   ├── key.rs            # PersistKey, PersistableHost, PersistableQueryKey, PageNumber, PageRole
 │   │   ├── freshness.rs      # ValidatedAt, DiskFreshness, classify, classify_restored
 │   │   ├── format.rs         # PersistedEntry, StoredHeaders, EntryFingerprint, DecodeError (key-typed API)
-│   │   ├── file_store.rs     # FileStore: sole disk boundary (get, put_if_newer, restamp_if_matches, remove, prune), wraps StoreDir + fs_probe
+│   │   ├── file_store.rs     # FileStore: sole disk boundary (get, put_if_newer, restamp_if_matches, remove_if_not_newer, prune), wraps StoreDir + fs_probe
 │   │   └── dir.rs            # CacheDir, CacheDirEnvVar, open + ownership logic, prune
 │   └── tests/                # persistence integration + two-process tests
 ├── fs_probe.rs               # AtomicWrite, FileMode, read_capped_no_follow_with_metadata, open_for_restamp
@@ -113,8 +113,8 @@ pub enum EntryOrigin { Network, Restored { validated_at: ValidatedAt } }   // pr
 pub struct EntryFingerprint { etag: Option<String>, last_modified: Option<String>,
                               accept: String, body_len: u64, body_fnv1a64: u64 }
 enum DiskOp { Put { key, entry, validated_at },
-              Validated { key, entry, validators: EntryFingerprint, validated_at },
-              Remove { key } }
+              Validated { key, entry, validated_at },
+              Remove { key, validated_at } }
 enum DiskTierState { Unopened, Opening, Ready(Store), Unavailable(DiskTierError) }
 enum DiskTierError { NoCacheDir, CreateFailed, InsecureDirectory, ProbeFailed, Io }
 enum WriteFailure { Persistent, Transient }
@@ -187,24 +187,16 @@ deps-cli: `--cache-persistence <memory|disk>` on `check` and `update`, a CLI-loc
 
 - No disk I/O on in-memory hits; no startup I/O; reads bounded (8 permits, 250 ms); the open is outside the read timeout.
 - Cold start: bounded reads prevent a blocking-pool flood.
-- PR-B measures a 1000-entry first session on macOS (`sync_all` → `F_FULLFSYNC`); only if more than 10% of puts are dropped does it add `Durability::{Synced, Unsynced}`, citing the numbers.
+- Measured (T013): macOS, 1000-entry first session: 0 dropped puts in 5 runs, 10-12 s wall; no durability knob added.
 - Sizes: PR-A about 650 LOC, PR-B about 800, PR-C about 300 (13 points total: the architect's story-point sizing, PR-A 5 + PR-B 5 + PR-C 3).
 
 ## 9. Rollout Plan
 
-Three stacked PRs, opened together, merged back to back (each green alone; each targets `main` once its predecessor is merged via `rebase --onto` after the squash; each adds a one-line CHANGELOG entry). This avoids leaving #700 open with partial code on `main`.
-
-| PR | Scope | Production behavior | Issue link |
-|----|-------|---------------------|------------|
-| PR-A | Primitives: `persist/{key,freshness,format,dir}.rs`, `fs_probe` additions, config types without `Default`, `#![cfg_attr(not(test), expect(dead_code, reason = "wired by PR-B, #700"))]` | None | Part of #700 |
-| PR-B | `HttpCache` wiring; no adapter calls `set_persistence`; removes the `expect(dead_code)` | Still memory | Part of #700 |
-| PR-C | `#[default] Disk`, `ServerState` wiring, deps-cli flag, Action, CI guard, docs, KB | Default-on flip | `Closes #700` (only this PR) |
-
-PR-C is revertable on its own. CHANGELOG: `### Breaking` one `**behavior**:` line (deps-lsp and deps-cli persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it), plus `### Added` for the CLI flag and the core primitives. No version bump in the feature PR.
+The primitives landed first (#2144, #2149). Everything else (wiring, default-on, flag, Action, CI guard, docs) ships in one PR (PR TBD) with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208, tracking parent #700. CHANGELOG: a `### Breaking` `**behavior**:` line for default-on, a line for the now private `ServerState::with_registry_environment`, `### Added` for the core tier and the CLI flag. No version bump in the feature PR. The testing knowledge base (T021) is applied after the PR, outside the repository.
 
 **Docs**: README and book updated via `tech-writer` only (`book/` is tech-writer-owned): first run, disable switches, rollback (delete `<cache>/deps-lsp/`), the 10-min staleness note, and the 7-day privacy line.
 
-**Registry Integration Gate and playbooks** (`.claude/rules/continuous-improvement.md`): with default-on, a session restarted within 10 minutes serves disk data, so live registry checks must run with `cache.persistence = "memory"` (or after deleting `<cache>/deps-lsp`). PR-C updates `.local/testing/playbooks/*` accordingly, adds the SC-001 procedure (`/rate_limit` before and after restart), a row in `coverage.md` and repros in `regressions.md`. `.local/` is gitignored and not carried across worktrees, so these KB edits are made in the main checkout.
+**Registry Integration Gate and playbooks** (`.claude/rules/continuous-improvement.md`): with default-on, a session restarted within 10 minutes serves disk data, so live registry checks must run with `cache.persistence = "memory"` (or after deleting `<cache>/deps-lsp`). T021 updates `.local/testing/playbooks/*` accordingly, adds the SC-001 procedure (`/rate_limit` before and after restart), a row in `coverage.md` and repros in `regressions.md`. `.local/` is gitignored and not carried across worktrees, so these KB edits are made in the main checkout.
 
 ## 10. Constitution Compliance
 
@@ -256,11 +248,12 @@ Checked against [[constitution]] (active, principles 1 to 8) and `CLAUDE.md`. Pr
 | `fs_probe::write_atomic_bytes_with(path, &[u8], AtomicWrite)` | parent directory exists | After `Ok`, `path` holds exactly `content`, mtime equals `modified` when `Some`, mode follows `FileMode`; symlinked final component refused; legacy `write_atomic*` unchanged | content on `Err` is unspecified but never torn at `path` |
 | `fs_probe::read_capped_no_follow_with_metadata` | none | Bytes and `Metadata` from the same handle, opened with `O_NOFOLLOW` and `O_NONBLOCK`; regular file only; size capped | non-regular file yields `Err`, no read |
 | `fs_probe::open_for_restamp` | none | Write-access, no-truncate, no-follow handle usable for stat, header read and `set_modified` | `NotFound` propagated (writer falls back to `Put`) |
-| Writer op application | op carries `validated_at` | File mtime equals the `validated_at` of the op that last wrote or restamped it; an op older than the mtime is dropped; `Validated` never blesses a body whose fingerprint differs | concurrent cross-process interleave: earlier honest stamp may win, still bounded |
+| `HttpCache::get_cached_trusted_origin_paged(.., PageRole)` | same as the unpaged trusted-origin getter | Same response; the declared role is what allows a `page` URL to be persisted | a wrong role weakens only the page-1 freshness rule |
+| Writer op application | op carries `validated_at` | File mtime equals the `validated_at` of the op that last wrote or restamped it; an op older than the mtime is dropped; `Validated` never restamps a file whose header or body differs from the revalidated response | concurrent cross-process interleave: earlier honest stamp may win, still bounded |
 | `ServerState::from_env_source(source)` | none | Persistence resolved from `source` only; `with_registry_environment` is private and takes the resolved target | none |
 
 ## See Also
 
 - [[spec]] — feature specification
-- [[tasks]] — implementation tasks per PR
+- [[tasks]] — implementation tasks
 - [[MOC-specs]] — all specifications

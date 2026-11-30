@@ -178,6 +178,10 @@ typo or a deleted tag): that pin is unresolved, never outdated, so no downgrade 
 branch named like a version and ahead of the latest release reads the same way. Refs that are not on a version line (`@v1.x`, `@v3-node20`) are
 never reported outdated. SHA pins are matched case-insensitively and shown in lowercase.
 
+For a ref newer than the latest release, such as `@v5.0.0-beta` while the latest is `v4.3.1`, the
+"Update to" actions list only newer releases, never older tags. A SHA pin is judged by the tags of
+its commit, not by its comment. The same holds for pre-commit and GitLab CI/CD.
+
 ### Unpublished refs and the `unknown-ref` diagnostic (issue #1766)
 
 Tag refs are exact, so `@4.3.1` names nothing in a repository that only tags `v4.3.1`. When the

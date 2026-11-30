@@ -195,7 +195,8 @@ see the same version in both ecosystems. A `component:` version stays unresolved
 
 An exact `project:` tag pin that is ahead of the latest tag is reported up to date, unless the
 loaded tag list is complete and has no such tag (`ref: v40.0.0`, a typo or a deleted tag): that
-pin is unresolved, never outdated, so no downgrade is offered. A branch named like a version
+pin is unresolved, never outdated, so no downgrade is offered. For a ref newer than the latest
+release, "Update to" lists only newer releases. A branch named like a version
 reads the same way. This applies to `project:` includes only: a `component:` version names a
 release, and a tag may exist without one, so the releases list never proves a version absent.
 

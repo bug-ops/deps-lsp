@@ -42,6 +42,14 @@ machinery renders `requirements.txt` entries identically, so switching between `
 and a requirements file changes nothing about hover/diagnostic/completion behavior for an
 otherwise-identical requirement string.
 
+## Pre-releases
+
+Alpha, beta, release candidate and development releases (`2.0.0a1`, `2.0.0b1`, `2.0.0rc1`,
+`2.0.0.dev1`) are all pre-releases. A stable release is preferred as the latest version and as an update
+target, unless your requirement itself asks for a pre-release. A pin that is already ahead of that
+release, such as `==2.1.0.dev1`, is kept unless it is yanked; see
+[Pins Ahead of the Latest Release](../cross-ecosystem/version-diagnostics.md#pins-ahead-of-the-latest-release).
+
 ## Poetry Version Requirements
 
 Poetry's own spellings are read as version ranges, so a requirement that already admits the latest

@@ -20,6 +20,7 @@ control, see [Conventions](cross-ecosystem/conventions.md).
 | `cache` | `enabled` | `true` | Whether the HTTP entry-map cache is used at all; `false` fetches fresh on every request and never stores. Overridden to behave as `true` while `network.offline` is set |
 | `cache` | `fetch_timeout_secs` | `5` | Per-package fetch timeout (1-300 seconds) |
 | `cache` | `max_concurrent_fetches` | `20` | Concurrent registry requests (1-100) |
+| `cache` | `persistence` | `"disk"` | `"disk"` also keeps public registry responses in your OS cache directory so they survive a restart; `"memory"` touches no cache directory; see [Disk cache](#disk-cache) |
 | `loading_indicator` | `enabled` | `true` | Show loading feedback during fetches |
 | `loading_indicator` | `fallback_to_hints` | `true` | Show loading in inlay hints if LSP progress unsupported |
 | `loading_indicator` | `loading_text` | `"..."` | Text shown during loading (max 100 chars) |
@@ -160,6 +161,7 @@ are therefore never bound to a settings value; they come from your process envir
 | `registries.swift_keychain_credentials` | Trigger a macOS Keychain access prompt; the credential goes only to registries declared in your user-level `registries.json` |
 | `registries.swift_scm_to_registry` | Send the repository URLs of your `Package.swift` dependencies (userinfo, query and fragment removed) to the default registry in your user-level `registries.json`; a registry declared by the repository is never asked |
 | `diagnostics.vulnerabilities_enabled`, `network.offline` | Hide vulnerability findings or all registry data in the editor |
+| `cache.persistence` | Turn the [disk cache](#disk-cache) back on after you set `"memory"` in your user settings, or turn it off. It cannot change where the cache directory is |
 | `diagnostics.suppress`, `diagnostics.ignore` | Hide deprecated, yanked, outdated and license findings (and a package's unmaintained advisories) for chosen packages. They can never hide vulnerability, unknown-package, unsatisfiable or typosquat diagnostics |
 
 > **Warning:** If your editor lets a repository's settings change the server's environment or
@@ -313,7 +315,8 @@ An invalid `GITLAB_TOKEN_HOST` disables the token entirely. See
   "cache": {
     "enabled": true,
     "fetch_timeout_secs": 5,
-    "max_concurrent_fetches": 20
+    "max_concurrent_fetches": 20,
+    "persistence": "disk"
   },
   "loading_indicator": {
     "enabled": true,
@@ -437,37 +440,103 @@ An invalid `GITLAB_TOKEN_HOST` disables the token entirely. See
 
 ### Registry response cache
 
-The server keeps registry responses in memory so that a package you already looked up is not
-downloaded again. The `cache` section controls it:
+The server keeps registry responses so that a package you already looked up is not downloaded
+again. They live in memory, and responses from public registries are also written to a
+[disk cache](#disk-cache) that survives a restart. The `cache` section controls both:
 
 | Option | Effect |
 | ------ | ------ |
 | `enabled` | `true` (default) stores responses; `false` fetches on every request and stores nothing |
 | `fetch_timeout_secs` | How long one package's lookup may take before the editor falls back to what it already has |
 | `max_concurrent_fetches` | How many registry requests one document runs in parallel |
+| `persistence` | `"disk"` (default) or `"memory"`; any other value is rejected |
 
-How the cache behaves today:
+How the cache behaves while a process runs:
 
-- **A stored response is re-checked on every use.** There is no "fresh for N minutes" window. The
-  server asks the registry whether the data changed (a conditional request using the response's
+- **A response fetched by this process is re-checked on every use.** The server asks the registry whether the data changed (a conditional request using the response's
   `ETag` or `Last-Modified`); an unchanged answer is a small `304` reply and the stored body is
   reused.
 - **A failed re-check does not blank the editor.** If the registry is slow or unreachable, the
   last stored response is shown instead of an error.
 - **The cache is bounded.** It holds at most 1000 responses and 64 MiB in total; a single
   response over 8 MiB is used but not stored. When full, the oldest entries are dropped first.
-- **It does not survive a restart.** The cache lives in the server process: closing the editor or
-  restarting the language server starts you with an empty cache, and the first lookups of the
-  session hit the registries. The same holds for every `deps-cli` run, so `--offline` there has no
-  stored responses to fall back on.
 - **Offline mode reads from it.** With `network.offline = true` nothing is fetched and only
-  responses stored earlier in the same session are shown (see the note above).
+  stored responses are shown, from memory or from the disk cache (see the note above).
+- **`enabled = false` turns off both**, in `deps-lsp` and `deps-cli`: nothing is stored in memory
+  or on disk, and nothing is read back. `network.offline = true` overrides it, so stored responses
+  stay usable offline.
 
 ```json
 {
   "cache": { "enabled": true, "fetch_timeout_secs": 10 }
 }
 ```
+
+### Disk cache
+
+Reopen your editor, or run `deps-cli check` twice in a row, and the second start does not ask the
+registries again for what was stored a few minutes earlier. This matters most for GitHub-sourced
+pins: without a token, GitHub allows 60 requests per hour.
+
+You do not have to configure anything. `deps-lsp` and `deps-cli` share one cache:
+
+| Platform | Location |
+| -------- | -------- |
+| Linux and other Unix | `$XDG_CACHE_HOME/deps-lsp/`, or `~/.cache/deps-lsp/` |
+| macOS | `~/Library/Caches/deps-lsp/` (`XDG_CACHE_HOME` is not read) |
+| Windows | `%LOCALAPPDATA%\deps-lsp\` |
+
+**First run.** Nothing is created at startup. The directory appears with the first response worth
+keeping, and the log names it once (`using the disk cache`).
+
+**How old can restored data be?** A response read back from disk is used without any request for
+**10 minutes** after the registry last confirmed it. After that it is re-checked like any other,
+and a response older than 7 days is never used. So after a restart, a release or a yank from the
+last 10 minutes can be invisible until the window ends.
+
+**What is written.** Only anonymous `https` responses from the public hosts `deps-lsp` knows
+(crates.io, npm, PyPI, the Go proxy, RubyGems, pub.dev, Maven Central, Google Maven, the Gradle
+Plugin Portal, Packagist, NuGet, JSR, `api.github.com` and `gitlab.com`). Never written:
+
+- anything fetched with a credential, including every request made with `GITHUB_TOKEN` or
+  `GITLAB_TOKEN`;
+- private, self-hosted and workspace-declared registries;
+- OSV.dev and deps.dev answers, and search results;
+- a response over 8 MiB.
+
+The cache holds at most 64 MiB and 2048 files.
+
+> **Privacy:** the cache records which public packages you looked up. A response is not used after
+> 7 days, but an expired file is removed only when the cache is next read or written. If you stop
+> using `deps-lsp`, delete the directory yourself. To record nothing, set `cache.persistence` to
+> `"memory"`.
+
+> **Warning:** never cache or restore the `deps-lsp` cache directory across trust boundaries, for
+> example with `actions/cache` in a `pull_request_target` workflow, or on a shared runner. A
+> restored file is trusted like one this machine wrote, so whoever produced it can decide which
+> versions you are shown. In CI, use `--cache-persistence memory`.
+
+**Turn it off.**
+
+```json
+{
+  "cache": { "persistence": "memory" }
+}
+```
+
+In a `deps.toml` passed with `--config` it is `[cache] persistence = "memory"`, and `deps-cli`
+also takes [`--cache-persistence memory`](cli.md#cache-between-runs). In the editor the change
+applies at once; files already written stay until you delete them.
+
+**Start over.** Delete the `deps-lsp` directory from the table above. It holds only cached
+responses, so nothing else is lost.
+
+**Network filesystems.** If your cache directory is on NFS or SMB, set `"memory"`. The 10-minute
+window relies on file modification times, and that has not been verified on network filesystems.
+
+**When the directory cannot be used** (no `HOME`, a read-only or full disk, a directory owned by
+another user or open to others), the cache stays in memory for that run. A single warning is
+logged; nothing is reported in the editor and `deps-cli` exit codes do not change.
 
 ### Slow or unreachable registries
 

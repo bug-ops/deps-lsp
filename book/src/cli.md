@@ -319,6 +319,26 @@ A single manifest file larger than 10 MB is skipped with a warning rather
 than read in full (the same cap `deps-lsp` applies via `fs_probe::read_to_string_capped` — see
 [Architecture](architecture.md)).
 
+## Cache between runs
+
+`check` and `update` keep public registry responses in your OS cache directory and reuse them for
+up to 10 minutes after the registry last confirmed them. A second run right after the first does
+not ask for them again, and an `--offline` run can read what an earlier run stored. The
+[Disk cache](configuration.md#disk-cache) section says what is written, where, and for how long.
+
+```bash
+# This run neither reads nor writes the cache directory
+deps-cli check --cache-persistence memory
+```
+
+`--cache-persistence <memory|disk>` works on `check` and `update` and overrides
+`cache.persistence`. Use `memory` in CI, when a run must see a release published in the last few
+minutes, or when the cache directory is on a network filesystem.
+
+> **Warning:** never cache or restore the cache directory across trust boundaries, for example with
+> `actions/cache` in a `pull_request_target` workflow. A restored file is trusted as if this
+> machine had written it.
+
 ## Configuration (`deps.toml`)
 
 `deps-cli` reuses `deps-lsp`'s own `PolicyConfig` schema — the same `diagnostics`, `cache`,
@@ -370,7 +390,8 @@ typosquat diagnostic is `deps-lsp` only, and a non-default `[typosquat]` section
 > **Warning:** An auto-discovered `deps.toml` — found by the default lookup, not passed
 > explicitly via `--config` — has its `registries`, `network`, and
 > `diagnostics.*_enabled` and `diagnostics.suppress`/`diagnostics.ignore` (and cache/freshness/license_policy/supply_chain) reset
-> to their safe defaults before use; only the seven `*_severity` display values are kept
+> to their safe defaults before use (a repository's `cache.persistence` is therefore ignored, with
+> the same warning on stderr); only the seven `*_severity` display values are kept
 > (they're cosmetic and can never suppress a `--fail-on` match). This is deliberate: the
 > repository a CI job is checking is not a trusted source for the policy that judges it. A
 > checked-in `deps.toml` on an attacker-controlled branch must not be able to disable the
@@ -497,8 +518,13 @@ explicit choice.
     even though nothing was written.
 
   A `go.mod`
-  [`exclude` or replaced version](ecosystems/go.md#versions-that-are-never-rewritten) is outside
-  these three outcomes: it is reported `skipped` and does not affect the exit code.
+  [`exclude` or replaced version](ecosystems/go.md#versions-that-are-never-rewritten) is not a
+  version in use: it is not checked and gets no line in the report.
+
+  When the target of an `applied` fix is itself inside a release-age window, the reason says so, as
+  the editor's quick fix does: `(inside <setting>)`,
+  `(inside the release cooldown, published ...)`,
+  `(inside the release cooldown (deps.dev/GOSSIP))`, or `(publish time could not be checked)`.
 
   For a registry that does not report yank status at all, the yank check is inert for that
   ecosystem (a documented limitation, not a bug) — such a dependency can still be classified
@@ -1041,7 +1067,7 @@ writing.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, a `--security-only` skip of a [`go.mod` version that is never rewritten](ecosystems/go.md#versions-that-are-never-rewritten), or a version held back by the default-mode freshness cooldown, including a Go or npm `latest` whose publish time could not be checked ([Go](ecosystems/go.md#when-a-date-cannot-be-checked), [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)) (reported as a `skipped` outcome, see above) |
+| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown, including a Go or npm `latest` whose publish time could not be checked ([Go](ecosystems/go.md#when-a-date-cannot-be-checked), [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)) (reported as a `skipped` outcome, see above) |
 | `1` | At least one item the run *wanted* to fix but could not — an unsafe/unrecognized span, one of Poetry's multiple constraints, `requires-lockfile-update`, `unfixable`, or a cooldown-fallback candidate that was itself OSV-flagged/unverified (also under a package manager's release-age window) |
 | `2` | Execution error — a failed `--lockfile regenerate` step (report still printed), not a single recognized manifest, a registry required to classify the manifest was unreachable, a write/read failure, a symlinked manifest path (refused before any read, not just before the write), stale content detected before write, or `--security-only` combined with `network.offline`/vulnerability scanning disabled |
 

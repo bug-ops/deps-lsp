@@ -410,9 +410,17 @@ shared signal.
 ### When publish times cannot be checked
 
 While the freshness cooldown or a [release-age window](#release-age-windows) is active,
-`deps-lsp` does not assume that a release it cannot date is old enough. The lookup fails when the
-full document is larger than 32 MiB (`vite`, for example) or cannot be parsed, when the request
-errors or times out, and in offline mode. The `latest` of such a package is then
+`deps-lsp` does not assume that a release it cannot date is old enough. Publish times come from
+the package's full document, which is large for long-lived packages. How much of it is read
+depends on the registry:
+
+| Registry | Largest document read |
+| -------- | --------------------- |
+| `registry.npmjs.org` | 96 MiB; a redirect to another host is not followed |
+| One declared in your `~/.npmrc` or by the project | 32 MiB |
+
+The lookup also fails when the document cannot be parsed, when the request errors or times out,
+and in offline mode. The `latest` of such a package is then
 [held](../cross-ecosystem/version-diagnostics.md#release-age-holds):
 
 - the diagnostic says `publish time could not be checked`, and no older version is named as
@@ -421,10 +429,40 @@ errors or times out, and in offline mode. The `latest` of such a package is then
 - `deps-cli update` skips the dependency and exits `0` for it;
 - a security quick fix stays available and notes the unchecked publish time in its title.
 
-The freshness cooldown is on by default (3 days), so a package over 32 MiB is not updated under
-default settings. Under a package manager's window, the version in use and exempt versions stay
-eligible. To update such a package, turn off both windows (`freshness.enabled = false` and, if your
+The freshness cooldown is on by default (3 days), so a package over the limit for its registry is
+not updated under default settings. Under a package manager's window, the version in use and exempt
+versions stay eligible. To update such a package, turn off both windows (`freshness.enabled = false` and, if your
 project declares one, `freshness.honor_native_cooldown = false`), or edit the version yourself.
+
+A slow download does not cost you the version list. Hover and code actions wait up to 5 seconds
+for the publish times. A diagnostics pass or `deps-cli` run waits up to
+[`cache.fetch_timeout_secs`](../configuration.md#registry-response-cache) minus 200 ms. The
+download is shared by everyone waiting for that package and continues for up to 30 seconds. At most
+8 full documents are downloaded at once, and no more than 6 of them from one registry.
+
+**Known limitation:** hung downloads delay other publish-time lookups for up to 30 seconds:
+
+- 6 from one registry delay that registry's other lookups;
+- two registries with hung downloads can fill all 8 places (6 + 2), which delays every registry,
+  the public one included.
+
+Meanwhile the delayed packages show `publish time could not be checked`. This is not cached for
+them, so a later lookup gets their dates; a single `deps-cli` run reports them as not checked.
+
+On a slow link, large packages such as `vite` and `next` can still miss the deadline and show
+`publish time could not be checked`. Raise the timeout:
+
+```json
+{
+  "cache": { "fetch_timeout_secs": 20 }
+}
+```
+
+For `deps-cli`, put `fetch_timeout_secs = 20` under `[cache]` in a file passed with `--config`; an
+auto-discovered `deps.toml` cannot change it.
+
+If the publish times arrive after the editor stopped waiting, the editor keeps `publish time could not be checked` until it next fetches
+that package, for example after you edit the manifest.
 
 A failed request or timeout is retried after 5 minutes; an oversized or unparseable document after
 1 hour. Deno `npm:` dependencies behave the same way.
