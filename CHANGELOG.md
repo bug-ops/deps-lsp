@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-go**, **deps-engine**: `GoDirective` is no longer `Copy` and gains `OverriddenRequire(VersionOverride)` and `ReplaceTarget`, also visible through the `deps-engine` re-export (#2242)
+- **deps-core**, **deps-cli**: `RewriteRestriction`, `edit::VulnFixSkip` and `update::SkipReason` gain `ReplacementPin`, and `HoverProvenance` gains `Overridden` (#2242)
 - **behavior**: `deps-lsp` and `deps-cli` persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it (#2208, #2248)
 - **deps-core**, **deps-cli**: `PackageVersions::publish_times` is `Arc<[ReleaseAge]>`, and `update::NativeHoldNote` is replaced by `ReleaseAgeNote` in `PlannedUpdateItem::release_age_note` (#2228, #2248)
 - **deps-lsp**: `ServerState::with_registry_environment` is no longer public; use `ServerState::from_env_source` (#2208, #2248)
@@ -33,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-cli**: JSON lockfile `failed` entries for `lockfile-pin-not-kept`, `fallback-pin-not-kept` and `lock-state-drift` fill `package`/`expected` and add optional `configuration`/`change` (#2132, #2136)
 
 ### Added
+- **deps-core**: `HttpCache::get_transport_only_workspace_with_headers_limited` (#2240)
+- **deps-core**: `VersionOverride` and `RewriteRestriction::is_bulk_candidate` (#2242)
+- **deps-core**: `spell_fix_target` on the dependency formatter, so a fix target is shown as it is written (#2251)
 - **deps-core**: disk tier for `HttpCache` (`set_persistence`, `flush_persistence`, `PageRole`, `get_cached_trusted_origin_paged`) (#2207, #2248)
 - **deps-cli**: `--cache-persistence <memory|disk>` and the `cache.persistence` setting; the GitHub Action runs with `memory` from the next image release (#2208, #2248)
 - **deps-gradle**, **deps-cli**, **deps-lsp**: version catalogs declared outside the settings subtree or with hidden names are recognized, and open documents are re-routed after a settings change (#2178, #2179, #2180, #2205)
@@ -48,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: std-only Windows `CacheDir::open` for the disk cache, relying on the per-user `%LOCALAPPDATA%` ACL (#2145, #2149)
 
 ### Fixed
+- **deps-go**: `go.mod` findings describe the version the build selects: `replace` targets are checked and left out of bulk updates, and replaced or excluded requirements are not judged (#2242)
+- **deps-npm**: registries declared in `~/.npmrc` or by a project read full packuments up to 96 MiB, like the public registry (#2240)
+- **deps-lsp**: completion no longer returns edits computed for text superseded by a pending `didChange` (#2238)
+- **deps-go**: `+incompatible` versions are checked for advisories and outdatedness and updated with the suffix kept, so `--fail-on outdated` may report new findings (#2251)
 - **ecosystems**: a version pin ahead of the registry's latest release (e.g. a PyPI `.dev`/`rc` or npm/Cargo pre-release) is no longer reported outdated or downgraded, unless the pin is yanked (#2233, #2248)
 - **GitHub Actions, GitLab CI, pre-commit**: "Update to" no longer offers older tags for a ref newer than the latest release (#2233, #2248)
 - **deps-go**: a `replace` directive that names a version applies to that version only, so a `require` of another version is checked again (#2234, #2248)

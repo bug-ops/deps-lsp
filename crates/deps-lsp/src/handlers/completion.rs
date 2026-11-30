@@ -3,13 +3,16 @@
 //! Delegates to ecosystem-specific completion logic.
 
 use crate::config::DepsConfig;
-use crate::document::{DocumentUnavailable, ServerState, load_document, tracked_ecosystem};
+use crate::document::{
+    DocumentUnavailable, PendingChange, ServerState, load_document, tracked_ecosystem,
+};
 use deps_core::EcosystemId;
 use deps_core::completion::{
     COMPLETION_SEARCH_TIMEOUT, CompletionOrigin, is_valid_completion_prefix_len,
 };
 use deps_core::policy_config::{CheckState, OsvChecks};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::{
@@ -24,10 +27,24 @@ use tower_lsp_server::ls_types::{
 // internally on failure (e.g. deps-maven's search, #274) size their retry budget against
 // this same value.
 
+/// How long completion waits for a received change to be committed before withholding its items.
+const PENDING_CHANGE_WAIT: Duration = Duration::from_millis(200);
+
+/// A response with no items that makes the client ask again on the next keystroke.
+fn withheld_response() -> CompletionResponse {
+    CompletionResponse::List(CompletionList {
+        is_incomplete: true,
+        items: vec![],
+    })
+}
+
 /// Handles completion requests.
 ///
 /// Delegates to the appropriate ecosystem implementation based on the document type.
 /// Falls back to text-based completion when TOML parsing fails (user is still typing).
+///
+/// Returns an empty incomplete list when a received change does not commit in time, or the text
+/// is superseded during generation, so no edit range ever refers to an outdated text.
 #[tracing::instrument(
     skip(state, params, client, config),
     fields(uri = ?params.text_document_position.text_document.uri, ecosystem = tracing::field::Empty)
@@ -70,23 +87,14 @@ pub async fn handle_completion(
     // Shared by the early returns below so both report `isIncomplete` consistently when
     // `fallback_completion`'s package-name search may be truncated (#419 S1) — `None`
     // would serialize as LSP `null`, giving the client nothing to invalidate.
-    let context_less_response = || {
-        if package_search_is_incomplete {
-            Some(CompletionResponse::List(CompletionList {
-                is_incomplete: true,
-                items: vec![],
-            }))
-        } else {
-            None
-        }
-    };
+    let context_less_response = || package_search_is_incomplete.then(withheld_response);
 
     // Latency-critical: the cold-start load is capped at 200ms.
     if state.get_document(uri).is_none() {
         tracing::info!("completion: document not loaded, loading from disk");
 
         let load_result = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
+            Duration::from_millis(200),
             load_document(uri, Arc::clone(&state), client.clone(), Arc::clone(&config)),
         )
         .await;
@@ -106,12 +114,22 @@ pub async fn handle_completion(
         }
     }
 
+    if state.settle_pending_change(uri, PENDING_CHANGE_WAIT).await == PendingChange::TimedOut {
+        tracing::debug!("completion: a received change is not committed, withholding items");
+        return Some(withheld_response());
+    }
+
     // A single shard acquisition, not two separate ones for `content` and `parse_result`:
     // a concurrent `didChange` between them could pair a `parse_result` with `content` from
     // a different revision, and `generate_completions` correlates the two (#319 review).
     // `with_document` makes releasing the guard structural, not a convention (#333).
-    let Some((ecosystem_id, content, manifest)) = state.with_document(uri, |doc| {
-        (doc.ecosystem, doc.content.clone(), doc.manifest_arc())
+    let Some((ecosystem_id, content, manifest, revision)) = state.with_document(uri, |doc| {
+        (
+            doc.ecosystem,
+            doc.content.clone(),
+            doc.manifest_arc(),
+            doc.revision(),
+        )
     }) else {
         tracing::warn!("completion: document not found: {:?}", uri);
         return context_less_response();
@@ -204,6 +222,11 @@ pub async fn handle_completion(
     // a post-process step instead — demoting/flagging every item that is not
     // `Verified`/`NotApplicable`, not only whichever one is displayed as "latest".
     apply_osv_latest_verdict_to_completions(&state, uri, position, osv_checks, origin, &mut items);
+
+    if !state.is_revision_current(uri, revision) {
+        tracing::debug!("completion: document superseded during generation, withholding items");
+        return Some(withheld_response());
+    }
 
     tracing::info!("completion: returning {} items", items.len());
 
@@ -639,7 +662,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::document::DocumentState;
+    use crate::document::{DocumentState, ReceivedVersion};
     use crate::test_utils::test_helpers::create_test_client_and_config;
     #[cfg(any(
         feature = "cargo",
@@ -761,6 +784,76 @@ mod tests {
         state
     }
 
+    /// Stands in for `PypiEcosystem`: overrides `package_search_is_incomplete` the same way,
+    /// and `generate_completions` is deliberately `unimplemented!()` for tests that must never
+    /// reach it.
+    struct UncallableEcosystem;
+    impl deps_core::ecosystem::private::Sealed for UncallableEcosystem {}
+    impl deps_core::EcosystemBase for UncallableEcosystem {
+        fn ecosystem_id(&self) -> deps_core::EcosystemId {
+            deps_core::EcosystemId::Cargo
+        }
+        fn display_name(&self) -> &'static str {
+            "cargo"
+        }
+        fn manifest_filenames(&self) -> &[&'static str] {
+            &["Cargo.toml"]
+        }
+        fn registry(&self) -> Arc<dyn deps_core::Registry> {
+            Arc::new(deps_core::test_util::MockRegistry::new())
+        }
+        fn package_search_is_incomplete(&self) -> bool {
+            true
+        }
+        fn completion_insert_text(&self, _metadata: &dyn deps_core::Metadata) -> Option<String> {
+            unimplemented!()
+        }
+    }
+
+    deps_core::impl_stub_typed_ecosystem!(UncallableEcosystem, {
+        fn completions<'a>(
+            &'a self,
+            _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+            _position: tower_lsp_server::ls_types::Position,
+            _content: &'a str,
+            _freshness: deps_core::FreshnessSettings,
+        ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions> {
+            Box::pin(async move { unimplemented!() })
+        }
+    });
+
+    /// #2238: a change that stays uncommitted withholds the response before generation.
+    #[tokio::test(start_paused = true)]
+    async fn completion_is_not_generated_when_a_change_stays_pending() {
+        let state = Arc::new(ServerState::new());
+        state
+            .ecosystem_registry
+            .register(Arc::new(UncallableEcosystem));
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let manifest = crate::test_utils::manifest_of(&Arc::new(UncallableEcosystem), &url);
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, String::new(), manifest);
+        doc.set_version(Some(1));
+        state.update_document(uri.clone(), doc);
+        state.record_received_version(&uri, ReceivedVersion::new(2));
+
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+        let (client, config) = create_test_client_and_config();
+
+        let result = handle_completion(state, params, client, config).await;
+
+        assert_eq!(result, Some(withheld_response()));
+    }
+
     #[tokio::test]
     async fn test_completion_returns_empty_for_missing_document() {
         let state = Arc::new(ServerState::new());
@@ -796,55 +889,10 @@ mod tests {
     /// nothing to invalidate on the next keystroke.
     #[tokio::test]
     async fn test_completion_missing_document_reports_incomplete_for_flagged_ecosystem() {
-        use deps_core::Registry;
-        use deps_core::completion::Completions;
-        use deps_core::ecosystem::private::Sealed;
-
-        /// Stands in for `PypiEcosystem`: overrides `package_search_is_incomplete`
-        /// the same way, and `generate_completions` is deliberately `unimplemented!()`
-        /// since this test never lets it run.
-        struct IncompleteEcosystem;
-        impl Sealed for IncompleteEcosystem {}
-        impl deps_core::EcosystemBase for IncompleteEcosystem {
-            fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                deps_core::EcosystemId::Cargo
-            }
-            fn display_name(&self) -> &'static str {
-                "cargo"
-            }
-            fn manifest_filenames(&self) -> &[&'static str] {
-                &["Cargo.toml"]
-            }
-            fn registry(&self) -> Arc<dyn Registry> {
-                Arc::new(deps_core::test_util::MockRegistry::new())
-            }
-            fn package_search_is_incomplete(&self) -> bool {
-                true
-            }
-            fn completion_insert_text(
-                &self,
-                _metadata: &dyn deps_core::Metadata,
-            ) -> Option<String> {
-                unimplemented!()
-            }
-        }
-
-        deps_core::impl_stub_typed_ecosystem!(IncompleteEcosystem, {
-            fn completions<'a>(
-                &'a self,
-                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                _position: tower_lsp_server::ls_types::Position,
-                _content: &'a str,
-                _freshness: deps_core::FreshnessSettings,
-            ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-                Box::pin(async move { unimplemented!() })
-            }
-        });
-
         let state = Arc::new(ServerState::new());
         state
             .ecosystem_registry
-            .register(Arc::new(IncompleteEcosystem));
+            .register(Arc::new(UncallableEcosystem));
         // Deliberately never inserted into `state.documents`: the document-load below
         // must time out/fail against a nonexistent file.
         let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(

@@ -43,6 +43,13 @@ squiggly underlines and problem-panel entries your editor already renders for wa
 hints — rather than as an inlay-hint icon. If you don't see an icon for one of these, check
 hover and the diagnostics panel instead.
 
+## Completion While You Type
+
+Completion items are computed for your current text, never for an older one. If your latest edit
+is still being processed, the server waits up to 200 ms for it. If the edit is not ready by then,
+or the file changes while the items are being built, it returns an empty list marked incomplete,
+so your editor asks again as you keep typing.
+
 ## Hover, Diagnostic & Code Lens Text Conventions
 
 Hover content is Markdown, built from the same handful of building blocks across

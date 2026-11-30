@@ -333,7 +333,8 @@ deps-cli check --cache-persistence memory
 
 `--cache-persistence <memory|disk>` works on `check` and `update` and overrides
 `cache.persistence`. Use `memory` in CI, when a run must see a release published in the last few
-minutes, or when the cache directory is on a network filesystem.
+minutes, or when the cache directory is on an SMB share or an unverified network filesystem (see
+the network filesystem notes in [Configuration](configuration.md)).
 
 > **Warning:** never cache or restore the cache directory across trust boundaries, for example with
 > `actions/cache` in a `pull_request_target` workflow. A restored file is trusted as if this
@@ -456,7 +457,9 @@ explicit choice.
 - **Default mode** targets every dependency `check` would report `outdated`, rewriting its
   declared requirement to the latest matching version (Poetry's
   [multiple constraints](ecosystems/pypi.md#poetry-multiple-constraints) are reported, never
-  written) — **unless that version was published
+  written, and a `go.mod`
+  [replacement target](ecosystems/go.md#updating-a-replacement-target) is left alone without a
+  report line) — **unless that version was published
   within `freshness.cooldown_secs` of now** (default: 3 days, Dependabot's own default), in
   which case `update` targets the newest already-cooled-down, independently OSV-verified,
   floor-protected fallback candidate instead, when one exists (issue #1528). This is on by
@@ -519,7 +522,10 @@ explicit choice.
 
   A `go.mod`
   [`exclude` or replaced version](ecosystems/go.md#versions-that-are-never-rewritten) is not a
-  version in use: it is not checked and gets no line in the report.
+  version in use: it is not checked and gets no line in the report. The target of a module
+  `replace` is in use and checked, but never rewritten: with a verified fix it is listed as
+  `skipped` with that version as target and does not change the exit code, so gate CI on
+  `deps-cli check` (see [Updating a replacement target](ecosystems/go.md#updating-a-replacement-target)).
 
   When the target of an `applied` fix is itself inside a release-age window, the reason says so, as
   the editor's quick fix does: `(inside <setting>)`,

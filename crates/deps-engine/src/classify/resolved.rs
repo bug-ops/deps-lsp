@@ -10,6 +10,7 @@ use deps_core::PackageVersions;
 use deps_core::ResolvedCandidatesMap;
 use deps_core::ResolvedVersionsMap;
 use deps_core::VersionReq;
+use deps_core::ecosystem::declares_checked_version;
 use deps_core::lockfile::{LockFileCache, LockFileProvider};
 use deps_core::lsp_helpers::PackageNaming;
 use std::collections::HashMap;
@@ -20,7 +21,9 @@ use std::sync::Arc;
 /// in-use version, for the yanked-check probe in `fetch_latest_versions_parallel`.
 ///
 /// Skips non-registry dependencies (git/path forks, step 0 of `build_scan_targets`'s ladder)
-/// so a patched fork is never flagged for a registry version it does not contain.
+/// so a patched fork is never flagged for a registry version it does not contain, and
+/// declarations whose version is not in use ([`declares_checked_version`]), such as a go.mod
+/// `require` that a `replace` overrides, so they set no yanked probe or cooldown floor.
 ///
 /// One entry per *occurrence* of a name, not a single collapsed value: the
 /// same dependency name can appear more than once in a manifest (the same
@@ -62,7 +65,9 @@ pub fn collect_in_use_versions(
     let mut memo = deps_core::lsp_helpers::LockSelectionMemo::default();
     document.for_each_formatted_dependency(&mut |bound| {
         let (dep, formatter) = (bound.dependency(), bound.formatter());
-        if !formatter.source_is_public_registry_content(&dep.source()) {
+        if !declares_checked_version(dep)
+            || !formatter.source_is_public_registry_content(&dep.source())
+        {
             return;
         }
         let key = PackageKey::new(dep.name(), formatter);

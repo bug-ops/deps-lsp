@@ -318,9 +318,11 @@ impl ManifestAnalysis {
     ) -> bool {
         let dep = bound.dependency();
         let key = deps_core::PackageKey::new(dep.name(), formatter);
-        // A version selector or a non-registry source is never written, so it cannot be left
-        // unverified.
-        if !deps_core::ecosystem::declares_checked_version(dep)
+        // A declaration no bulk update moves, or a non-registry source, is never written, so it
+        // cannot be left unverified.
+        if dep
+            .rewrite_restriction()
+            .is_some_and(|restriction| !restriction.is_bulk_candidate())
             || !formatter.can_resolve_source(&dep.source())
             || !crate::update::is_requested(package_filter, key.normalized(), formatter)
             || ignore_rules.matches_name(key.normalized())
@@ -842,6 +844,16 @@ mod has_unverified_latest_check_tests {
     fn false_for_a_version_selector() {
         let analysis = analysis_with_one_dep(
             Some(deps_core::RewriteRestriction::VersionSelector),
+            DependencySource::Registry,
+        );
+        assert!(!analysis.has_unverified_latest_check(&[], &IgnoreRules::empty()));
+    }
+
+    /// A go.mod replace target is never bulk-written, so it must never abort `update` (#2242).
+    #[test]
+    fn false_for_a_replacement_pin() {
+        let analysis = analysis_with_one_dep(
+            Some(deps_core::RewriteRestriction::ReplacementPin),
             DependencySource::Registry,
         );
         assert!(!analysis.has_unverified_latest_check(&[], &IgnoreRules::empty()));

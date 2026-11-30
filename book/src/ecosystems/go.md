@@ -17,33 +17,96 @@ require (
 )
 ```
 
-Hovering a `require` line's version shows the latest module version from the proxy and a link
+Hovering a `require` line's version shows the latest module version from the proxy (unless the
+requirement is [replaced or excluded](#replace-and-exclude-which-version-is-checked)) and a link
 to its pkg.go.dev page; an outdated requirement gets an inlay hint and a diagnostic with an
 "Update to latest version" code action. `require`/`replace`/`exclude` directives, both the
 single-line and grouped `(...)` block forms, are all parsed with position tracking.
 
-## Versions That Are Never Rewritten
+## `replace` and `exclude`: Which Version Is Checked
 
-Only a `require` version is something to keep current. The versions in `exclude` and on the left
-side of `replace` pick one specific release for the directive to act on, so moving them would
-change what the directive does:
+`go.mod` findings describe the version your build selects, which is not always the one a
+`require` line names:
 
 ```text
-require github.com/google/uuid v1.6.0
+require github.com/gin-gonic/gin v1.10.1     // not judged: replaced
+
+replace github.com/gin-gonic/gin => github.com/gin-gonic/gin v1.6.0   // v1.6.0 is checked here
+```
+
+Here the build uses `v1.6.0`, so its advisories and the outdated diagnostic appear on the
+`replace` line, and nothing is reported on the `require` line.
+
+**The target of a module `replace` is checked** like a `require`: diagnostics (vulnerability,
+outdated, yanked and the rest), inlay hint, hover and the per-line code actions. This applies
+when the replacement is in effect for at least one `require` in the file.
+
+**A replaced or excluded `require` is not judged.** It gets no diagnostic, inlay hint or hover
+verdict, and is never rewritten. Its hover has no **Current** or **Latest** line and says why:
+
+- ``Replaced by `<module>` `<version>` `` when a module `replace` is in effect;
+- `Excluded: the build does not use this version` when an `exclude` names it and no module
+  `replace` applies.
+
+Which directive is in effect follows the `go` command:
+
+- a `replace` without a version on the left applies to every version of the module;
+- a `replace` with a version applies to that version only, and wins over one without;
+- an excluded version is never selected, so a `replace` naming that version has no effect on
+  the `require` (one without a version still applies);
+- replacements are not chained.
+
+A `replace` that is in effect for no `require` (a dead one) has no findings on either side.
+
+**Known limitations.** Only `go.mod` itself is read:
+
+- in a `go < 1.17` file that omits transitive requirements, a `replace` of such a module has no
+  findings;
+- an excluded `require` with a `replace` without a version still has its target checked, even if
+  nothing else keeps the module in the build.
+
+### Updating a replacement target
+
+A replacement is a pin you chose on purpose, so only an action on that line moves it. The "Update
+to latest version" and "Fix Vulnerability" code actions rewrite the version on the right of `=>`.
+Bulk updates never do:
+
+| Command | Vulnerable or outdated replacement target |
+| ------- | ----------------------------------------- |
+| `deps-cli check` | Reports it |
+| "Update N outdated dependencies" lens | Leaves it alone and does not count it |
+| `deps-cli update` | Leaves it alone, with no line in the report; the exit code is not affected |
+| `deps-cli update --security-only` | For a vulnerable target with a verified fix: listed as `skipped` with the fix version as target; the exit code is not affected |
+
+> **Warning:** `deps-cli update --security-only` can exit `0` while a replacement target is still
+> vulnerable. Use [`deps-cli check`](../cli.md) as your CI gate, and edit the `replace` line (or
+> use the code action) to apply the fix.
+
+A vulnerable target without a verified fix is reported as `unfixable`, like any other dependency.
+
+## Versions That Are Never Rewritten
+
+Some versions in `go.mod` are not in use. The versions in `exclude` and on the left side of
+`replace` select one specific release for the directive to act on, and a replaced or excluded
+`require` is overridden, so moving any of them would change what the file does:
+
+```text
+require github.com/google/uuid v1.6.0                   // replaced below: never rewritten
 
 exclude github.com/google/uuid v1.0.0                   // never rewritten
 
 replace github.com/google/uuid v1.6.0 => github.com/example/uuid v1.6.1   // v1.6.0 is never rewritten
 ```
 
-Those versions are also not checked, because they are not versions your build uses:
+Those versions are also not checked:
 
-- no dependency diagnostic of any kind on those lines (outdated, vulnerability, unknown module,
-  failed lookup, deprecation, typosquat, license and so on), no inlay hint and no hover verdict;
+- no dependency diagnostic of any kind (outdated, vulnerability, unknown module, failed lookup,
+  deprecation, typosquat, license and so on), no inlay hint and no hover verdict (no **Current**
+  or **Latest** line);
 - no finding from `deps-cli check`, and no line for them in `deps-cli update --security-only`;
 - the update lens, code actions and `deps-cli update` leave them as they are.
 
-The `require` line of the same module is checked as usual.
+A `require` that no directive overrides is checked as usual.
 
 ## Release Dates and the Freshness Cooldown
 
@@ -95,9 +158,9 @@ Set `freshness.enabled` to `false` to send no extra requests. See
 
 ## `replace` Directives to a Filesystem Path
 
-A `replace` directive with a version on the left (`replace acme.com/mod v1.2.0 => ./local/mod`)
-applies to that version only, and takes precedence over a `replace` of the same module without
-one. A `require` of any other version is checked as usual.
+A filesystem `replace` with a version on the left (`replace acme.com/mod v1.2.0 => ./local/mod`)
+applies to that version only, under the [precedence rules](#replace-and-exclude-which-version-is-checked)
+above. A `require` of any other version is checked as usual.
 
 A module `replace`d to a local filesystem path (`replace acme.com/mod => ./local/mod`) is
 classified as a non-registry dependency rather than defaulting to `proxy.golang.org` — the
@@ -105,8 +168,9 @@ classification applies to the module's `require` entry too, not only the `replac
 itself, so the same module is not fetched under its original `require`d version while its
 replacement is correctly skipped. A dependency resolved this way is never sent to the
 proxy, drops its pkg.go.dev hover link, and is excluded from OSV vulnerability scanning
-against the public module path (resolves #1202). A `replace` to a remote module at a
-pinned version (not a filesystem path) is unaffected and remains registry-resolvable.
+against the public module path (resolves #1202). A `replace` to another module is different:
+its [target is looked up and checked](#replace-and-exclude-which-version-is-checked), through the
+`GOPROXY`/`GOPRIVATE` settings that apply to the target's own path.
 
 **Known limitation**: two `replace` directives for the same module path and version (a malformed
 or mid-edit `go.mod`) collapse to whichever is parsed last, with no diagnostic.

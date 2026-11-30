@@ -73,12 +73,12 @@ const PUBLISH_TIMES_TRANSIENT_CUT_TTL: Duration = Duration::from_mins(5);
 /// a small constant size.
 const PUBLISH_TIMES_MAX_ENTRIES: usize = 256;
 
-/// Response limit for the public registry's full packument, which carries every release's
-/// publish time and passes [`BodyLimit::DEFAULT`] for long-lived packages (#2227).
+/// Response limit for a full packument, which carries every release's publish time and passes
+/// [`BodyLimit::DEFAULT`] for long-lived packages (#2227, #2240).
 ///
-/// Only the public tier gets it, with the request's origin pinned: a declared registry keeps the
-/// default limit.
-const PUBLIC_FULL_PACKUMENT_MAX_BYTES: BodyLimit = BodyLimit::new(96 * 1024 * 1024);
+/// Applies on every tier; redirect rules stay per tier (see
+/// [`NpmRegistry::fetch_publish_times`]).
+const FULL_PACKUMENT_MAX_BYTES: BodyLimit = BodyLimit::new(96 * 1024 * 1024);
 
 /// How long the shared, detached full-packument download may run.
 ///
@@ -330,7 +330,7 @@ pub struct NpmRegistry {
     publish_flights: Arc<SingleFlight<String>>,
     /// This registry's share of [`FULL_PACKUMENT_DOWNLOADS`], acquired before it.
     download_slots: Arc<Semaphore>,
-    /// Response limit of the public tier's full-packument download.
+    /// Response limit of the full-packument download, on every tier.
     publish_times_limit: BodyLimit,
     /// Which transport [`Self::get_versions`]/[`Self::search`] fetch through (spec FR-008).
     tier: NpmRegistryTier,
@@ -397,13 +397,13 @@ impl NpmRegistry {
             publish_times: Arc::new(DashMap::new()),
             publish_flights: Arc::default(),
             download_slots: Arc::new(Semaphore::new(PER_REGISTRY_DOWNLOADS)),
-            publish_times_limit: PUBLIC_FULL_PACKUMENT_MAX_BYTES,
+            publish_times_limit: FULL_PACKUMENT_MAX_BYTES,
             tier,
             alternates: Arc::new(DashMap::new()),
         }
     }
 
-    /// Lowers the public full-packument limit, so a test need not serve 96 MiB.
+    /// Lowers the full-packument limit, so a test need not serve 96 MiB.
     #[cfg(test)]
     const fn with_publish_times_limit(mut self, limit: BodyLimit) -> Self {
         self.publish_times_limit = limit;
@@ -677,9 +677,9 @@ impl NpmRegistry {
     /// never retained in the shared cache budget) and derives a `{version -> PublishTime}` map
     /// from its `time` field, retaining only entries whose version is in `known_versions`.
     ///
-    /// The public tier pins the request's origin and allows
-    /// [`PUBLIC_FULL_PACKUMENT_MAX_BYTES`]; a declared registry keeps [`BodyLimit::DEFAULT`],
-    /// and a trusted one may still redirect off its origin (#1856).
+    /// Every tier allows [`FULL_PACKUMENT_MAX_BYTES`]. The public tier pins the request's
+    /// origin, a trusted registry may redirect off its origin (#1856), and a workspace-declared
+    /// one has every redirect hop re-classified against the live access policy.
     ///
     /// The `known_versions` filter (security S-2) bounds the retained map to the package's
     /// actual published-version count regardless of how many keys a pathological or
@@ -715,12 +715,20 @@ impl NpmRegistry {
                 },
                 NpmRegistryTier::Declared(RegistryTrust::Trusted) => {
                     self.cache
-                        .get_transport_only_with_headers(&url, &headers)
+                        .get_transport_only_with_headers_limited(
+                            &url,
+                            &headers,
+                            self.publish_times_limit,
+                        )
                         .await
                 }
                 NpmRegistryTier::Declared(RegistryTrust::WorkspaceDeclared) => {
                     self.cache
-                        .get_transport_only_workspace_with_headers(&url, &headers)
+                        .get_transport_only_workspace_with_headers_limited(
+                            &url,
+                            &headers,
+                            self.publish_times_limit,
+                        )
                         .await
                 }
             }
@@ -3849,6 +3857,53 @@ mod tests {
             !dated(false).await,
             "a workspace-declared registry must not follow the redirect hop"
         );
+    }
+
+    /// #2240: both declared tiers apply the full-packument limit; a body over it is a cut
+    /// lookup that marks every version, a body within it dates them.
+    #[tokio::test]
+    async fn test_declared_registry_publish_times_apply_the_packument_limit() {
+        use deps_core::{FreshnessSettings, PublishTimeDemand};
+
+        let within = r#"{"time": {"1.0.0": "2020-01-01T00:00:00Z"}}"#.to_string();
+        let oversized = format!("{within}{}", " ".repeat(SMALL_LIMIT.bytes()));
+        for index_of in [trusted_index, alternate_index] {
+            for (body, fits) in [(&within, true), (&oversized, false)] {
+                let mut server = mockito::Server::new_async().await;
+                let _abbreviated = server
+                    .mock("GET", "/widget")
+                    .match_header("accept", ABBREVIATED_ACCEPT)
+                    .with_body(r#"{"versions": {"1.0.0": {}}}"#)
+                    .create_async()
+                    .await;
+                let _full = server
+                    .mock("GET", "/widget")
+                    .match_header("accept", "application/json")
+                    .with_body(body)
+                    .create_async()
+                    .await;
+                let index = index_of(&server.url());
+                let registry = NpmRegistry::with_base(Arc::new(HttpCache::new()), &index)
+                    .with_publish_times_limit(SMALL_LIMIT);
+
+                let versions = registry
+                    .get_versions_with_demand(
+                        "widget",
+                        FreshnessSettings::Disabled,
+                        PublishTimeDemand::NativeWindow,
+                    )
+                    .await
+                    .unwrap();
+
+                let trust = index.trust();
+                assert_eq!(versions[0].published_at.is_some(), fits, "{trust:?}");
+                assert_eq!(
+                    versions[0].missing_publish_time,
+                    (!fits).then_some(MissingPublishTime::LookupCut),
+                    "{trust:?}"
+                );
+            }
+        }
     }
 
     /// N-S1: an `AlternateRegistry` source whose index was never registered must return

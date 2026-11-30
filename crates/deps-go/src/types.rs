@@ -30,9 +30,10 @@ pub struct GoDependency {
 pub enum GoDirective {
     /// Direct dependency in require block
     Require,
-    /// A `require` whose version the build does not use
+    /// A `require` whose version the build does not use, with what it uses instead
     OverriddenRequire(deps_core::VersionOverride),
-    /// Right side of a module replacement in effect
+    /// Right side of a module replacement in effect for at least one `require`: the module and
+    /// version the build uses
     ReplaceTarget,
     /// Replacement directive
     Replace,
@@ -43,13 +44,13 @@ pub enum GoDirective {
 }
 
 impl GoDirective {
-    /// Only a `require` version is a requirement to keep current; the others name the one
-    /// release the directive acts on (#2226).
+    /// A `require` in effect is kept current, a replacement target is checked but moved only
+    /// per position, and every other version is not the one in use (#2226, #2242).
     const fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
         match self {
             Self::Require => None,
-            Self::OverriddenRequire(_) | Self::ReplaceTarget => todo!(),
-            Self::Replace | Self::Exclude | Self::Retract => {
+            Self::ReplaceTarget => Some(deps_core::RewriteRestriction::ReplacementPin),
+            Self::OverriddenRequire(_) | Self::Replace | Self::Exclude | Self::Retract => {
                 Some(deps_core::RewriteRestriction::VersionSelector)
             }
         }

@@ -2112,8 +2112,8 @@ pub enum SkipReason {
     /// [`crate::osv::MAX_LOCK_ALTERNATIVES`]. The dependency's own version came back clean, so
     /// the answer is not authoritative for the entry the package manager installed (#1981).
     LockAlternativesUnchecked,
-    /// The declared version selects a release for a directive to act on (a `go.mod` `exclude`
-    /// line, or the left side of `replace`), so it is not a version in use (#2234).
+    /// The declared version is not the version in use: a go.mod `exclude` or `replace` selects
+    /// or overrides it (#2234).
     VersionSelector,
 }
 

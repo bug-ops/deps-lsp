@@ -104,8 +104,8 @@ enum BareRequirementPolicy {
 /// particular: a bare coordinate version (e.g. `"2.14.1"`) is an exact match
 /// under `GradleFormatter`'s own `version_satisfies_requirement` unless it
 /// uses the `+` dynamic-version suffix, which `looks_like_a_single_version`
-/// rejects for every ecosystem whose `PlusSuffixMeaning` is `Dynamic`; Dart
-/// (`0.8.13+1`) is the exception, where `+N` is part of a concrete version.
+/// rejects for every ecosystem whose `PlusSuffixMeaning` is `Dynamic`; Dart's
+/// `+N` (`0.8.13+1`) and Go's `+incompatible` are part of a concrete version.
 ///
 /// NuGet (#669) is the one member of this group that does *not* have "no
 /// implicit-range default" in the strict sense: a bare `Version="1.0.0"`
@@ -176,6 +176,10 @@ enum PlusSuffixMeaning {
     /// `+` introduces a numeric build number that is part of a concrete version
     /// (Dart's `0.8.13+1`): exactly one `+`, text before it, all-digit text after.
     PartOfVersion,
+    /// `+` only introduces Go's `+incompatible`, the marker of a v2 or later module without a
+    /// `go.mod` of its own (`v3.2.1+incompatible`): the one build metadata a Go module version
+    /// may carry, and no major below 2 may.
+    IncompatibleMarker,
 }
 
 impl PlusSuffixMeaning {
@@ -186,14 +190,27 @@ impl PlusSuffixMeaning {
             Self::PartOfVersion => s.split_once('+').is_none_or(|(head, build)| {
                 !head.is_empty() && !build.is_empty() && build.bytes().all(|b| b.is_ascii_digit())
             }),
+            Self::IncompatibleMarker => s.split_once('+').is_none_or(|(head, build)| {
+                build == "incompatible" && major_version(head).is_some_and(|major| major >= 2)
+            }),
         }
     }
+}
+
+/// The major component of `version`, with or without a `v` prefix.
+fn major_version(version: &str) -> Option<u64> {
+    crate::github::normalize_tag(version)
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Exhaustive on purpose: a new ecosystem must state what `+` means for it.
 const fn plus_suffix_meaning(ecosystem: EcosystemId) -> PlusSuffixMeaning {
     match ecosystem {
         EcosystemId::Dart => PlusSuffixMeaning::PartOfVersion,
+        EcosystemId::Go => PlusSuffixMeaning::IncompatibleMarker,
         EcosystemId::Cargo
         | EcosystemId::GithubActions
         | EcosystemId::GitlabCi
@@ -202,7 +219,6 @@ const fn plus_suffix_meaning(ecosystem: EcosystemId) -> PlusSuffixMeaning {
         | EcosystemId::Composer
         | EcosystemId::Deno
         | EcosystemId::Pypi
-        | EcosystemId::Go
         | EcosystemId::Bundler
         | EcosystemId::Maven
         | EcosystemId::Gradle
@@ -1952,6 +1968,43 @@ mod tests {
         ] {
             assert!(is_concrete_version("2.14.1", eco), "{eco:?}");
         }
+    }
+
+    #[test]
+    fn concrete_pin_version_reads_go_incompatible_as_a_pin() {
+        for version in [
+            "v3.2.1+incompatible",
+            "v20.10.0+incompatible",
+            "v2.0.1-0.20191109021931-daa7c04131f5+incompatible",
+        ] {
+            assert_eq!(
+                concrete_pin_version(version, EcosystemId::Go),
+                Some(version),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_pin_version_rejects_other_go_build_metadata() {
+        for version in [
+            "v1.2.3+incompatible",
+            "v0.1.0+incompatible",
+            "v3.2.1+meta",
+            "v3.2.1+incompatible+incompatible",
+            "v3.2.1+",
+            "+incompatible",
+        ] {
+            assert_eq!(
+                concrete_pin_version(version, EcosystemId::Go),
+                None,
+                "{version}"
+            );
+        }
+        assert_eq!(
+            concrete_pin_version("3.2.1+incompatible", EcosystemId::Maven),
+            None
+        );
     }
 
     #[test]

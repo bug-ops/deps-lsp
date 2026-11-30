@@ -407,17 +407,24 @@ false` genuinely removes a whole request per hover/completion round, not just a 
 revalidation. See [NuGet](nuget.md#release-freshness-coverage) for the other half of this
 shared signal.
 
+The freshness cooldown asks only `registry.npmjs.org` for publish times. A
+[declared registry](#customprivate-registries) is asked only when a
+[release-age window](#release-age-windows) applies, so `freshness.cooldown_secs` alone does not
+hold its releases.
+
 ### When publish times cannot be checked
 
-While the freshness cooldown or a [release-age window](#release-age-windows) is active,
+While publish times are wanted (the freshness cooldown for `registry.npmjs.org`, or a
+[release-age window](#release-age-windows) for any registry),
 `deps-lsp` does not assume that a release it cannot date is old enough. Publish times come from
-the package's full document, which is large for long-lived packages. How much of it is read
-depends on the registry:
+the package's full document, which is large for long-lived packages. Up to 96 MiB of it is read
+from every registry; how redirects are treated depends on who declared the registry:
 
-| Registry | Largest document read |
-| -------- | --------------------- |
-| `registry.npmjs.org` | 96 MiB; a redirect to another host is not followed |
-| One declared in your `~/.npmrc` or by the project | 32 MiB |
+| Registry | Redirects |
+| -------- | --------- |
+| `registry.npmjs.org` | A redirect to another host is not followed |
+| One your `~/.npmrc` declares | Followed, also to another host |
+| One only a project `.npmrc` declares | Every hop is checked against the [reachability policy](#customprivate-registries) |
 
 The lookup also fails when the document cannot be parsed, when the request errors or times out,
 and in offline mode. The `latest` of such a package is then
@@ -429,8 +436,8 @@ and in offline mode. The `latest` of such a package is then
 - `deps-cli update` skips the dependency and exits `0` for it;
 - a security quick fix stays available and notes the unchecked publish time in its title.
 
-The freshness cooldown is on by default (3 days), so a package over the limit for its registry is
-not updated under default settings. Under a package manager's window, the version in use and exempt
+The freshness cooldown is on by default (3 days), so a `registry.npmjs.org` package over the limit
+is not updated under default settings. Under a package manager's window, the version in use and exempt
 versions stay eligible. To update such a package, turn off both windows (`freshness.enabled = false` and, if your
 project declares one, `freshness.honor_native_cooldown = false`), or edit the version yourself.
 

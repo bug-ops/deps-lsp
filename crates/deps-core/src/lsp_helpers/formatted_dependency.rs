@@ -122,6 +122,9 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
     /// See [`crate::lsp_helpers::has_unqueryable_resolved_pin`].
     fn has_unqueryable_resolved_pin(&self, ecosystem: EcosystemId) -> bool;
 
+    /// See [`crate::lsp_helpers::DependencyFormatter::spell_fix_target`].
+    fn spell_fix_target(&self, version: ConcreteVersion) -> ConcreteVersion;
+
     /// See [`crate::edit::replacement_text`].
     fn replacement_text(&self, version: &ConcreteVersion, current: &str) -> Option<String>;
 
@@ -134,7 +137,8 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
 
     /// [`crate::edit::plan_verified_fix`] for a bulk writer, which rewrites no declaration
     /// carrying a [`Dependency::rewrite_restriction`]: where that function would plan a rewrite
-    /// of one of several constraints, this returns [`VulnFixSkip::MultipleConstraints`] instead.
+    /// of one of several constraints, this returns [`VulnFixSkip::MultipleConstraints`] instead,
+    /// and for a replacement pin [`VulnFixSkip::ReplacementPin`].
     ///
     /// Per-position code actions call [`crate::edit::plan_verified_fix`] directly instead, so a
     /// user can still apply a fix to the one constraint they picked.
@@ -326,6 +330,10 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
         crate::lsp_helpers::has_unqueryable_resolved_pin(self.dep, self.formatter, ecosystem)
     }
 
+    fn spell_fix_target(&self, version: ConcreteVersion) -> ConcreteVersion {
+        self.formatter.spell_fix_target(self.dep, version)
+    }
+
     fn replacement_text(&self, version: &ConcreteVersion, current: &str) -> Option<String> {
         crate::edit::replacement_text(self.formatter, self.dep, version, current)
     }
@@ -357,7 +365,7 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
                 Err(VulnFixSkip::MultipleConstraints)
             }
             Some(RewriteRestriction::VersionSelector) => Err(VulnFixSkip::VersionSelector),
-            Some(RewriteRestriction::ReplacementPin) => todo!(),
+            Some(RewriteRestriction::ReplacementPin) => Err(VulnFixSkip::ReplacementPin),
             None => Ok(planned),
         }
     }

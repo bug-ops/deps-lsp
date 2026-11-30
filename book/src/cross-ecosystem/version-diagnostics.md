@@ -301,7 +301,8 @@ dependency alone when:
 - it needs a substitute version but shares its name and name position with another dependency, so
   the two cannot be told apart;
 - it is one of [Poetry's multiple constraints](../ecosystems/pypi.md#poetry-multiple-constraints);
-- it is a [`go.mod` `exclude` or replaced version](../ecosystems/go.md#versions-that-are-never-rewritten).
+- it is a [`go.mod` `exclude` or replaced version](../ecosystems/go.md#versions-that-are-never-rewritten);
+- it is a [`go.mod` replacement target](../ecosystems/go.md#updating-a-replacement-target).
 
 If you edit the file while the command is running, or the server has not finished processing your
 latest edit, it applies nothing and warns

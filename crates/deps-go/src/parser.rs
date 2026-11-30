@@ -12,13 +12,14 @@
 //! - Note: retract directive is defined in types but not yet parsed
 
 use crate::config::{GoEnvConfig, GoParseContext, GoProxyChain, GoSettingSource};
+use crate::registry::{MAX_MODULE_PATH_LENGTH, MAX_VERSION_LENGTH};
 use crate::types::{GoDependency, GoDirective};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::parser::DependencySource;
 use deps_core::position::Range;
-use deps_core::{Result, VersionReq};
+use deps_core::{PackageName, Result, VersionOverride, VersionReq};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use url::Url;
 
 /// Result of parsing a go.mod file.
@@ -81,6 +82,10 @@ pub fn parse_go_mod(content: &str, doc_uri: &Url) -> Result<GoParseResult> {
     parse_go_mod_with_context(content, doc_uri, &GoParseContext::default())
 }
 
+/// The longest filesystem `replace` target kept, in bytes (Linux's `PATH_MAX`). Every
+/// `require` it covers holds a copy, so an unbounded one grows memory quadratically.
+const MAX_REPLACE_PATH_LENGTH: usize = 4096;
+
 /// The `go.mod` block the parser is inside; the entries of a block omit its keyword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GoBlock {
@@ -131,6 +136,20 @@ impl GoBlock {
 /// Resolves each dependency's [`deps_core::parser::DependencySource`] against `ctx`'s
 /// `$GOENV`-derived `GOPROXY`/`GOPRIVATE` configuration (spec 034 FR-002/FR-007/FR-008/FR-009).
 ///
+/// Applies `replace` and `exclude` to each `require` the way `go` does: an unversioned
+/// `replace` covers every version, a versioned one only that version, and an excluded version is
+/// never selected. An overridden `require` becomes [`GoDirective::OverriddenRequire`], and each
+/// module replacement in effect adds a [`GoDirective::ReplaceTarget`] entry after the others.
+/// Replacements are not chained.
+///
+/// A `replace` target longer than a registry accepts (or a filesystem path longer than 4096
+/// bytes) is reported in [`GoParseResult::invalid_declarations`]. A module target is then not
+/// applied, so the `require` is checked as declared; a path is cut short and still applies.
+///
+/// Only the file itself is read: a `go < 1.17` file that omits transitive requirements gets no
+/// target for their replacements, and an excluded `require` with an unversioned `replace` gets a
+/// target even if nothing else keeps the module in the build.
+///
 /// # Errors
 ///
 /// Same as [`parse_go_mod`].
@@ -173,6 +192,7 @@ pub fn parse_go_mod_with_context(
         std::sync::LazyLock::new(|| Regex::new(r"^(\S+)\s+(\S+)").unwrap());
 
     let mut block = GoBlock::None;
+    let mut replacements = Replacements::default();
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     for (line_idx, line) in content.lines().enumerate() {
@@ -216,23 +236,40 @@ pub fn parse_go_mod_with_context(
             _ => {}
         }
 
-        if let Some(caps) = block
+        if let Some((operands, caps)) = block
             .operands(line_trimmed, GoBlock::Replace, "replace")
-            .and_then(|operands| REPLACE_PATTERN.captures(operands))
+            .and_then(|operands| Some((operands, REPLACE_PATTERN.captures(operands)?)))
         {
             let module = &caps[1];
             let version = caps.get(2).map(|m| m.as_str());
-            let target = &caps[3];
+            let Some(target) = caps.get(3) else {
+                continue;
+            };
             if let Some(dep) = parse_replace_line(
                 line_without_comment,
                 line_offset,
                 module,
                 version,
-                target,
+                target.as_str(),
                 content,
                 &line_table,
             ) && budget.allow()
             {
+                let (replacement, oversized) = read_replacement(
+                    &dep,
+                    line,
+                    operands,
+                    target,
+                    line_offset,
+                    content,
+                    &line_table,
+                );
+                if let Some(occurrence) = oversized
+                    && invalid_budget.allow()
+                {
+                    invalid_declarations.push(occurrence);
+                }
+                replacements.insert(&dep, replacement);
                 dependencies.push(dep);
             }
         }
@@ -252,6 +289,7 @@ pub fn parse_go_mod_with_context(
                 &line_table,
             ) && budget.allow()
             {
+                replacements.exclude(&dep);
                 dependencies.push(dep);
             }
         }
@@ -266,25 +304,15 @@ pub fn parse_go_mod_with_context(
 
     let go_config = crate::config::resolve_with_context(ctx);
 
-    let replacements = Replacements::new(&dependencies);
+    let targets_in_effect = replacements.apply(&mut dependencies);
 
-    // Only a dependency that actually fell back to `CustomRegistry` was affected by the
-    // blocked/rejected chain — a `GOPRIVATE`-matched module bypasses `GOPROXY` entirely and
-    // keeps resolving via `AlternateRegistry`, so it must not be listed.
-    let mut affected_ranges = Vec::new();
-    for dep in &mut dependencies {
-        if let Some(path_source) = replacements.path_source(dep) {
-            dep.source = path_source;
-            continue;
-        }
-        dep.source = go_config.resolve_source_for(dep.module_path.as_str());
-        if matches!(
-            dep.source,
-            deps_core::parser::DependencySource::CustomRegistry { .. }
-        ) {
-            affected_ranges.push(dep.module_path_range);
-        }
-    }
+    let affected_ranges = route_sources(
+        &mut dependencies,
+        &replacements,
+        targets_in_effect,
+        &go_config,
+        &mut budget,
+    );
     let (blocked_registries, rejected_registries) =
         goproxy_failure_occurrences(&go_config, &affected_ranges);
 
@@ -301,42 +329,164 @@ pub fn parse_go_mod_with_context(
     })
 }
 
-/// The `replace` directives of one `go.mod`, to find the one in effect for a declaration.
+/// Resolves each entry's source and appends one entry per replacement target in effect.
 ///
-/// A directive naming a version replaces that version only and wins over one naming none, which
-/// replaces every version. A filesystem target's `Path` source then applies to each declaration
-/// of the replaced version, not just to the `replace` entry (#1202). Of two directives for the
-/// same module and version the last one wins.
+/// Returns the module ranges of the entries that fell back to
+/// [`DependencySource::CustomRegistry`]. Only those were affected by a blocked or rejected
+/// `GOPROXY` chain: a `GOPRIVATE`-matched module bypasses `GOPROXY` and keeps resolving.
+fn route_sources(
+    dependencies: &mut Vec<GoDependency>,
+    replacements: &Replacements,
+    targets_in_effect: BTreeSet<usize>,
+    go_config: &GoEnvConfig,
+    budget: &mut deps_core::DependencyBudget,
+) -> Vec<Range> {
+    let mut affected_ranges = Vec::new();
+    let mut route = |dep: &mut GoDependency| {
+        dep.source = go_config.resolve_source_for(dep.module_path.as_str());
+        if matches!(dep.source, DependencySource::CustomRegistry { .. }) {
+            affected_ranges.push(dep.module_path_range);
+        }
+    };
+    for dep in dependencies.iter_mut() {
+        match replacements.in_effect(dep) {
+            Some((_, Replacement::Path(path_source))) => dep.source = path_source.clone(),
+            Some((_, Replacement::Module(_))) | None => route(dep),
+        }
+    }
+    // A target is routed by its own module and never by another `replace`.
+    for target in targets_in_effect
+        .into_iter()
+        .filter_map(|index| replacements.module_target(index))
+    {
+        if budget.allow() {
+            let mut dep = target.to_dependency();
+            route(&mut dep);
+            dependencies.push(dep);
+        }
+    }
+    affected_ranges
+}
+
+/// The right-hand side of one `replace` directive.
+enum Replacement {
+    /// A local directory, as the `Path` source it gives the replaced declarations (#1202).
+    Path(DependencySource),
+    /// Another module; `None` when the line names no version for it, which `go` rejects.
+    Module(Option<ModuleTarget>),
+}
+
+/// The module and version a `replace` directive puts in place of another, with the ranges of
+/// both right-hand tokens.
+struct ModuleTarget {
+    module: PackageName,
+    module_range: Range,
+    version: VersionReq,
+    version_range: Range,
+}
+
+impl ModuleTarget {
+    fn to_dependency(&self) -> GoDependency {
+        GoDependency {
+            module_path: self.module.clone(),
+            module_path_range: self.module_range,
+            version: Some(self.version.clone()),
+            version_range: Some(self.version_range),
+            directive: GoDirective::ReplaceTarget,
+            indirect: false,
+            source: DependencySource::Registry,
+        }
+    }
+}
+
+/// The `replace` and `exclude` directives of one `go.mod`, to find what is in effect for a
+/// declaration.
+///
+/// A `replace` naming a version replaces that version only and wins over one naming none, which
+/// replaces every version. Of two directives for the same module and version the last one wins.
+#[derive(Default)]
 struct Replacements {
-    /// Per module and replaced version; `None` as a value is a replacement by another module.
-    by_module: HashMap<(String, Option<VersionReq>), Option<DependencySource>>,
+    /// In source order.
+    directives: Vec<Replacement>,
+    /// Index into `directives` per module and replaced version.
+    by_module: HashMap<(PackageName, Option<VersionReq>), usize>,
+    excluded: HashSet<(PackageName, VersionReq)>,
 }
 
 impl Replacements {
-    fn new(dependencies: &[GoDependency]) -> Self {
-        let by_module = dependencies
-            .iter()
-            .filter(|dep| dep.directive == GoDirective::Replace)
-            .map(|dep| {
-                let path =
-                    matches!(dep.source, DependencySource::Path { .. }).then(|| dep.source.clone());
-                (
-                    (dep.module_path.as_str().to_string(), dep.version.clone()),
-                    path,
-                )
-            })
-            .collect();
-        Self { by_module }
+    /// Records the directive whose replaced side is `replaced`.
+    fn insert(&mut self, replaced: &GoDependency, replacement: Replacement) {
+        self.by_module.insert(
+            (replaced.module_path.clone(), replaced.version.clone()),
+            self.directives.len(),
+        );
+        self.directives.push(replacement);
     }
 
-    /// The `Path` source `dep` takes from the directive in effect for its version, if any.
-    fn path_source(&self, dep: &GoDependency) -> Option<DependencySource> {
-        let module = dep.module_path.as_str().to_string();
-        self.by_module
-            .get(&(module.clone(), dep.version.clone()))
-            .or_else(|| self.by_module.get(&(module, None)))
-            .cloned()
-            .flatten()
+    fn exclude(&mut self, dep: &GoDependency) {
+        if let Some(version) = &dep.version {
+            self.excluded
+                .insert((dep.module_path.clone(), version.clone()));
+        }
+    }
+
+    fn excludes(&self, dep: &GoDependency) -> bool {
+        dep.version.as_ref().is_some_and(|version| {
+            self.excluded
+                .contains(&(dep.module_path.clone(), version.clone()))
+        })
+    }
+
+    fn lookup(
+        &self,
+        module: &PackageName,
+        version: Option<&VersionReq>,
+    ) -> Option<(usize, &Replacement)> {
+        let index = *self.by_module.get(&(module.clone(), version.cloned()))?;
+        Some((index, self.directives.get(index)?))
+    }
+
+    /// The directive in effect for the version `dep` declares. An excluded `require` is never
+    /// selected, so only a directive covering every version applies to it.
+    fn in_effect(&self, dep: &GoDependency) -> Option<(usize, &Replacement)> {
+        let never_selected = matches!(
+            dep.directive,
+            GoDirective::Require | GoDirective::OverriddenRequire(_)
+        ) && self.excludes(dep);
+        dep.version
+            .as_ref()
+            .filter(|_| !never_selected)
+            .and_then(|version| self.lookup(&dep.module_path, Some(version)))
+            .or_else(|| self.lookup(&dep.module_path, None))
+    }
+
+    fn module_target(&self, index: usize) -> Option<&ModuleTarget> {
+        match self.directives.get(index)? {
+            Replacement::Module(target) => target.as_ref(),
+            Replacement::Path(_) => None,
+        }
+    }
+
+    /// Marks every `require` that an `exclude` or a module replacement overrides, and returns
+    /// the directives whose target is in effect, in source order.
+    fn apply(&self, dependencies: &mut [GoDependency]) -> BTreeSet<usize> {
+        let mut targets = BTreeSet::new();
+        for dep in dependencies
+            .iter_mut()
+            .filter(|dep| dep.directive == GoDirective::Require)
+        {
+            if self.excludes(dep) {
+                dep.directive = GoDirective::OverriddenRequire(VersionOverride::Excluded);
+            }
+            if let Some((index, Replacement::Module(Some(target)))) = self.in_effect(dep) {
+                dep.directive = GoDirective::OverriddenRequire(VersionOverride::Replaced {
+                    module: target.module.clone(),
+                    version: target.version.clone(),
+                });
+                targets.insert(index);
+            }
+        }
+        targets
     }
 }
 
@@ -532,10 +682,9 @@ fn parse_require_line(
     })
 }
 
-/// Parses a replace directive line. `target` is the right-hand side of `=>` (a module path or
-/// a filesystem path) — used only to classify [`GoDependency::source`] (#1202), never stored
-/// as this entry's own `module_path`/`version` (those stay the *replaced* module's identity,
-/// matching this function's pre-existing behavior).
+/// Parses the replaced side of a replace directive line. `target` is the right-hand side of
+/// `=>` (a module path or a filesystem path), used only to classify [`GoDependency::source`]
+/// (#1202); a module target gets its own entry from [`parse_module_target`].
 fn parse_replace_line(
     line: &str,
     line_start_offset: usize,
@@ -598,6 +747,103 @@ fn parse_replace_line(
 /// as `Path` (no network call) rather than `Registry` (a leak).
 fn is_filesystem_replace_target(target: &str) -> bool {
     deps_core::parser::looks_like_filesystem_path(target)
+}
+
+/// Reads the right-hand side of the `replace` directive of `replaced`, with the warning for one
+/// too long to keep whole. The warning names the right-hand side, which is what is not checked.
+fn read_replacement(
+    replaced: &GoDependency,
+    line: &str,
+    operands: &str,
+    target: regex::Match<'_>,
+    line_offset: usize,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> (Replacement, Option<deps_core::InvalidDeclarationOccurrence>) {
+    // `operands` is a subslice of `line`, so its offset rebases the captures.
+    let Some(found) = line.substr_range(operands) else {
+        return (Replacement::Module(None), None);
+    };
+    let offset = line_offset + found.start;
+    let oversized = || {
+        let right = operands
+            .get(target.start()..)
+            .unwrap_or_default()
+            .trim_end();
+        let key = right
+            .get(..right.floor_char_boundary(MAX_MODULE_PATH_LENGTH))
+            .unwrap_or_default();
+        Some(deps_core::InvalidDeclarationOccurrence {
+            range: byte_span_to_range(
+                content,
+                line_table,
+                offset + target.start(),
+                offset + target.start() + right.len(),
+            ),
+            key: key.to_owned(),
+            reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+        })
+    };
+
+    if is_filesystem_replace_target(target.as_str()) {
+        let path = target.as_str();
+        if path.len() <= MAX_REPLACE_PATH_LENGTH {
+            return (Replacement::Path(replaced.source.clone()), None);
+        }
+        let cut = path.floor_char_boundary(MAX_REPLACE_PATH_LENGTH);
+        let source = DependencySource::Path {
+            path: path.get(..cut).unwrap_or_default().to_owned(),
+        };
+        return (Replacement::Path(source), oversized());
+    }
+    match parse_module_target(operands, target.range(), offset, content, line_table) {
+        Ok(module) => (Replacement::Module(module), None),
+        Err(OversizedTarget) => (Replacement::Module(None), oversized()),
+    }
+}
+
+/// A `replace` target module path or version too long for any registry to accept.
+struct OversizedTarget;
+
+/// Reads the module target of a replace directive at `module` within `operands`, which start at
+/// `offset` in `content`; `None` without a version. Offsets, not a text search: the target may
+/// be spelled like the replaced module. As in [`parse_require_line`], everything after the
+/// module is the version, so a placeholder is never captured in part (#1379).
+///
+/// # Errors
+///
+/// [`OversizedTarget`] when either token exceeds its registry limit: every `require` the target
+/// covers holds a copy of both.
+fn parse_module_target(
+    operands: &str,
+    module: std::ops::Range<usize>,
+    offset: usize,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> std::result::Result<Option<ModuleTarget>, OversizedTarget> {
+    let Some(rest) = operands.get(module.end..) else {
+        return Ok(None);
+    };
+    let version = rest.trim();
+    if version.is_empty() {
+        return Ok(None);
+    }
+    if module.len() > MAX_MODULE_PATH_LENGTH || version.len() > MAX_VERSION_LENGTH {
+        return Err(OversizedTarget);
+    }
+    let Some(name) = operands.get(module.clone()) else {
+        return Ok(None);
+    };
+    let version_start = module.end + (rest.len() - rest.trim_start().len());
+    let range_of = |start: usize, len: usize| {
+        byte_span_to_range(content, line_table, offset + start, offset + start + len)
+    };
+    Ok(Some(ModuleTarget {
+        module: name.into(),
+        module_range: range_of(module.start, module.len()),
+        version: version.into(),
+        version_range: range_of(version_start, version.len()),
+    }))
 }
 
 /// Parses an exclude directive line.
@@ -888,7 +1134,12 @@ require github.com/gin-gonic/gin v1.9.1
             .unwrap()
             .dependencies
             .iter()
-            .filter(|dep| dep.directive == GoDirective::Require)
+            .filter(|dep| {
+                matches!(
+                    dep.directive,
+                    GoDirective::Require | GoDirective::OverriddenRequire(_)
+                )
+            })
             .map(|dep| matches!(dep.source, deps_core::parser::DependencySource::Path { .. }))
             .collect()
     }
@@ -945,6 +1196,248 @@ require github.com/gin-gonic/gin v1.9.1
         ] {
             assert_eq!(required_from_path(content), [from_path], "{content}");
         }
+    }
+
+    /// An excluded version is never selected, so a `replace` naming it has no effect on the
+    /// `require`, neither on its directive nor on its source.
+    #[test]
+    fn test_excluded_require_ignores_the_replace_of_its_version() {
+        for (unversioned, expected) in [
+            (
+                "replace example.com/mod => example.com/fork v1.7.1\n",
+                VersionOverride::Replaced {
+                    module: "example.com/fork".into(),
+                    version: "v1.7.1".into(),
+                },
+            ),
+            ("", VersionOverride::Excluded),
+        ] {
+            let content = format!(
+                "require example.com/mod v1.7.0\n\nexclude example.com/mod v1.7.0\n\n\
+                 replace example.com/mod v1.7.0 => ../local\n{unversioned}"
+            );
+            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            let require = &result.dependencies[0];
+
+            assert_eq!(
+                require.directive,
+                GoDirective::OverriddenRequire(expected),
+                "{content}"
+            );
+            assert_eq!(require.source, DependencySource::Registry, "{content}");
+        }
+    }
+
+    #[test]
+    fn test_dead_and_filesystem_replaces_emit_no_target() {
+        for replace in [
+            "replace example.com/a v0.9.0 => example.com/t v2.0.0",
+            "replace example.com/unused => example.com/t v2.0.0",
+            "replace example.com/a => ../local",
+        ] {
+            let content = format!("require example.com/a v1.0.0\n\n{replace}\n");
+            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            assert!(
+                result
+                    .dependencies
+                    .iter()
+                    .all(|dep| dep.directive != GoDirective::ReplaceTarget),
+                "{replace}"
+            );
+        }
+    }
+
+    /// Every covered `require` copies the target, so an unbounded one is not applied; the
+    /// directive is reported instead.
+    #[test]
+    fn test_oversized_replace_target_is_not_copied_into_requires() {
+        let long = "a".repeat(100_000);
+        for replace in [
+            format!("replace example.com/a => example.com/{long} v1.0.0"),
+            format!("replace example.com/a => example.com/t v1.0.0-{long}"),
+        ] {
+            let content = format!(
+                "{replace}
+{}",
+                "require example.com/a v1.0.0\n".repeat(100)
+            );
+            let result = parse_go_mod(&content, &test_uri()).unwrap();
+
+            assert!(
+                result.dependencies.iter().all(|dep| matches!(
+                    dep.directive,
+                    GoDirective::Replace | GoDirective::Require
+                ))
+            );
+            let [invalid] = result.invalid_declarations.as_slice() else {
+                panic!("{:?}", result.invalid_declarations);
+            };
+            let right = replace.split_once("=> ").unwrap().1;
+            assert!(right.starts_with(&invalid.key), "{}", invalid.key);
+            assert!(invalid.key.len() <= MAX_MODULE_PATH_LENGTH);
+            assert_eq!(
+                invalid.range.start.character as usize,
+                replace.find(right).unwrap()
+            );
+            assert_eq!(invalid.range.end.character as usize, replace.len());
+            assert_eq!(
+                invalid.reason,
+                deps_core::InvalidDeclarationReason::UnsupportedValue
+            );
+        }
+    }
+
+    /// `go` rejects a module replacement without a version, so it is not applied.
+    #[test]
+    fn test_replace_target_without_version_leaves_the_require_judged() {
+        let content = "require example.com/a v1.0.0\n\nreplace example.com/a => example.com/t\n";
+        let result = parse_go_mod(content, &test_uri()).unwrap();
+
+        let directives: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|dep| dep.directive.clone())
+            .collect();
+        assert_eq!(directives, [GoDirective::Require, GoDirective::Replace]);
+        assert!(result.invalid_declarations.is_empty());
+    }
+
+    /// Each bound is the longest value still kept whole.
+    #[test]
+    fn test_replace_target_bounds_are_inclusive() {
+        let of_len =
+            |prefix: &str, len: usize| format!("{prefix}{}", "a".repeat(len - prefix.len()));
+        for (target, within) in [
+            (
+                format!("{} v1.0.0", of_len("example.com/", MAX_MODULE_PATH_LENGTH)),
+                true,
+            ),
+            (
+                format!(
+                    "{} v1.0.0",
+                    of_len("example.com/", MAX_MODULE_PATH_LENGTH + 1)
+                ),
+                false,
+            ),
+            (
+                format!("example.com/t {}", of_len("v1.0.0-", MAX_VERSION_LENGTH)),
+                true,
+            ),
+            (
+                format!(
+                    "example.com/t {}",
+                    of_len("v1.0.0-", MAX_VERSION_LENGTH + 1)
+                ),
+                false,
+            ),
+            (of_len("./", MAX_REPLACE_PATH_LENGTH), true),
+            (of_len("./", MAX_REPLACE_PATH_LENGTH + 1), false),
+        ] {
+            let content =
+                format!("require example.com/a v1.0.0\n\nreplace example.com/a => {target}\n");
+            let result = parse_go_mod(&content, &test_uri()).unwrap();
+
+            assert_eq!(
+                result.invalid_declarations.is_empty(),
+                within,
+                "{} bytes",
+                target.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_oversized_replace_path_is_cut_short_and_still_applies() {
+        let content = format!(
+            "replace example.com/a => ./{}\n{}",
+            "é".repeat(100_000),
+            "require example.com/a v1.0.0\n".repeat(100)
+        );
+        let result = parse_go_mod(&content, &test_uri()).unwrap();
+
+        assert_eq!(result.invalid_declarations.len(), 1);
+        for require in result
+            .dependencies
+            .iter()
+            .filter(|dep| dep.directive == GoDirective::Require)
+        {
+            let DependencySource::Path { path } = &require.source else {
+                panic!("{:?}", require.source);
+            };
+            assert!(path.len() <= MAX_REPLACE_PATH_LENGTH);
+        }
+    }
+
+    /// A target the budget drops is not routed, so a failed `GOPROXY` is not reported on it.
+    #[test]
+    fn test_dropped_replace_target_records_no_registry_occurrence() {
+        let limit = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
+        let mut content = String::from("replace example.com/m0 => example.com/t v2.0.0\n");
+        for index in 0..limit - 1 {
+            content.push_str(&format!("require example.com/m{index} v1.0.0\n"));
+        }
+        let ctx = GoParseContext::new(
+            std::sync::Arc::new(deps_core::net_policy::RegistryAccessPolicy::default()),
+            std::sync::Arc::new(crate::config::GoEnvCache::new()),
+            None,
+            std::sync::Arc::new(crate::config::GoProcessEnv::from_env(
+                &deps_core::net_policy::MapEnv::new()
+                    .with_var("GOPROXY", "http://insecure.example"),
+            )),
+        );
+        let result = parse_go_mod_with_context(&content, &test_uri(), &ctx).unwrap();
+
+        let target_start = content.find("example.com/t").unwrap() as u32;
+        assert!(!result.rejected_registries.is_empty());
+        assert!(result.rejected_registries.iter().all(|occurrence| {
+            (
+                occurrence.range.start.line,
+                occurrence.range.start.character,
+            ) != (0, target_start)
+        }));
+    }
+
+    /// As in a `require` line (#1379), a target version is never captured in part.
+    #[test]
+    fn test_replace_target_placeholder_version_is_captured_whole() {
+        let content = "require example.com/a v1.0.0\n\n\
+replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
+        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let target = result
+            .dependencies
+            .iter()
+            .find(|dep| dep.directive == GoDirective::ReplaceTarget)
+            .unwrap();
+
+        assert_eq!(target.version, Some("v0.{{ .Minor }}.0".into()));
+        let range = target.version_range.unwrap();
+        let line = content.lines().nth(2).unwrap();
+        assert_eq!(
+            line.get(range.start.character as usize..range.end.character as usize),
+            Some("v0.{{ .Minor }}.0")
+        );
+    }
+
+    /// Targets count against the document's dependency budget and truncation is reported.
+    #[test]
+    fn test_replace_targets_are_bound_by_the_dependency_budget() {
+        let limit = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
+        let mut content = String::from("replace example.com/m0 => example.com/t v2.0.0\n");
+        for index in 0..limit - 1 {
+            content.push_str(&format!("require example.com/m{index} v1.0.0\n"));
+        }
+        content.push_str("require example.com/last v1.0.0\n");
+
+        let result = parse_go_mod(&content, &test_uri()).unwrap();
+
+        assert_eq!(result.dependencies.len(), limit);
+        assert!(result.dependency_truncation.is_some());
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .all(|dep| dep.directive != GoDirective::ReplaceTarget)
+        );
     }
 
     /// A module->module replace (no local path involved) must keep resolving through the

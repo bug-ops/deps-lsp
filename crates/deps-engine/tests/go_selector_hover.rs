@@ -76,6 +76,8 @@ async fn selector_hover_has_no_current_version_cooldown_or_osv_verdict() {
         assert!(require.contains(verdict), "{verdict}: {require}");
     }
     assert!(!exclude.contains("**Current**"), "{exclude}");
+    assert!(require.contains("**Latest**"), "{require}");
+    assert!(!exclude.contains("**Latest**"), "{exclude}");
     assert!(!exclude.contains("flagged by OSV.dev"), "{exclude}");
     assert!(
         !exclude.contains("> ⏳ **Recently published**"),

@@ -385,6 +385,11 @@ fn classify_vulnerable_dependency(
         }
     };
 
+    // After verification, which compares the advisory's own spelling.
+    let version_native = bound
+        .spell_fix_target(deps_core::ConcreteVersion::new(version_native))
+        .into_string();
+
     // C1 (critic finding, FR-010): a `Vulnerable` dependency with no declared
     // `version_requirement()` at all (a Cargo workspace-inherited dependency, a git/path
     // dependency whose manifest line carries no version) has nothing to rewrite — same
@@ -525,27 +530,29 @@ fn classify_vulnerable_dependency(
             &fix.advisory_ids,
             ignore_rule_overridden,
         ),
-        Err(VulnFixSkip::MultipleConstraints) => PlannedUpdateItem::new(
-            dep.name().as_str().to_string(),
+        Err(VulnFixSkip::MultipleConstraints) => declined_fix_item(
+            dep,
             current,
-            Outcome::Skipped {
-                reason: crate::update::SkipReason::NotSafelyEditable(
-                    deps_core::edit::UnplannableReason::MultipleConstraints,
-                ),
-                target: Some(deps_core::ConcreteVersion::new(version_native.as_str())),
-            },
+            crate::update::SkipReason::NotSafelyEditable(
+                deps_core::edit::UnplannableReason::MultipleConstraints,
+            ),
+            &version_native,
             fix.advisory_ids,
             ignore_rule_overridden,
-            None,
-            None,
-        )
-        .with_dependency_kind(dep.kind()),
+        ),
         Err(VulnFixSkip::VersionSelector) => {
             version_selector_item(dep, current, &fix.advisory_ids, ignore_rule_overridden)
         }
+        Err(VulnFixSkip::ReplacementPin) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::ReplacementPin,
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
         // #1779: a commit pin whose fix version has no release tag in a complete tag list is
         // never a lockfile-only update — the requirement does not already admit the fix.
-        Err(VulnFixSkip::ReplacementPin) => todo!(),
         Err(VulnFixSkip::NoReleaseTagForFix) => unfixable_item(
             dep,
             current,
@@ -573,6 +580,30 @@ fn classify_vulnerable_dependency(
         )
         .with_osv_sibling_match(sibling_match_note(dv, formatter)),
     }
+}
+
+/// An item whose verified fix exists but that a bulk writer leaves for a manual edit.
+fn declined_fix_item(
+    dep: &dyn deps_core::Dependency,
+    current: CurrentVersion,
+    reason: crate::update::SkipReason,
+    version_native: &str,
+    advisory_ids: Vec<OsvId>,
+    ignore_rule_overridden: bool,
+) -> PlannedUpdateItem {
+    PlannedUpdateItem::new(
+        dep.name().as_str().to_string(),
+        current,
+        Outcome::Skipped {
+            reason,
+            target: Some(deps_core::ConcreteVersion::new(version_native)),
+        },
+        advisory_ids,
+        ignore_rule_overridden,
+        None,
+        None,
+    )
+    .with_dependency_kind(dep.kind())
 }
 
 /// Attaches the release-age note to an `Applied` item; no other outcome writes a version.

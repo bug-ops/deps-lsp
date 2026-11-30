@@ -32,6 +32,7 @@ use deps_core::ResolvedCandidatesMap;
 use deps_core::ResolvedVersionsMap;
 use deps_core::Result;
 use deps_core::VersionReq;
+use deps_core::ecosystem::declares_checked_version;
 use deps_core::policy_config::{FetchTimeout, OsvChecks};
 use deps_engine::classify::fetch::{
     FailureSummary, FetchPreparation, FetchResult, fetch_latest_versions_parallel, prepare_fetch,
@@ -551,9 +552,10 @@ fn seed_cached_versions_from_lockfile(
 
     // Use resolved versions as cached versions for instant display,
     // except for a dependency whose manifest requirement is itself
-    // already the resolved version (Go's `require` lines) — for
-    // those, go.sum can hold a stale, no-longer-selected version
-    // (#235), so seeding it as the "latest" comparison operand would
+    // already the resolved version (Go's `require` lines), or not a
+    // version in use (an overridden `require`) — for those, go.sum can
+    // hold a stale, no-longer-selected version (#235), so seeding it as
+    // the "latest" comparison operand would
     // desync hover/inlay-hint status against the go.mod-accurate
     // `resolved` value during the cold-open window before the
     // registry fetch completes (critique S1).
@@ -562,7 +564,9 @@ fn seed_cached_versions_from_lockfile(
         Some(manifest) => {
             let mut pinned_by_manifest = HashSet::<NormalizedName>::new();
             manifest.for_each_formatted_dependency(&mut |bound| {
-                if bound.manifest_requirement_is_resolved_version() {
+                if bound.manifest_requirement_is_resolved_version()
+                    || !declares_checked_version(bound.dependency())
+                {
                     pinned_by_manifest
                         .insert(formatter.normalize_package_name(bound.dependency().name()));
                 }
@@ -1330,8 +1334,9 @@ pub(crate) async fn handle_document_change_for_open(
     .await
 }
 
-/// Poll interval of [`wait_for_open_to_land`]; short against an open's parse and probe.
-const OPEN_LANDING_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+/// Poll interval of [`wait_for_open_to_land`] and [`ServerState::settle_pending_change`]; short
+/// against an open's or a change's parse and probe.
+pub(crate) const OPEN_LANDING_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Waits until the open that reserved `epoch` has inserted its document; `false` when it ended
 /// without one (closed, superseded or rejected, which releases the reservation).
@@ -6156,6 +6161,23 @@ require github.com/gorilla/mux v1.8.0
         /// cold-open window before the registry fetch completes.
         #[tokio::test]
         async fn test_handle_document_open_go_instant_cache_excludes_stale_require_version() {
+            assert_stale_go_sum_version_is_not_seeded("require github.com/gorilla/mux v1.8.0\n")
+                .await;
+        }
+
+        /// An overridden `require` is not in use, so its go.sum entry is no "latest" either.
+        #[tokio::test]
+        async fn test_handle_document_open_go_instant_cache_excludes_overridden_require() {
+            assert_stale_go_sum_version_is_not_seeded(
+                "require github.com/gorilla/mux v1.8.0\n\n\
+                 exclude github.com/gorilla/mux v1.8.0\n",
+            )
+            .await;
+        }
+
+        /// Opens a go.mod declaring `directives` next to a go.sum whose last entry is a stale
+        /// v1.8.1, and asserts that version reaches `resolved` but never `cached` versions.
+        async fn assert_stale_go_sum_version_is_not_seeded(directives: &str) {
             use crate::test_utils::test_helpers::create_test_client_and_config;
             use std::fs;
             use tempfile::TempDir;
@@ -6166,13 +6188,8 @@ require github.com/gorilla/mux v1.8.0
             let go_sum_path = temp_dir.path().join("go.sum");
 
             // go.mod was downgraded back to v1.8.0 after having briefly required v1.8.1.
-            let go_mod_content = r"module example.com/mymodule
-
-go 1.21
-
-require github.com/gorilla/mux v1.8.0
-";
-            fs::write(&go_mod_path, go_mod_content).unwrap();
+            let go_mod_content = format!("module example.com/mymodule\n\ngo 1.21\n\n{directives}");
+            fs::write(&go_mod_path, &go_mod_content).unwrap();
 
             // go.sum is a checksum ledger, not pruned on downgrade: it still carries the
             // higher v1.8.1 entry appended before the downgrade, which sorts last and wins
@@ -6188,7 +6205,7 @@ github.com/gorilla/mux v1.8.1 h1:hash2=
 
             handle_document_open(
                 uri.clone(),
-                go_mod_content.to_string(),
+                go_mod_content,
                 Some(1),
                 state.clone(),
                 client,

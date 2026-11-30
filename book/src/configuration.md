@@ -531,8 +531,18 @@ applies at once; files already written stay until you delete them.
 **Start over.** Delete the `deps-lsp` directory from the table above. It holds only cached
 responses, so nothing else is lost.
 
-**Network filesystems.** If your cache directory is on NFS or SMB, set `"memory"`. The 10-minute
-window relies on file modification times, and that has not been verified on network filesystems.
+**Network filesystems.** The 10-minute window relies on file modification times. This was measured
+only with Linux clients (kernel 7.0.14, default attribute caching) against test servers on the same
+machine:
+
+- NFSv3 and NFSv4.2 with the Linux kernel NFS server: times are kept exactly, so the disk cache can
+  stay on.
+- SMB 3.1.1 with Samba 4.22.11: set `"memory"`. The time of a newly written entry is replaced by
+  the server's time, and another client can briefly see an old one. With default mount permissions
+  the disk cache turns itself off and logs one warning.
+
+Anything else is unverified, including macOS clients, Windows SMB clients (such as redirected home
+folders), NAS appliances and Windows Server: set `"memory"` there.
 
 **When the directory cannot be used** (no `HOME`, a read-only or full disk, a directory owned by
 another user or open to others), the cache stays in memory for that run. A single warning is

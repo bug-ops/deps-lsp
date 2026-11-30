@@ -1141,18 +1141,12 @@ impl HttpCache {
         url: &str,
         extra_headers: &[RequestHeader],
     ) -> Result<Bytes> {
-        #[expect(
-            clippy::expect_used,
-            reason = "poisoned only if another thread already panicked holding the lock — \
-                      propagate via panic, matching RwLock's poisoning contract"
-        )]
-        let transport = self
-            .workspace
-            .read()
-            .expect("workspace transport lock poisoned")
-            .clone();
-        self.transport_only_via(url, extra_headers, BodyLimit::DEFAULT, &transport)
-            .await
+        self.get_transport_only_workspace_with_headers_limited(
+            url,
+            extra_headers,
+            BodyLimit::DEFAULT,
+        )
+        .await
     }
 
     /// Same as [`Self::get_transport_only_workspace_with_headers`], but takes an explicit
@@ -1172,20 +1166,31 @@ impl HttpCache {
     /// Same as [`Self::get_transport_only_with_headers`].
     pub async fn get_transport_only_workspace_with_headers_limited(
         &self,
-        _url: &str,
-        _extra_headers: &[RequestHeader],
-        _limit: BodyLimit,
+        url: &str,
+        extra_headers: &[RequestHeader],
+        limit: BodyLimit,
     ) -> Result<Bytes> {
-        todo!("#2240")
+        #[expect(
+            clippy::expect_used,
+            reason = "poisoned only if another thread already panicked holding the lock — \
+                      propagate via panic, matching RwLock's poisoning contract"
+        )]
+        let transport = self
+            .workspace
+            .read()
+            .expect("workspace transport lock poisoned")
+            .clone();
+        self.transport_only_via(url, extra_headers, limit, &transport)
+            .await
     }
 
     /// Same as [`Self::get_transport_only_with_headers_limited`], but additionally
     /// stops any redirect hop that does not match `trusted_origin` via
     /// [`crate::net_policy::is_trusted_prefix`]
     /// (see [`Self::get_cached_trusted_origin`], which applies the identical policy
-    /// to the entry-cached path). For a caller carrying a materially larger
-    /// [`BodyLimit`] than [`BodyLimit::DEFAULT`] — the bigger the budget, the more
-    /// worth pinning the origin an arbitrary cross-host redirect could point it at.
+    /// to the entry-cached path). For a caller whose origin is fixed and carries a
+    /// [`BodyLimit`] above [`BodyLimit::DEFAULT`]: nothing legitimate redirects it elsewhere.
+    /// A caller fetching from a declared registry keeps that tier's redirect rule instead.
     ///
     /// # Errors
     ///
