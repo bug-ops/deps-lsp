@@ -105,7 +105,12 @@ pub(super) struct NoCacheDir;
 ///
 /// Only constructible through resolution from the environment, so the path is always absolute.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CacheDir(PathBuf);
+pub struct CacheDir {
+    path: PathBuf,
+    /// `$HOME` at resolution, the only parent under which a missing root may be created.
+    #[cfg_attr(windows, expect(dead_code, reason = "windows never creates the root"))]
+    home: Option<PathBuf>,
+}
 
 impl CacheDir {
     /// Resolves the cache root for the platform this binary targets.
@@ -145,13 +150,14 @@ impl CacheDir {
                 .map(|home| home.join("Library").join("Caches")),
             CachePlatform::Windows => CacheDirEnvVar::LocalAppData.absolute_path(env),
         };
-        path.map(Self).ok_or(NoCacheDir)
+        let home = CacheDirEnvVar::Home.absolute_path(env);
+        path.map(|path| Self { path, home }).ok_or(NoCacheDir)
     }
 
     /// The cache root path.
     #[must_use]
     pub(super) fn as_path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
@@ -167,6 +173,21 @@ impl StoreDir {
     #[must_use]
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Re-checks every store component against the rules applied at open.
+    ///
+    /// # Errors
+    ///
+    /// [`DiskTierError::InsecureDirectory`] or [`DiskTierError::Io`].
+    pub(super) fn verify(&self) -> Result<(), DiskTierError> {
+        for component in self.path.ancestors().take(STORE_COMPONENTS.len()) {
+            #[cfg(unix)]
+            verify_private_dir(component, self.trust.uid)?;
+            #[cfg(windows)]
+            verify_plain_dir(component)?;
+        }
+        Ok(())
     }
 
     /// The trust this store was opened with.
@@ -301,16 +322,32 @@ impl ProbeUid {
 
 #[cfg(unix)]
 impl CacheDir {
-    /// Opens the store directory, probing the user id first.
+    /// Opens the store directory with the `$HOME` captured at resolution; see `open_in`.
     ///
     /// # Errors
     ///
-    /// See [`CacheDir::open_with`]; additionally [`DiskTierError::ProbeFailed`].
+    /// See `open_in`; additionally [`DiskTierError::ProbeFailed`].
+    pub(super) fn open_resolved(&self) -> Result<StoreDir, DiskTierError> {
+        self.open_in(self.home.as_deref(), EntryTrust::probe()?)
+    }
+
+    /// [`Self::open_with`] for the probed user.
+    #[cfg(test)]
     pub(super) fn open(&self, env: &impl EnvSource) -> Result<StoreDir, DiskTierError> {
         self.open_with(env, EntryTrust::probe()?)
     }
 
-    /// Opens the store directory for an already-probed trust.
+    /// Opens the store directory with `$HOME` taken from `env`.
+    #[cfg(test)]
+    pub(super) fn open_with(
+        &self,
+        env: &impl EnvSource,
+        trust: EntryTrust,
+    ) -> Result<StoreDir, DiskTierError> {
+        self.open_in(CacheDirEnvVar::Home.absolute_path(env).as_deref(), trust)
+    }
+
+    /// Establishes the store directory for an already-probed trust.
     ///
     /// An existing root must be a directory owned by `uid` (symlinks followed, mode not
     /// checked). A missing root is created with a single non-recursive `0700` `create_dir`,
@@ -323,14 +360,10 @@ impl CacheDir {
     ///   owned by `uid`, or a component is a symlink or has group/other permission bits.
     /// - [`DiskTierError::CreateFailed`]: creation is not permitted or the filesystem refused.
     /// - [`DiskTierError::Io`]: the root could not be inspected.
-    pub(super) fn open_with(
-        &self,
-        env: &impl EnvSource,
-        trust: EntryTrust,
-    ) -> Result<StoreDir, DiskTierError> {
+    fn open_in(&self, home: Option<&Path>, trust: EntryTrust) -> Result<StoreDir, DiskTierError> {
         let uid = trust.uid;
-        self.ensure_root(env, uid)?;
-        let mut dir = self.0.clone();
+        self.ensure_root(home, uid)?;
+        let mut dir = self.path.clone();
         for component in STORE_COMPONENTS {
             dir.push(component);
             create_private_dir(&dir)?;
@@ -339,25 +372,24 @@ impl CacheDir {
         Ok(StoreDir { path: dir, trust })
     }
 
-    fn ensure_root(&self, env: &impl EnvSource, uid: ProbeUid) -> Result<(), DiskTierError> {
-        match std::fs::metadata(&self.0) {
+    fn ensure_root(&self, home: Option<&Path>, uid: ProbeUid) -> Result<(), DiskTierError> {
+        match std::fs::metadata(&self.path) {
             Ok(meta) => return verify_owned_dir(&meta, uid),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        let home = CacheDirEnvVar::Home
-            .absolute_path(env)
-            .filter(|home| self.0.parent() == Some(home.as_path()))
+        let home = home
+            .filter(|home| self.path.parent() == Some(*home))
             .ok_or_else(|| {
                 DiskTierError::CreateFailed(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "cache root is not directly under an absolute HOME",
                 ))
             })?;
-        let home_meta = std::fs::metadata(&home).map_err(DiskTierError::CreateFailed)?;
+        let home_meta = std::fs::metadata(home).map_err(DiskTierError::CreateFailed)?;
         verify_owned_dir(&home_meta, uid)?;
-        create_private_dir(&self.0)?;
-        let meta = std::fs::metadata(&self.0)?;
+        create_private_dir(&self.path)?;
+        let meta = std::fs::metadata(&self.path)?;
         verify_owned_dir(&meta, uid)
     }
 }
@@ -405,7 +437,6 @@ impl CacheDir {
     ///
     /// The root is never created; each store component is created with a plain `create_dir`
     /// (inheriting the profile ACL) and verified to be a directory that is not a reparse point.
-    /// `env` is unused and kept for signature parity with the Unix `open`.
     ///
     /// # Platform-specific behavior
     ///
@@ -423,21 +454,28 @@ impl CacheDir {
     /// - [`DiskTierError::InsecureDirectory`]: the root is not a directory, or a component is not
     ///   a directory or is a reparse point.
     /// - [`DiskTierError::Io`]: the root or a component could not be inspected.
+    pub(super) fn open_resolved(&self) -> Result<StoreDir, DiskTierError> {
+        self.open_in(EntryTrust::probe()?)
+    }
+
+    /// [`Self::open_with`] for the probed user.
+    #[cfg(test)]
     pub(super) fn open(&self, env: &impl EnvSource) -> Result<StoreDir, DiskTierError> {
         self.open_with(env, EntryTrust::probe()?)
     }
 
-    /// Opens the store directory for an already-built trust; see [`CacheDir::open`].
-    ///
-    /// # Errors
-    ///
-    /// See [`CacheDir::open`].
+    /// [`Self::open_resolved`] for an already-built trust; `env` keeps the Unix signature.
+    #[cfg(test)]
     pub(super) fn open_with(
         &self,
         _env: &impl EnvSource,
         trust: EntryTrust,
     ) -> Result<StoreDir, DiskTierError> {
-        match std::fs::metadata(&self.0) {
+        self.open_in(trust)
+    }
+
+    fn open_in(&self, trust: EntryTrust) -> Result<StoreDir, DiskTierError> {
+        match std::fs::metadata(&self.path) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Err(DiskTierError::InsecureDirectory),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -445,7 +483,7 @@ impl CacheDir {
             }
             Err(err) => return Err(err.into()),
         }
-        let mut dir = self.0.clone();
+        let mut dir = self.path.clone();
         for component in STORE_COMPONENTS {
             dir.push(component);
             match std::fs::create_dir(&dir) {

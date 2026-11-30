@@ -14,12 +14,11 @@ pub use body::BodyLimit;
 use dashmap::DashMap;
 #[doc(hidden)]
 pub use persist::persistable_hosts;
-pub use persist::{CacheDir, FlushOutcome, PersistenceTarget};
+pub use persist::{CacheDir, FlushOutcome, PageRole, PersistenceTarget};
 pub use response::{CachedResponse, CredentialPartition, RevalidationFailure};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 use transport::Transport;
 
 mod auth;
@@ -272,6 +271,9 @@ pub struct HttpCache {
     /// entirely (see `get_cached_via`). Overridden to effectively `true`
     /// whenever `offline` is set — see [`Self::set_offline`]'s docs.
     cache_enabled: AtomicBool,
+    /// The optional disk tier below `entries`; memory-only until
+    /// [`Self::set_persistence`] says otherwise.
+    persistence: persist::Persistence,
 }
 
 impl HttpCache {
@@ -321,6 +323,7 @@ impl HttpCache {
             workspace_rebuilds: AtomicUsize::new(0),
             offline: AtomicBool::new(false),
             cache_enabled: AtomicBool::new(true),
+            persistence: persist::Persistence::default(),
         }
     }
 
@@ -352,21 +355,11 @@ impl HttpCache {
             .store(mode == CacheMode::Enabled, Ordering::Relaxed);
     }
 
-    /// Switches the disk tier on or off, without doing I/O on the caller.
-    pub fn set_persistence(&self, _target: PersistenceTarget) {
-        todo!("#2207")
-    }
-
-    /// Waits at most `deadline` for queued disk writes to be applied.
-    pub async fn flush_persistence(&self, _deadline: Duration) -> FlushOutcome {
-        todo!("#2207")
-    }
-
-    /// The persistence target currently in effect.
+    /// The mode last set by [`Self::set_cache_enabled`].
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
-    pub fn persistence_target(&self) -> PersistenceTarget {
-        todo!("#2207")
+    pub fn cache_mode(&self) -> CacheMode {
+        CacheMode::from_enabled_flag(self.cache_enabled.load(Ordering::Relaxed))
     }
 
     /// Returns `Err(DepsError::Offline)` when `network.offline` is set, without making any

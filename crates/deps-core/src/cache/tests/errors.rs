@@ -342,6 +342,7 @@ async fn test_get_cached_conditional_request_failure_does_not_leak_token_via_war
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 
@@ -392,6 +393,7 @@ async fn test_get_cached_span_url_field_redacts_query_string_token() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 

@@ -4,6 +4,7 @@ use super::CacheTier;
 use super::HttpCache;
 use super::MAX_CACHE_BYTES;
 use super::MAX_CACHE_ENTRIES;
+use super::PageRole;
 use super::auth::KeyAuth;
 use super::auth::RateLimitRevocation;
 use super::auth::RequestAuth;
@@ -18,6 +19,7 @@ use super::body::read_body_capped;
 use super::errors::http_status_error;
 use super::errors::send_error;
 use super::guard::{SchemeRule, ensure_https, ensure_scheme};
+use super::persist::PersistKey;
 use super::response::CachedResponse;
 use super::response::CredentialPartition;
 use super::response::ResponseValidators;
@@ -54,6 +56,10 @@ pub(super) struct LivePolicy<'a> {
     pub(super) rate_limit: RateLimitRevocation,
     pub(super) quota: Option<&'a Arc<QuotaMeter>>,
     pub(super) limit: BodyLimit,
+    /// How a `page` URL relates to its siblings, needed to persist it.
+    pub(super) page_role: Option<PageRole>,
+    /// Set by [`HttpCache::get_cached_via`] for a request the disk tier may keep.
+    pub(super) persist: Option<&'a PersistKey>,
 }
 
 impl Default for LivePolicy<'_> {
@@ -62,6 +68,8 @@ impl Default for LivePolicy<'_> {
             rate_limit: RateLimitRevocation::default(),
             quota: None,
             limit: BodyLimit::DEFAULT,
+            page_role: None,
+            persist: None,
         }
     }
 }
@@ -72,6 +80,8 @@ impl<'a> LivePolicy<'a> {
             rate_limit: auth.rate_limit(),
             quota: auth.quota(),
             limit,
+            page_role: None,
+            persist: None,
         }
     }
 }
@@ -336,6 +346,65 @@ impl HttpCache {
         .await
     }
 
+    /// Like [`Self::get_cached_trusted_origin_limited`] without an `Accept` value, for a URL
+    /// with a `page` query key.
+    ///
+    /// `page_role` declares what that page is, which is what allows the response to be kept on
+    /// disk (see [`PageRole`]); without it such a URL stays in memory only.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_cached_trusted_origin_limited`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use deps_core::cache::{BodyLimit, HttpCache, PageRole, RequestAuth, RevalidationFailure};
+    /// use deps_core::net_policy::TrustedPrefix;
+    ///
+    /// # async fn example() -> deps_core::error::Result<()> {
+    /// let cache = HttpCache::new();
+    /// let prefix = TrustedPrefix::parse("https://api.github.com/").unwrap();
+    /// let page = cache
+    ///     .get_cached_trusted_origin_paged(
+    ///         "https://api.github.com/repos/owner/repo/tags?per_page=100&page=1",
+    ///         &prefix,
+    ///         RequestAuth::ANONYMOUS,
+    ///         RevalidationFailure::ServeStale,
+    ///         BodyLimit::DEFAULT,
+    ///         PageRole::ListingPage,
+    ///     )
+    ///     .await?;
+    /// println!("{} bytes", page.body.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_cached_trusted_origin_paged(
+        &self,
+        url: &str,
+        trusted_origin: &TrustedPrefix,
+        auth: RequestAuth<'_>,
+        on_revalidation_failure: RevalidationFailure,
+        limit: BodyLimit,
+        page_role: PageRole,
+    ) -> Result<CachedResponse> {
+        auth.ensure_within(url, trusted_origin)?;
+        let transport = self.transport_for_origin(trusted_origin);
+        let headers = wire_headers(&[], &auth);
+        self.get_cached_via(
+            url,
+            &headers,
+            &transport,
+            auth.key_auth(),
+            on_revalidation_failure,
+            LivePolicy {
+                page_role: Some(page_role),
+                ..LivePolicy::of(&auth, limit)
+            },
+        )
+        .await
+    }
+
     /// Reads the stored entry of a credentialed [`Self::get_cached_trusted_origin`] request
     /// without sending anything, for a caller that must answer from the cache while it cannot
     /// obtain the credential (the offline Keychain case).
@@ -544,7 +613,11 @@ impl HttpCache {
     #[tracing::instrument(
         name = "get_cached_via",
         skip(self, extra_headers, transport, auth, on_revalidation_failure, policy),
-        fields(url = %RedactedUrl::new(url), cache = tracing::field::Empty)
+        fields(
+            url = %RedactedUrl::new(url),
+            cache = tracing::field::Empty,
+            disk = tracing::field::Empty
+        )
     )]
     pub(super) async fn get_cached_via(
         &self,
@@ -587,9 +660,29 @@ impl HttpCache {
                 .await;
         }
 
+        let persist_key =
+            self.persist_key(url, transport.tier(), auth, extra_headers, policy.page_role);
+        let policy = LivePolicy {
+            persist: persist_key.as_ref(),
+            ..policy
+        };
+
         // Clone+drop the Ref immediately: holding it across `.await` can deadlock a concurrent
         // task needing write access to the same shard.
-        if let Some(cached) = self.entries.get(cache_key.as_ref()).map(|r| r.clone()) {
+        let mut cached = self.entries.get(cache_key.as_ref()).map(|r| r.clone());
+        if cached.is_none()
+            && let Some(key) = policy.persist
+        {
+            cached = self.read_through(key, &cache_key).await;
+        }
+        if let Some(cached) = cached {
+            if let Some(key) = policy.persist
+                && self.is_fresh_restore(&cached, key)
+            {
+                tracing::Span::current().record("cache", "hit");
+                tracing::Span::current().record("disk", "fresh");
+                return Ok(cached);
+            }
             if offline {
                 // Skips the conditional-request attempt: `ensure_online` would block it and
                 // fall back to this same body anyway, just with a spurious warn + wasted
@@ -729,6 +822,9 @@ impl HttpCache {
 
         if response.status() == StatusCode::NOT_MODIFIED {
             body_note.finished();
+            if let Some(key) = policy.persist {
+                self.persist_validated(key, cached);
+            }
             return Ok(None);
         }
 
@@ -745,6 +841,9 @@ impl HttpCache {
         let body = read_body_capped(url, response, policy.limit, body_note).await?;
         let fresh = validators.into_response(body);
         self.store_entry(cache_key.to_string(), fresh.clone());
+        if let Some(key) = policy.persist {
+            self.persist_stored(key, &fresh);
+        }
 
         Ok(Some(fresh))
     }
@@ -804,6 +903,9 @@ impl HttpCache {
         let body = read_body_capped(url, response, policy.limit, body_note).await?;
         let fresh = validators.into_response(body);
         self.store_entry(cache_key.to_string(), fresh.clone());
+        if let Some(key) = policy.persist {
+            self.persist_stored(key, &fresh);
+        }
 
         Ok(fresh)
     }

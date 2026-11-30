@@ -20,14 +20,25 @@ const FUTURE_SKEW_TOLERANCE: Duration = Duration::from_mins(1);
 ///
 /// Taken from the modification time of the entry file, so a restamp after a
 /// `304` extends freshness without rewriting the body.
+///
+/// This relies on the filesystem keeping a modification time it is given. That
+/// is not verified on NFS and SMB mounts (#2177): a client there may drop,
+/// round or cache the stamp. Set `cache.persistence = "memory"` when the cache
+/// directory lives on a network mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ValidatedAt(SystemTime);
+pub(in crate::cache) struct ValidatedAt(SystemTime);
 
 impl ValidatedAt {
     /// Wraps a validation instant.
     #[must_use]
     pub(super) const fn new(at: SystemTime) -> Self {
         Self(at)
+    }
+
+    /// The wrapped instant.
+    #[must_use]
+    pub(super) const fn time(self) -> SystemTime {
+        self.0
     }
 }
 

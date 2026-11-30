@@ -18,6 +18,7 @@ fn test_cache_clear() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
     assert_eq!(cache.len(), 1);
@@ -38,6 +39,7 @@ fn test_cache_len() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 

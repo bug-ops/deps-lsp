@@ -181,9 +181,18 @@ impl PageNumber {
 /// How a `page` query parameter relates to its siblings.
 ///
 /// The caller declares this because only it knows whether `page` selects
-/// one slice of a listing or is just a parameter of a standalone response.
+/// one slice of a listing or is just a parameter of a standalone response. A `page` URL without
+/// a declared role is never persisted.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::cache::PageRole;
+///
+/// assert_ne!(PageRole::ListingPage, PageRole::Standalone);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum PageRole {
+pub enum PageRole {
     /// One page of a paginated listing.
     ListingPage,
     /// A response that stands alone despite carrying `page`.
@@ -195,7 +204,7 @@ pub(super) enum PageRole {
 /// Holds the normalized URL, its validated query pairs in original order,
 /// the request's `Accept` value and the declared [`PageRole`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct PersistKey {
+pub(in crate::cache) struct PersistKey {
     url: String,
     pairs: Vec<(PersistableQueryKey, QueryValue)>,
     page: Option<PageNumber>,
@@ -212,7 +221,7 @@ impl PersistKey {
     /// distinct [`PersistableQueryKey`] pairs with plain values. A `page`
     /// pair additionally requires a declared `page_role`. Never panics.
     #[must_use]
-    pub(super) fn new(
+    pub(in crate::cache) fn new(
         url: &str,
         tier: CacheTier,
         auth: KeyAuth,
@@ -229,19 +238,12 @@ impl PersistKey {
         }
 
         let parsed = Url::parse(url).ok()?;
-        if parsed.scheme() != "https"
-            || !parsed.username().is_empty()
+        if !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.fragment().is_some()
-            || parsed.port().is_some()
+            || !is_persistable_origin(&parsed)
         {
             return None;
-        }
-        match parsed.host()? {
-            Host::Domain(domain) => {
-                PersistableHost::from_host(domain)?;
-            }
-            Host::Ipv4(_) | Host::Ipv6(_) => return None,
         }
 
         let (pairs, page) = parse_query(parsed.query())?;
@@ -317,6 +319,31 @@ impl PersistKey {
         sibling.url = format!("{base}?{query}");
         Some(sibling)
     }
+}
+
+/// Whether `url` points at a public registry (or, in this crate's own tests, at loopback).
+fn is_persistable_origin(url: &Url) -> bool {
+    #[cfg(test)]
+    if loopback_admitted(url) {
+        return true;
+    }
+    url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(url.host(), Some(Host::Domain(domain)) if PersistableHost::from_host(domain).is_some())
+}
+
+/// Lets `mockito` servers be persisted in `deps-core`'s own tests; never in any other build.
+///
+/// A port is required, so the portless loopback URLs of the key tests stay rejected.
+#[cfg(test)]
+fn loopback_admitted(url: &Url) -> bool {
+    let loopback = match url.host() {
+        Some(Host::Domain(domain)) => domain == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    loopback && url.port().is_some() && matches!(url.scheme(), "http" | "https")
 }
 
 type QueryPairs = Vec<(PersistableQueryKey, QueryValue)>;

@@ -27,6 +27,7 @@ fn resolvable_env() -> MapEnv {
     with_path(env, "LOCALAPPDATA", &abs("local"))
 }
 
+#[cfg(feature = "test-util")]
 fn relative_env() -> MapEnv {
     MapEnv::new()
         .with_var("HOME", "rel/home")

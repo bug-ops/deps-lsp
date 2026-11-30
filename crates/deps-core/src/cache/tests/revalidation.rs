@@ -253,6 +253,7 @@ async fn test_get_cached_etag_validation() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 
@@ -282,6 +283,7 @@ async fn test_get_cached_last_modified_validation() {
             last_modified: Some("Wed, 21 Oct 2024 07:28:00 GMT".into()),
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 
@@ -311,6 +313,7 @@ async fn test_get_cached_network_error_fallback() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 
@@ -412,6 +415,7 @@ async fn test_get_cached_non_2xx_on_refresh_preserves_stale_cache() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 
@@ -456,6 +460,7 @@ async fn test_get_cached_policy_block_on_refresh_serves_warm_entry() {
             last_modified: None,
             link: None,
             fetched_at: Instant::now(),
+            origin: crate::cache::persist::EntryOrigin::Network,
         },
     );
 
