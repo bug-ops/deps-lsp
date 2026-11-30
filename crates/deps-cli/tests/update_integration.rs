@@ -63,6 +63,7 @@ fn test_update_offline_empty_plan_is_clean_and_reports_no_eligible_updates() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline"])
         .arg(dir.path().join("Cargo.toml"))
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -89,6 +90,7 @@ fn test_update_recognizes_pnpm_workspace_yaml_as_an_npm_manifest() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline"])
         .arg(&workspace)
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -108,6 +110,7 @@ fn test_update_recognizes_pnpm_workspace_yaml_as_an_npm_manifest() {
     let control = std::process::Command::new(exe())
         .args(["update", "--offline"])
         .arg(&other)
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
     assert_eq!(control.status.code(), Some(2));
@@ -127,6 +130,7 @@ fn test_update_offline_json_format_empty_plan_schema() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline", "--dry-run", "--format", "json"])
         .arg(dir.path().join("Cargo.toml"))
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -158,6 +162,7 @@ fn test_update_security_only_offline_is_a_hard_error() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline", "--security-only"])
         .arg(dir.path().join("Cargo.toml"))
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -185,6 +190,7 @@ fn test_update_unrecognized_manifest_path_is_execution_error() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline"])
         .arg(dir.path().join("not-a-manifest.txt"))
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -215,6 +221,7 @@ fn test_update_malformed_config_is_execution_error() {
         .args(["update", "--offline", "--config"])
         .arg(&config_path)
         .arg(dir.path().join("Cargo.toml"))
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -248,6 +255,7 @@ fn test_update_symlinked_manifest_argument_is_refused_before_any_read() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline"])
         .arg(&link)
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -676,6 +684,7 @@ async fn test_update_current_column_matches_between_catalog_entry_and_package_js
                 "DEPS_LSP_PRIVATE_REGISTRY_HOSTS",
                 host.split(':').next().expect("host"),
             )
+            .args(["--cache-persistence", "memory"])
             .output()
             .expect("run the real deps-cli binary");
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -710,6 +719,7 @@ fn update_json(extra: &[&str]) -> (Option<i32>, serde_json::Value) {
         .args(["update", "--offline", "--format", "json"])
         .args(extra)
         .arg(dir.path().join("Cargo.toml"))
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
     let json = serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
@@ -748,6 +758,7 @@ fn test_update_lockfile_skip_is_accepted_explicitly() {
 fn test_update_lockfile_unknown_mode_is_a_usage_error() {
     let output = std::process::Command::new(exe())
         .args(["update", "--offline", "--lockfile", "bogus", "Cargo.toml"])
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
     assert_eq!(output.status.code(), Some(2));

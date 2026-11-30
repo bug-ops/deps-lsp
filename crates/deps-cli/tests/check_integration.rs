@@ -423,6 +423,7 @@ fn test_respect_gitignore_flag_reaches_the_real_exit_code_wiring() {
     let output = std::process::Command::new(exe)
         .args(["check", "--offline", "--respect-gitignore"])
         .arg(dir.path())
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -456,6 +457,7 @@ fn test_default_mode_ignores_gitignore_through_the_real_binary_and_exits_clean()
     let output = std::process::Command::new(exe)
         .args(["check", "--offline"])
         .arg(dir.path())
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -483,6 +485,7 @@ fn test_fail_on_other_exits_one_on_other_finding_and_default_policy_exits_zero()
             .args(["check", "--offline"])
             .args(extra)
             .arg(dir.path())
+            .args(["--cache-persistence", "memory"])
             .output()
             .expect("run the real deps-cli binary")
     };
@@ -567,6 +570,7 @@ fn test_fail_on_other_gates_a_duplicate_default_catalog_through_the_real_binary(
             .args(["check", "--offline", "--format", format])
             .args(extra)
             .arg(dir.path())
+            .args(["--cache-persistence", "memory"])
             .output()
             .expect("run the real deps-cli binary")
     };
@@ -597,6 +601,7 @@ fn test_offline_unknown_ref_run_prints_no_probe_note() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
         .args(["check", "--offline", "--fail-on", "unknown-ref"])
         .arg(dir.path())
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -1018,6 +1023,7 @@ fn test_broken_symlink_manifest_reaches_the_real_exit_code_wiring() {
     let output = std::process::Command::new(exe)
         .args(["check", "--offline", "--fail-on", "vulnerable"])
         .arg(dir.path())
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -1057,6 +1063,7 @@ fn test_broken_symlink_manifest_still_reported_under_follow_symlinks() {
     let output = std::process::Command::new(exe)
         .args(["check", "--offline", "--follow-symlinks"])
         .arg(dir.path())
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary");
 
@@ -1932,7 +1939,8 @@ mod go_env_subprocess {
         command
             .args(["check", "--fail-on", "vulnerable"])
             .arg(dir.path())
-            .env("HOME", home.path());
+            .env("HOME", home.path())
+            .args(["--cache-persistence", "memory"]);
         for var in GO_VARS {
             command.env_remove(var);
         }
@@ -1988,7 +1996,8 @@ mod fail_on_unchecked_subprocess {
             .arg("check")
             .args(args)
             .arg(dir.path())
-            .env("HOME", home.path());
+            .env("HOME", home.path())
+            .args(["--cache-persistence", "memory"]);
         for var in [
             "GOROOT",
             "PATH",

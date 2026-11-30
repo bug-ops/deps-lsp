@@ -16,7 +16,8 @@ fn run(subcommand: &str, value: Option<&str>) -> Output {
     command
         .args([subcommand, "--offline", "Cargo.toml"])
         .current_dir(dir.path())
-        .env_remove("DEPS_OSV_BASE_URL");
+        .env_remove("DEPS_OSV_BASE_URL")
+        .args(["--cache-persistence", "memory"]);
     if let Some(value) = value {
         command.env("DEPS_OSV_BASE_URL", value);
     }

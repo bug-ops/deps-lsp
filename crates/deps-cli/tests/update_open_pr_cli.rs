@@ -17,6 +17,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .arg("update")
         .args(args)
         .current_dir(dir)
+        .args(["--cache-persistence", "memory"])
         .output()
         .expect("run the real deps-cli binary")
 }

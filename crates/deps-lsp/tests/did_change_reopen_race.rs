@@ -3,13 +3,14 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use std::sync::Arc;
 
 use deps_lsp::Backend;
 use deps_lsp::config::DepsConfig;
-use deps_lsp::document::{
-    DocumentState, ServerState, handle_document_change, handle_document_open,
-};
+use deps_lsp::document::{DocumentState, handle_document_change, handle_document_open};
 use deps_lsp::lsp_types_interop::to_lsp_uri;
 use tokio::sync::RwLock;
 use tower_lsp_server::LspService;
@@ -28,12 +29,12 @@ async fn reopen_during_change() -> Option<(Option<tokio::task::JoinHandle<()>>, 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("package.json");
     std::fs::write(&path, OPEN).unwrap();
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated::isolated_state());
     let config = Arc::new(RwLock::new(DepsConfig::default()));
     let slot = std::sync::Mutex::new(None);
     let (_service, _socket) = LspService::new(|client| {
         *slot.lock().unwrap() = Some(client.clone());
-        Backend::new(client)
+        Backend::with_state(client, isolated::isolated_state())
     });
     let client = slot.into_inner().unwrap().unwrap();
     let uri = to_lsp_uri(&url::Url::from_file_path(&path).unwrap());

@@ -4,6 +4,9 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 mod log_capture;
 
 use serde::de::DeserializeOwned;
@@ -25,8 +28,10 @@ async fn server(
     tower_lsp_server::LspService<deps_lsp::Backend>,
     tower_lsp_server::ClientSocket,
 ) {
-    let (mut service, socket) =
-        tower_lsp_server::LspService::build(deps_lsp::Backend::new).finish();
+    let (mut service, socket) = tower_lsp_server::LspService::build(|client| {
+        deps_lsp::Backend::with_state(client, isolated::isolated_state())
+    })
+    .finish();
     let init = InitializeParams {
         initialization_options: Some(init_options),
         ..InitializeParams::default()

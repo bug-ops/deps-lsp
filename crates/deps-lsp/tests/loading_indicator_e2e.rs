@@ -3,9 +3,12 @@
 //! Tests the complete flow from document open through loading state
 //! transitions to final hint display across all ecosystems.
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use deps_core::EcosystemId;
 use deps_lsp::config::DepsConfig;
-use deps_lsp::document::{DocumentState, LoadingState, ServerState};
+use deps_lsp::document::{DocumentState, LoadingState};
 // Only the cargo-gated tests below wrap `ServerState` in an `Arc`.
 #[cfg(feature = "cargo")]
 use std::sync::Arc;
@@ -15,7 +18,7 @@ use std::time::Duration;
 #[cfg(feature = "cargo")]
 #[tokio::test]
 async fn test_loading_state_lifecycle_cargo() {
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated::isolated_state());
     let url = deps_core::test_util::test_uri("/test/Cargo.toml");
     let uri = deps_lsp::lsp_types_interop::to_lsp_uri(&url);
     let content = r#"[dependencies]
@@ -127,7 +130,7 @@ fn test_progress_only_mode() {
 #[cfg(feature = "cargo")]
 #[tokio::test]
 async fn test_concurrent_loading_multiple_documents() {
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated::isolated_state());
 
     let url1 = deps_core::test_util::test_uri("/test/Cargo1.toml");
     let url2 = deps_core::test_util::test_uri("/test/Cargo2.toml");
@@ -338,7 +341,7 @@ fn test_combined_config() {
 /// Test server state initialization includes loading state.
 #[test]
 fn test_server_state_document_has_loading_state() {
-    let state = ServerState::new();
+    let state = isolated::isolated_state();
     let uri = deps_lsp::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
         "/test/Cargo.toml",
     ));
@@ -414,7 +417,7 @@ async fn test_loading_timeout_scenario() {
 #[cfg(feature = "cargo")]
 #[tokio::test]
 async fn test_rapid_set_loading_calls() {
-    let state = Arc::new(ServerState::new());
+    let state = Arc::new(isolated::isolated_state());
     let uri = deps_lsp::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
         "/test/rapid.toml",
     ));

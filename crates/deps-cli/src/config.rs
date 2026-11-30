@@ -632,6 +632,7 @@ fn ignored_sections(policy: &PolicyConfig, required: bool) -> Vec<&'static str> 
         if policy.cache.enabled != default.cache.enabled
             || policy.cache.fetch_timeout != default.cache.fetch_timeout
             || policy.cache.max_concurrent_fetches != default.cache.max_concurrent_fetches
+            || policy.cache.persistence != default.cache.persistence
         {
             sections.push("cache");
         }

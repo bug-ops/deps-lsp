@@ -1,6 +1,9 @@
 //! A didChange on an unsupported file that arrives while its didOpen is still resolving is
 //! dropped quietly: the client gets no "Change rejected" error message.
 
+#[path = "common/isolated.rs"]
+mod isolated;
+
 use std::assert_matches;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -21,8 +24,10 @@ async fn change_during_unsupported_open_is_not_reported_to_the_client() {
     std::fs::write(&path, "x = 1\n").unwrap();
     let uri = deps_lsp::lsp_types_interop::to_lsp_uri(&url::Url::from_file_path(&path).unwrap());
 
-    let (mut service, mut socket) =
-        tower_lsp_server::LspService::build(deps_lsp::Backend::new).finish();
+    let (mut service, mut socket) = tower_lsp_server::LspService::build(|client| {
+        deps_lsp::Backend::with_state(client, isolated::isolated_state())
+    })
+    .finish();
     let init = tower_lsp_server::jsonrpc::Request::build("initialize")
         .id(1_i64)
         .params(serde_json::to_value(InitializeParams::default()).unwrap())

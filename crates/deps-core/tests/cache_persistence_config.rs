@@ -1,6 +1,6 @@
 //! Acceptance tests for spec 051 T006: the `CachePersistence` configuration enum.
 //!
-//! The enum has no `Default` yet (the default flip is T014), so no default is asserted here.
+//! The default is covered by `acceptance_persistence_default.rs`.
 
 use deps_core::policy_config::CachePersistence;
 
