@@ -71,7 +71,7 @@ pub(super) fn item(name: &str, current: &str, outcome: Outcome) -> PlannedUpdate
         gossip_excluded_version: None,
         cooldown_fallback: None,
         osv_sibling_match: None,
-        native_hold: None,
+        release_age_note: None,
         dependency_kind: None,
         lockfile_fix: LockfileFix::default(),
     }

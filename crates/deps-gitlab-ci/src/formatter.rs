@@ -6,9 +6,9 @@ use deps_core::lsp_helpers::{
     CommitRewrite, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     GitPinView, NormalizeName, OsvNaming, PackageNaming, PackageRendering, PartialTagPolicy,
     PinResolution, ProbeRef, ProbeStores, RequirementResolution, RequirementStatus, ShaPinComment,
-    ShaPinLookup, ShaPinTail, SourcePolicy, TagIndex, git_candidate_tag_source, git_commit_rewrite,
-    git_tag_replacement, requirement_contains_template_placeholder, resolve_git_pin,
-    sha_pin_rewrite, tag_pin_is_up_to_date, warn_rejected_value,
+    ShaPinLookup, ShaPinTail, SourcePolicy, TagIndex, compare_tags, git_candidate_tag_source,
+    git_commit_rewrite, git_tag_replacement, requirement_contains_template_placeholder,
+    resolve_git_pin, sha_pin_rewrite, tag_pin_is_up_to_date, warn_rejected_value,
 };
 use deps_core::parser::DependencySource;
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName};
@@ -380,6 +380,14 @@ impl PackageRendering for GitlabCiFormatter {
 }
 
 impl RequirementResolution for GitlabCiFormatter {
+    fn pin_precedence(
+        &self,
+        a: &ConcreteVersion,
+        b: &ConcreteVersion,
+    ) -> Option<std::cmp::Ordering> {
+        compare_tags(a.as_str(), b.as_str())
+    }
+
     /// Whether `requirement`'s pin — classified purely from its own text, mirroring
     /// [`crate::component::classify_component_pin_style`]'s shape-only rule — could not be
     /// resolved to a concrete version constraint: a SHA or branch-shaped ref.

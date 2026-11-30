@@ -1206,9 +1206,10 @@ async fn regenerate_run_with(
 /// The outcome of [`regenerate_until`], with the pins it left out of a retry.
 struct RegenerationRun {
     lockfile: LockfileOutcome,
-    /// Pins left out of the manifest or lock file because a tool resolved them inside the
-    /// cooldown window: the lock-file-only ones and the edits of the first attempt, which the
-    /// retry regenerated without, and the edits the retry held again.
+    /// Pins left out of the manifest or lock file because a tool resolved them to a version the
+    /// cooldown holds (inside the window, or with a publish time that could not be checked): the
+    /// lock-file-only ones and the edits of the first attempt, which the retry regenerated
+    /// without, and the edits the retry held again.
     retried: Vec<HeldVersion>,
 }
 

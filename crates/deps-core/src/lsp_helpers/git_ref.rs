@@ -565,6 +565,27 @@ pub fn tag_has_precedence(tag: &str) -> bool {
     is_bare_partial_release(tag) || orderable_tag(tag).is_some()
 }
 
+/// Release order of two version tags, a bare partial release counting as its zero-padded
+/// version; `None` when either tag has no precedence ([`tag_has_precedence`]).
+///
+/// # Examples
+///
+/// ```
+/// use std::cmp::Ordering;
+///
+/// use deps_core::lsp_helpers::compare_tags;
+///
+/// assert_eq!(compare_tags("v4", "v4.3.1"), Some(Ordering::Less));
+/// assert_eq!(compare_tags("v5.0.0-beta", "v4.3.1"), Some(Ordering::Greater));
+/// assert_eq!(compare_tags("v4.x", "v4.3.1"), None);
+/// assert_eq!(compare_tags("v3-node20", "v4.3.1"), None);
+/// ```
+#[must_use]
+pub fn compare_tags(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let version = |tag| orderable_tag(tag).or_else(|| padded_release(tag));
+    Some(version(a)?.cmp(&version(b)?))
+}
+
 /// Where a version tag written in a manifest sits relative to the newest release `latest`, as
 /// decided by [`tag_pin_position`].
 ///

@@ -860,7 +860,8 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         let version_range = dep.version_range()?;
 
         let key = PackageKey::new(dep.name(), formatter);
-        let latest = &versions.cached_for(&key)?.latest;
+        let cached = versions.cached_for(&key)?;
+        let latest = &cached.latest;
 
         let version_req = dep.version_requirement()?;
         if version_req.as_str().is_empty() {
@@ -876,7 +877,12 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         if requirement_is_placeholder_for(formatter, dep, version_req.as_str()) {
             return None;
         }
-        if formatter.requirement_status_for(dep, version_req, latest) != RequirementStatus::Outdated
+        // Versions are cached by name, so another declaration of it may have filled `cached`.
+        if !formatter.can_resolve_source(&dep.source()) {
+            return None;
+        }
+        if formatter.requirement_status_against(dep, version_req, cached)
+            != RequirementStatus::Outdated
         {
             return None;
         }
@@ -1563,9 +1569,8 @@ fn compatibility_line(version: &str) -> Option<(u64, Option<u64>)> {
 /// replacement is the minimum version strictly greater than the target that carries no
 /// registry flag, is a plain `MAJOR.MINOR.PATCH` release (unless the target itself has a
 /// suffix), shares the target's major (major and minor for `0.x`) and is no newer than the
-/// registry `latest`. It is never a version GOSSIP excluded, nor `latest` while that release
-/// is still inside the default release cooldown — the registry publish time is known for
-/// `latest` only.
+/// registry `latest`. It is never a version GOSSIP excluded, nor one still inside the default
+/// release cooldown or whose publish time was lost.
 fn steer_past_deprecated<'v>(
     target_native: &str,
     registry: &'v PackageVersions,
@@ -1584,9 +1589,15 @@ fn steer_past_deprecated<'v>(
         .map(|(version, _)| version.as_str())
         .collect();
     let target_is_plain = is_plain_release(target_native);
-    let latest_in_cooldown = registry.published_at.is_some_and(|published_at| {
-        crate::CooldownWindow::DEFAULT.contains(published_at.age_secs_from(now))
-    });
+    // A lost publish time cannot prove a release is old enough, so it counts as in cooldown.
+    let in_cooldown = |version: &ConcreteVersion| {
+        registry.missing_publish_time_of(version).is_some()
+            || registry
+                .published_at_of(version)
+                .is_some_and(|published_at| {
+                    crate::CooldownWindow::DEFAULT.contains(published_at.age_secs_from(now))
+                })
+    };
     let cmp = crate::osv::compare_version_strings;
     registry
         .available
@@ -1599,7 +1610,7 @@ fn steer_past_deprecated<'v>(
                 && compatibility_line(version) == Some(line)
                 && !flagged.contains(version)
                 && registry.gossip_excluded_version.as_ref() != Some(*candidate)
-                && !(latest_in_cooldown && *candidate == &registry.latest)
+                && !in_cooldown(candidate)
         })
         .min_by(|a, b| cmp(a.as_str(), b.as_str()))
 }
@@ -3044,6 +3055,30 @@ mod tests {
                 RemovalStatus::AdvisoryDeprecated,
             )]));
             assert_eq!(resolved_for("4.18.0", &latest_deprecated), "4.18.0");
+        }
+
+        /// Every candidate is judged by its own age, not only `latest` (#2228).
+        #[test]
+        fn steer_skips_a_lost_or_too_young_candidate_below_latest() {
+            let now = crate::PublishTime::now();
+            let days_ago = |days: i64| {
+                crate::ReleaseAge::Dated(crate::PublishTime::from_unix_secs(
+                    now.as_unix_secs() - days * 86_400,
+                ))
+            };
+            let lost = crate::ReleaseAge::Missing(crate::MissingPublishTime::LookupCut);
+            for young_or_lost in [lost, days_ago(1)] {
+                let pv = registry(
+                    &["4.18.2", "4.18.1", "4.18.0"],
+                    &[("4.18.0", RemovalStatus::AdvisoryDeprecated)],
+                )
+                .with_release_ages(Arc::from(vec![
+                    days_ago(30),
+                    young_or_lost,
+                    days_ago(60),
+                ]));
+                assert_eq!(resolved_for("4.18.0", &pv), "4.18.2", "{young_or_lost:?}");
+            }
         }
 
         #[test]

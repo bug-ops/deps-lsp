@@ -8,7 +8,7 @@ use deps_core::lsp_helpers::{
     CommitRewrite, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     GitPinView, NormalizeName, OsvNameAvailability, OsvNaming, PackageNaming, PackageRendering,
     PartialTagPolicy, PinResolution, ProbeRef, ProbeStores, RequirementResolution,
-    RequirementStatus, ShaPinLookup, ShaPinTail, SourcePolicy, concrete_pin_version,
+    RequirementStatus, ShaPinLookup, ShaPinTail, SourcePolicy, compare_tags, concrete_pin_version,
     git_candidate_tag_source, git_commit_rewrite, git_tag_replacement, is_partial_semver_shaped,
     requirement_contains_template_placeholder, resolve_git_pin, sha_pin_rewrite_with_default_style,
     tag_has_precedence, tag_pin_is_up_to_date,
@@ -304,6 +304,14 @@ impl PackageRendering for GithubActionsFormatter {
 }
 
 impl RequirementResolution for GithubActionsFormatter {
+    fn pin_precedence(
+        &self,
+        a: &ConcreteVersion,
+        b: &ConcreteVersion,
+    ) -> Option<std::cmp::Ordering> {
+        compare_tags(a.as_str(), b.as_str())
+    }
+
     /// A major-only or major.minor requirement (`v4`) is up to date while `latest` extends it;
     /// any other tag is compared by semver precedence (see [`tag_pin_is_up_to_date`]), so a
     /// pre-release of an older line (`v2-beta` against `v7.0.0`) is outdated and a pin ahead of

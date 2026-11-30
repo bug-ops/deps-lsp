@@ -22,6 +22,7 @@ struct Dep {
     name: PackageName,
     requirement: VersionReq,
     window: NativeCooldown,
+    restriction: Option<crate::RewriteRestriction>,
 }
 
 crate::impl_unprobed_dependency!(Dep);
@@ -38,6 +39,7 @@ impl Dep {
                 NativeLimit::MinAge(span),
                 NativeCooldownSource::NpmMinReleaseAge,
             ),
+            restriction: None,
         }
     }
 }
@@ -60,6 +62,9 @@ impl Dependency for Dep {
     }
     fn native_cooldown(&self) -> Option<&NativeCooldown> {
         Some(&self.window)
+    }
+    fn rewrite_restriction(&self) -> Option<crate::RewriteRestriction> {
+        self.restriction
     }
 }
 
@@ -234,6 +239,39 @@ async fn refactor_actions_skip_a_cut_lookup_under_a_native_window_alone() {
     let titles: Vec<&str> = actions.iter().map(|a| a.title.as_str()).collect();
     assert!(!titles.iter().any(|t| t.contains("2.0.0")), "{titles:?}");
     assert!(titles.iter().any(|t| t.contains("1.5.0")), "{titles:?}");
+}
+
+/// A version selector is not upgraded, so no window holds anything for it (#2234).
+#[tokio::test]
+async fn selector_hover_names_no_native_hold() {
+    let empty = HashMap::new();
+    let resolved = HashMap::new();
+    let now = PublishTime::now();
+    let registry = MockRegistry::new()
+        .with_versions(vec![MockVersion::new("2.0.0").with_published_at(
+            PublishTime::from_unix_secs(now.as_unix_secs() - 86_400),
+        )]);
+
+    for (restriction, held) in [
+        (None, true),
+        (Some(crate::RewriteRestriction::VersionSelector), false),
+    ] {
+        let mut parsed = parsed();
+        parsed.deps[0].restriction = restriction;
+        let hover = generate_hover(
+            &parsed,
+            Position::new(0, 8).into(),
+            VersionData::new(&empty, &resolved),
+            &registry,
+            &Formatter,
+            FreshnessSettings::Disabled,
+            now,
+        )
+        .await;
+
+        let hover = format!("{hover:?}");
+        assert_eq!(hover.contains("**Held back**"), held, "{hover}");
+    }
 }
 
 #[test]

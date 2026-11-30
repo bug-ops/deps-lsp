@@ -432,7 +432,12 @@ async fn fetch_output_carries_publish_times_aligned_with_the_version_list() {
     let analysis = fx.analyze(AnalysisScope::update_default()).await;
     let (_, versions) = analysis.cached_versions.iter().next().expect("one package");
     assert_eq!(versions.publish_times.len(), versions.available.len());
-    assert!(versions.publish_times.iter().all(Option::is_some));
+    assert!(
+        versions
+            .publish_times
+            .iter()
+            .all(|age| matches!(age, deps_core::ReleaseAge::Dated(_)))
+    );
 }
 
 // ---- security-only: the fix is kept and annotated ------------------------------------------

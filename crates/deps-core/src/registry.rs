@@ -595,6 +595,37 @@ impl FetchDeadline {
         let timeout = self.timeout.as_duration();
         self.start + timeout.saturating_sub(timeout / 5)
     }
+
+    /// The latest instant optional waiting may end so the result is returned before the
+    /// caller's timeout; work after it must not await.
+    ///
+    /// Never earlier than [`Self::lookup_cutoff`]. For a lookup that only waits on work running
+    /// elsewhere, so nothing has to be cancelled and finished afterwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use deps_core::FetchDeadline;
+    /// use deps_core::policy_config::FetchTimeout;
+    ///
+    /// for (secs, millis) in [(5, 4_800), (1, 800)] {
+    ///     let before = tokio::time::Instant::now();
+    ///     let deadline = FetchDeadline::starting_now(FetchTimeout::try_from_secs(secs).unwrap());
+    ///     let after = tokio::time::Instant::now();
+    ///     assert!(deadline.return_by() >= before + Duration::from_millis(millis));
+    ///     assert!(deadline.return_by() <= after + Duration::from_millis(millis));
+    /// }
+    /// ```
+    #[must_use]
+    pub fn return_by(self) -> tokio::time::Instant {
+        /// What is left for returning the result once optional waiting ends.
+        const RETURN_MARGIN: std::time::Duration = std::time::Duration::from_millis(200);
+        let timeout = self.timeout.as_duration();
+        self.lookup_cutoff()
+            .max(self.start + timeout.saturating_sub(RETURN_MARGIN))
+    }
 }
 
 /// Repeated "latest matching" selection over one prepared version list.
@@ -1093,7 +1124,17 @@ pub enum MissingPublishTime {
 /// What is known about when one version was published.
 ///
 /// One value per version, so a version cannot be both dated and marked as lost.
-#[derive(Debug, Clone)]
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::{PublishTime, ReleaseAge};
+///
+/// let dated = ReleaseAge::from(Some(PublishTime::from_unix_secs(7)));
+/// assert_eq!(dated, ReleaseAge::Dated(PublishTime::from_unix_secs(7)));
+/// assert_eq!(ReleaseAge::from(None), ReleaseAge::Undated);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseAge {
     /// The registry reported the publish time.
     Dated(crate::freshness::PublishTime),
@@ -1106,8 +1147,19 @@ pub enum ReleaseAge {
 impl ReleaseAge {
     /// The age `version` reports: its publish time first, then the lost-lookup mark.
     #[must_use]
-    pub fn of(_version: &dyn Version) -> Self {
-        todo!("#2228")
+    pub fn of(version: &dyn Version) -> Self {
+        match version.published_at() {
+            Some(published_at) => Self::Dated(published_at),
+            None => version
+                .missing_publish_time()
+                .map_or(Self::Undated, Self::Missing),
+        }
+    }
+}
+
+impl From<Option<crate::freshness::PublishTime>> for ReleaseAge {
+    fn from(published_at: Option<crate::freshness::PublishTime>) -> Self {
+        published_at.map_or(Self::Undated, Self::Dated)
     }
 }
 
