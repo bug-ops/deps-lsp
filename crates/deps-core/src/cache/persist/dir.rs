@@ -89,6 +89,7 @@ pub(super) enum DiskTierError {
     #[error("cache directory is not private to the current user")]
     InsecureDirectory,
     /// The effective user id could not be determined.
+    #[cfg(unix)]
     #[error("effective user id could not be determined: {0}")]
     ProbeFailed(#[source] std::io::Error),
     /// An unexpected I/O failure.
@@ -108,7 +109,6 @@ pub(super) struct NoCacheDir;
 pub struct CacheDir {
     path: PathBuf,
     /// `$HOME` at resolution, the only parent under which a missing root may be created.
-    #[cfg_attr(windows, expect(dead_code, reason = "windows never creates the root"))]
     home: Option<PathBuf>,
 }
 
@@ -222,7 +222,7 @@ impl EntryTrust {
     ///
     /// # Errors
     ///
-    /// [`DiskTierError::ProbeFailed`] when the owner id cannot be probed (unix only).
+    /// `DiskTierError::ProbeFailed` when the owner id cannot be probed (unix only).
     pub(super) fn probe() -> Result<Self, DiskTierError> {
         #[cfg(unix)]
         {
