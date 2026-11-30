@@ -14,7 +14,7 @@ related:
 # Delta: Update and hints skip non-registry sources
 
 > [!info] Scope
-> Issue #2234. Merged into [[008-codelens-update-all-outdated/spec|008 Update all outdated]] at spec sync (2026-11-30); PR TBD.
+> Issue #2234. Merged into [[008-codelens-update-all-outdated/spec|008 Update all outdated]] at spec sync (2026-11-30); PR #2248.
 
 ## ADDED
 

@@ -14,7 +14,7 @@ related:
 # Delta: No code actions for a superseded document
 
 > [!info] Scope
-> Issue #2229. Merged into [[100-change-during-initial-fetch-loses-registry-data/spec|100 Change during initial fetch]] at spec sync (2026-11-30); PR TBD.
+> Issue #2229. Merged into [[100-change-during-initial-fetch-loses-registry-data/spec|100 Change during initial fetch]] at spec sync (2026-11-30); PR #2248.
 
 ## ADDED
 

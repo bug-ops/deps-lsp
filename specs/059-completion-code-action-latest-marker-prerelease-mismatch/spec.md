@@ -231,7 +231,7 @@ THEN the same non-pre-release-aware `(latest)` selection logic applies,
 
 A PyPI development release (`.devN`) SHALL count as a pre-release, like `rcN`: it is not chosen as the latest stable version, not marked `(latest)` while a stable release is available, and not offered as an update target on that basis.
 
-Change record: [[059-completion-code-action-latest-marker-prerelease-mismatch/changes/archive/2026-11-30-pypi-dev-releases-are-prereleases|delta, 2026-11-30]] (PR TBD).
+Change record: [[059-completion-code-action-latest-marker-prerelease-mismatch/changes/archive/2026-11-30-pypi-dev-releases-are-prereleases|delta, 2026-11-30]] (PR #2248).
 
 ## 4. Non-Functional Requirements
 

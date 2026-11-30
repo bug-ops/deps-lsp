@@ -14,7 +14,7 @@ related:
 # Delta: PyPI development releases are pre-releases
 
 > [!info] Scope
-> Issue #2233. Merged into [[059-completion-code-action-latest-marker-prerelease-mismatch/spec|059 Latest marker and pre-releases]] at spec sync (2026-11-30); PR TBD.
+> Issue #2233. Merged into [[059-completion-code-action-latest-marker-prerelease-mismatch/spec|059 Latest marker and pre-releases]] at spec sync (2026-11-30); PR #2248.
 
 ## ADDED
 

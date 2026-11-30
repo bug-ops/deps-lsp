@@ -14,7 +14,7 @@ related:
 # Delta: npm publish times for large packuments
 
 > [!info] Scope
-> Issues #2227 and #2228. Merged into [[004-release-freshness-signal/spec|004 Release freshness signal]] at spec sync (2026-11-30); PR TBD.
+> Issues #2227 and #2228. Merged into [[004-release-freshness-signal/spec|004 Release freshness signal]] at spec sync (2026-11-30); PR #2248.
 
 ## ADDED
 

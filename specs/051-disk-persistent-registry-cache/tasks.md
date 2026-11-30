@@ -20,7 +20,7 @@ related:
 > **Total tasks**: 22 (PR-A: 6, PR-B: 7, PR-C: 9)
 
 > [!warning] Delivery rules
-> The primitives (T001-T006) landed first. One pull request (PR TBD) ships the wiring and the default-on flip together with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208 (tracking parent #700). The "Group B" and "Group C" headings below are task groups, not separate PRs. Edit only inside the worktree; never touch `crates/deps-zed` or `book/` (tech-writer only). Run the full check suite from `.claude/rules/branching.md` before each push.
+> The primitives (T001-T006) landed first. One pull request (PR #2248) ships the wiring and the default-on flip together with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208 (tracking parent #700). The "Group B" and "Group C" headings below are task groups, not separate PRs. Edit only inside the worktree; never touch `crates/deps-zed` or `book/` (tech-writer only). Run the full check suite from `.claude/rules/branching.md` before each push.
 
 ## Progress
 
@@ -314,8 +314,8 @@ graph TD
 **Acceptance criteria**:
 - [x] On macOS, a 1000-entry first session is run (`sync_all` maps to `F_FULLFSYNC`). Result, to be quoted in the PR description: "macOS, 1000-entry first session: 0 dropped puts in 5 runs, 10-12 s wall; no durability knob added."
 - [x] Only if more than 10% of puts are dropped, add `Durability::{Synced, Unsynced}` to `AtomicWrite` citing the numbers (otherwise no change, and say so in the PR text) (0% dropped: no change)
-- [ ] CHANGELOG: `### Added` one line for the deps-core disk tier, ending with the PR link (entry written; PR TBD)
-- [ ] Full check suite passes (same gates as T006), CI green (pending the full matrix and CI)
+- [x] CHANGELOG: `### Added` one line for the deps-core disk tier, ending with the PR link
+- [ ] Full check suite passes (same gates as T006), CI green (local gates green; CI pending)
 **Dependencies**: T012
 **Files**: `crates/deps-core/src/fs_probe.rs` (only if the threshold is exceeded), `CHANGELOG.md`
 **Complexity**: low
@@ -362,7 +362,7 @@ graph TD
 - [x] `--cache-persistence <memory|disk>` on `check` and `update`, a CLI-local `clap::ValueEnum` mapped to `CachePersistence` by an exhaustive `From`; the flag overrides the config key; no env vars; deps-core stays clap-free
 - [x] `build_runtime_handles(source)` applies the resolved target; `flush_persistence(2 s)` runs before exit; exit codes and output unchanged when the directory is unusable (also applies `cache.enabled`, so `[cache] enabled = false` is honoured by deps-cli; offline mode still forces the cache on)
 - [x] deps-cli keeps using `deps-engine` re-exports only (no direct ecosystem crate deps)
-- [ ] Tests: flag parsing; flag overrides config; `--offline` with disk serves restored entries; `memory` creates no directory even after eligible fetches (partly met: parsing, offline restore and `memory` are tested; no test sets a config value and a contradicting flag)
+- [x] Tests: flag parsing; flag overrides config; `--offline` with disk serves restored entries; `memory` creates no directory even after eligible fetches
 **Dependencies**: T014
 **Files**: `crates/deps-cli/src/cli.rs`, `crates/deps-cli/src/main.rs`, `crates/deps-engine/` (only if the handle helper lives there)
 **Complexity**: medium
@@ -404,7 +404,7 @@ graph TD
 **Spec reference**: [[spec#FR-018]], [[spec|SC-005]]
 **Acceptance criteria**:
 - [x] deps-lsp and deps-cli test constructors and the deps-cli binary integration tests either use `--cache-persistence memory`, a fake env, or a tempdir `HOME`; a post-run check shows nothing under `$XDG_CACHE_HOME/deps-lsp` when nextest runs with the T018 environment locally (verified on macOS with a temporary `HOME`; the ubuntu `XDG_CACHE_HOME` guard runs in CI. Deviations are in the implementation notes)
-- [ ] Note in the PR text that 356 `ServerState::new()` sites read the real `HOME`: protection is the host list, lazy open and the CI guard (PR TBD; the note must also say that unit-test builds of deps-lsp are now memory-only)
+- [x] Note in the PR text that 356 `ServerState::new()` sites read the real `HOME`: protection is the host list, lazy open and the CI guard (PR section "Test environment note", which says "several hundred" call sites and that deps-lsp unit-test builds are memory-only)
 **Dependencies**: T018
 **Files**: `crates/deps-lsp/src/` and `crates/deps-lsp/tests/` (constructors), `crates/deps-cli/tests/`
 **Complexity**: medium
@@ -446,10 +446,10 @@ graph TD
 **Context**: Closeout of the single PR that ships the behavior change.
 **Spec reference**: [[spec#FR-010]], [[spec#US-004: Safe default for every user|US-004]]
 **Acceptance criteria**:
-- [ ] CHANGELOG `[Unreleased]`: `### Breaking` one `**behavior**:` line (deps-lsp and deps-cli persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it) plus `### Added` for the CLI flag, each ending with the PR link, added in a follow-up commit once the PR exists; no version bump
-- [ ] PR body carries one closing keyword per line for the issues it resolves and names #700 as tracking parent
+- [x] CHANGELOG `[Unreleased]`: `### Breaking` one `**behavior**:` line (deps-lsp and deps-cli persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it) plus `### Added` for the CLI flag, each ending with the PR link, added in a follow-up commit once the PR exists; no version bump
+- [x] PR body carries one closing keyword per line for the issues it resolves and names #700 as tracking parent
 - [ ] `specs/MOC-specs.md` row 051 updated to `shipped` with the PR and issue reference after merge
-- [ ] Full check suite passes: fmt, clippy `-D warnings`, nextest, both rustdoc gates, doctests, `cargo deny`, no-dev tree guard; CI green
+- [ ] Full check suite passes: fmt, clippy `-D warnings`, nextest, both rustdoc gates, doctests, `cargo deny`, no-dev tree guard; CI green (local gates green: fmt, clippy, nextest 11993/11993, doctests, both rustdoc gates, `cargo deny`, feature matrix 30/30; CI pending)
 - [ ] Local build artifacts cleaned (`cargo clean`) after the PRs are created
 **Dependencies**: T020, T021
 **Files**: `CHANGELOG.md`, `specs/MOC-specs.md`
@@ -494,7 +494,7 @@ Deviations and additions approved during PR-A (T001-T006); PR-B builds on them.
 
 ### Implementation notes (single PR: wiring and default-on)
 
-Delivery changed from three PRs to one (PR TBD). Deviations approved during implementation:
+Delivery changed from three PRs to one (PR #2248). Deviations approved during implementation:
 
 - `ServerState::new()` detaches the disk cache under `#[cfg(test)]` (T019): with default-on, `test_rapid_config_changes_coalesce_into_a_union_scope_reparse` failed on data restored from disk and unit tests wrote into the user cache.
 - Integration tests link the library without `cfg(test)`, so in-process deps-lsp tests build their state from an empty environment (`tests/common/isolated.rs`); spawned deps-cli test binaries pass `--cache-persistence memory`.

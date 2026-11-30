@@ -14,7 +14,7 @@ related:
 # Delta: Refs ahead of the latest release are not offered older tags
 
 > [!info] Scope
-> Issue #2233. Merged into [[087-commit-lineage-membership-probe/spec|087 Commit lineage probe]] at spec sync (2026-11-30); PR TBD.
+> Issue #2233. Merged into [[087-commit-lineage-membership-probe/spec|087 Commit lineage probe]] at spec sync (2026-11-30); PR #2248.
 
 ## ADDED
 

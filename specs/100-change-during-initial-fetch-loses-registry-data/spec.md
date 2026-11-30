@@ -108,7 +108,7 @@ OR the "not checked" notice is shown for the dependencies without an outcome
 
 WHEN the document was changed, closed or reopened while code actions were being generated THE SYSTEM SHALL return no code actions. Known gap (#2239): a snapshot without a client version does not see a `didOpen` that is still being parsed.
 
-Change record: [[100-change-during-initial-fetch-loses-registry-data/changes/archive/2026-11-30-stale-code-actions-dropped|delta, 2026-11-30]] (PR TBD).
+Change record: [[100-change-during-initial-fetch-loses-registry-data/changes/archive/2026-11-30-stale-code-actions-dropped|delta, 2026-11-30]] (PR #2248).
 
 ## 4. Non-Functional Requirements
 

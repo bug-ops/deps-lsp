@@ -19,7 +19,7 @@ related:
 > [!info] References
 > **Spec**: [[spec]]
 > **Issue**: #700
-> **Delivery**: primitives in #2144; wiring and default-on in one PR (PR TBD, tracking parent #700)
+> **Delivery**: primitives in #2144; wiring and default-on in one PR (PR #2248, tracking parent #700)
 
 ## 1. Architecture
 
@@ -192,7 +192,7 @@ deps-cli: `--cache-persistence <memory|disk>` on `check` and `update`, a CLI-loc
 
 ## 9. Rollout Plan
 
-The primitives landed first (#2144, #2149). Everything else (wiring, default-on, flag, Action, CI guard, docs) ships in one PR (PR TBD) with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208, tracking parent #700. CHANGELOG: a `### Breaking` `**behavior**:` line for default-on, a line for the now private `ServerState::with_registry_environment`, `### Added` for the core tier and the CLI flag. No version bump in the feature PR. The testing knowledge base (T021) is applied after the PR, outside the repository.
+The primitives landed first (#2144, #2149). Everything else (wiring, default-on, flag, Action, CI guard, docs) ships in one PR (PR #2248) with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208, tracking parent #700. CHANGELOG: a `### Breaking` `**behavior**:` line for default-on, a line for the now private `ServerState::with_registry_environment`, `### Added` for the core tier and the CLI flag. No version bump in the feature PR. The testing knowledge base (T021) is applied after the PR, outside the repository.
 
 **Docs**: README and book updated via `tech-writer` only (`book/` is tech-writer-owned): first run, disable switches, rollback (delete `<cache>/deps-lsp/`), the 10-min staleness note, and the 7-day privacy line.
 

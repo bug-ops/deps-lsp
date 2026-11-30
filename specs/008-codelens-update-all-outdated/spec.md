@@ -155,7 +155,7 @@ THEN the CodeLens title format, aggregate-count logic, and update-all command be
 
 `update`, update lenses and inlay hints SHALL NOT act on a dependency whose source the registry cannot resolve (a local path or other non-registry source), even when the same package name is also declared from the registry in the same manifest.
 
-Change record: [[008-codelens-update-all-outdated/changes/archive/2026-11-30-skip-non-registry-sources|delta, 2026-11-30]] (PR TBD).
+Change record: [[008-codelens-update-all-outdated/changes/archive/2026-11-30-skip-non-registry-sources|delta, 2026-11-30]] (PR #2248).
 
 ## 4. Non-Functional Requirements
 

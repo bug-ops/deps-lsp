@@ -273,7 +273,7 @@ Change record: [[004-release-freshness-signal/changes/archive/2026-11-29-go-publ
 > - The editor shows dates that arrived late only at the next fetch of that package.
 > - Six hung downloads on one registry delay that registry's other publish-time lookups by up to 30 s (reported as not checked, not cached, healed by a later lookup). Two such registries can fill all 8 process-wide slots.
 
-Change record: [[004-release-freshness-signal/changes/archive/2026-11-30-npm-publish-times-large-packuments|delta, 2026-11-30]] (PR TBD).
+Change record: [[004-release-freshness-signal/changes/archive/2026-11-30-npm-publish-times-large-packuments|delta, 2026-11-30]] (PR #2248).
 
 ## 5. Data Model
 

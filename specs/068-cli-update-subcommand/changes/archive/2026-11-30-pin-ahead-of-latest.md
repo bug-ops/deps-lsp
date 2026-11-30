@@ -15,7 +15,7 @@ related:
 # Delta: Pin ahead of the latest release is kept
 
 > [!info] Scope
-> Issue #2233. Merged into [[068-cli-update-subcommand/spec|068 deps-cli update]] at spec sync (2026-11-30); PR TBD.
+> Issue #2233. Merged into [[068-cli-update-subcommand/spec|068 deps-cli update]] at spec sync (2026-11-30); PR #2248.
 
 ## ADDED
 

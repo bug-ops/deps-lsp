@@ -24,12 +24,12 @@ related:
 > **Branch**: `feat/2234-registry-ages-disk-cache`
 > **Issue**: #700
 > **Priority**: P4 (enhancement)
-> **Phase**: implemented (PR TBD), zero open clarification items
+> **Phase**: implemented (PR #2248), zero open clarification items
 
 > [!abstract] Decisions fixed by the user (not re-litigated here)
 > - **R2 freshness**: a restored entry is served without a request for 10 minutes after its last validation (a 200 or a 304, restamped on 304).
 > - **Enabled by default** and disableable: `cache.persistence = "disk"` (default) or `"memory"` (no disk I/O at all); deps-cli flag `--cache-persistence`; the GitHub Action is pinned to `memory`.
-> - **Delivery** (changed): the primitives landed first (#2144); the wiring and the default-on flip ship in one PR (PR TBD) together with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208 (tracking parent #700), instead of the originally planned stacked PRs.
+> - **Delivery** (changed): the primitives landed first (#2144); the wiring and the default-on flip ship in one PR (PR #2248) together with #2234, #2227, #2228, #2233, #2229, #2207, #2177 and #2208 (tracking parent #700), instead of the originally planned stacked PRs.
 
 ## 1. Overview
 

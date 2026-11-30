@@ -8,9 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **behavior**: `deps-lsp` and `deps-cli` persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it (#2208)
-- **deps-core**, **deps-cli**: `PackageVersions::publish_times` is `Arc<[ReleaseAge]>`, and `update::NativeHoldNote` is replaced by `ReleaseAgeNote` in `PlannedUpdateItem::release_age_note` (#2228)
-- **deps-lsp**: `ServerState::with_registry_environment` is no longer public; use `ServerState::from_env_source` (#2208)
+- **behavior**: `deps-lsp` and `deps-cli` persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it (#2208, #2248)
+- **deps-core**, **deps-cli**: `PackageVersions::publish_times` is `Arc<[ReleaseAge]>`, and `update::NativeHoldNote` is replaced by `ReleaseAgeNote` in `PlannedUpdateItem::release_age_note` (#2228, #2248)
+- **deps-lsp**: `ServerState::with_registry_environment` is no longer public; use `ServerState::from_env_source` (#2208, #2248)
 - **deps-core**, **deps-cli**: `RewriteRestriction`, `edit::VulnFixSkip` and `update::SkipReason` gain `VersionSelector` (#2226, #2237)
 - **deps-cli**: `LockfileFix::cooldown_held`, `LockfileState::HeldByCooldown` and `UnfixableReason::ResolvesWithinCooldown` carry `HeldRelease`, and `HeldVersion` gains `cause` (#2212, #2237)
 - **deps-core**: `collect_update_all_edits` takes `reparse`, `update_all_lens` replaces the `generate_code_lenses`/`code_lenses` path, `collect_update_edits` is removed, and `UnplannableReason` and `VulnFixSkip` gain `MultipleConstraints` (#2192, #2196, #2224)
@@ -31,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-cli**: JSON lockfile `failed` entries for `lockfile-pin-not-kept`, `fallback-pin-not-kept` and `lock-state-drift` fill `package`/`expected` and add optional `configuration`/`change` (#2132, #2136)
 
 ### Added
-- **deps-core**: disk tier for `HttpCache` (`set_persistence`, `flush_persistence`, `PageRole`, `get_cached_trusted_origin_paged`) (#2207)
-- **deps-cli**: `--cache-persistence <memory|disk>` and the `cache.persistence` setting; the GitHub Action runs with `memory` from the next image release (#2208)
+- **deps-core**: disk tier for `HttpCache` (`set_persistence`, `flush_persistence`, `PageRole`, `get_cached_trusted_origin_paged`) (#2207, #2248)
+- **deps-cli**: `--cache-persistence <memory|disk>` and the `cache.persistence` setting; the GitHub Action runs with `memory` from the next image release (#2208, #2248)
 - **deps-gradle**, **deps-cli**, **deps-lsp**: version catalogs declared outside the settings subtree or with hidden names are recognized, and open documents are re-routed after a settings change (#2178, #2179, #2180, #2205)
 - **ecosystems**: skipped invalid dependency declarations are reported as warnings in npm, Composer, Cargo, Deno, PyPI, NuGet, Maven, Go and Swift (#2181, #2205)
 - **deps-core**: shared `gradle_layout` module and `ParseResult::invalid_declarations` with a warning diagnostic per skipped declaration (#2174, #2170, #2188)
@@ -46,16 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: std-only Windows `CacheDir::open` for the disk cache, relying on the per-user `%LOCALAPPDATA%` ACL (#2145, #2149)
 
 ### Fixed
-- **ecosystems**: a version pin ahead of the registry's latest release (e.g. a PyPI `.dev`/`rc` or npm/Cargo pre-release) is no longer reported outdated or downgraded, unless the pin is yanked (#2233)
-- **GitHub Actions, GitLab CI, pre-commit**: "Update to" no longer offers older tags for a ref newer than the latest release (#2233)
-- **deps-go**: a `replace` directive that names a version applies to that version only, so a `require` of another version is checked again (#2234)
-- **deps-core**, **deps-cli**: `update`, update lenses and inlay hints no longer act on a dependency resolved from a local path or other non-registry source when the same package is also declared from the registry (#2234)
-- **deps-cli**: `[cache] enabled = false` is honoured (#2208)
-- **deps-go**: `go.mod` `exclude` versions and `replace` left-side versions are no longer reported as vulnerable or outdated (#2234)
-- **deps-npm**: publish times are read for public packages whose packument exceeds 32 MiB, downloaded once per package, and a slow download no longer costs the version list (#2227)
-- **deps-core**, **deps-cli**: a lost publish time is honoured per version, by deprecated-target steering and in `update --security-only` notes (#2228)
-- **deps-pypi**: development releases (`.devN`) are treated as pre-releases and no longer offered as the latest or an update target (#2233)
-- **deps-lsp**: no code actions are returned when the document changed or was reopened while they were generated (#2229)
+- **ecosystems**: a version pin ahead of the registry's latest release (e.g. a PyPI `.dev`/`rc` or npm/Cargo pre-release) is no longer reported outdated or downgraded, unless the pin is yanked (#2233, #2248)
+- **GitHub Actions, GitLab CI, pre-commit**: "Update to" no longer offers older tags for a ref newer than the latest release (#2233, #2248)
+- **deps-go**: a `replace` directive that names a version applies to that version only, so a `require` of another version is checked again (#2234, #2248)
+- **deps-core**, **deps-cli**: `update`, update lenses and inlay hints no longer act on a dependency resolved from a local path or other non-registry source when the same package is also declared from the registry (#2234, #2248)
+- **deps-cli**: `[cache] enabled = false` is honoured (#2208, #2248)
+- **deps-go**: `go.mod` `exclude` versions and `replace` left-side versions are no longer reported as vulnerable or outdated (#2234, #2248)
+- **deps-npm**: publish times are read for public packages whose packument exceeds 32 MiB, downloaded once per package, and a slow download no longer costs the version list (#2227, #2248)
+- **deps-core**, **deps-cli**: a lost publish time is honoured per version, by deprecated-target steering and in `update --security-only` notes (#2228, #2248)
+- **deps-pypi**: development releases (`.devN`) are treated as pre-releases and no longer offered as the latest or an update target (#2233, #2248)
+- **deps-lsp**: no code actions are returned when the document changed or was reopened while they were generated (#2229, #2248)
 - **deps-go**: `go.mod` files with CRLF line endings get correct ranges and can be updated (#2210, #2237)
 - **deps-npm**: a failed publish-time lookup, including an oversized packument or offline mode, now holds versions under the freshness and native cooldown windows (#2212, #2237)
 - **deps-go**: updates no longer rewrite `exclude` versions or the left side of `replace` in `go.mod` (#2226, #2237)
