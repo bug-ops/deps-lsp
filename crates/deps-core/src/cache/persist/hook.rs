@@ -1,14 +1,13 @@
 //! The seam between [`HttpCache`] and the disk tier: read-through, promotion and write-behind.
 
-use super::format::{PersistedEntry, ResponseParts, StoredHeaders};
+use super::format::{PendingEntry, PersistedEntry, ResponseParts, StoredHeaders};
 use super::freshness::{DiskFreshness, Restored, ValidatedAt, classify, classify_restored};
 use super::key::{PageNumber, PersistKey};
-use super::tier::{DiskOp, DiskTier};
+use super::tier::{AnnouncedTargets, DiskOp, DiskTier};
 use super::{EntryOrigin, FlushOutcome, PersistenceTarget};
 use crate::cache::auth::{KeyAuth, WireHeader};
 use crate::cache::response::CachedResponse;
-use crate::cache::{CacheTier, HttpCache, MAX_CACHEABLE_ENTRY_BYTES, PageRole};
-use bytes::Bytes;
+use crate::cache::{CacheTier, HttpCache, PageRole};
 use dashmap::mapref::entry::Entry;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -24,6 +23,7 @@ pub(in crate::cache) struct Persistence {
 struct State {
     target: PersistenceTarget,
     tier: Option<Arc<DiskTier>>,
+    announced: Arc<AnnouncedTargets>,
 }
 
 impl Default for Persistence {
@@ -32,6 +32,7 @@ impl Default for Persistence {
             state: RwLock::new(State {
                 target: PersistenceTarget::Memory,
                 tier: None,
+                announced: Arc::default(),
             }),
         }
     }
@@ -77,7 +78,10 @@ impl HttpCache {
         }
         state.tier = match &target {
             PersistenceTarget::Memory => None,
-            PersistenceTarget::Disk(root) => Some(Arc::new(DiskTier::new(root.clone()))),
+            PersistenceTarget::Disk(root) => Some(Arc::new(DiskTier::new(
+                root.clone(),
+                Arc::clone(&state.announced),
+            ))),
         };
         state.target = target;
     }
@@ -177,7 +181,7 @@ impl HttpCache {
             body,
         } = entry.into_response_parts();
         let restored = CachedResponse {
-            body: Bytes::from(body),
+            body,
             etag,
             last_modified,
             link,
@@ -251,15 +255,43 @@ impl HttpCache {
 }
 
 /// The persisted form of `response`, or `None` when it exceeds the entry caps.
-fn persisted_entry(key: &PersistKey, response: &CachedResponse) -> Option<PersistedEntry> {
-    // Checked before copying the body.
-    if response.body.len() > MAX_CACHEABLE_ENTRY_BYTES {
-        return None;
-    }
+fn persisted_entry(key: &PersistKey, response: &CachedResponse) -> Option<PendingEntry> {
     let headers = StoredHeaders {
         etag: response.etag.as_deref(),
         last_modified: response.last_modified.as_deref(),
         link: response.link.as_deref(),
     };
-    PersistedEntry::new(key, headers, response.body.to_vec()).ok()
+    PendingEntry::new(key, headers, response.body.clone()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::CacheTier;
+    use bytes::Bytes;
+
+    /// The request path must share the body, never copy it (#2243).
+    #[test]
+    fn building_a_persisted_entry_shares_the_response_body() {
+        let key = PersistKey::new(
+            "https://index.crates.io/se/rd/serde",
+            CacheTier::Baseline,
+            KeyAuth::Anonymous(None),
+            "",
+            None,
+        )
+        .expect("eligible url");
+        let response = CachedResponse {
+            body: Bytes::from(vec![7u8; 4096]),
+            etag: None,
+            last_modified: None,
+            link: None,
+            fetched_at: Instant::now(),
+            origin: EntryOrigin::Network,
+        };
+
+        let entry = persisted_entry(&key, &response).expect("within caps");
+
+        assert_eq!(entry.body().as_ptr(), response.body.as_ptr());
+    }
 }

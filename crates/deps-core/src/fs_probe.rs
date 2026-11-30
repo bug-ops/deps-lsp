@@ -362,12 +362,27 @@ const LEGACY_ATOMIC_WRITE: AtomicWrite = AtomicWrite {
 /// refused, the temp file is created `create_new` at `0600` on Unix, and it is removed on
 /// every error path. [`FileMode::OwnerOnly`] keeps the `0600` temp mode and never copies the
 /// target's permissions; [`FileMode::PreserveTarget`] copies them as [`write_atomic`] does.
-/// When `modified` is set it is applied to the temp handle before the rename, so the target
-/// is never observable with a mismatching mtime.
+/// When `modified` is set, the closed temp file is renamed to a second temp name, stamped
+/// there and only then renamed over `path`, so the target is never observable with a
+/// mismatching mtime. The extra rename keeps the stamp on SMB mounts, including
+/// `nostrictsync` ones (#2254).
+///
+/// The content is flushed before the stamp and the stamp itself is not flushed. A crash or
+/// power loss may therefore keep the renamed file with the time of its write instead of
+/// `modified`; the content is not affected. A caller that reads the mtime as an age then sees
+/// such a file as newer than `modified` by at most the delay between `modified` and the write.
 ///
 /// # Errors
 ///
-/// Same conditions as [`write_atomic`], plus any failure to set the modification time.
+/// Same conditions as [`write_atomic`], plus any failure to set the modification time or to
+/// rename or reopen the temp file for it. In particular, on Unix a
+/// [`FileMode::PreserveTarget`] write with `modified` set returns
+/// [`std::io::ErrorKind::PermissionDenied`], leaving the target unchanged, when the target's
+/// mode lacks owner read (for a non-root user).
+///
+/// The second temp name is not reserved with `create_new`: a file already there, which takes
+/// write access to the directory or a same-process write whose clock reads one nanosecond
+/// later, is replaced.
 ///
 /// # Examples
 ///
@@ -798,7 +813,7 @@ fn write_atomic_impl(path: &Path, content: &[u8], options: AtomicWrite) -> std::
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or_default(|d| d.as_nanos());
-    let tmp_path = dir.join(atomic_temp_file_name(file_name, std::process::id(), nanos));
+    let [tmp_path, restage_path] = temp_paths(dir, file_name, nanos);
 
     let mut open_options = std::fs::OpenOptions::new();
     open_options.write(true).create_new(true);
@@ -810,49 +825,145 @@ fn write_atomic_impl(path: &Path, content: &[u8], options: AtomicWrite) -> std::
         // `create_new` would produce.
         open_options.mode(0o600);
     }
-    let mut file = open_options.open(&tmp_path)?;
+    let file = open_options.open(&tmp_path)?;
 
-    let write_result = write_atomic_content(&mut file, path, content, options);
-    drop(file);
-
-    match write_result {
-        Ok(()) => {
-            if let Err(error) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                Err(error)
-            } else {
-                Ok(())
-            }
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(error)
-        }
-    }
+    let paths = StagePaths {
+        staged: &tmp_path,
+        restaged: &restage_path,
+        target: path,
+    };
+    write_atomic_content(file, paths, content, options)
 }
 
-/// [`write_atomic`]'s permission-copy-then-write step, split out so the temp-handle
-/// permission set always happens before any content byte is written.
+/// Where one write is staged and where it is stamped. The two must differ, or the first rename
+/// is a no-op and the stamp loses its protection (#2254); both have the one temp-name shape, so
+/// whatever recognizes a temp file recognizes both.
+fn temp_paths(dir: &Path, file_name: &OsStr, nanos: u128) -> [PathBuf; 2] {
+    [nanos, nanos + 1]
+        .map(|nanos| dir.join(atomic_temp_file_name(file_name, std::process::id(), nanos)))
+}
+
+/// [`write_atomic`]'s permission-copy step, split out so the temp-handle permission set always
+/// happens before any content byte is written.
 fn write_atomic_content(
-    file: &mut std::fs::File,
-    original_path: &Path,
+    file: std::fs::File,
+    paths: StagePaths<'_>,
     content: &[u8],
     options: AtomicWrite,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
     if options.mode == FileMode::PreserveTarget
-        && let Ok(original_meta) = std::fs::metadata(original_path)
+        && let Ok(original_meta) = std::fs::metadata(paths.target)
+        && let Err(error) = file.set_permissions(original_meta.permissions())
     {
-        file.set_permissions(original_meta.permissions())?;
+        let _ = std::fs::remove_file(paths.staged);
+        return Err(error);
     }
-    #[cfg(not(unix))]
-    let _ = original_path;
 
-    file.write_all(content)?;
-    if let Some(modified) = options.modified {
-        file.set_modified(modified)?;
+    write_and_publish(&OsStagingFs, file, paths, content, options.modified)
+}
+
+/// The operations of a staged file that [`write_and_publish`] orders.
+///
+/// A trait so tests can model a filesystem that replaces the modification time behind the
+/// writer's back.
+trait StagedFile: Write {
+    fn flush_to_disk(&self) -> std::io::Result<()>;
+    fn stamp(&self, modified: std::time::SystemTime) -> std::io::Result<()>;
+}
+
+impl StagedFile for std::fs::File {
+    fn flush_to_disk(&self) -> std::io::Result<()> {
+        self.sync_all()
     }
-    file.sync_all()
+
+    fn stamp(&self, modified: std::time::SystemTime) -> std::io::Result<()> {
+        self.set_modified(modified)
+    }
+}
+
+/// The directory operations [`write_and_publish`] orders around a staged file.
+trait StagingFs {
+    /// Opens a closed temp file to stamp it, refusing a symlink.
+    fn open_for_stamp(&self, path: &Path) -> std::io::Result<impl StagedFile>;
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    fn remove(&self, path: &Path) -> std::io::Result<()>;
+}
+
+struct OsStagingFs;
+
+impl StagingFs for OsStagingFs {
+    fn open_for_stamp(&self, path: &Path) -> std::io::Result<impl StagedFile> {
+        // Setting times needs no write access on Unix, and a preserved mode may deny it.
+        #[cfg(unix)]
+        {
+            let mut read_only = std::fs::OpenOptions::new();
+            read_only.read(true);
+            open_regular_no_follow(path, read_only).map(|(file, _)| file)
+        }
+        #[cfg(not(unix))]
+        open_for_restamp(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+}
+
+/// The names one atomic write goes through; `restaged` is used only to stamp.
+#[derive(Clone, Copy)]
+struct StagePaths<'a> {
+    staged: &'a Path,
+    restaged: &'a Path,
+    target: &'a Path,
+}
+
+/// Writes `content` into the staged `file`, closes it and renames it over the target, applying
+/// `modified` first when given. On failure the temp file is removed under whichever name this
+/// call gave it; `restaged` is left alone unless the first rename succeeded.
+///
+/// Nothing reserves `restaged` the way `create_new` reserves `staged`: the first rename replaces
+/// whatever is there (a symlink is replaced, not followed).
+///
+/// The stamp is set on a handle opened after the writing handle was closed and the file renamed
+/// once, and nothing flushes afterwards: an SMB client may otherwise send the written data (and
+/// with it the server's write time) after the stamp, on a flush or, with `nostrictsync`, on the
+/// deferred close that a rename forces (#2254).
+fn write_and_publish(
+    fs: &impl StagingFs,
+    file: impl StagedFile,
+    paths: StagePaths<'_>,
+    content: &[u8],
+    modified: Option<std::time::SystemTime>,
+) -> std::io::Result<()> {
+    let first_destination = match modified {
+        Some(_) => paths.restaged,
+        None => paths.target,
+    };
+    write_and_close(file, content)
+        .and_then(|()| fs.rename(paths.staged, first_destination))
+        .inspect_err(|_| {
+            let _ = fs.remove(paths.staged);
+        })?;
+    let Some(modified) = modified else {
+        return Ok(());
+    };
+    fs.open_for_stamp(paths.restaged)
+        .and_then(|file| file.stamp(modified))
+        .and_then(|()| fs.rename(paths.restaged, paths.target))
+        .inspect_err(|_| {
+            let _ = fs.remove(paths.restaged);
+        })
+}
+
+/// Writes and flushes `content`; takes the handle by value so it is closed on return.
+fn write_and_close(mut file: impl StagedFile, content: &[u8]) -> std::io::Result<()> {
+    file.write_all(content)?;
+    file.flush_to_disk()
 }
 
 /// Whether `path` exists and is a regular file — `false` on any error, including a missing
@@ -1070,6 +1181,285 @@ mod tests {
         // guard is needed here.
         let _guard = snapshot_guard();
         assert!(read_to_string_capped(Path::new("/nonexistent/path/file.txt"), 1024).is_err());
+    }
+
+    /// How a modelled SMB client treats a flush (#2254).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mount {
+        /// A flush reaches the server, which replaces the mtime with its write time.
+        Strict,
+        /// `nostrictsync`: a flush is a no-op; written data reaches the server, replacing the
+        /// mtime, only when a rename forces the deferred close.
+        NoStrictSync,
+    }
+
+    /// The step of the staging flow that fails.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        Write,
+        Flush,
+        FirstRename,
+        Open,
+        Stamp,
+        SecondRename,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct Inode {
+        content: Vec<u8>,
+        modified: Option<std::time::SystemTime>,
+        unsent: bool,
+    }
+
+    const STAGED: &str = "entry.tmp1";
+    const RESTAGED: &str = "entry.tmp2";
+    const TARGET: &str = "entry";
+
+    struct FakeSmb {
+        mount: Mount,
+        fault: Option<Fault>,
+        files: std::cell::RefCell<std::collections::HashMap<PathBuf, Inode>>,
+    }
+
+    struct FakeHandle<'a> {
+        fs: &'a FakeSmb,
+        path: PathBuf,
+    }
+
+    fn server_now() -> std::time::SystemTime {
+        std::time::SystemTime::now()
+    }
+
+    impl FakeSmb {
+        fn new(mount: Mount, fault: Option<Fault>) -> Self {
+            let files = [(PathBuf::from(STAGED), Inode::default())];
+            Self {
+                mount,
+                fault,
+                files: std::cell::RefCell::new(files.into()),
+            }
+        }
+
+        fn check(&self, step: Fault) -> std::io::Result<()> {
+            if self.fault == Some(step) {
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(())
+        }
+
+        fn publish(&self, modified: Option<std::time::SystemTime>) -> std::io::Result<()> {
+            let paths = StagePaths {
+                staged: Path::new(STAGED),
+                restaged: Path::new(RESTAGED),
+                target: Path::new(TARGET),
+            };
+            let writer = FakeHandle {
+                fs: self,
+                path: paths.staged.to_path_buf(),
+            };
+            write_and_publish(self, writer, paths, b"payload", modified)
+        }
+
+        fn names(&self) -> Vec<PathBuf> {
+            self.files.borrow().keys().cloned().collect()
+        }
+    }
+
+    impl Write for FakeHandle<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.fs.check(Fault::Write)?;
+            let mut files = self.fs.files.borrow_mut();
+            let inode = files.get_mut(&self.path).expect("open file");
+            inode.content.extend_from_slice(buf);
+            inode.modified = Some(server_now());
+            inode.unsent = true;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl StagedFile for FakeHandle<'_> {
+        fn flush_to_disk(&self) -> std::io::Result<()> {
+            self.fs.check(Fault::Flush)?;
+            if self.fs.mount == Mount::Strict {
+                let mut files = self.fs.files.borrow_mut();
+                let inode = files.get_mut(&self.path).expect("open file");
+                inode.modified = Some(server_now());
+                inode.unsent = false;
+            }
+            Ok(())
+        }
+
+        fn stamp(&self, modified: std::time::SystemTime) -> std::io::Result<()> {
+            self.fs.check(Fault::Stamp)?;
+            let mut files = self.fs.files.borrow_mut();
+            files.get_mut(&self.path).expect("open file").modified = Some(modified);
+            Ok(())
+        }
+    }
+
+    impl StagingFs for FakeSmb {
+        fn open_for_stamp(&self, path: &Path) -> std::io::Result<impl StagedFile> {
+            self.check(Fault::Open)?;
+            Ok(FakeHandle {
+                fs: self,
+                path: path.to_path_buf(),
+            })
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.check(if to == Path::new(TARGET) {
+                Fault::SecondRename
+            } else {
+                Fault::FirstRename
+            })?;
+            let mut files = self.files.borrow_mut();
+            let mut inode = files.remove(from).expect("rename source");
+            if std::mem::take(&mut inode.unsent) {
+                inode.modified = Some(server_now());
+            }
+            files.insert(to.to_path_buf(), inode);
+            Ok(())
+        }
+
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.files
+                .borrow_mut()
+                .remove(path)
+                .map(drop)
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    #[test]
+    fn requested_stamp_survives_smb_flush_semantics() {
+        let stamp = std::time::SystemTime::UNIX_EPOCH;
+        for mount in [Mount::Strict, Mount::NoStrictSync] {
+            let fs = FakeSmb::new(mount, None);
+
+            fs.publish(Some(stamp)).unwrap();
+
+            assert_eq!(fs.names(), [PathBuf::from(TARGET)], "{mount:?}");
+            let target = fs.files.borrow()[Path::new(TARGET)].clone();
+            assert_eq!(target.content, b"payload", "{mount:?}");
+            assert_eq!(target.modified, Some(stamp), "{mount:?}");
+        }
+    }
+
+    #[test]
+    fn every_failed_step_removes_both_temp_names_and_leaves_no_target() {
+        let stamp = std::time::SystemTime::UNIX_EPOCH;
+        for fault in [
+            Fault::Write,
+            Fault::Flush,
+            Fault::FirstRename,
+            Fault::Open,
+            Fault::Stamp,
+            Fault::SecondRename,
+        ] {
+            let fs = FakeSmb::new(Mount::Strict, Some(fault));
+
+            assert!(fs.publish(Some(stamp)).is_err(), "{fault:?}");
+            assert_eq!(fs.names(), Vec::<PathBuf>::new(), "{fault:?}");
+        }
+    }
+
+    /// The second temp name is this write's only once the first rename succeeded.
+    #[test]
+    fn failed_first_rename_leaves_the_second_temp_name_alone() {
+        let fs = FakeSmb::new(Mount::Strict, Some(Fault::FirstRename));
+        fs.files
+            .borrow_mut()
+            .insert(PathBuf::from(RESTAGED), Inode::default());
+
+        assert!(fs.publish(Some(std::time::SystemTime::UNIX_EPOCH)).is_err());
+
+        assert_eq!(fs.names(), [PathBuf::from(RESTAGED)]);
+    }
+
+    #[test]
+    fn staged_and_restaged_temp_names_differ() {
+        let [staged, restaged] = temp_paths(Path::new("dir"), OsStr::new("entry"), 7);
+
+        assert_ne!(staged, restaged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stamp_handle_refuses_a_symlinked_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, "x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let error = OsStagingFs.open_for_stamp(&link).map(drop).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The documented limit of a stamped [`FileMode::PreserveTarget`] write.
+    #[cfg(unix)]
+    #[test]
+    fn stamped_write_refuses_a_mode_without_owner_read() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+            eprintln!("SKIPPED: root ignores file permission bits, the test is vacuous");
+            return;
+        }
+        let path = dir.path().join("entry");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let options = AtomicWrite {
+            mode: FileMode::PreserveTarget,
+            modified: Some(std::time::SystemTime::UNIX_EPOCH),
+        };
+
+        let error = write_atomic_bytes_with(&path, b"new", options).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    /// Manifest writes carry no stamp and must keep their single rename.
+    #[test]
+    fn unstamped_write_renames_straight_onto_the_target() {
+        // A rename onto the second temp name would fail.
+        let fs = FakeSmb::new(Mount::Strict, Some(Fault::FirstRename));
+
+        fs.publish(None).unwrap();
+
+        assert_eq!(fs.names(), [PathBuf::from(TARGET)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stamped_write_preserves_a_read_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let stamp = std::time::SystemTime::UNIX_EPOCH;
+        let options = AtomicWrite {
+            mode: FileMode::PreserveTarget,
+            modified: Some(stamp),
+        };
+
+        write_atomic_bytes_with(&path, b"new", options).unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o400);
+        assert_eq!(metadata.modified().unwrap(), stamp);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

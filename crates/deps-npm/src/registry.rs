@@ -148,6 +148,15 @@ impl NpmRegistryTier {
         }
     }
 
+    const fn cooldown_dating(self) -> CooldownDating {
+        match self {
+            Self::Public | Self::Declared(RegistryTrust::Trusted) => {
+                CooldownDating::FreshnessOrNativeWindow
+            }
+            Self::Declared(RegistryTrust::WorkspaceDeclared) => CooldownDating::NativeWindowOnly,
+        }
+    }
+
     /// Whether this tier is an alternate (declared) index rather than the public registry.
     const fn is_declared(self) -> bool {
         match self {
@@ -155,6 +164,16 @@ impl NpmRegistryTier {
             Self::Declared(_) => true,
         }
     }
+}
+
+/// Which publish-time demands make a tier download the full packument (spec 004 NFR-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CooldownDating {
+    /// The freshness cooldown alone is enough, as is a native release-age window.
+    FreshnessOrNativeWindow,
+    /// Only a native release-age window: the repository chose this registry, so the cooldown
+    /// adds no request to it.
+    NativeWindowOnly,
 }
 
 /// Where a dependency source is fetched from: the single dispatch decision shared by version
@@ -529,7 +548,8 @@ impl NpmRegistry {
     /// inline logic to give this crate a true inherent `get_versions_with`, matching the
     /// canonical shape every other ecosystem uses — #834 critic S1/S2).
     ///
-    /// A declared (alternate) registry never gets the cosmetic freshness fetch: only a native
+    /// The public registry and a declared registry the user trusts (for example one from
+    /// `~/.npmrc`) are dated this way. A workspace-declared registry is not: only a native
     /// release-age window asks for its publish times, see [`Self::get_versions_with_demand`].
     ///
     /// # Errors
@@ -571,7 +591,8 @@ impl NpmRegistry {
         wait: PublishTimeWait,
     ) -> Result<Vec<NpmVersion>> {
         let mut versions = self.get_versions(name).await?;
-        let freshness_wants_times = freshness.is_enabled() && !self.tier.is_declared();
+        let freshness_wants_times = freshness.is_enabled()
+            && self.tier.cooldown_dating() == CooldownDating::FreshnessOrNativeWindow;
         if freshness_wants_times || demand == PublishTimeDemand::NativeWindow {
             let all_versions: Vec<String> =
                 versions.iter().map(|v| v.version.to_string()).collect();
@@ -3904,6 +3925,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Versions of `widget` read through a declared registry from `index_of` with only the freshness
+    /// cooldown active, asserting the full packument is requested `full_requests` times.
+    async fn versions_under_freshness_only(
+        index_of: fn(&str) -> DeclaredNpmRegistry,
+        full_requests: usize,
+    ) -> Vec<Box<dyn deps_core::Version>> {
+        let mut server = mockito::Server::new_async().await;
+        let _abbreviated = server
+            .mock("GET", "/widget")
+            .match_header("accept", ABBREVIATED_ACCEPT)
+            .with_body(r#"{"versions": {"1.0.0": {}}}"#)
+            .create_async()
+            .await;
+        let full = server
+            .mock("GET", "/widget")
+            .match_header("accept", "application/json")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_body(r#"{"time": {"1.0.0": "2020-01-01T00:00:00Z"}}"#)
+            .expect(full_requests)
+            .create_async()
+            .await;
+        let mut public = mockito::Server::new_async().await;
+        let public_mock = public
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let registry = NpmRegistry::with_public_base_for_test(cache, public.url());
+        let index = index_of(&server.url());
+        registry.register_alternate(index.clone());
+
+        let versions = deps_core::Registry::get_versions_from(
+            &registry,
+            &deps_core::PackageName::new("widget"),
+            &DependencySource::AlternateRegistry {
+                index: index.as_str().to_string(),
+                mirrors_public_registry: false,
+            },
+            deps_core::FreshnessSettings::default(),
+        )
+        .await
+        .unwrap();
+
+        full.assert_async().await;
+        public_mock.assert_async().await;
+        versions
+    }
+
+    /// #2252: the freshness cooldown alone dates a registry the user declared.
+    #[tokio::test]
+    async fn test_freshness_dates_a_trusted_declared_registry() {
+        let versions = versions_under_freshness_only(trusted_index, 1).await;
+
+        assert!(versions[0].published_at().is_some());
+        assert!(versions[0].missing_publish_time().is_none());
+    }
+
+    /// Spec 004 NFR-001: a workspace-declared registry gets no extra request for freshness.
+    #[tokio::test]
+    async fn test_freshness_leaves_a_workspace_declared_registry_undated() {
+        let versions = versions_under_freshness_only(alternate_index, 0).await;
+
+        assert!(versions[0].published_at().is_none());
+        assert!(versions[0].missing_publish_time().is_none());
     }
 
     /// N-S1: an `AlternateRegistry` source whose index was never registered must return

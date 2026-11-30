@@ -492,7 +492,8 @@ keeping, and the log names it once (`using the disk cache`).
 **How old can restored data be?** A response read back from disk is used without any request for
 **10 minutes** after the registry last confirmed it. After that it is re-checked like any other,
 and a response older than 7 days is never used. So after a restart, a release or a yank from the
-last 10 minutes can be invisible until the window ends.
+last 10 minutes can be invisible until the window ends. After a crash or power loss, a response
+written just before it can count as slightly newer than it is.
 
 **What is written.** Only anonymous `https` responses from the public hosts `deps-lsp` knows
 (crates.io, npm, PyPI, the Go proxy, RubyGems, pub.dev, Maven Central, Google Maven, the Gradle
@@ -532,17 +533,25 @@ applies at once; files already written stay until you delete them.
 responses, so nothing else is lost.
 
 **Network filesystems.** The 10-minute window relies on file modification times. This was measured
-only with Linux clients (kernel 7.0.14, default attribute caching) against test servers on the same
-machine:
+against test servers on the same machine: Linux clients (kernel 7.0.14, sharing the servers' clock)
+with Samba 4.22.11 and the Linux kernel NFS server, and a macOS 27.2 client with the same Samba
+version in Docker.
 
-- NFSv3 and NFSv4.2 with the Linux kernel NFS server: times are kept exactly, so the disk cache can
-  stay on.
-- SMB 3.1.1 with Samba 4.22.11: set `"memory"`. The time of a newly written entry is replaced by
-  the server's time, and another client can briefly see an old one. With default mount permissions
-  the disk cache turns itself off and logs one warning.
+| Where the cache directory is | What to do |
+| ---------------------------- | ---------- |
+| NFSv3 or NFSv4.2 (default options, `noac`, `actimeo=0` or `600`) | Keep the disk cache on: times are kept exactly |
+| Linux SMB mount (3.1.1, 3.0 or 2.1, with or without `nostrictsync`) with private modes, for example `dir_mode=0700,file_mode=0600` | Keep the disk cache on: entry times are kept |
+| Linux SMB mount with default modes | Nothing to do: the disk cache turns itself off and logs one warning |
+| SMB share mounted on macOS | Set `"memory"`: new entries fail to write, so nothing new is saved |
 
-Anything else is unverified, including macOS clients, Windows SMB clients (such as redirected home
-folders), NAS appliances and Windows Server: set `"memory"` there.
+On Linux SMB, a second client can briefly read an entry's previous time after it changes (measured
+without `nostrictsync`). This is tied to the deferred close (`closetimeo`, 1 second by default),
+not to `actimeo`, and lasts longer while that client keeps re-opening the file. The old time makes
+the entry look older, so the only cost is an extra re-check.
+
+Anything else is unverified, including Windows SMB clients (such as redirected home folders), NFS on
+macOS, NAS appliances, Windows Server, macOS as the file server, other Samba versions, Kerberos
+mounts and clients whose clock differs from the server's. Set `"memory"` there.
 
 **When the directory cannot be used** (no `HOME`, a read-only or full disk, a directory owned by
 another user or open to others), the cache stays in memory for that run. A single warning is

@@ -216,7 +216,7 @@ graph TD
 - [x] Decode, owner-check, classify; `Fresh` is promoted and served with no request (span fields `cache="hit"`, `disk="fresh"`); `Revalidate` joins the existing cached branch; `Expired` and `FromFuture` delete the file and miss; promoted entries count against the in-memory budget via a non-persisting insert; `EntryOrigin::Restored` recorded
 - [x] The window applies only to `Restored` entries; a later 304 does not reset the in-memory stamp
 - [x] Offline serves `Fresh` and `Revalidate`; `CacheMode::Disabled` bypasses the disk; `peek_cached` stays memory-only
-- [x] On the first successful use of a target (tier `Ready` and first entry read or written) one `tracing::info!` names the directory, exactly once per process and target (deviation: once per disk tier instance, so a live `memory` then `disk` toggle can log it again)
+- [x] On the first successful use of a target (tier `Ready` and first entry read or written) one `tracing::info!` names the directory, exactly once per process and target
 - [x] A `#[cfg(test)]` disk-access counter exists in the store for the NFR tests below
 - [x] Windows `CacheDir::open` (`cfg(windows)`, std only per [[spec#NFR-004]] and [[spec#NFR-005]]; delivered by the #2141/#2145 PR): creates `deps-lsp/http/v1` under `%LOCALAPPDATA%`, never creates the `%LOCALAPPDATA%` root itself, and verifies each component is a directory and not a reparse point; trust is the per-user `%LOCALAPPDATA%` ACL, with no owner check; owner/DACL verification is not done by design (permanent limit, documented in the rustdoc of `CacheDir::open`, #2146, #2148), and the Windows `open_no_follow_with` reparse race is closed in #2147
 - [x] Decode errors are logged by `DecodeError` variant, never with `%error` (`DecodeError::Header` quotes file content); follow-up #2142
@@ -508,7 +508,7 @@ Delivery changed from three PRs to one (PR #2248). Deviations approved during im
 - FR-012 and T009: on a 304 the stored header and body must both equal the revalidated response before the file is only restamped; otherwise the entry is rewritten in full. This keeps the cached content correct; it reads up to 8 MiB per 304, off the async workers.
 - `ServerState::with_registry_environment` is private and takes the resolved persistence target.
 - deps-cli honours `[cache] enabled = false`.
-- Open follow-ups: #2243 (body hash and copy on the async worker), #2245 (no test for the GitLab `PageRole` declarations).
+- Open follow-ups at delivery: #2243 (body hash and copy on the async worker; since fixed), #2245 (no test for the GitLab `PageRole` declarations).
 
 ### Order of execution
 PR-A tasks T001 and T004 can run in parallel; T002 and T003 follow T001; T005 needs T003 and T004. PR-B is strictly sequential through T012. In PR-C, T015 and T016 can run in parallel after T014.

@@ -22,18 +22,45 @@ const FUTURE_SKEW_TOLERANCE: Duration = Duration::from_mins(1);
 /// `304` extends freshness without rewriting the body.
 ///
 /// This relies on the filesystem keeping a modification time it is given.
-/// Measured (#2241) with Linux `7.0.14-linuxkit` clients, servers on the same
-/// kernel and clock, and default attribute caching:
+/// Measured (#2241, #2254, #2255) against Samba 4.22.11 and `knfsd` on the
+/// `7.0.14-linuxkit` kernel.
 ///
-/// - NFSv3 and NFSv4.2 against `knfsd`: stamps read back exactly, also from a
-///   second client.
-/// - SMB 3.1.1 against Samba 4.22.11: a restamp is kept, but the stamp set while
-///   writing a new entry is replaced by the server's write time, and a second
-///   client can briefly read the previous stamp. With default mount modes the
-///   disk tier disables itself.
+/// Linux clients of that kernel, sharing the servers' clock:
 ///
-/// Set `cache.persistence = "memory"` on SMB and on any network mount not listed
-/// as exact above.
+/// - NFSv3 and NFSv4.2, with default attributes, `noac`, `actimeo=0` and
+///   `actimeo=600`: stamps read back exactly, and a second client that opens the
+///   file sees a restamp at once. A plain `stat` there showed the previous stamp
+///   with default attributes and `actimeo=600`. New entries, written with the two
+///   renames used now, read back exactly with default attributes; the other
+///   options were measured for them with a single rename only.
+/// - SMB 3.1.1, 3.0 and 2.1, each with and without `nostrictsync`: stamps of new
+///   entries read back within 100 ns on the writing client, and no old write
+///   time was observed on the server or a second client while rewriting. This
+///   also held on 3.1.1 with `actimeo=0`, `cache=none`, `closetimeo=30` and
+///   `nostrictsync,closetimeo=30`.
+/// - SMB restamps: within 100 ns on the writing client and the server on 3.1.1,
+///   3.0 and 2.1, and on 3.1.1 also with `nostrictsync`.
+/// - SMB, second client after a restamp: it can read the previous stamp while its
+///   deferred close is pending (`closetimeo`, default 1 s; `actimeo` made no
+///   difference). With the default it saw the new stamp after 2 s idle, but
+///   re-opening every 50 ms kept the old one for over 90 s. The stale value is
+///   older, so it costs a revalidation and never extends freshness.
+/// - SMB with default mount modes: the disk tier disables itself.
+///
+/// macOS 27.2 (arm64) `smbfs` against the same Samba: restamps are exact, but
+/// writing a new entry fails (`ENOTSUP` from the flush), so nothing new is
+/// persisted.
+///
+/// Not measured: Windows clients, macOS NFS clients, NAS appliances, Windows
+/// Server, macOS servers, other Samba versions, Kerberos and skewed client and
+/// server clocks.
+///
+/// A new entry is flushed, closed, renamed to a second temp name, stamped there
+/// and renamed into place. The stamp itself is not flushed: after a crash the
+/// file may carry its write time instead.
+///
+/// Set `cache.persistence = "memory"` on macOS SMB mounts and on any network
+/// setup not measured above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::cache) struct ValidatedAt(SystemTime);
 

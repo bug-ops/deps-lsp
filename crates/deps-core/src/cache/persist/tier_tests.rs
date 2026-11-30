@@ -5,7 +5,7 @@ use super::FlushOutcome;
 use super::PersistenceTarget;
 use super::dir::CacheDir;
 use super::file_store::{FileStore, StoreSeams, WriteResult};
-use super::format::{PersistedEntry, StoredHeaders};
+use super::format::{PendingEntry, PersistedEntry, StoredHeaders};
 use super::freshness::ValidatedAt;
 use super::key::PersistKey;
 use super::tier::{DiskOp, DiskTier, QUEUE_OPS, TierState};
@@ -52,11 +52,15 @@ fn serde_key() -> PersistKey {
 }
 
 fn entry(key: &PersistKey, etag: &str, body: &str) -> PersistedEntry {
+    pending(key, etag, body).seal()
+}
+
+fn pending(key: &PersistKey, etag: &str, body: &str) -> PendingEntry {
     let headers = StoredHeaders {
         etag: Some(etag),
         ..StoredHeaders::default()
     };
-    PersistedEntry::new(key, headers, body.as_bytes().to_vec()).expect("within caps")
+    PendingEntry::new(key, headers, body.as_bytes().to_vec().into()).expect("within caps")
 }
 
 fn at(seconds_ago: u64) -> ValidatedAt {
@@ -353,7 +357,7 @@ async fn ready(tier: &DiskTier) {
 fn put(key: &PersistKey) -> DiskOp {
     DiskOp::Put {
         key: key.clone(),
-        entry: entry(key, "v", "body"),
+        entry: pending(key, "v", "body"),
         validated_at: at(0),
     }
 }
@@ -369,7 +373,7 @@ fn seams(tier: &DiskTier) -> &StoreSeams {
 #[tokio::test]
 async fn slow_open_is_a_miss_that_does_not_degrade() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     set(&seams(&tier).open_delay, Some(Duration::from_millis(600)));
 
     assert!(tier.read(&serde_key()).await.is_none());
@@ -382,7 +386,7 @@ async fn slow_open_is_a_miss_that_does_not_degrade() {
 #[tokio::test]
 async fn permit_wait_timeout_does_not_degrade() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
     let held = Arc::clone(tier.reads())
         .acquire_many_owned(8)
@@ -399,7 +403,7 @@ async fn permit_wait_timeout_does_not_degrade() {
 #[tokio::test]
 async fn slow_read_degrades_with_one_warning_naming_path_and_reason() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
     set(&seams(&tier).read_delay, Some(Duration::from_millis(600)));
 
@@ -432,7 +436,7 @@ async fn open_failure_warns_with_path_and_reason() {
     else {
         panic!("disk target");
     };
-    let tier = DiskTier::new(dir.clone());
+    let tier = DiskTier::new(dir.clone(), Arc::default());
 
     let output = crate::test_util::capture_tracing_output_async_at(tracing::Level::WARN, async {
         assert!(tier.read(&serde_key()).await.is_none());
@@ -454,7 +458,7 @@ async fn open_failure_warns_with_path_and_reason() {
 #[tokio::test]
 async fn first_success_is_announced_exactly_once() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
 
     let output = crate::test_util::capture_tracing_output_async_at(tracing::Level::INFO, async {
@@ -472,10 +476,44 @@ async fn first_success_is_announced_exactly_once() {
     );
 }
 
+/// Toggling persistence replaces the tier, not the announcement, which is per target (#2244).
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn target_is_announced_once_across_persistence_toggles() {
+    let first = root();
+    let second = root();
+    let cache = crate::HttpCache::new();
+
+    let output = crate::test_util::capture_tracing_output_async_at(tracing::Level::INFO, async {
+        for target in [&first, &first, &second, &first] {
+            cache.set_persistence(PersistenceTarget::Disk(target.dir.clone()));
+            let tier = cache.disk_tier().expect("disk target");
+            // The first read only opens the tier; the entry survives later toggles.
+            tier.read(&serde_key()).await;
+            assert_matches!(tier.state(), TierState::Ready(_));
+            tier.enqueue(put(&serde_key()));
+            assert_eq!(tier.flush(DEADLINE).await, FlushOutcome::Drained);
+            assert!(tier.read(&serde_key()).await.is_some());
+            cache.set_persistence(PersistenceTarget::Memory);
+        }
+    })
+    .await;
+
+    assert_eq!(
+        output.matches("using the disk cache").count(),
+        2,
+        "{output}"
+    );
+    for target in [&first, &second] {
+        let path = target.dir.as_path().display().to_string();
+        assert_eq!(output.matches(&path).count(), 1, "{output}");
+    }
+}
+
 #[tokio::test]
 async fn full_queue_drops_writes_without_blocking() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
     let keys: Vec<PersistKey> = (0..=QUEUE_OPS)
         .map(|n| key(&format!("https://index.crates.io/se/rd/crate{n}")))
@@ -503,7 +541,7 @@ async fn fail_writes(tier: &DiskTier, kind: io::ErrorKind, count: usize) {
 #[tokio::test]
 async fn transient_write_errors_never_trip_the_breaker() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
 
     fail_writes(&tier, io::ErrorKind::PermissionDenied, 20).await;
@@ -515,7 +553,7 @@ async fn transient_write_errors_never_trip_the_breaker() {
 #[tokio::test]
 async fn eight_persistent_write_errors_degrade_with_one_warning() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
 
     let output = crate::test_util::capture_tracing_output_async_at(
@@ -539,7 +577,7 @@ async fn store_that_stops_being_private_degrades_before_the_next_write() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
     let store_dir = root.dir.as_path().join("deps-lsp").join("http");
     std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
@@ -554,7 +592,7 @@ async fn store_that_stops_being_private_degrades_before_the_next_write() {
 #[tokio::test]
 async fn closed_tier_neither_reads_nor_writes() {
     let root = root();
-    let tier = DiskTier::new(root.dir.clone());
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
     ready(&tier).await;
     let before = seams(&tier).accesses.load(Ordering::SeqCst);
 

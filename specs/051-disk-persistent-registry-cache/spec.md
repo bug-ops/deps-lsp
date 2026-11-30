@@ -198,7 +198,7 @@ WHEN `ServerState::from_env_source(source)` is constructed THE SYSTEM SHALL reso
 
 ### FR-012
 
-WHEN persisting a put or a 304 restamp THE SYSTEM SHALL carry the op's `validated_at`, drop an op older than the file's mtime, restamp (set mtime) only through one handle that also verified that the stored header and the stored body both equal the revalidated response, and otherwise write the full entry with mtime equal to `validated_at`. A file that is not trusted (FIFO, symlink, group- or world-writable) SHALL NOT be read, restamped or removed by the writer, and a full put SHALL replace its name; keys known to be older on disk (`stale_on_disk`) SHALL always enqueue a full put and SHALL NOT be read through.
+WHEN persisting a put or a 304 restamp THE SYSTEM SHALL carry the op's `validated_at`, drop an op older than the file's mtime, restamp (set mtime) only through one handle that also verified that the stored header and the stored body both equal the revalidated response, and otherwise write the full entry with mtime equal to `validated_at`. A full write SHALL write and flush a temp file, close it, rename it to a second temp name, set the mtime there, rename it onto the target and SHALL NOT flush after the stamp ([[#Network filesystems (#2241)]]); both temp names SHALL be removed on failure. After a crash or power loss the file MAY carry its write time instead. A file that is not trusted (FIFO, symlink, group- or world-writable) SHALL NOT be read, restamped or removed by the writer, and a full put SHALL replace its name; keys known to be older on disk (`stale_on_disk`) SHALL always enqueue a full put and SHALL NOT be read through.
 
 **Priority**: must
 
@@ -216,7 +216,7 @@ WHEN opening the cache directory on Unix THE SYSTEM SHALL: obtain the probe uid 
 
 ### FR-015
 
-WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per process and target naming path and reason, report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (both messages are once per disk tier instance, so a live `memory` then `disk` toggle can repeat them).
+WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per disk tier instance naming path and reason (a directory that cannot be resolved warns once per resolution, naming the reason), report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (the `info!` is once per process and target, also across a live `memory` then `disk` toggle; a re-toggle creates a new tier and is a real retry, so it may warn again).
 
 **Priority**: must
 
@@ -359,15 +359,20 @@ None. All clarification items from the research draft are resolved below.
 
 ### Network filesystems (#2241)
 
-Measured with Linux `7.0.14-linuxkit` clients, servers on the same kernel and clock, and default attribute caching:
+Measured (#2241, #2254, #2255) with Linux `7.0.14-linuxkit` clients against `knfsd` and Samba 4.22.11 servers on the same kernel and clock (the last row is a macOS client against Samba in Docker):
 
 | Setup | Result |
 |-------|--------|
-| NFSv3 and NFSv4.2, `knfsd` | Stamps read back exactly, also from a second client; the disk tier works |
-| SMB 3.1.1, Samba 4.22.11, `dir_mode=0700,file_mode=0600` | A restamp is kept; the stamp set while writing a new entry is replaced by the server's write time, and a second client can briefly read the previous stamp |
+| NFSv3 and NFSv4.2, `knfsd`: default, `noac`, `actimeo=0`, `actimeo=600` | Stamps read back exactly; a second client that opens the file sees a restamp at once (a plain `stat` showed the previous stamp with default and `actimeo=600`); the disk tier works. New entries with the current two renames read back exactly with default options; `noac` and `actimeo` were measured for them with a single rename only |
+| SMB 3.1.1, 3.0, 2.1 with `dir_mode=0700,file_mode=0600`, each with and without `nostrictsync` | New entries read back within 100 ns on the writing client; no old write time was observed on the server or a second client while rewriting. Also held on 3.1.1 with `actimeo=0`, `cache=none`, `closetimeo=30` and `nostrictsync,closetimeo=30` |
+| SMB restamps | Within 100 ns on the writing client and the server (3.1.1, 3.0 and 2.1; on 3.1.1 also with `nostrictsync`) |
+| SMB, second client after a restamp | Can read the previous (older) stamp while its deferred close is pending (`closetimeo`, default 1 s); re-opening every 50 ms kept it for over 90 s. It costs a revalidation and never extends freshness. Not measured with `nostrictsync` |
 | SMB 3.1.1, default mount modes | The disk tier disables itself (cache directory not private) |
+| macOS 27.2 (arm64) `smbfs`, SMB 3.1.1 | Restamps are exact; writing a new entry fails with `ENOTSUP` from the flush, so nothing new is persisted (#2258). Measured with a single rename |
 
-`cache.persistence = "memory"` is the guidance for SMB and for any network mount not listed as exact. macOS and Windows clients, non-Linux servers, cross-host clock skew and non-default attribute caching are unverified.
+On SMB the client may send written data, and with it the server's write time, after the stamp: on a flush or, with `nostrictsync`, on the deferred close that a rename forces. A new entry is therefore stamped on a handle opened after the writing handle was closed and the file renamed once, and nothing flushes afterwards (FR-012, #2254).
+
+`cache.persistence = "memory"` is the guidance for macOS SMB mounts and for any network setup not measured above. Windows clients, macOS NFS clients, NAS appliances, Windows Server, macOS servers, other Samba versions, Kerberos and skewed client and server clocks are unverified (#2259). The macOS NFS client stays unmeasured because the mount attempt was blocked by the test harness permission classifier before `mount_nfs` ran.
 
 ### Backend revisit triggers
 
@@ -378,12 +383,13 @@ D-1 is revisited, and a move to `rusqlite` (bundled; WAL, `synchronous=NORMAL`, 
 - [ ] (c) A query other than get-by-key is needed (invalidation by host or prefix, statistics).
 - [ ] (d) The two-process tests (T012) find FR-012 races that need atomicity across several keys.
 - [ ] (e) After #2173, two or more further filesystem or Windows defects are found in `fs_probe`.
-- [ ] (f) #2241 confirms that the mtime stamp is unreliable on NFS/SMB and there is no acceptable workaround without a database (a freshness field in the header, or a memory-only mode on network filesystems, is considered first). Not met by #2241: NFS is exact, and for the SMB write stamp no workaround has been evaluated yet.
+- [ ] (f) #2241 confirms that the mtime stamp is unreliable on NFS/SMB and there is no acceptable workaround without a database (a freshness field in the header, or a memory-only mode on network filesystems, is considered first). Not met: NFS is exact (#2241), and the SMB write stamp, including `nostrictsync`, is fixed by stamping a closed, once-renamed file (#2254).
 
 > [!note] Migration cost
 > The migration is cheap because this is a cache: the `v1` directory can be discarded ([[spec#NFR-003]]) and there is no data to carry over. `redb` and `fjall` stay unsuitable (exclusive process lock, US-003). `turso` stays unsuitable until proven otherwise: its multi-process access readiness has not been verified (unverified, not rejected on evidence).
 
 Change record: [[051-disk-persistent-registry-cache/changes/archive/2026-11-30-network-filesystem-mtime-measurement|delta, 2026-11-30]] (issue #2241).
+Change record: [[051-disk-persistent-registry-cache/changes/archive/2026-11-30-smb-stamp-order|delta, 2026-11-30]] (issues #2254, #2255, #2244).
 
 ## 10. See Also
 

@@ -202,14 +202,15 @@ accept names, `name@version` and `*` wildcards (segment-scoped for npm); an entr
 interpret exactly discards the whole list, so the window holds more rather than less. A malformed
 value (a fraction, a negative number, text) is ignored with a warning.
 
-Publish times are fetched only when a window applies: the server then reads the package's full
-document even with `freshness.enabled = false`, within the same cache, timeout and size limits as
+When a window applies, the server reads the package's full document for publish times even with
+`freshness.enabled = false`, within the same cache, timeout and size limits as
 the freshness signal, and through the same network policy as the version list. If a registry omits
 publish times, the window does not apply to that package; a lookup that fails is different, see
 [When publish times cannot be checked](#when-publish-times-cannot-be-checked). Because those
 versions are now dated, a deprecated security-fix target is no longer steered onto a `latest`
-that is younger than the default release cooldown (3 days), exactly as for Cargo. A project without a
-window sends exactly the requests it sent before. `freshness.honor_native_cooldown = false` ignores
+that is younger than the default release cooldown (3 days), exactly as for Cargo. Without a
+window, these settings add no request (the [freshness signal](#release-freshness-coverage) has its
+own). `freshness.honor_native_cooldown = false` ignores
 all of it.
 
 ## Non-Registry Dependency Sources
@@ -407,15 +408,16 @@ false` genuinely removes a whole request per hover/completion round, not just a 
 revalidation. See [NuGet](nuget.md#release-freshness-coverage) for the other half of this
 shared signal.
 
-The freshness cooldown asks only `registry.npmjs.org` for publish times. A
-[declared registry](#customprivate-registries) is asked only when a
-[release-age window](#release-age-windows) applies, so `freshness.cooldown_secs` alone does not
-hold its releases.
+The freshness cooldown asks for publish times from `registry.npmjs.org` and from a registry you
+declared yourself: a URL your `~/.npmrc` declares, including a project `.npmrc` URL equal to one.
+The extra request above applies to both. A registry that only a project `.npmrc` declares is asked
+only when a [release-age window](#release-age-windows) applies, so `freshness.cooldown_secs` alone
+does not hold its releases.
 
 ### When publish times cannot be checked
 
-While publish times are wanted (the freshness cooldown for `registry.npmjs.org`, or a
-[release-age window](#release-age-windows) for any registry),
+While publish times are wanted (the freshness cooldown for `registry.npmjs.org` and registries you
+declared yourself, or a [release-age window](#release-age-windows) for any registry),
 `deps-lsp` does not assume that a release it cannot date is old enough. Publish times come from
 the package's full document, which is large for long-lived packages. Up to 96 MiB of it is read
 from every registry; how redirects are treated depends on who declared the registry:
@@ -436,8 +438,8 @@ and in offline mode. The `latest` of such a package is then
 - `deps-cli update` skips the dependency and exits `0` for it;
 - a security quick fix stays available and notes the unchecked publish time in its title.
 
-The freshness cooldown is on by default (3 days), so a `registry.npmjs.org` package over the limit
-is not updated under default settings. Under a package manager's window, the version in use and exempt
+The freshness cooldown is on by default (3 days), so a package over the limit on
+`registry.npmjs.org` or on a registry you declared yourself is not updated under default settings. Under a package manager's window, the version in use and exempt
 versions stay eligible. To update such a package, turn off both windows (`freshness.enabled = false` and, if your
 project declares one, `freshness.honor_native_cooldown = false`), or edit the version yourself.
 

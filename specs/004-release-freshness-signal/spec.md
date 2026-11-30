@@ -275,6 +275,7 @@ Change record: [[004-release-freshness-signal/changes/archive/2026-11-29-go-publ
 
 Change record: [[004-release-freshness-signal/changes/archive/2026-11-30-npm-publish-times-large-packuments|delta, 2026-11-30]] (PR #2248).
 Change record: [[004-release-freshness-signal/changes/archive/2026-11-30-npm-publish-times-declared-registries|delta, 2026-11-30]] (issue #2240).
+Change record: [[004-release-freshness-signal/changes/archive/2026-11-30-npm-trusted-registry-cooldown-dating|delta, 2026-11-30]] (code aligned with NFR-001).
 
 ## 5. Data Model
 
