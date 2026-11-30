@@ -202,7 +202,8 @@ fn a_require_resolved_from_the_registry_is_still_updated() {
 fn a_cargo_path_dependency_sharing_a_registry_name_is_left_alone() {
     let content = "[dependencies]\nserde = { path = \"../serde\", version = \"1.0.0\" }\n\n\
                    [dev-dependencies]\nserde = \"1.0.0\"\n";
-    let uri = Url::parse("file:///project/Cargo.toml").unwrap();
+    // The Cargo parser needs a file path, which on Windows takes a drive letter.
+    let uri = deps_core::test_util::test_uri("/project/Cargo.toml");
     let parse = deps_cargo::parse_cargo_toml(content, &uri).unwrap();
 
     assert_eq!(

@@ -18,7 +18,7 @@ use deps_core::lsp_helpers::{
     DependencyFormatter, DiagnosticSeverities, PackageVersions, generate_code_actions,
     generate_diagnostics_from_cache,
 };
-use deps_core::test_util::{MockRegistry, MockVersion};
+use deps_core::test_util::{MockRegistry, MockVersion, test_uri};
 use deps_core::{
     ConcreteVersion, Dependency, FreshnessSettings, NormalizedName, PublishTime, RemovalStatus,
     TypedParseResult, VersionData,
@@ -160,7 +160,8 @@ async fn npm(pin: &str, listed: &[&str], latest: &str) -> Findings {
 }
 
 async fn cargo(pin: &str, listed: &[&str], latest: &str) -> Findings {
-    let uri = Url::parse("file:///project/Cargo.toml").unwrap();
+    // The Cargo parser needs a file path, which on Windows takes a drive letter.
+    let uri = test_uri("/project/Cargo.toml");
     let content = format!("[dependencies]\nwidget = \"{pin}\"\n");
     let parse = deps_cargo::parse_cargo_toml(&content, &uri).unwrap();
     findings(
