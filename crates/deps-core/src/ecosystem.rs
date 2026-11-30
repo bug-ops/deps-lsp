@@ -760,6 +760,46 @@ impl RewriteRestriction {
             Self::VersionSelector => true,
         }
     }
+
+    /// Whether the declared version is a version in use, so it is worth checking for
+    /// vulnerabilities and newer releases.
+    ///
+    /// A version selector only names the release a directive acts on, so reporting it as
+    /// outdated or vulnerable would blame a version the build never uses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::RewriteRestriction;
+    ///
+    /// assert!(RewriteRestriction::OneOfMultipleConstraints.checks_declared_version());
+    /// assert!(!RewriteRestriction::VersionSelector.checks_declared_version());
+    /// ```
+    #[must_use]
+    pub const fn checks_declared_version(self) -> bool {
+        match self {
+            Self::OneOfMultipleConstraints => true,
+            Self::VersionSelector => false,
+        }
+    }
+}
+
+/// Whether the version `dep` declares is one in use, so findings about it are worth reporting.
+///
+/// `false` only for a [`RewriteRestriction`] that does not check the declared version.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::ecosystem::declares_checked_version;
+/// use deps_core::test_util::StubDependency;
+///
+/// assert!(declares_checked_version(&StubDependency::new("serde")));
+/// ```
+#[must_use]
+pub fn declares_checked_version(dep: &dyn Dependency) -> bool {
+    dep.rewrite_restriction()
+        .is_none_or(RewriteRestriction::checks_declared_version)
 }
 
 /// Generic dependency trait.

@@ -4,10 +4,12 @@ use std::sync::Arc;
 use futures::stream::{self, StreamExt};
 
 use super::exemption::ExemptionCheck;
+use super::formatter::pinned_ahead_of_latest;
 use crate::deps_dev::DepsDevScope;
 use crate::diagnostic::{
     CodeDescription, Diagnostic, DiagnosticKind, RelatedInformation, Severity,
 };
+use crate::ecosystem::declares_checked_version;
 use crate::licenses::{
     ViolationReason, evaluate as evaluate_license_policy, resolve_license_entries,
 };
@@ -1187,6 +1189,9 @@ fn apply_dependency_rules<'a, F: DependencyFormatter>(
     vuln_keys: Option<&crate::osv::VulnKeys>,
 ) -> Option<&'a crate::osv::DependencyVulnerabilities> {
     let dep = ctx.dep;
+    if !declares_checked_version(dep) {
+        return None;
+    }
     // R2, R3, R4 run before both terminal guards below: an OSV / deprecation / in-use-yanked
     // finding must never be hidden by an unrelated "latest" lookup failure (FR-007/US-004).
     let vulnerable_in_use = apply_vulnerability_rule(diagnostics, ctx, vuln_keys);
@@ -3010,12 +3015,16 @@ fn apply_outdated_rule<F: DependencyFormatter>(
     let status = match dep.version_requirement() {
         Some(version_req) if ctx.formatter.can_resolve_source(&dep.source()) => ctx
             .formatter
-            .requirement_status_for(dep, version_req, latest),
+            .requirement_status_against(dep, version_req, package_versions),
         _ => RequirementStatus::Unresolved,
     };
 
     if status != RequirementStatus::Outdated {
-        if status == RequirementStatus::UpToDate {
+        // A pin ahead of `latest` is up to date without admitting it.
+        let admits_latest = !dep
+            .version_requirement()
+            .is_some_and(|req| pinned_ahead_of_latest(ctx.formatter, req, package_versions));
+        if status == RequirementStatus::UpToDate && admits_latest {
             push_flagged_latest_admitted_by_requirement(
                 diagnostics,
                 ctx,

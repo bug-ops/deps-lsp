@@ -2337,14 +2337,17 @@ impl SkipReason {
                 | Self::UnmappableName
                 | Self::TemplatedName
                 | Self::UnmappableEcosystem
+                | Self::VersionSelector
         )
     }
 }
 
-/// The subset of [`SkipReason`] that is structural (see [`SkipReason::is_structural`]).
+/// The structural [`SkipReason`]s that can be stored in an [`UpgradeStatus`].
 ///
-/// Permanent for as long as a dependency is declared the way it is, never resolved merely by a
-/// retry. The only reasons [`UpgradeStatus::StructurallyUnchecked`] and
+/// Structural means permanent for as long as a dependency is declared the way it is, never
+/// resolved merely by a retry (see [`SkipReason::is_structural`]).
+/// [`SkipReason::VersionSelector`] has no counterpart: a selector gets no upgrade check at all,
+/// so it never reaches an [`UpgradeStatus`]. The only reasons [`UpgradeStatus::StructurallyUnchecked`] and
 /// [`CandidateStatuses::Structural`] can hold, so a transient reason (e.g.
 /// [`SkipReason::QueryFailed`]) is structurally impossible to store as "this dependency is
 /// never checked against OSV" (issue #1624) — unlike a bare `SkipReason` payload, which would
@@ -3001,7 +3004,8 @@ where
 
     // One signature per occurrence: public-registry-content deps (F1b) carry their own
     // in-use version ("u" when undeterminable); every other source always carries "n"
-    // (`ScanOutcome` is always `Skipped(NonRegistrySource)` there).
+    // (`ScanOutcome` is always `Skipped(NonRegistrySource)` there). A version selector
+    // carries "s", so its skip never shares a key with the version in use (#2234).
     //
     // `resolved_candidates` (#649) lets two occurrences of a renamed/aliased name pinned to
     // different lock-file majors compute distinct `v:{version}` signatures instead of
@@ -3011,7 +3015,9 @@ where
         .iter()
         .map(|dep| {
             let key = crate::PackageKey::new(dep.name(), formatter);
-            let signature = if formatter.public_content(dep).is_some() {
+            let signature = if !crate::ecosystem::declares_checked_version(dep) {
+                "s".to_string()
+            } else if formatter.public_content(dep).is_some() {
                 match crate::lsp_helpers::resolve_in_use_versions_memoized(
                     dep,
                     &key,

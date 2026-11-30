@@ -10,6 +10,7 @@
 
 use deps_core::ConcreteVersion;
 use deps_core::EcosystemId;
+use deps_core::ecosystem::declares_checked_version;
 
 use deps_core::lsp_helpers::{
     CandidateSiblings, CandidateSiblingsUnknown, CandidateTagSource, OsvNameAvailability,
@@ -193,10 +194,11 @@ pub fn candidate_tag_sources(
 /// only ever append to (only `go mod tidy` prunes it), so its
 /// last-occurrence-wins parse can surface a version still recorded in the
 /// file but no longer selected by Go's MVS — silently querying OSV against
-/// the wrong version. Routing through the formatter hook (rather than a bare
-/// `ecosystem == EcosystemId::Go` check) also excludes Go's `exclude`/
-/// `replace` directive pseudo-dependencies, whose `version_requirement()` is
-/// not an in-use version.
+/// the wrong version.
+///
+/// A dependency whose [`deps_core::RewriteRestriction`] does not check the declared version
+/// (go.mod's `exclude` and the left side of `replace`) is never queried: it is recorded as
+/// [`deps_core::osv::SkipReason::VersionSelector`] (#2234).
 ///
 /// Every dependency that does **not** become a [`deps_core::osv::ScanTarget`]
 /// gets an explicit [`deps_core::osv::ScanOutcome::Skipped`] entry in the
@@ -264,6 +266,11 @@ pub fn build_scan_targets(
         if bound.public_content().is_none() {
             let reason = bound.non_public_skip_reason();
             skipped.insert(key, ScanOutcome::Skipped(reason.as_skip_reason()));
+            return;
+        }
+
+        if !declares_checked_version(dep) {
+            skipped.insert(key, ScanOutcome::Skipped(SkipReason::VersionSelector));
             return;
         }
 
@@ -351,6 +358,8 @@ pub fn build_scan_targets(
 /// (code-review finding: the two functions used to duplicate this exact branch sequence, which
 /// this PR's `StructuralSkipReason` retyping had to edit in lockstep in both copies).
 enum DepCheckClassification<'a> {
+    /// A version selector: no upgrade is offered for it, so nothing is checked or recorded.
+    VersionSelector,
     /// `formatter.public_content` returned `None`; carries whether the skip stays silent
     /// (`NonRegistrySource`) or is reported (`UnverifiedRegistrySource`, #1917).
     NonPublicSource(deps_core::osv::StructuralSkipReason),
@@ -393,6 +402,9 @@ fn classify_dep_for_check_targets<'a>(
     cached_versions: &'a deps_core::CachedVersionsMap,
 ) -> DepCheckClassification<'a> {
     let (dep, formatter) = (bound.dependency(), bound.formatter());
+    if !declares_checked_version(dep) {
+        return DepCheckClassification::VersionSelector;
+    }
     if bound.public_content().is_none() {
         return DepCheckClassification::NonPublicSource(bound.non_public_skip_reason());
     }
@@ -496,7 +508,7 @@ pub fn build_latest_check_targets(
                 structural.insert(key, UpgradeStatus::StructurallyUnchecked(reason));
             }
             // No registry-cached latest yet — absence, not a structural skip (see doc above).
-            DepCheckClassification::NoCachedVersions => {}
+            DepCheckClassification::NoCachedVersions | DepCheckClassification::VersionSelector => {}
             DepCheckClassification::AwaitingOsvName { cached } => {
                 structural.insert(
                     key,
@@ -622,9 +634,11 @@ pub fn build_candidate_check_targets(
                 }
                 // No registry-cached version list yet — absence, not a structural skip (see
                 // doc above), matching `build_latest_check_targets`'s identical treatment.
-                DepCheckClassification::NoCachedVersions => return,
-                // Transient, like an absent cache: never recorded as structural.
-                DepCheckClassification::AwaitingOsvName { .. } => return,
+                // A selector is never checked; an absent cache or OSV name is transient. None
+                // of them is recorded as structural.
+                DepCheckClassification::VersionSelector
+                | DepCheckClassification::NoCachedVersions
+                | DepCheckClassification::AwaitingOsvName { .. } => return,
                 DepCheckClassification::TemplatedName { .. } => {
                     structural.insert(
                         key,
@@ -3130,6 +3144,39 @@ mod tests {
                     StructuralSkipReason::UnmappableName
                 ))
             );
+        }
+
+        #[cfg(feature = "go")]
+        #[test]
+        fn check_targets_ignore_a_version_selector() {
+            let uri = url::Url::parse("file:///project/go.mod").unwrap();
+            let content = "module m\n\nexclude github.com/gin-gonic/gin v1.6.0\n";
+            let document = stub_document_with(
+                deps_go::parse_go_mod(content, &uri).unwrap(),
+                deps_go::GoFormatter,
+                EcosystemId::Go,
+            );
+            let vuln_keys = vuln_keys_for(document.as_ref());
+            let cached_versions = HashMap::from([(
+                NormalizedName::for_test("github.com/gin-gonic/gin"),
+                PackageVersions::latest_only("v1.11.0"),
+            )]);
+
+            let (latest, latest_structural) = build_latest_check_targets(
+                document.as_ref(),
+                &cached_versions,
+                &vuln_keys,
+                &no_tags(),
+            );
+            let (rounds, candidate_structural) = build_candidate_check_targets(
+                document.as_ref(),
+                &cached_versions,
+                &vuln_keys,
+                &no_tags(),
+            );
+
+            assert!(latest.is_empty() && latest_structural.is_empty());
+            assert!(rounds.iter().all(Vec::is_empty) && candidate_structural.is_empty());
         }
 
         fn duplicated_registry_dep() -> MockParseResult {
