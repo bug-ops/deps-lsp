@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **workspace**: bumped `jsonschema` to 0.63, refreshed `Cargo.lock` and pinned GitHub Actions
+
 ## [7.0.0] - 2026-12-01
 
 ### Breaking
