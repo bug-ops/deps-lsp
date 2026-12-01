@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **deps-lsp**: the Swift vulnerability quick-fix test no longer queries the GitHub API, which made it fail on Windows CI
+
 ### Changed
 - **workspace**: bumped `jsonschema` to 0.63, refreshed `Cargo.lock` and pinned GitHub Actions (#2274)
 
