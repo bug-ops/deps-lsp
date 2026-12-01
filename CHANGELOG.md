@@ -8,33 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-core**: `UpdateCandidate` gains `OneOfMultipleConstraints` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#0000)
+- **deps-core**: `UpdateCandidate` gains `OneOfMultipleConstraints` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
-- **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#0000)
+- **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
 - **deps-lsp**: the Swift vulnerability quick-fix test no longer queries the GitHub API, which made it fail on Windows CI (#2277)
-- **deps-lsp**: bulk edits planned before a close and reopen at the same version are refused (#0000)
-- **deps-lsp**: code actions and completion of a disk-loaded document wait for its parsing `didOpen` (#0000)
-- **deps-maven**: entity and character references and CDATA are read in properties, repository URLs and root coordinates (#0000)
-- **deps-pypi**: Poetry `||`/`|` unions, space-separated clauses and `=X` are understood; unions are checked but never rewritten (#0000)
-- **deps-gitlab-ci**: an `include:` entry with an unlocatable value is reported instead of dropped (#0000)
-- **deps-cargo, deps-gradle, deps-pypi, deps-dart**: wrong-typed section notices no longer consume the dependency budget (#0000)
-- **deps-core**: git tag ordering reads a pre-release identifier such as `alpha.3-1` as revision 1 of `alpha.3` (#0000)
-- **deps-cli**: `check` reports excluded manifests, broken symlinks and walk errors once when walk paths overlap (#0000)
-- **deps-cli**: `update` shows current constraint and target for Poetry multiple-constraint skips (#0000)
-- **deps-cli**: `update` guards held-dependency substitutes in one batch instead of reparsing per dependency (#0000)
-- **deps-lsp, deps-core**: the lens fallback check no longer reparses once per repeated package name (#0000)
-- **deps-go**: the hover advisory list spells fixed versions with `+incompatible` as `go.mod` expects (#0000)
-- **deps-go**: publish dates cover 4 more versions below the cooldown stop point, so a recent backport is held (#0000)
-- **deps-core**: on macOS an `ENXIO` write failure disables the disk cache tier like a full disk (#0000)
-- **github-action**: the image build retries the `deps-cli` release downloads on transient errors (#0000)
+- **deps-lsp**: bulk edits planned before a close and reopen at the same version are refused (#2292)
+- **deps-lsp**: code actions and completion of a disk-loaded document wait for its parsing `didOpen` (#2292)
+- **deps-maven**: entity and character references and CDATA are read in properties, repository URLs and root coordinates (#2292)
+- **deps-pypi**: Poetry `||`/`|` unions, space-separated clauses and `=X` are understood; unions are checked but never rewritten (#2292)
+- **deps-gitlab-ci**: an `include:` entry with an unlocatable value is reported instead of dropped (#2292)
+- **deps-cargo, deps-gradle, deps-pypi, deps-dart**: wrong-typed section notices no longer consume the dependency budget (#2292)
+- **deps-core**: git tag ordering reads a pre-release identifier such as `alpha.3-1` as revision 1 of `alpha.3` (#2292)
+- **deps-cli**: `check` reports excluded manifests, broken symlinks and walk errors once when walk paths overlap (#2292)
+- **deps-cli**: `update` shows current constraint and target for Poetry multiple-constraint skips (#2292)
+- **deps-cli**: `update` guards held-dependency substitutes in one batch instead of reparsing per dependency (#2292)
+- **deps-lsp, deps-core**: the lens fallback check no longer reparses once per repeated package name (#2292)
+- **deps-go**: the hover advisory list spells fixed versions with `+incompatible` as `go.mod` expects (#2292)
+- **deps-go**: publish dates cover 4 more versions below the cooldown stop point, so a recent backport is held (#2292)
+- **deps-core**: on macOS an `ENXIO` write failure disables the disk cache tier like a full disk (#2292)
+- **github-action**: the image build retries the `deps-cli` release downloads on transient errors (#2292)
 
 ### Changed
 - **workspace**: bumped `jsonschema` to 0.63, refreshed `Cargo.lock` and pinned GitHub Actions (#2274)
-- **deps-core**: the HTTP connect timeout is 15 s, so an unreachable registry yields an unverified result (#0000)
-- **workspace**: the `msrv` CI job checks all targets and the `assert!(matches!(..))` guard covers doc examples (#0000)
+- **deps-core**: the HTTP connect timeout is 15 s, so an unreachable registry yields an unverified result (#2292)
+- **workspace**: the `msrv` CI job checks all targets and the `assert!(matches!(..))` guard covers doc examples (#2292)
 
 ## [7.0.0] - 2026-12-01
 
