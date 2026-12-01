@@ -10,7 +10,7 @@ tags:
   - deps-cargo
   - deps-nuget
 created: 2026-09-04
-status: specified
+status: shipped
 related:
   - "[[constitution]]"
   - "[[041-credential-redaction-hardening/spec|Redact user:pass@ credentials from registry-index logs and errors]]"

@@ -20,9 +20,9 @@ use deps_core::ConcreteVersion;
 use deps_core::NormalizeName;
 use deps_core::VersionReq;
 use deps_core::edit::{
-    CooldownHold, EditSpan, ManifestEdit, ManifestReparse, PlannedCurrent, PlannedUpdate,
-    UnplannableReason, UpdateCandidate, UpdateKind, apply_edits, classify_update,
-    dedup_overlapping_edits, held_fallback_update,
+    CooldownHold, EditSpan, HeldFallbackRequest, ManifestEdit, ManifestReparse, PlannedCurrent,
+    PlannedUpdate, UnplannableReason, UpdateCandidate, UpdateKind, apply_edits, classify_update,
+    dedup_overlapping_edits, held_fallback_updates,
 };
 use deps_core::lsp_helpers::{
     CachedVersionsMap, CooldownBlocker, CooldownDisposition, CooldownPrecedence,
@@ -1068,6 +1068,7 @@ fn resolve_cooldown_fallback_view(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_cli::analyze::ManifestAnalysis;
 /// use deps_cli::update::ignore::IgnoreRules;
 /// use deps_cli::update::{Outcome, plan_updates};
@@ -1158,10 +1159,14 @@ fn resolve_cooldown_fallback_view(
 /// );
 ///
 /// assert_eq!(plan.items.len(), 1);
-/// assert!(matches!(plan.items[0].outcome, Outcome::Applied { .. }));
+/// assert_matches!(plan.items[0].outcome, Outcome::Applied { .. });
 /// assert_eq!(plan.items[0].target(), Some(&ConcreteVersion::from("1.2.0")));
 /// ```
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "three passes (latest view, guard batch, per-occurrence resolution) over shared lookup maps"
+)]
 pub fn plan_updates(
     analysis: &ManifestAnalysis,
     content: &str,
@@ -1276,43 +1281,83 @@ pub fn plan_updates(
             .or_default()
             .push(index);
     }
-    let resolve =
-        |candidate: UpdateCandidate,
-         key: OccurrenceKey,
-         dep: Option<&dyn FormattedDependency<'_>>,
-         fallback_by_key: &mut HashMap<OccurrenceKey, UpdateCandidate>| {
-            let item = resolve_occurrence(
-                candidate,
-                key,
-                fallback_by_key,
-                dep,
-                analysis,
-                content,
-                formatter,
-                reparse,
-                package_filter,
-                ignore_rules,
-                freshness,
-                &vuln_keys,
-                now,
-            );
-            with_cooldown_held(item, dep, analysis, freshness)
-        };
+    let unambiguous_key = |dep: &dyn deps_core::Dependency| {
+        let identity = (
+            formatter.normalize_package_name(dep.name()),
+            dep.name_range(),
+        );
+        deps_by_name_range
+            .get(&identity)
+            .is_some_and(|deps| deps.len() == 1)
+            .then(|| occurrence_key(&identity.0, identity.1))
+    };
+
+    // Pass 1 (#2231): every occurrence that reaches the fallback guard is verified in one batch,
+    // so `reparse` runs a constant number of times however many dependencies are held.
+    let mut guard_requests = Vec::new();
+    let mut guard_keys = Vec::new();
     analysis
         .parse_result
         .for_each_formatted_dependency(&mut |bound| {
-            let dep = bound.dependency();
-            let identity = (
-                formatter.normalize_package_name(dep.name()),
-                dep.name_range(),
-            );
-            if deps_by_name_range
-                .get(&identity)
-                .is_none_or(|deps| deps.len() != 1)
-            {
+            let Some(key) = unambiguous_key(bound.dependency()) else {
                 return;
+            };
+            let Some(candidate) = pending
+                .get(&key)
+                .and_then(|indices| indices.first())
+                .and_then(|&index| occurrences.get(index))
+                .and_then(|occurrence| occurrence.candidate.as_ref())
+            else {
+                return;
+            };
+            if let Some(request) = fallback_guard_request(
+                candidate,
+                fallback_by_key.get(&key),
+                bound,
+                analysis,
+                package_filter,
+                freshness,
+                now,
+            ) {
+                guard_requests.push(request);
+                guard_keys.push(key);
             }
-            let key = occurrence_key(&identity.0, identity.1);
+        });
+    let mut guarded: HashMap<OccurrenceKey, PlannedUpdate> = guard_keys
+        .into_iter()
+        .zip(held_fallback_updates(&guard_requests, reparse, content))
+        .filter_map(|(key, update)| Some((key, update?)))
+        .collect();
+
+    let resolve = |candidate: UpdateCandidate,
+                   key: OccurrenceKey,
+                   dep: Option<&dyn FormattedDependency<'_>>,
+                   fallback_by_key: &mut HashMap<OccurrenceKey, UpdateCandidate>,
+                   guarded: &mut HashMap<OccurrenceKey, PlannedUpdate>| {
+        let writable_fallback = guarded.remove(&key);
+        let item = resolve_occurrence(
+            candidate,
+            key,
+            fallback_by_key,
+            writable_fallback,
+            dep,
+            analysis,
+            formatter,
+            package_filter,
+            ignore_rules,
+            freshness,
+            &vuln_keys,
+            now,
+        );
+        with_cooldown_held(item, dep, analysis, freshness)
+    };
+    // Pass 2: each occurrence resolves against its guarded substitute.
+    analysis
+        .parse_result
+        .for_each_formatted_dependency(&mut |bound| {
+            let Some(key) = unambiguous_key(bound.dependency()) else {
+                return;
+            };
             for index in pending.remove(&key).unwrap_or_default() {
                 let Some(occurrence) = occurrences.get_mut(index) else {
                     continue;
@@ -1323,6 +1368,7 @@ pub fn plan_updates(
                         key.clone(),
                         Some(bound),
                         &mut fallback_by_key,
+                        &mut guarded,
                     ));
                 }
             }
@@ -1331,9 +1377,15 @@ pub fn plan_updates(
         .into_iter()
         .filter_map(|occurrence| {
             occurrence.item.or_else(|| {
-                occurrence
-                    .candidate
-                    .map(|candidate| resolve(candidate, occurrence.key, None, &mut fallback_by_key))
+                occurrence.candidate.map(|candidate| {
+                    resolve(
+                        candidate,
+                        occurrence.key,
+                        None,
+                        &mut fallback_by_key,
+                        &mut guarded,
+                    )
+                })
             })
         })
         .collect();
@@ -1392,19 +1444,119 @@ fn candidate_identity(candidate: &UpdateCandidate) -> (NormalizedName, deps_core
         UpdateCandidate::Held {
             key, name_range, ..
         }
+        | UpdateCandidate::OneOfMultipleConstraints {
+            key, name_range, ..
+        }
         | UpdateCandidate::Unplannable {
             key, name_range, ..
         } => (key.normalized().clone(), *name_range),
     }
 }
 
+/// The package a candidate belongs to.
+const fn candidate_key(candidate: &UpdateCandidate) -> &PackageKey {
+    match candidate {
+        UpdateCandidate::Planned(p) => &p.key,
+        UpdateCandidate::Held { key, .. }
+        | UpdateCandidate::OneOfMultipleConstraints { key, .. }
+        | UpdateCandidate::Unplannable { key, .. } => key,
+    }
+}
+
+/// What the release-age windows say about one occurrence's `latest`.
+struct OccurrenceCooldown<'a> {
+    package_versions: Option<&'a deps_core::lsp_helpers::PackageVersions>,
+    native_gate: Option<deps_core::native_cooldown::NativeGate<'a>>,
+    disposition: CooldownDisposition<'a>,
+}
+
+/// The one place an occurrence's [`CooldownDisposition`] is computed, shared by the guard
+/// batching pass and [`resolve_occurrence`] so they cannot disagree on which occurrences
+/// reach the fallback guard.
+fn occurrence_cooldown<'a>(
+    dep: Option<&'a dyn deps_core::Dependency>,
+    package_key: &PackageKey,
+    analysis: &'a ManifestAnalysis,
+    freshness: deps_core::FreshnessSettings,
+    now: deps_core::PublishTime,
+) -> OccurrenceCooldown<'a> {
+    let package_versions = analysis.cached_versions.get(package_key.normalized());
+    let version_data = analysis.version_data();
+    let native_gate = dep.and_then(|dep| {
+        deps_core::native_cooldown::NativeGate::for_dependency(dep, package_key, &version_data)
+    });
+    let disposition = package_versions.map_or(CooldownDisposition::NotEvaluated, |versions| {
+        cooldown_disposition(
+            versions,
+            package_key.normalized(),
+            freshness,
+            Some(&analysis.gossip_findings),
+            native_gate.as_ref(),
+            now,
+        )
+    });
+    OccurrenceCooldown {
+        package_versions,
+        native_gate,
+        disposition,
+    }
+}
+
+/// The fallback-guard request of an occurrence that [`resolve_occurrence`] would send to
+/// the fallback guard: requested, not one of several constraints, held with an eligible
+/// version, and with a planned fallback for exactly it. `None` for every other occurrence.
+fn fallback_guard_request<'a>(
+    latest_candidate: &UpdateCandidate,
+    fallback_candidate: Option<&UpdateCandidate>,
+    bound: &dyn FormattedDependency<'a>,
+    analysis: &'a ManifestAnalysis,
+    package_filter: &[String],
+    freshness: deps_core::FreshnessSettings,
+    now: deps_core::PublishTime,
+) -> Option<HeldFallbackRequest<'a>> {
+    let package_key = candidate_key(latest_candidate);
+    if !is_requested(package_filter, package_key.normalized(), bound.formatter())
+        || matches!(
+            latest_candidate,
+            UpdateCandidate::OneOfMultipleConstraints { .. }
+        )
+    {
+        return None;
+    }
+    let cooldown = occurrence_cooldown(
+        Some(bound.dependency()),
+        package_key,
+        analysis,
+        freshness,
+        now,
+    );
+    let (CooldownDisposition::Blocked {
+        newest: NewestEligible::Eligible(fallback),
+        ..
+    }
+    | CooldownDisposition::NativeHeld {
+        newest: NewestEligible::Eligible(fallback),
+        ..
+    }) = cooldown.disposition
+    else {
+        return None;
+    };
+    let available = cooldown
+        .package_versions
+        .map_or(&[][..], |versions| &versions.available[..]);
+    HeldFallbackRequest::new(fallback_candidate, fallback, bound, available)
+}
+
 /// `(current, target)` for a cooldown-skipped or `NotRequested` item built directly from the
-/// latest view — a `Planned` or `Held` candidate carries both; an `Unplannable` one carries
-/// neither (an item with no concrete write target).
+/// latest view — a `Planned`, `Held` or `OneOfMultipleConstraints` candidate carries both; an
+/// `Unplannable` one carries neither (an item with no concrete write target).
 fn latest_current_target(candidate: &UpdateCandidate) -> (CurrentVersion, Option<ConcreteVersion>) {
     match candidate {
         UpdateCandidate::Planned(p) => (CurrentVersion::from_planned(p), Some(p.target.clone())),
         UpdateCandidate::Held {
+            current, target, ..
+        }
+        | UpdateCandidate::OneOfMultipleConstraints {
             current, target, ..
         } => (
             CurrentVersion::from_planned_current(current),
@@ -1469,6 +1621,26 @@ fn resolve_from_latest(
             let reason = ignore_rules
                 .skip_reason(key.normalized(), kind)
                 .unwrap_or_else(|| held_skip_reason(hold));
+            (
+                current,
+                Outcome::Skipped {
+                    reason,
+                    target: Some(target),
+                },
+                Vec::new(),
+            )
+        }
+        UpdateCandidate::OneOfMultipleConstraints {
+            key,
+            current,
+            target,
+            ..
+        } => {
+            let current = CurrentVersion::from_planned_current(&current);
+            let kind = current.update_kind_to(&target);
+            let reason = ignore_rules.skip_reason(key.normalized(), kind).unwrap_or(
+                SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+            );
             (
                 current,
                 Outcome::Skipped {
@@ -1570,21 +1742,17 @@ fn resolve_occurrence(
     latest_candidate: UpdateCandidate,
     key: OccurrenceKey,
     fallback_by_key: &mut HashMap<OccurrenceKey, UpdateCandidate>,
+    writable_fallback: Option<PlannedUpdate>,
     dep: Option<&dyn FormattedDependency<'_>>,
     analysis: &ManifestAnalysis,
-    content: &str,
     formatter: &dyn EcosystemFormatter,
-    reparse: &dyn ManifestReparse,
     package_filter: &[String],
     ignore_rules: &IgnoreRules,
     freshness: deps_core::FreshnessSettings,
     vuln_keys: &deps_core::osv::VulnKeys,
     now: deps_core::PublishTime,
 ) -> PlannedUpdateItem {
-    let package_key = match &latest_candidate {
-        UpdateCandidate::Planned(p) => p.key.clone(),
-        UpdateCandidate::Held { key, .. } | UpdateCandidate::Unplannable { key, .. } => key.clone(),
-    };
+    let package_key = candidate_key(&latest_candidate).clone();
     let gossip_excluded = gossip_excluded_version(analysis, &package_key);
     let fallback_candidate = fallback_by_key.remove(&key);
 
@@ -1622,34 +1790,23 @@ fn resolve_occurrence(
     // no bulk writer may rewrite.
     if matches!(
         latest_candidate,
-        UpdateCandidate::Unplannable {
-            reason: UnplannableReason::MultipleConstraints,
-            ..
-        }
+        UpdateCandidate::OneOfMultipleConstraints { .. }
     ) {
         let (current, outcome, advisory_ids) = resolve_from_latest(latest_candidate, ignore_rules);
         return build(current, outcome, advisory_ids, None);
     }
 
-    let package_versions = analysis.cached_versions.get(package_key.normalized());
-    let version_data = analysis.version_data();
-    let native_gate = dep.and_then(|dep| {
-        deps_core::native_cooldown::NativeGate::for_dependency(
-            dep.dependency(),
-            &package_key,
-            &version_data,
-        )
-    });
-    let disposition = package_versions.map_or(CooldownDisposition::NotEvaluated, |versions| {
-        cooldown_disposition(
-            versions,
-            package_key.normalized(),
-            freshness,
-            Some(&analysis.gossip_findings),
-            native_gate.as_ref(),
-            now,
-        )
-    });
+    let OccurrenceCooldown {
+        package_versions,
+        native_gate,
+        disposition,
+    } = occurrence_cooldown(
+        dep.map(|dep| dep.dependency()),
+        &package_key,
+        analysis,
+        freshness,
+        now,
+    );
     let age_note = match (&disposition, &native_gate, package_versions) {
         (CooldownDisposition::NativeHeld { cooldown, .. }, Some(gate), Some(versions)) => gate
             .hold(
@@ -1763,8 +1920,6 @@ fn resolve_occurrence(
             newest: NewestEligible::Eligible(fallback),
         } => {
             let latest_version = package_versions.map(|v| v.latest.clone());
-            let available: &[deps_core::ConcreteVersion] =
-                package_versions.map_or(&[], |v| &v.available);
             match fallback_candidate {
                 // Row 6 (FR-009): absent from the fallback view means the fallback already
                 // satisfies the declared requirement — never silently treat that as "use
@@ -1778,21 +1933,12 @@ fn resolve_occurrence(
                         cooldown_skip_from_latest(&latest_candidate)
                     }
                 }
-                Some(candidate @ UpdateCandidate::Planned(_)) => {
-                    // The one guard shared with the lens: `held_fallback_update` refuses a
-                    // target other than this occurrence's own eligible version (issue #1561 item
-                    // 2, spec 076 FR-022/FR-023/FR-025) and an edit that would admit a newer one.
-                    let writable = dep.and_then(|dep| {
-                        held_fallback_update(
-                            Some(&candidate),
-                            fallback,
-                            dep,
-                            reparse,
-                            content,
-                            available,
-                        )
-                    });
-                    if let Some(fb) = writable {
+                Some(UpdateCandidate::Planned(_)) => {
+                    // The one guard shared with the lens, run for all occurrences at once by
+                    // `plan_updates`: `held_fallback_updates` refuses a target other than this
+                    // occurrence's own eligible version (issue #1561 item 2, spec 076
+                    // FR-022/FR-023/FR-025) and an edit that would admit a newer one.
+                    if let Some(fb) = writable_fallback {
                         let edit = fb.edit.clone();
                         // Rows 7 & 9 (fix-cycle item 3/S3): `ignore_rules` now runs against
                         // the SELECTED (fallback) target unconditionally, regardless of
@@ -1865,7 +2011,9 @@ fn resolve_occurrence(
                     }
                 }
                 // A fallback that is itself held cannot be written.
-                Some(UpdateCandidate::Held { .. }) => {
+                Some(
+                    UpdateCandidate::Held { .. } | UpdateCandidate::OneOfMultipleConstraints { .. },
+                ) => {
                     if latest_is_osv_unplannable {
                         resolve_latest_only(latest_candidate)
                     } else {

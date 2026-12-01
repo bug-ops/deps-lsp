@@ -2546,6 +2546,14 @@ fn is_claim_candidate(state: &ServerState, uri: &Uri) -> bool {
         .is_some_and(|path| deps_core::gradle_layout::is_version_catalog_file(&path))
 }
 
+/// `Ok` when a document is tracked for `uri`, [`DocumentUnavailable::NotLoaded`] otherwise.
+fn require_loaded(state: &ServerState, uri: &Uri) -> std::result::Result<(), DocumentUnavailable> {
+    state
+        .get_document(uri)
+        .is_some()
+        .ok_or(DocumentUnavailable::NotLoaded)
+}
+
 /// Loads `uri` from disk into `state` unless it is already tracked.
 ///
 /// The route is classified before the cold-start gates only to pick the log level: a file no
@@ -2575,11 +2583,7 @@ pub(crate) async fn load_document(
     // resurrect a closed document (#2036). `None`: an open already owns this URI.
     let Some(reservation) = state.try_reserve_cold_start(uri) else {
         tracing::debug!("Open in flight, skipping cold start: {:?}", uri);
-        return if state.get_document(uri).is_some() {
-            Ok(())
-        } else {
-            Err(DocumentUnavailable::NotLoaded)
-        };
+        return require_loaded(&state, uri);
     };
 
     let Some(domain_uri) = crate::lsp_types_interop::from_lsp_uri(uri) else {
@@ -2652,11 +2656,7 @@ pub(crate) async fn load_document(
                     .await;
             }
             tracing::info!("Document loaded successfully from disk: {:?}", uri);
-            if state.get_document(uri).is_some() {
-                Ok(())
-            } else {
-                Err(DocumentUnavailable::NotLoaded)
-            }
+            require_loaded(&state, uri)
         }
         Err(e) => {
             tracing::warn!("Failed to process loaded document {:?}: {}", uri, e);

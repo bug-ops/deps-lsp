@@ -6,7 +6,7 @@ tags:
   - plan
   - ecosystem/gitlab-ci
 created: 2026-09-04
-status: draft
+status: shipped
 related:
   - "[[030-gitlab-ci-ecosystem/spec]]"
   - "[[MOC-specs]]"

@@ -1,4 +1,4 @@
-use crate::requirement::{RewriteShape, parse_requirement, rewrite_shape};
+use crate::requirement::{PoetryRequirement, RewriteShape, parse_requirement, rewrite_shape};
 use crate::types::{PypiDependency, PypiIndexRoute};
 use deps_core::ConcreteVersion;
 use deps_core::Dependency;
@@ -11,17 +11,17 @@ use deps_core::lsp_helpers::{
     SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
 };
 use deps_core::osv::{NonPublicRoute, OsvPackageName};
-use pep440_rs::{Operator, Version, VersionSpecifiers};
+use pep440_rs::{Operator, Version};
 use std::str::FromStr;
 
-/// PyPI's version grammar: PEP 440 versions against PEP 440 specifier sets, with Poetry's
-/// shapes translated into them (see [`parse_requirement`]).
+/// PyPI's version grammar: PEP 440 versions against unions of PEP 440 specifier sets, with
+/// Poetry's shapes translated into them (see [`parse_requirement`]).
 #[derive(Clone, Copy)]
 struct Pep440Grammar;
 
 impl VersionGrammar for Pep440Grammar {
     type Version = Version;
-    type Compiled = VersionSpecifiers;
+    type Compiled = PoetryRequirement;
 
     fn parse_version(&self, version: &ConcreteVersion) -> Option<Version> {
         Version::from_str(version.as_str()).ok()
@@ -33,23 +33,23 @@ impl VersionGrammar for Pep440Grammar {
     /// come from, so an empty match set would not mean it is unsatisfiable everywhere.
     ///
     /// [local version identifier]: https://peps.python.org/pep-0440/#local-version-identifiers
-    fn compile(&self, requirement: BoundedVersionReq<'_>) -> Option<VersionSpecifiers> {
+    fn compile(&self, requirement: BoundedVersionReq<'_>) -> Option<PoetryRequirement> {
         if PypiFormatter.bounded_requirement_is_unresolved(requirement) {
             return None;
         }
         let specs = parse_requirement(requirement.as_str())?;
-        if specs.iter().any(|spec| spec.version().is_local()) {
+        if specs.specifiers().any(|spec| spec.version().is_local()) {
             return None;
         }
         Some(specs)
     }
 
-    fn satisfies(&self, compiled: &VersionSpecifiers, version: &Version) -> bool {
+    fn satisfies(&self, compiled: &PoetryRequirement, version: &Version) -> bool {
         compiled.contains(version)
     }
 
     /// PEP 440's own pre-release handling is not SemVer 2.0.0's (#299) — must not opt in.
-    fn strict_prerelease_exclusion(&self, _: &VersionSpecifiers) -> bool {
+    fn strict_prerelease_exclusion(&self, _: &PoetryRequirement) -> bool {
         false
     }
 
@@ -57,11 +57,9 @@ impl VersionGrammar for Pep440Grammar {
     /// already returns `false` exactly for the version(s) it bans — reusing it here (rather than
     /// re-deriving the ban from `compiled.contains`, which folds every specifier together) is the
     /// same precise comparator `satisfies` uses, scoped to only the exclusion-shaped specifiers.
-    fn explicitly_excludes(&self, compiled: &VersionSpecifiers, version: &Version) -> bool {
-        compiled.iter().any(|spec| {
-            matches!(spec.operator(), Operator::NotEqual | Operator::NotEqualStar)
-                && !spec.contains(version)
-        })
+    /// In a union a ban in any branch counts (see [`PoetryRequirement::explicitly_excludes`]).
+    fn explicitly_excludes(&self, compiled: &PoetryRequirement, version: &Version) -> bool {
+        compiled.explicitly_excludes(version)
     }
 }
 
@@ -117,11 +115,17 @@ impl PackageRendering for PypiFormatter {
     /// time, so the whole line is dropped before a dependency (and thus `current`) ever exists.
     ///
     /// A Poetry bare, `^` or `~` requirement keeps its operator, and `^`/`~` also keep their
-    /// precision, which sets the width of the range.
+    /// precision, which sets the width of the range. A `||` union is returned unchanged: no
+    /// single version replaces its branches without dropping some, so the planner reports it
+    /// as a no-op rewrite instead of writing.
     fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+        if parse_requirement(current).is_some_and(|requirement| requirement.is_union()) {
+            return current.to_owned();
+        }
         let version = version.as_str();
         match rewrite_shape(current) {
             Some(RewriteShape::Exact) => return version.to_string(),
+            Some(RewriteShape::EqualsSign) => return format!("={version}"),
             Some(RewriteShape::Caret(source)) => {
                 return at_source_precision('^', &source, version);
             }
@@ -193,7 +197,7 @@ impl RequirementResolution for PypiFormatter {
     /// dev release, so `2.0rc1` and `2.0.0rc1` are recognised as the same opt-in.
     fn requirement_opts_into_prereleases(&self, requirement: BoundedVersionReq<'_>) -> bool {
         parse_requirement(requirement.as_str()).is_some_and(|specs| {
-            specs.iter().any(|spec| {
+            specs.specifiers().any(|spec| {
                 !matches!(
                     spec.operator(),
                     Operator::LessThan
@@ -293,7 +297,7 @@ impl DependencyFormatter for PypiFormatter {
         match rewrite_shape(current) {
             Some(RewriteShape::Caret(_)) => format!("^{version}"),
             Some(RewriteShape::Tilde(_)) => format!("~{version}"),
-            Some(RewriteShape::Exact) | None => {
+            Some(RewriteShape::Exact | RewriteShape::EqualsSign) | None => {
                 self.format_version_replacing_for(dep, version, current)
             }
         }
@@ -653,17 +657,20 @@ mod tests {
     /// Shapes with no operator to keep are rewritten like any other requirement.
     #[test]
     fn other_poetry_shapes_use_the_pep440_rewrite() {
-        for current in [
-            "*",
-            "2.19.*",
-            "^2.19,<2.20",
-            "^2.19,",
-            "^1 || ^2",
-            ">=2.0 <2.20",
-        ] {
+        for current in ["*", "2.19.*", "^2.19,<2.20", "^2.19,", ">=2.0 <2.20"] {
             let rewritten =
                 PypiFormatter.format_version_replacing(&ConcreteVersion::new("2.33.0"), current);
             assert_eq!(rewritten, ">=2.33.0,<3", "{current}");
+        }
+    }
+
+    /// A `||` union is returned unchanged, which the planner reports as a no-op rewrite.
+    #[test]
+    fn union_requirements_are_not_rewritten() {
+        for current in ["^1 || ^2", "^1 | ^2", ">=1,<2 || >=3"] {
+            let rewritten =
+                PypiFormatter.format_version_replacing(&ConcreteVersion::new("2.33.0"), current);
+            assert_eq!(rewritten, current);
         }
     }
 
@@ -797,6 +804,22 @@ mod tests {
         assert_eq!(
             formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "==1.0"),
             "==1.2"
+        );
+
+        // #2230: a union is never rewritten.
+        assert_eq!(
+            formatter.format_version_replacing(&ConcreteVersion::new("4.0"), "^1.0 || ^3.0"),
+            "^1.0 || ^3.0"
+        );
+
+        // #2230: Poetry's single `=` keeps its spelling, so the version in use is a no-op edit.
+        assert_eq!(
+            formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "=1.0"),
+            "=1.2"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&ConcreteVersion::new("2.34.2"), "=2.34.2"),
+            "=2.34.2"
         );
 
         assert_eq!(

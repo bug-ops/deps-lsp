@@ -35,7 +35,10 @@ A file that is not valid YAML publishes a `parse-error` diagnostic at the docume
 A malformed `project:` or `component:` value (for example a component with no `@version`), and an
 `include` value or item of the wrong YAML shape, get a
 [Warning](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations) instead of
-disappearing. `template:`, `remote:` and `local:` includes stay silent.
+disappearing. So does an entry whose `project:`, `ref:` or `component:` value cannot be located in
+the file, such as a double-quoted scalar with escape sequences (`"v1\x2e0.0"`): it is reported as
+`has an unsupported value` and not checked. `template:`, `remote:` and `local:` includes stay
+silent.
 
 A value that uses a CI/CD variable (`$...`) is reported only when no variable value could repair
 it: it contains whitespace, or it is a component with an empty version, or a component with no

@@ -6,7 +6,7 @@ tags:
   - plan
   - deps-core
 created: 2026-08-23
-status: approved
+status: shipped
 spec: "[[004-release-freshness-signal/spec]]"
 ---
 

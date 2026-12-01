@@ -4,14 +4,14 @@
 //! case, so the single and the bulk planner share one implementation of the guard. Verifying many
 //! candidates against one edited copy keeps planning linear in the manifest size (#2214).
 //!
-//! ASSUMPTION: an occurrence's re-parsed requirement does not depend on the version span of a
-//! differently-named occurrence. It holds because `plan_dependency`'s literal-span gate
-//! (`NonLiteralSpan`) runs before any substitute is planned, so a candidate reads only its own
-//! span. Same-named and overlapping edits are never verified together,
-//! and a copy that cannot be parsed, or loses an occurrence, is split until each candidate is
-//! verified alone.
+//! ASSUMPTION: a re-parsed occurrence's requirement is read from its own version span only, so
+//! another occurrence's edit, same-named or not, does not change it. It holds because
+//! `plan_dependency`'s literal-span gate (`NonLiteralSpan`) runs before any substitute is
+//! planned, so a candidate reads only its own span, and re-parsed occurrences are located by
+//! name and version start. Overlapping edits are never verified together, and a copy that
+//! cannot be parsed, or loses an occurrence, is split until each candidate is verified alone.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use super::{
     EcosystemFormatter, FallbackEditRejection, FallbackEditVerdict, LineOffsetTable, NormalizeName,
@@ -56,11 +56,10 @@ struct Located<'c> {
     end: usize,
 }
 
-/// Edits that can share one scratch copy: no two overlap or share a name unless identical.
+/// Edits that can share one scratch copy: no two overlap unless identical.
 #[derive(Default)]
 struct Round<'c> {
     splices: BTreeMap<usize, (usize, &'c str)>,
-    names: HashSet<&'c NormalizedName>,
     members: Vec<usize>,
 }
 
@@ -70,12 +69,10 @@ impl<'c> Round<'c> {
         if self.splices.get(&item.start) == Some(&(item.end, new_text)) {
             return true;
         }
-        !self.names.contains(&item.name)
-            && self
-                .splices
-                .range(..item.start)
-                .next_back()
-                .is_none_or(|(_, &(end, _))| end <= item.start)
+        self.splices
+            .range(..item.start)
+            .next_back()
+            .is_none_or(|(_, &(end, _))| end <= item.start)
             && self
                 .splices
                 .range(item.start..)
@@ -88,7 +85,6 @@ impl<'c> Round<'c> {
             item.start,
             (item.end, item.candidate.edit.new_text.as_str()),
         );
-        self.names.insert(&item.name);
         self.members.push(index);
     }
 }
@@ -539,7 +535,10 @@ mod tests {
 
     #[test]
     fn one_unparseable_edit_costs_a_logarithmic_number_of_reparses() {
-        let content = Vec::from_fn(64, |i| format!("p{i}=0.9.0;\n")).concat();
+        let content = (0..64)
+            .map(|i| format!("p{i}=0.9.0;\n"))
+            .collect::<Vec<_>>()
+            .concat();
         let parsed = parse(&content).unwrap();
         let available = available();
         let fallback = ConcreteVersion::new("1.1.0");
@@ -562,6 +561,28 @@ mod tests {
         assert_eq!(calls.get(), 13);
     }
 
+    /// #2232: repeating one name does not add reparses.
+    #[test]
+    fn repeated_names_share_one_reparse() {
+        let content = (0..100)
+            .map(|_| "a=0.9.0;b=0.9.0;c=0.9.0;d=0.9.0;e=0.9.0;\n")
+            .collect::<String>();
+        let parsed = parse(&content).unwrap();
+        let available = available();
+        let fallback = ConcreteVersion::new("1.1.0");
+        let candidates = candidates(&parsed.deps, &fallback, &available, |_| "=1.1.0");
+        let calls = Cell::new(0);
+        let counting = |content: &str| {
+            calls.set(calls.get() + 1);
+            boxed(content)
+        };
+
+        let verdicts = verify_candidates(&Formatter, &counting, &content, &candidates);
+
+        assert_eq!(verdicts, vec![FallbackEditVerdict::Writable; 500]);
+        assert_eq!(calls.get(), 1);
+    }
+
     /// #2214: the bulk planner reparses twice (substitutes, then exact-pin retries) however
     /// many dependencies are held, and writes what the per-dependency guard writes.
     #[cfg(feature = "lsp-responses")]
@@ -570,7 +591,10 @@ mod tests {
         use crate::edit::{collect_bulk_updates, writable_fallback_edit};
         use crate::lsp_helpers::{BoundDependency, CooldownFallback, PackageVersions, VersionData};
 
-        let content = Vec::from_fn(40, |i| format!("p{i}é=0.9.0;q{i}=0.9.0;\n")).concat();
+        let content = (0..40)
+            .map(|i| format!("p{i}é=0.9.0;q{i}=0.9.0;\n"))
+            .collect::<Vec<_>>()
+            .concat();
         let parsed = parse(&content).unwrap();
         let recent =
             crate::PublishTime::from_unix_secs(crate::PublishTime::now().as_unix_secs() - 60);

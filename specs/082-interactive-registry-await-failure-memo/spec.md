@@ -373,6 +373,10 @@ Conceptual only; representation is a plan-phase decision.
 >   gets its list without the decoration, the third the basic card. This errs on the safe side
 >   and is not memoized.
 
+## Later changes
+
+- The HTTP connect timeout is 15 s, longer than the 10 s `REGISTRY_FETCH_BUDGET`, enforced at compile time: a connect that never answers is always cut by the await budget first and reported `Unverified`, never as a connect failure that drops speculative actions as `Failed` (#2275).
+
 ## 10. See Also
 
 - [[constitution]] — project principles

@@ -797,6 +797,7 @@ pub fn has_default_prerelease_marker(version: &str) -> bool {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::DepsError;
 /// use deps_core::redact::RedactedUrl;
 /// use deps_core::not_found_or;
@@ -806,16 +807,16 @@ pub fn has_default_prerelease_marker(version: &str) -> bool {
 ///     url: url.clone(),
 ///     status: 404,
 /// };
-/// assert!(matches!(
+/// assert_matches!(
 ///     not_found_or(not_found, "pkg", "example", &[]),
 ///     DepsError::PackageNotFound { .. }
-/// ));
+/// );
 ///
 /// let server_error = DepsError::HttpStatus { url, status: 500 };
-/// assert!(matches!(
+/// assert_matches!(
 ///     not_found_or(server_error, "pkg", "example", &[]),
 ///     DepsError::HttpStatus { status: 500, .. }
-/// ));
+/// );
 /// ```
 #[must_use]
 pub fn not_found_or(

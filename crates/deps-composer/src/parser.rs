@@ -1983,14 +1983,7 @@ mod tests {
         assert!(result[0].version_range.is_none());
     }
 
-    fn reported(
-        result: &impl deps_core::ParseResult,
-    ) -> Vec<(String, deps_core::InvalidDeclarationReason)> {
-        deps_core::ParseResult::invalid_declarations(result)
-            .into_iter()
-            .map(|occurrence| (occurrence.key, occurrence.reason))
-            .collect()
-    }
+    use deps_core::test_util::reported;
 
     #[test]
     fn test_wrong_typed_sections_are_reported_but_the_php_empty_object_is_not() {

@@ -118,7 +118,7 @@ pub use outcome::WalkOutcome;
 
 mod outcome {
     use super::DiscoveredManifest;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// The result of walking one or more roots.
     ///
@@ -171,6 +171,17 @@ mod outcome {
         /// `walk_errors` instead (still a non-zero exit, just a generic message rather than
         /// this specific one).
         broken_manifest_symlinks: Vec<PathBuf>,
+        /// Locations already reported through [`Self::push_ignored_manifest`] or
+        /// [`Self::push_broken_manifest_symlink`], so overlapping roots report each once.
+        reported_locations: std::collections::HashSet<(ReportedAs, PathBuf)>,
+        /// Sanitized messages already in `walk_errors`, so a repeat is dropped in O(1).
+        seen_walk_errors: std::collections::HashSet<String>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ReportedAs {
+        Ignored,
+        Broken,
     }
 
     impl WalkOutcome {
@@ -224,8 +235,10 @@ mod outcome {
         /// `pub(super)`, not `pub`: callable from anywhere in `walk.rs` (the parent module),
         /// never from `main.rs` or an external crate.
         pub(super) fn push_walk_error(&mut self, error: String) {
-            self.walk_errors
-                .push(crate::sanitize::sanitize_message_for_display(&error));
+            let error = crate::sanitize::sanitize_message_for_display(&error);
+            if self.seen_walk_errors.insert(error.clone()) {
+                self.walk_errors.push(error);
+            }
         }
 
         /// The single mutation point for `unrecognized_explicit_paths` — sanitizes before
@@ -237,16 +250,29 @@ mod outcome {
 
         /// The single mutation point for `ignored_manifests` — sanitizes before storing (see
         /// [`Self::push_walk_error`]).
-        pub(super) fn push_ignored_manifest(&mut self, path: PathBuf) {
-            self.ignored_manifests
-                .push(crate::sanitize::sanitize_path_for_display(&path));
+        ///
+        /// `location` is the file's own path, before display shortening: the same file reached
+        /// through overlapping roots is stored once, the first spelling winning.
+        pub(super) fn push_ignored_manifest(&mut self, location: &Path, display: PathBuf) {
+            if self.first_report(ReportedAs::Ignored, location) {
+                self.ignored_manifests
+                    .push(crate::sanitize::sanitize_path_for_display(&display));
+            }
         }
 
         /// The single mutation point for `broken_manifest_symlinks` — sanitizes before storing
         /// (see [`Self::push_walk_error`]).
-        pub(super) fn push_broken_manifest_symlink(&mut self, path: PathBuf) {
-            self.broken_manifest_symlinks
-                .push(crate::sanitize::sanitize_path_for_display(&path));
+        /// De-duplicated by `location` like [`Self::push_ignored_manifest`].
+        pub(super) fn push_broken_manifest_symlink(&mut self, location: &Path, display: PathBuf) {
+            if self.first_report(ReportedAs::Broken, location) {
+                self.broken_manifest_symlinks
+                    .push(crate::sanitize::sanitize_path_for_display(&display));
+            }
+        }
+
+        fn first_report(&mut self, kind: ReportedAs, location: &Path) -> bool {
+            self.reported_locations
+                .insert((kind, super::location_identity(location)))
         }
     }
 }
@@ -395,13 +421,19 @@ pub fn lookup_bound(dir: &Path, current_dir: Option<&ClaimBound>) -> Option<Clai
 /// The ecosystem is deliberately not part of the key: routing follows the location, so a second
 /// discovery of the same location is a repeat, and the first one wins.
 fn manifest_identity(manifest: &DiscoveredManifest) -> (PathBuf, PathBuf) {
-    let canonical =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let location = match (manifest.uri_path.parent(), manifest.uri_path.file_name()) {
-        (Some(parent), Some(name)) => canonical(parent).join(name),
-        _ => manifest.uri_path.clone(),
-    };
-    (canonical(&manifest.path), location)
+    let canonical = std::fs::canonicalize(&manifest.path).unwrap_or_else(|_| manifest.path.clone());
+    (canonical, location_identity(&manifest.uri_path))
+}
+
+/// The canonical directory of `path` joined with its own name: the location a file is reached
+/// at, without resolving the file itself, so a symlink keeps the identity of its own location.
+fn location_identity(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// [`walk`]'s implementation, parameterized over the walked-entry cap so a test can exercise
@@ -486,13 +518,13 @@ fn walk_with_limit(
         if is_symlink(root) {
             // A fn pointer, not a `&mut Vec<PathBuf>` reference into `ctx.outcome`, since the
             // fields it would point at are private (#1305).
-            let sink: Option<fn(&mut WalkOutcome, PathBuf)> =
+            let sink: Option<fn(&mut WalkOutcome, &Path, PathBuf)> =
                 match classify_symlink(&absolute_root, registry, ctx.bound.as_ref()) {
                     SymlinkClassification::Broken => {
                         Some(WalkOutcome::push_broken_manifest_symlink)
                     }
                     SymlinkClassification::Irrelevant if std::fs::metadata(root).is_err() => {
-                        Some(WalkOutcome::push_unrecognized_explicit_path)
+                        Some(|outcome, _, path| outcome.push_unrecognized_explicit_path(path))
                     }
                     SymlinkClassification::Resolvable | SymlinkClassification::Irrelevant => None,
                 };
@@ -506,7 +538,7 @@ fn walk_with_limit(
                     break;
                 }
                 ctx.entries_walked += 1;
-                push(&mut ctx.outcome, root.clone());
+                push(&mut ctx.outcome, &absolute_root, root.clone());
                 continue;
             }
         }
@@ -873,8 +905,11 @@ fn walk_directory(
                         // S4: reachable only via a rare TOCTOU race (metadata failed here after
                         // `is_file()` succeeded above); routed like any other unresolvable path.
                         None => {
-                            classify_symlink(path, ctx.registry, ctx.bound.as_ref())
-                                .record(&mut ctx.outcome, display);
+                            classify_symlink(path, ctx.registry, ctx.bound.as_ref()).record(
+                                &mut ctx.outcome,
+                                path,
+                                display,
+                            );
                         }
                     }
                 } else {
@@ -896,7 +931,7 @@ fn walk_directory(
                         if options.respect_gitignore {
                             visited.insert(display.clone());
                         }
-                        classification.record(&mut ctx.outcome, display);
+                        classification.record(&mut ctx.outcome, path, display);
                     }
                 }
             }
@@ -915,7 +950,7 @@ fn walk_directory(
                     if options.respect_gitignore {
                         visited.insert(display.clone());
                     }
-                    ctx.outcome.push_broken_manifest_symlink(display);
+                    ctx.outcome.push_broken_manifest_symlink(path, display);
                     true
                 } else {
                     false
@@ -971,7 +1006,11 @@ fn warn_on_pruned_directory_manifest(
     for entry in read_dir.flatten() {
         let path = entry.path();
         let display = display_relative_path(&path, display_root);
-        classify_symlink(&path, ctx.registry, ctx.bound.as_ref()).record(&mut ctx.outcome, display);
+        classify_symlink(&path, ctx.registry, ctx.bound.as_ref()).record(
+            &mut ctx.outcome,
+            &path,
+            display,
+        );
     }
 }
 
@@ -1039,8 +1078,11 @@ fn detect_ignored_manifests(
             if entry.path_is_symlink() {
                 let display = display_relative_path(path, display_root);
                 if !visited.contains(&display) {
-                    classify_symlink(path, ctx.registry, ctx.bound.as_ref())
-                        .record(&mut ctx.outcome, display);
+                    classify_symlink(path, ctx.registry, ctx.bound.as_ref()).record(
+                        &mut ctx.outcome,
+                        path,
+                        display,
+                    );
                 }
             }
             continue;
@@ -1057,7 +1099,7 @@ fn detect_ignored_manifests(
                     .for_uri_blocking(&uri, ctx.bound.as_ref())
                     .is_some()
                 {
-                    ctx.outcome.push_ignored_manifest(display);
+                    ctx.outcome.push_ignored_manifest(path, display);
                 }
             }
             Err(()) => {
@@ -1139,10 +1181,10 @@ impl SymlinkClassification {
     /// Routes `display` to the matching `outcome` sink (no-op for `Irrelevant`) — the one place
     /// this Resolvable/Broken/Irrelevant → push/push/noop mapping lives. Sanitization (#1299
     /// round 2) happens inside the `push_*` methods themselves, not here.
-    fn record(self, outcome: &mut WalkOutcome, display: PathBuf) {
+    fn record(self, outcome: &mut WalkOutcome, location: &Path, display: PathBuf) {
         match self {
-            Self::Resolvable => outcome.push_ignored_manifest(display),
-            Self::Broken => outcome.push_broken_manifest_symlink(display),
+            Self::Resolvable => outcome.push_ignored_manifest(location, display),
+            Self::Broken => outcome.push_broken_manifest_symlink(location, display),
             Self::Irrelevant => {}
         }
     }

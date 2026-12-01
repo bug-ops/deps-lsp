@@ -338,6 +338,10 @@ fn declares_placeholder_requirement<F: DependencyFormatter>(dep: &F::Dep, format
         .is_some_and(|req| requirement_is_placeholder_for(formatter, dep, req.as_str()))
 }
 
+/// How an advisory's fixed version is spelled for the dependency being hovered: the same
+/// spelling fix planning shows and writes.
+type FixedVersionSpelling<'a> = &'a dyn Fn(&crate::osv::OsvVersion) -> ConcreteVersion;
+
 /// What the deprecation and advisory hover sections are rendered from.
 struct PackageContext<'a, D> {
     dep: &'a D,
@@ -350,10 +354,10 @@ struct PackageContext<'a, D> {
 
 /// Appends the package-level deprecation section and the per-version advisory section, minus
 /// whatever the user's per-package suppression hides.
-fn push_package_context_hover_sections<D: Dependency>(
+fn push_package_context_hover_sections<F: DependencyFormatter>(
     markdown: &mut HoverMarkdown,
-    formatter: &dyn EcosystemFormatter,
-    ctx: PackageContext<'_, D>,
+    formatter: &F,
+    ctx: PackageContext<'_, F::Dep>,
     now: PublishTime,
 ) {
     let PackageContext {
@@ -393,6 +397,7 @@ fn push_package_context_hover_sections<D: Dependency>(
     push_vulnerability_hover_section(
         markdown,
         formatter,
+        &|fixed| formatter.spell_fix_target(dep, formatter.osv_version_to_native(fixed)),
         advisories,
         latest_status,
         versions.lookup_miss_for(key),
@@ -1574,6 +1579,7 @@ fn candidate_vulnerable_line_should_render(
 fn push_vulnerability_hover_section(
     markdown: &mut HoverMarkdown,
     formatter: &dyn EcosystemFormatter,
+    spell_fixed: FixedVersionSpelling<'_>,
     outcome: Option<&ScanOutcome>,
     latest_status: Option<&crate::osv::UpgradeStatus>,
     registry_miss: Option<LookupMiss>,
@@ -1614,10 +1620,10 @@ fn push_vulnerability_hover_section(
                 if has_fixed || has_aliases {
                     markdown.push_static("  ");
                     if let Some(fixed) = advisory.fixed_versions.last().filter(|_| has_fixed) {
-                        // #1423: `fixed_versions` is OSV's wire spelling — convert to this
-                        // ecosystem's native namespace before showing it (Go's mandatory `v`
-                        // prefix is the live-verified symptom otherwise).
-                        let native = formatter.osv_version_to_native(fixed);
+                        // #1423, #2256: `fixed_versions` is OSV's wire spelling — show it as
+                        // fix planning writes it for this dependency (Go's `v` prefix and
+                        // `+incompatible` suffix).
+                        let native = spell_fixed(fixed);
                         markdown.push_static("Fixed in: ");
                         markdown.push_code(native.as_str(), FieldKind::Version);
                     }
@@ -6134,6 +6140,7 @@ mod tests {
         push_vulnerability_hover_section(
             &mut markdown,
             &MOCK_FORMATTER,
+            &|fixed| MOCK_FORMATTER.osv_version_to_native(fixed),
             Some(&outcome),
             Some(&latest),
             None,
@@ -6215,6 +6222,7 @@ mod tests {
         push_vulnerability_hover_section(
             &mut markdown,
             &GO_STYLE_FORMATTER,
+            &|fixed| GO_STYLE_FORMATTER.osv_version_to_native(fixed),
             Some(&outcome),
             None,
             None,
@@ -6249,6 +6257,7 @@ mod tests {
         push_vulnerability_hover_section(
             &mut markdown,
             &crate::test_util::StubFormatter::DEFAULT,
+            &|fixed| crate::test_util::StubFormatter::DEFAULT.osv_version_to_native(fixed),
             Some(&ScanOutcome::Vulnerable(dv)),
             None,
             None,
@@ -6301,6 +6310,7 @@ mod tests {
         push_vulnerability_hover_section(
             &mut markdown,
             &crate::test_util::StubFormatter::DEFAULT,
+            &|fixed| crate::test_util::StubFormatter::DEFAULT.osv_version_to_native(fixed),
             Some(&ScanOutcome::Vulnerable(dv)),
             None,
             None,
@@ -6340,6 +6350,7 @@ mod tests {
         push_vulnerability_hover_section(
             &mut markdown,
             &crate::test_util::StubFormatter::DEFAULT,
+            &|fixed| crate::test_util::StubFormatter::DEFAULT.osv_version_to_native(fixed),
             Some(&ScanOutcome::Vulnerable(dv)),
             None,
             None,
@@ -6380,6 +6391,7 @@ mod tests {
         push_vulnerability_hover_section(
             &mut markdown,
             &crate::test_util::StubFormatter::DEFAULT,
+            &|fixed| crate::test_util::StubFormatter::DEFAULT.osv_version_to_native(fixed),
             Some(&ScanOutcome::Vulnerable(dv)),
             Some(&sibling_only_latest()),
             None,

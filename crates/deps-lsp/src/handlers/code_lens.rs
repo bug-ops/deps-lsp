@@ -7,7 +7,7 @@
 
 use crate::config::DepsConfig;
 use crate::document::{
-    PlannedVersion, PrefetchVisibility, ServerState, SignalsSnapshot, load_document,
+    PlannedRevision, PrefetchVisibility, ServerState, SignalsSnapshot, load_document,
 };
 use deps_core::lsp_helpers::SuppressionSet;
 use deps_core::policy_config::OsvChecks;
@@ -63,7 +63,7 @@ pub(crate) struct UpdateAllInput {
     manifest: Arc<dyn ParsedManifest>,
     content: String,
     snapshot: SignalsSnapshot,
-    version: PlannedVersion,
+    version: PlannedRevision,
 }
 
 impl UpdateAllInput {
@@ -86,7 +86,7 @@ impl UpdateAllInput {
                     manifest,
                     content: doc.content.clone(),
                     snapshot,
-                    version: doc.planned_version()?,
+                    version: doc.revision().planned()?,
                     policy,
                 })
             })
@@ -94,7 +94,7 @@ impl UpdateAllInput {
     }
 
     /// The document version the planned edits apply to.
-    pub(crate) const fn version(&self) -> PlannedVersion {
+    pub(crate) const fn version(&self) -> PlannedRevision {
         self.version
     }
 
@@ -176,31 +176,38 @@ pub async fn handle_code_lens(
         tracing::warn!("URI is not representable as a url::Url: {:?}", uri);
         return vec![];
     };
-    // A failed plan drops only this lens, never the independent pin-to-SHA one below.
     let outdated = update_all_edits(Arc::clone(&input))
         .await
-        .map_or_default(|edits| edits.len());
-    let mut lenses: Vec<CodeLens> =
-        deps_core::lsp_helpers::update_all_lens(outdated, &domain_uri, COMMAND_ID)
-            .into_iter()
-            .collect();
-
+        .map(|edits| edits.len());
     // M4 (#640): the bulk pin-to-SHA lens lives here, not in an ecosystem override, so no
     // override can silently drop it. Same on/off toggle as the pin diagnostic (#633): a
     // lens is permanently rendered, so disabling the flag must suppress it too.
-    if severities.mutable_ref_pin_enabled {
-        let count = input
-            .manifest
-            .collect_pin_all_to_sha_edits(input.versions())
-            .len();
-        lenses.extend(deps_core::lsp_helpers::build_pin_all_to_sha_lens(
-            count,
+    let pin_all = severities.mutable_ref_pin_enabled.then(|| {
+        (
+            input
+                .manifest
+                .collect_pin_all_to_sha_edits(input.versions())
+                .len(),
             ecosystem.pin_all_to_sha_noun(),
-            &domain_uri,
-        ));
-    }
+        )
+    });
 
-    lenses
+    assemble_lenses(outdated, pin_all, &domain_uri)
+}
+
+/// The lenses of one document. A failed update plan (`outdated` is `None`) drops only the
+/// update-all lens, never the independent pin-to-SHA one.
+fn assemble_lenses(
+    outdated: Option<usize>,
+    pin_all: Option<(usize, deps_core::lsp_helpers::PinNoun)>,
+    uri: &url::Url,
+) -> Vec<CodeLens> {
+    let update_all =
+        outdated.and_then(|count| deps_core::lsp_helpers::update_all_lens(count, uri, COMMAND_ID));
+    let pin_all = pin_all.and_then(|(count, noun)| {
+        deps_core::lsp_helpers::build_pin_all_to_sha_lens(count, noun, uri)
+    });
+    update_all.into_iter().chain(pin_all).collect()
 }
 
 #[cfg(test)]
@@ -258,6 +265,34 @@ mod tests {
 
         let result = handle_code_lens(state, params(uri), true, client, config).await;
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn a_failed_update_plan_keeps_the_pin_to_sha_lens() {
+        let uri = deps_core::test_util::test_uri("/test/ci.yml");
+        let noun = deps_core::lsp_helpers::PinNoun {
+            singular: "action",
+            plural: "actions",
+        };
+        let titles = |outdated, pin_all| {
+            assemble_lenses(outdated, pin_all, &uri)
+                .into_iter()
+                .filter_map(|lens| lens.command.map(|command| command.title))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            titles(None, Some((2, noun))),
+            ["Pin 2 actions to commit SHA"]
+        );
+        assert_eq!(
+            titles(Some(1), Some((2, noun))),
+            [
+                "Update 1 outdated dependency",
+                "Pin 2 actions to commit SHA"
+            ]
+        );
+        assert!(titles(None, None).is_empty());
     }
 
     #[cfg(feature = "cargo")]

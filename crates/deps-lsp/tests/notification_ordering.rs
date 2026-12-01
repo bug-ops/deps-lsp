@@ -134,7 +134,11 @@ tokio = { version = "1.0", features = ["full"] }
 fn test_diagnostics_not_blocked_by_unanswered_refresh_requests() {
     let mut client = LspClient::spawn();
 
-    let _init_response = client.initialize();
+    let _init_response = client.initialize_with_capabilities(
+        true,
+        false,
+        Some(serde_json::json!({ "network": { "offline": true } })),
+    );
     client.stop_responding_to_refresh_requests();
     client.clear_notifications();
 

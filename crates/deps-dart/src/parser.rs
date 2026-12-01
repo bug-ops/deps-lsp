@@ -322,15 +322,20 @@ impl FramePayload {
 fn report_wrong_typed_section(
     pending: PendingKey,
     key: &mut Option<MarkedScalar>,
-    wrong: &mut Vec<MarkedScalar>,
-    budget: &mut DependencyBudget,
+    wrong: &mut WrongSections,
 ) {
     if matches!(pending, PendingKey::Section(_))
         && let Some(key) = key.take()
-        && budget.allow()
+        && wrong.budget.allow()
     {
-        wrong.push(key);
+        wrong.keys.push(key);
     }
+}
+
+/// Wrong-typed section keys under their own cap, so a notice never displaces a dependency (#2222).
+struct WrongSections {
+    keys: Vec<MarkedScalar>,
+    budget: DependencyBudget,
 }
 
 /// The generic frame-stack mechanics ([`deps_core::yaml_walk::FrameStack`]) driven by
@@ -373,7 +378,7 @@ struct PubspecReceiver {
     entries: Vec<RawDependency>,
     sdk: Option<String>,
     /// Keys of dependency sections whose value is not a mapping.
-    wrong_sections: Vec<MarkedScalar>,
+    wrong_sections: WrongSections,
     /// Scalar text, style, and tag seen under a YAML anchor (`&name`), keyed by
     /// `yaml-rust2`'s internal anchor id — looked up on `Event::Alias` so an aliased
     /// dependency value (`pkg: *shared`) still resolves to real text instead of being
@@ -427,7 +432,10 @@ impl PubspecReceiver {
             stack: Stack::new(),
             entries: Vec::new(),
             sdk: None,
-            wrong_sections: Vec::new(),
+            wrong_sections: WrongSections {
+                keys: Vec::new(),
+                budget: DependencyBudget::new(cap),
+            },
             anchors: ScalarAnchorTable::new(AnchorLimits::UNBOUNDED),
             event_log: Vec::new(),
             container_anchors: HashMap::new(),
@@ -561,7 +569,7 @@ impl PubspecReceiver {
             && let Some(top) = stack.top_mut()
         {
             let pending = *top.pending_key();
-            report_wrong_typed_section(pending, &mut top.payload.root_key, wrong_sections, budget);
+            report_wrong_typed_section(pending, &mut top.payload.root_key, wrong_sections);
         }
 
         let mut payload = FramePayload {
@@ -725,7 +733,6 @@ impl PubspecReceiver {
                             pending,
                             &mut top.payload.root_key,
                             wrong_sections,
-                            budget,
                         );
                     }
                     FrameRole::Root | FrameRole::Irrelevant => {}
@@ -893,7 +900,6 @@ impl PubspecReceiver {
                             pending,
                             &mut top.payload.root_key,
                             wrong_sections,
-                            budget,
                         );
                     }
                     // `Root` already tried the container-anchor replay above; what is left is
@@ -1144,6 +1150,7 @@ pub fn parse_pubspec_yaml(content: &str, doc_uri: &Url) -> Result<DartParseResul
         .collect();
     let invalid_declarations = receiver
         .wrong_sections
+        .keys
         .into_iter()
         .map(|key| deps_core::InvalidDeclarationOccurrence {
             range: key.range(content, &line_table).unwrap_or_default(),

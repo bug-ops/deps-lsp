@@ -21,14 +21,14 @@ related:
 
 ## Progress
 
-- [ ] T000: `deps_core::position` module + `Dependency`/`ParseResult`/`Ecosystem` trait signatures
-- [ ] T001: `deps-core` internal call sites (`lsp_helpers/*`, `completion.rs`, `dependency_cap.rs`, `ecosystem_registry.rs`, `conformance.rs`, `test_util.rs`, `macros.rs`)
-- [ ] T002: `LockFileCache` keyed on `url::Url` (`lockfile.rs`)
-- [ ] T003: `deps-lsp` boundary — `lsp_types_interop.rs` conversion functions
-- [ ] T004: `deps-lsp` handlers + `document/*` updated to convert at the boundary
-- [ ] T005: `deps-engine::classify::{resolved,fetch,osv}` migrated; `tower-lsp-server` removed from `deps-engine`'s `Cargo.toml`
-- [ ] T006-T019: migrate each of the 14 `deps-<ecosystem>` crates (one task per crate)
-- [ ] T020: CI guard — `deps-engine` dependency tree excludes `tower-lsp-server` (descoped from `deps-cli`, see spec's "Out of Scope")
+- [x] T000: `deps_core::position` module + `Dependency`/`ParseResult`/`Ecosystem` trait signatures
+- [x] T001: `deps-core` internal call sites (`lsp_helpers/*`, `completion.rs`, `dependency_cap.rs`, `ecosystem_registry.rs`, `conformance.rs`, `test_util.rs`, `macros.rs`)
+- [x] T002: `LockFileCache` keyed on `url::Url` (`lockfile.rs`)
+- [x] T003: `deps-lsp` boundary — `lsp_types_interop.rs` conversion functions
+- [x] T004: `deps-lsp` handlers + `document/*` updated to convert at the boundary
+- [x] T005: `deps-engine::classify::{resolved,fetch,osv}` migrated; `tower-lsp-server` removed from `deps-engine`'s `Cargo.toml`
+- [x] T006-T019: migrate each of the 14 `deps-<ecosystem>` crates (one task per crate)
+- [x] T020: CI guard — `deps-engine` dependency tree excludes `tower-lsp-server` (descoped from `deps-cli`, see spec's "Out of Scope")
 - [ ] T021: full check suite + live manual test (≥2 ecosystems) + `CHANGELOG.md` "Breaking" entry for PR A
 - [x] T022: `policy_config`'s 7 structs → `#[non_exhaustive]` + `new()`/`with_*` constructors
 - [x] T023: `PolicyConfig::diff`/`PolicyConfigDiff` + `reparse_scope` rewrite + compile-fail test + `CHANGELOG.md` "Breaking" entry for PR B
@@ -190,8 +190,8 @@ on these types and signatures existing.
 **Context**: FR-004 requires this to be machine-verified, not just true by construction — mirrors the existing #1073/#1079 guard for ecosystem crates not being direct `deps-lsp`/`deps-cli` dependencies. **Descoped from `deps-cli`** (originally FR-005) after discovering during T000 that `deps-cli` already directly uses `ls_types` independent of `deps-core`'s domain model, and that `deps-core` itself keeps `tower-lsp-server` unconditionally for `lsp_helpers` — see spec's "Out of Scope".
 **Spec reference**: [[spec#FR-004]], [[spec#SC-001]]
 **Acceptance criteria**:
-- [ ] New (or extended) CI step running `cargo tree -p deps-engine -e no-dev --depth 1` and failing if `tower-lsp-server` appears — a **direct**-dependency check. Do NOT use a full transitive `cargo tree` grep: `deps-engine` still pulls `tower-lsp-server` transitively via `deps-core` (accepted per spec's descoped FR-005), so a transitive check would always fail
-- [ ] Step documented in `.github/workflows/ci.yml` with a comment linking issue #1071, matching this project's existing convention for such guards, and noting the direct-vs-transitive distinction so a future contributor doesn't "fix" it into a transitive check
+- [x] New (or extended) CI step running `cargo tree -p deps-engine -e no-dev --depth 1` and failing if `tower-lsp-server` appears — a **direct**-dependency check. Do NOT use a full transitive `cargo tree` grep: `deps-engine` still pulls `tower-lsp-server` transitively via `deps-core` (accepted per spec's descoped FR-005), so a transitive check would always fail
+- [x] Step documented in `.github/workflows/ci.yml` with a comment linking issue #1071, matching this project's existing convention for such guards, and noting the direct-vs-transitive distinction so a future contributor doesn't "fix" it into a transitive check
 **Dependencies**: T005, T006-T019 (the tree must actually be clean before the guard is added, or CI red)
 **Files**: `.github/workflows/ci.yml`
 **Complexity**: low

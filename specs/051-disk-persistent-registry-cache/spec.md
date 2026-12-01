@@ -216,7 +216,7 @@ WHEN opening the cache directory on Unix THE SYSTEM SHALL: obtain the probe uid 
 
 ### FR-015
 
-WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`, `Unsupported`, which on Apple targets includes the raw `ENOTSUP` errno; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per disk tier instance naming path and reason (a directory that cannot be resolved warns once per resolution, naming the reason), report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (the `info!` is once per process and target, also across a live `memory` then `disk` toggle; a re-toggle creates a new tier and is a real retry, so it may warn again).
+WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`, `Unsupported`, which on Apple targets includes the raw `ENOTSUP` and `ENXIO` errnos (a full SMB share reports `ENXIO`; the same errno also means a vanished device, so an outage lasting the whole failure budget disables the tier for the session; #2265); `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per disk tier instance naming path and reason (a directory that cannot be resolved warns once per resolution, naming the reason), report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (the `info!` is once per process and target, also across a live `memory` then `disk` toggle; a re-toggle creates a new tier and is a real retry, so it may warn again).
 
 **Priority**: must
 
@@ -301,7 +301,7 @@ Dependency-tree guard: no new `test-util` surface; test admission of loopback ho
 | Older op arrives after a later validation | Dropped (mtime later than `validated_at`) |
 | Clock moved backward or file from the future | `FromFuture`: deleted, miss |
 | Oversize 200 follows a stored smaller one | Old disk copy is in `stale_on_disk`, not read through, removed |
-| ENOSPC, quota, read-only filesystem, unsupported operation | After 8 consecutive persistent failures `Unavailable` for the session, one warn. Known limitation: a full macOS SMB share reports `ENXIO` instead, which counts as transient, so the tier stays on and nothing is warned (#2265) |
+| ENOSPC, quota, read-only filesystem, unsupported operation, Apple `ENXIO` (full SMB share, #2265) | After 8 consecutive persistent failures `Unavailable` for the session, one warn. Trade-off: `ENXIO` also reports a vanished device, so an outage that outlasts the 8-failure budget turns the tier off for the session |
 | Antivirus rename failure on Windows | Transient, never counted |
 | Full flush unsupported (`F_FULLFSYNC` returns `ENOTSUP` on macOS `smbfs`) | Plain `fsync`, then the write continues ([[spec#FR-012]], #2258) |
 | Offline at startup | Disk read is local; `Fresh` and `Revalidate` served |

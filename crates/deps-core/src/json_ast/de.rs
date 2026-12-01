@@ -233,11 +233,7 @@ impl ObjectAccess<'_, '_> {
     /// Rejects properties the visitor left unread, like `serde_json::from_value`.
     fn finish(&self) -> Result<(), AstError> {
         let unread = self.properties.as_slice().len();
-        if unread == 0 {
-            Ok(())
-        } else {
-            Err(de::Error::invalid_length(unread, &"fewer elements in map"))
-        }
+        (unread == 0).ok_or_else(|| de::Error::invalid_length(unread, &"fewer elements in map"))
     }
 }
 

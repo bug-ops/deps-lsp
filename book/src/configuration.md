@@ -276,7 +276,7 @@ Routing through a proxy is weaker than the direct default:
 - **Same-host redirects only.** Cross-host redirects are stopped, so a registry that redirects to a
   CDN host fails to resolve versions.
 
-Blocked or unreachable guarded hosts fail after a **10 second connect timeout**. In the GitHub
+Blocked or unreachable guarded hosts fail after a **15 second connect timeout**. In the GitHub
 Action, set the variable in the step's `env:`.
 
 `GITLAB_TOKEN` is sent only to `gitlab.com`, or to the single host named by the
@@ -568,9 +568,12 @@ Linux kernels, x86_64 clients, real networks, and clients whose clock differs fr
 another user or open to others), the cache stays in memory for that run. A single warning is
 logged; nothing is reported in the editor and `deps-cli` exit codes do not change.
 
-One exception: macOS reports a full SMB share as `Device not configured (os error 6)`, not as a full
-disk. The cache treats that error as temporary, so it logs no warning and stays on disk while its
-writes keep failing ([#2265](https://github.com/bug-ops/deps-lsp/issues/2265)).
+macOS reports a full SMB share as `Device not configured (os error 6)` (`ENXIO`), not as a full
+disk. On macOS the cache treats that error like a full disk: after 8 consecutive failed writes it
+logs one warning and keeps the cache in memory for the rest of the session
+([#2265](https://github.com/bug-ops/deps-lsp/issues/2265)). The same error also means a vanished
+device, so an outage that lasts for 8 consecutive writes turns the disk cache off until you
+restart the server.
 
 ### Slow or unreachable registries
 

@@ -57,14 +57,29 @@ release is not reported as outdated:
 
 | Requirement | Meaning |
 |---|---|
-| `2.19.0` | exactly 2.19.0 |
+| `2.19.0`, `=2.19.0` | exactly 2.19.0 |
 | `2.19.*` | any 2.19 release |
 | `*` | any version |
 | `^2.19` | `>=2.19,<3` |
 | `~2.19` | `>=2.19,<2.20` |
 
-Comma-separated clauses must all hold. `||` unions and space-separated clauses are not read this
-way.
+Clauses separated by a comma or a space must all hold, so `>=2.0 <3` means `>=2.0,<3`; an
+operator followed by a space (`^ 2.19`, `>= 2.0`) stays one clause. `||` or `|` joins alternatives,
+and a version that satisfies any one of them is accepted:
+
+```toml
+[tool.poetry.dependencies]
+urllib3 = "^1.26 || ^2.0"   # 1.26.x or any 2.x
+```
+
+A dependency whose union already admits the latest release is not reported as outdated. A `!=`
+exclusion in any alternative is honored when deps-lsp picks a
+[release-age](../cross-ecosystem/version-diagnostics.md#release-age-holds) fallback version.
+
+A union is never rewritten. One that does not admit the latest release is reported as outdated,
+but "Update N outdated dependencies", `deps-cli update` and the per-line code actions all leave
+the line unchanged, because one version cannot replace the alternatives without dropping some.
+Edit it by hand.
 
 An update keeps a bare, `^` or `~` requirement in its own style. With a latest release of 3.1.4:
 
@@ -78,7 +93,8 @@ click = "~2.1.0"     # becomes "~3.1.4"
 `^` and `~` keep their precision. The full version is written when the shortened one would not
 admit the target (a pre-release, for example) or would repeat the current text, and for a security
 fix or a [release-age](../cross-ecosystem/version-diagnostics.md#release-age-holds) substitute.
-Other shapes, such as `2.19.*`, are rewritten as PEP 440 ranges.
+Other shapes, such as `2.19.*` and multi-clause requirements (comma- or space-separated), are
+rewritten as PEP 440 ranges. An `=2.19.0` pin keeps its spelling (`=3.1.4`).
 
 `Pipfile` strings are read the same way, so `"*"` is never outdated.
 
@@ -99,8 +115,9 @@ because writing the same latest version into each would collapse the split:
 
 - the "Update N outdated dependencies" lens leaves them out;
 - `deps-cli update`, with or without `--security-only`, does not write an outdated or vulnerable
-  one, reports `one of several per-environment constraints; rewriting it would collapse the split`,
-  and exits `1`.
+  one, reports `one of several per-environment constraints; rewriting it would collapse the split`
+  with each constraint's own current value and the target, and exits `1`. If the latest version is
+  flagged by OSV.dev, unverified or fails a safety check, that reason is reported instead.
 
 A per-line code action can still change one constraint, since you choose it explicitly.
 

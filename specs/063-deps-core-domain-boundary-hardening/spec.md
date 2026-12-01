@@ -8,7 +8,7 @@ tags:
   - deps-core
   - architecture
 created: 2026-09-15
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
   - "[[../062-cli-check-mode/architecture-decision]]"

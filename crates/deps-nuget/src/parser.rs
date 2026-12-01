@@ -1009,14 +1009,7 @@ mod tests {
         assert_eq!(dep.name_range.start.line, 2);
     }
 
-    fn reported(
-        result: &impl deps_core::ParseResult,
-    ) -> Vec<(String, deps_core::InvalidDeclarationReason)> {
-        deps_core::ParseResult::invalid_declarations(result)
-            .into_iter()
-            .map(|occurrence| (occurrence.key, occurrence.reason))
-            .collect()
-    }
+    use deps_core::test_util::reported;
 
     #[test]
     fn test_package_elements_without_a_name_are_reported_but_amending_ones_are_not() {

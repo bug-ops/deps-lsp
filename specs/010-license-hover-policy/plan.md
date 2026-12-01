@@ -7,7 +7,7 @@ tags:
   - license
   - hover
 created: 2026-09-08
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[MOC-specs]]"

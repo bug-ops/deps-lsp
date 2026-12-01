@@ -10,6 +10,7 @@ use super::{
     Companion, Invocation, IoOperation, LockfileOutcome, NotApplicableReason, PinCheck, Program,
     RegenerationError, Session, UnsupportedReason, arg_pair, unsupported,
 };
+use crate::dir_path::dir_or_dot;
 
 /// Distinguishes the scratch directories of one process.
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -47,16 +48,6 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-/// `path`, or `.` when the manifest sits at the repository root and its display directory is
-/// empty, so an error message never names an empty path.
-fn non_empty_or_dot(path: PathBuf) -> PathBuf {
-    if path.is_empty() {
-        PathBuf::from(".")
-    } else {
-        path
     }
 }
 
@@ -172,7 +163,8 @@ impl Session<'_> {
                 source,
             }
         };
-        let manifest_dir_shown = non_empty_or_dot(self.display_lock_path(self.manifest_dir).shown);
+        let manifest_dir_shown = self.display_lock_path(self.manifest_dir).shown;
+        let manifest_dir_shown = dir_or_dot(&manifest_dir_shown).to_path_buf();
         let scratch = Scratch::create(self.manifest_dir).map_err(io_failed(
             IoOperation::CreateScratchDirectory,
             &manifest_dir_shown,
@@ -264,17 +256,9 @@ fn swap_vendor(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use super::{IoOperation, non_empty_or_dot, swap_vendor, vendored_version};
+    use super::{IoOperation, swap_vendor, vendored_version};
 
     const MODULES: &str = "# golang.org/x/text v0.31.0\n## explicit; go 1.24\ngolang.org/x/text/unicode\n# example.com/dep v1.0.0 => ../dep\n## explicit; go 1.21\nexample.com/dep\n";
-
-    #[test]
-    fn an_empty_display_directory_is_shown_as_dot() {
-        assert_eq!(non_empty_or_dot(PathBuf::new()), PathBuf::from("."));
-        assert_eq!(non_empty_or_dot(PathBuf::from("sub")), PathBuf::from("sub"));
-    }
 
     #[test]
     fn a_failed_second_rename_reports_the_move_into_place_and_restores_the_old_tree() {

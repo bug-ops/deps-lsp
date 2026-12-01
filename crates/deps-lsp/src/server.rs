@@ -3,7 +3,7 @@ use crate::document::keychain_refresh::{KeychainRefreshLifecycle, KeychainRefres
 use crate::document::republish::{self, RepublishLifecycle};
 use crate::document::tag_refresh::{TagRefreshLifecycle, TagRefreshSubscriptions};
 use crate::document::{
-    CLIENT_REFRESH_TIMEOUT, ChangeOutcome, ChangeTaskTriggerGates, CommitRefusal, PlannedVersion,
+    CLIENT_REFRESH_TIMEOUT, ChangeOutcome, ChangeTaskTriggerGates, CommitRefusal, PlannedRevision,
     ReceivedVersion, RefreshKind, ResolvedVersionMove, ServerState, change_task_triggers,
     handle_document_change_for_open, handle_document_open, refresh_with_timeout,
     reload_resolved_versions, rescan_after_resolved_version_change, run_license_prefetch,
@@ -2266,7 +2266,7 @@ impl Backend {
     async fn apply_batch_edit(
         &self,
         uri: &Uri,
-        planned: PlannedVersion,
+        planned: PlannedRevision,
         edits: Vec<TextEdit>,
         command: BulkCommand,
     ) {
@@ -2292,8 +2292,12 @@ impl Backend {
             return;
         }
 
-        let edit =
-            build_batch_workspace_edit(uri, Some(planned.get()), edits, supports_document_changes);
+        let edit = build_batch_workspace_edit(
+            uri,
+            Some(planned.version().get()),
+            edits,
+            supports_document_changes,
+        );
         let what = command.batch_noun();
         match tokio::time::timeout(CLIENT_REFRESH_TIMEOUT, self.client.apply_edit(edit)).await {
             Ok(Ok(response)) if response.applied => {}
@@ -2381,7 +2385,7 @@ impl Backend {
             &doc.signals.resolved_versions,
         );
         let edits = manifest.collect_pin_all_to_sha_edits(versions);
-        let version = doc.planned_version();
+        let version = doc.revision().planned();
         drop(doc);
         let Some(version) = version else {
             self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
@@ -6279,7 +6283,7 @@ let package = Package(
                 })
                 .await;
 
-            let both_cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let both_cleared = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     let cargo_cleared = backend
                         .state

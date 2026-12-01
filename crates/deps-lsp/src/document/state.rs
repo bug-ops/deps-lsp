@@ -306,6 +306,33 @@ pub(crate) struct DocumentRevision {
     planned: Option<PlannedVersion>,
 }
 
+impl DocumentRevision {
+    /// The revision as a bulk-edit plan basis; `None` without a client version.
+    pub(crate) fn planned(self) -> Option<PlannedRevision> {
+        self.planned.map(|version| PlannedRevision {
+            epoch: self.epoch,
+            version,
+        })
+    }
+}
+
+/// The open and committed client version a bulk edit was planned against.
+///
+/// The version number alone cannot tell a plan from an earlier open of the same URI apart from
+/// one for the current open, since clients commonly restart at version 1 after a reopen (#2235).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlannedRevision {
+    epoch: OpenEpoch,
+    version: PlannedVersion,
+}
+
+impl PlannedRevision {
+    /// The document version carried by the edit sent to the client.
+    pub(crate) const fn version(self) -> PlannedVersion {
+        self.version
+    }
+}
+
 /// Outcome of [`ServerState::settle_pending_change`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingChange {
@@ -2281,27 +2308,30 @@ impl ServerState {
         self.received_versions.remove(uri);
     }
 
-    /// Whether edits planned at `planned` still apply to the client's buffer: that version is
-    /// still the committed one and the client has announced no newer one.
-    pub(crate) fn is_plan_current(&self, uri: &Uri, planned: PlannedVersion) -> bool {
+    /// Whether edits planned at `planned` still apply to the client's buffer: it is the same open,
+    /// that version is still the committed one and the client has announced no newer one.
+    pub(crate) fn is_plan_current(&self, uri: &Uri, planned: PlannedRevision) -> bool {
         let committed = self.with_document(uri, DocumentState::planned_version);
-        committed.flatten() == Some(planned)
+        self.capture_open_epoch(uri) == Some(planned.epoch)
+            && committed.flatten() == Some(planned.version)
             && self
                 .received_versions
                 .get(uri)
-                .is_none_or(|received| !planned.is_behind(*received))
+                .is_none_or(|received| !planned.version.is_behind(*received))
     }
 
     /// Whether edits computed from the text captured as `revision` still apply.
     ///
     /// A closed document never does.
     pub(crate) fn is_revision_current(&self, uri: &Uri, revision: DocumentRevision) -> bool {
-        // TODO(#2239): a version-less snapshot misses a `didOpen` that is still parsing.
-        self.capture_open_epoch(uri) == Some(revision.epoch)
-            && match revision.planned {
-                Some(version) => self.is_plan_current(uri, version),
-                None => self.with_document(uri, DocumentState::planned_version) == Some(None),
+        match revision.planned() {
+            Some(planned) => self.is_plan_current(uri, planned),
+            None => {
+                self.capture_open_epoch(uri) == Some(revision.epoch)
+                    && self.with_document(uri, DocumentState::planned_version) == Some(None)
+                    && !self.received_versions.contains_key(uri)
             }
+        }
     }
 
     /// Waits, at most `timeout`, until the committed text of `uri` is the newest one received.
@@ -4468,6 +4498,52 @@ mod tests {
                 DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
             reopened.set_version(Some(1));
             state.update_document(uri.clone(), reopened);
+            assert!(!state.is_revision_current(&uri, captured));
+        }
+
+        /// #2235: a plan from an earlier open is refused although the new open restarted at the
+        /// same version number.
+        #[test]
+        fn plan_from_an_earlier_open_is_refused_after_a_reopen_at_the_same_version() {
+            let (state, uri) = state_at_version(Some(1));
+            let planned = revision(&state, &uri).planned().expect("versioned");
+            assert!(state.is_plan_current(&uri, planned));
+
+            state.remove_document(&uri);
+            state.forget_received_version(&uri);
+            let mut reopened =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            reopened.set_version(Some(1));
+            state.update_document(uri.clone(), reopened);
+
+            assert!(!state.is_plan_current(&uri, planned));
+            let fresh = revision(&state, &uri).planned().expect("versioned");
+            assert!(state.is_plan_current(&uri, fresh));
+        }
+
+        #[test]
+        fn versionless_revision_has_no_plan_basis() {
+            let (state, uri) = state_at_version(None);
+            assert!(revision(&state, &uri).planned().is_none());
+        }
+
+        /// #2239: a disk-loaded document is not current while a `didOpen` version is recorded
+        /// and not yet committed; a snapshot of the committed open is.
+        #[test]
+        fn versionless_revision_is_superseded_by_a_received_version() {
+            let (state, uri) = state_at_version(None);
+            let captured = revision(&state, &uri);
+            assert!(state.is_revision_current(&uri, captured));
+
+            state.record_received_version(&uri, ReceivedVersion::new(1));
+            assert!(!state.is_revision_current(&uri, captured));
+
+            let mut opened =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            opened.set_version(Some(1));
+            state.update_document(uri.clone(), opened);
+            let committed = revision(&state, &uri);
+            assert!(state.is_revision_current(&uri, committed));
             assert!(!state.is_revision_current(&uri, captured));
         }
 

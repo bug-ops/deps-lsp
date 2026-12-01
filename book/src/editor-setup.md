@@ -148,9 +148,8 @@ to each dependency, install the third-party
 
 ## Emacs (`lsp-mode`)
 
-A first-party `lsp-mode` client is tracked in
-[#712](https://github.com/bug-ops/deps-lsp/issues/712); until it ships, register `deps-lsp`
-manually as an add-on server:
+`lsp-mode` has no built-in `deps-lsp` client yet, so register `deps-lsp` manually as an
+add-on server:
 
 ```elisp
 (with-eval-after-load 'lsp-mode

@@ -12,6 +12,7 @@ pub use deps_core::parser::DependencySource;
 /// # Examples
 ///
 /// ```no_run
+/// # use std::assert_matches;
 /// use deps_cargo::DependencySource;
 /// use deps_cargo::parse_cargo_toml;
 /// use url::Url;
@@ -22,7 +23,7 @@ pub use deps_core::parser::DependencySource;
 /// let dep = &result.dependencies[0];
 ///
 /// assert_eq!(dep.name, "serde");
-/// assert!(matches!(dep.source, DependencySource::Registry));
+/// assert_matches!(dep.source, DependencySource::Registry);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,10 +93,11 @@ pub(crate) enum CustomRegistryOrigin {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_cargo::types::CargoDependencySection;
 ///
 /// let section = CargoDependencySection::Dependencies;
-/// assert!(matches!(section, CargoDependencySection::Dependencies));
+/// assert_matches!(section, CargoDependencySection::Dependencies);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,7 +10,7 @@ tags:
   - nuget
 created: 2026-09-04
 updated: 2026-09-04
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
   - "[[MOC-specs]]"

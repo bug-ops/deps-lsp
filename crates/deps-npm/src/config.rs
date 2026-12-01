@@ -388,7 +388,7 @@ pub(crate) struct NpmrcNative {
 fn unquote(value: &str) -> &str {
     ['"', '\'']
         .into_iter()
-        .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+        .find_map(|quote| value.strip_circumfix(quote, quote))
         .unwrap_or(value)
 }
 

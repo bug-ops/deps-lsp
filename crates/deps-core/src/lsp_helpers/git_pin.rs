@@ -125,10 +125,11 @@ pub fn git_commit_rewrite(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::{CandidateTagSource, GitPinView, git_candidate_tag_source};
 ///
 /// let source = git_candidate_tag_source(GitPinView::Other, None);
-/// assert!(matches!(source, CandidateTagSource::NotYetIndexed));
+/// assert_matches!(source, CandidateTagSource::NotYetIndexed);
 /// ```
 #[must_use]
 pub fn git_candidate_tag_source(

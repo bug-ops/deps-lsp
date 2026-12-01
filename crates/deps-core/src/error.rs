@@ -485,10 +485,11 @@ pub enum DepsError {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::{DepsError, InvalidPackageName};
     ///
     /// let err: DepsError = InvalidPackageName::new("module path is empty").into();
-    /// assert!(matches!(err, DepsError::InvalidPackageName(_)));
+    /// assert_matches!(err, DepsError::InvalidPackageName(_));
     /// ```
     #[error("invalid package name: {0}")]
     InvalidPackageName(#[from] InvalidPackageName),
@@ -767,10 +768,11 @@ impl DepsError {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::{DepsError, RateLimitEvidence};
     ///
     /// let err = DepsError::rate_limited("set MY_TOKEN to increase the limit", RateLimitEvidence::Inferred);
-    /// assert!(matches!(err, DepsError::RateLimited { verified: RateLimitEvidence::Inferred, .. }));
+    /// assert_matches!(err, DepsError::RateLimited { verified: RateLimitEvidence::Inferred, .. });
     /// ```
     #[must_use]
     pub fn rate_limited(message: impl Into<String>, verified: RateLimitEvidence) -> Self {
@@ -794,10 +796,11 @@ impl DepsError {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::DepsError;
     ///
     /// let err = DepsError::parse_error("Cargo.toml", &"duplicate key: `serde`");
-    /// assert!(matches!(err, DepsError::ParseError { .. }));
+    /// assert_matches!(err, DepsError::ParseError { .. });
     /// ```
     #[must_use]
     pub fn parse_error(file_type: impl Into<String>, source: &dyn std::fmt::Display) -> Self {
@@ -1054,10 +1057,11 @@ impl DepsError {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::DepsError;
     ///
     /// let halted = DepsError::RecentlyFailed.into_chain_halt();
-    /// assert!(matches!(halted, DepsError::ChainResolutionHalted));
+    /// assert_matches!(halted, DepsError::ChainResolutionHalted);
     /// ```
     #[must_use]
     pub fn into_chain_halt(self) -> Self {

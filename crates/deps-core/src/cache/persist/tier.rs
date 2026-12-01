@@ -418,7 +418,7 @@ pub(super) enum WriteFailure {
 
 impl WriteFailure {
     pub(super) fn of(error: &io::Error) -> Self {
-        if is_unsupported(error) {
+        if is_unsupported(error) || is_device_not_configured(error) {
             return Self::Persistent;
         }
         match error.kind() {
@@ -428,6 +428,26 @@ impl WriteFailure {
             _ => Self::Transient,
         }
     }
+}
+
+/// Apple's report for a write to a full SMB share (`ENXIO`), which std leaves uncategorized.
+///
+/// Trade-off: the same errno also means a vanished device, so an outage that outlasts the
+/// failure budget turns the disk tier off for the session.
+fn is_device_not_configured(error: &io::Error) -> bool {
+    #[cfg(target_vendor = "apple")]
+    const FULL_SHARE_ERRNO: Option<i32> = Some(libc::ENXIO);
+    #[cfg(not(target_vendor = "apple"))]
+    const FULL_SHARE_ERRNO: Option<i32> = None;
+    FULL_SHARE_ERRNO.is_some() && error.raw_os_error() == FULL_SHARE_ERRNO
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn full_smb_share_enxio_is_a_persistent_write_failure() {
+    let error = io::Error::from_raw_os_error(libc::ENXIO);
+
+    assert_eq!(WriteFailure::of(&error), WriteFailure::Persistent);
 }
 
 enum ApplyError {

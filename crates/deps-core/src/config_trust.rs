@@ -471,6 +471,7 @@ fn windows_has_placeholder(raw: &str) -> bool {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::config_trust::{ConfigTier, EnvVarSyntax, expand_env_vars};
 /// use zeroize::Zeroizing;
 ///
@@ -485,10 +486,10 @@ fn windows_has_placeholder(raw: &str) -> bool {
 ///     panic!("lookup must not be called for a project-tier value")
 /// })
 /// .unwrap_err();
-/// assert!(matches!(
+/// assert_matches!(
 ///     err,
 ///     deps_core::config_trust::EnvExpansionError::NotAllowedInProjectTier
-/// ));
+/// );
 /// ```
 pub fn expand_env_vars(
     raw: &str,

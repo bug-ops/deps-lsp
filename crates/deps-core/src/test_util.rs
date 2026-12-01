@@ -88,6 +88,18 @@ pub fn test_uri(unix_path: &str) -> url::Url {
     url::Url::from_file_path(path).expect("test_uri: fixture path must be a valid file URL")
 }
 
+/// The `(key, reason)` pair of every invalid declaration `result` reports, in report order.
+#[must_use]
+pub fn reported(
+    result: &impl crate::ParseResult,
+) -> Vec<(String, crate::InvalidDeclarationReason)> {
+    result
+        .invalid_declarations()
+        .into_iter()
+        .map(|occurrence| (occurrence.key, occurrence.reason))
+        .collect()
+}
+
 /// Runs [`crate::lsp_helpers::fallback_edit_excludes_newer`] end to end against a real ecosystem.
 ///
 /// Parses `content`, locates the dependency named `dep_name`, renders the edit for `fallback`

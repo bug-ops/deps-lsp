@@ -8,7 +8,7 @@ tags:
   - deps-cli
   - architecture
 created: 2026-09-15
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[constitution]]"

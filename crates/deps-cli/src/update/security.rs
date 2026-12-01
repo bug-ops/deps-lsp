@@ -2723,6 +2723,40 @@ mod tests {
         );
     }
 
+    /// A `latest` whose publish time was lost is held by itself; its dated older sibling is not.
+    #[test]
+    fn test_cooldown_held_versions_holds_a_latest_whose_publish_time_was_lost() {
+        let key = PackageKey::new(
+            &PackageName::new("lodash"),
+            &NO_COMPILE_REQUIREMENT_FORMATTER,
+        );
+        let mut analysis = test_analysis(HashMap::new(), HashSet::new());
+        let old =
+            deps_core::PublishTime::from_unix_secs(analysis.now.as_unix_secs() - 100 * 86_400);
+        let versions = PackageVersions::new(
+            ConcreteVersion::new("1.0.1"),
+            std::sync::Arc::from(vec![
+                ConcreteVersion::new("1.0.1"),
+                ConcreteVersion::new("1.0.0"),
+            ]),
+        )
+        .with_release_ages(std::sync::Arc::from(vec![
+            deps_core::ReleaseAge::Missing(deps_core::MissingPublishTime::LookupCut),
+            deps_core::ReleaseAge::Dated(old),
+        ]));
+        analysis
+            .cached_versions
+            .insert(key.normalized().clone(), versions);
+
+        assert_eq!(
+            cooldown_held_versions(&analysis, &key, deps_core::FreshnessSettings::default()),
+            vec![crate::update::HeldRelease {
+                version: ConcreteVersion::new("1.0.1"),
+                cause: crate::update::HoldCause::PublishTimeUnknown,
+            }]
+        );
+    }
+
     /// Without per-version times an active GOSSIP finding still holds a non-latest version.
     #[test]
     fn test_cooldown_held_versions_applies_gossip_to_a_non_latest_version() {

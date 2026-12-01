@@ -135,12 +135,20 @@ the cooldown does not hold them.
 
 The lookup is bounded for each module:
 
-- it walks newest first and stops at the first version older than the cooldown window;
+- it walks newest first. Version order is not publish order, so after the first version older
+  than the cooldown window it dates the next four stable versions as well (a backport for an
+  older minor line sorts just below that point), then stops;
 - it sends at most 16 requests (cached answers do not count);
 - it stops at four fifths of [`cache.fetch_timeout_secs`](../configuration.md), counted from the
   start of the version fetch, including the version list and any earlier `GOPROXY` hops: 4 s at
   the 5 s default, 800 ms at the 1 s minimum (a lookup without a fetch timeout gets 800 ms);
-- a failed or timed-out request ends it.
+- a failed or timed-out request ends it; inside the four-version window it marks only the rest of
+  that window as unchecked.
+
+**Limit.** A backport more than four stable versions below the first old version is never dated.
+Only the per-version "Update to" code actions can offer it, without a date check; the bulk
+updates ("Update N outdated dependencies", `deps-cli update`) target the newest eligible version
+and are not affected.
 
 The lookup can lengthen the fetch of a module that is not cached yet, up to that limit. A later
 refresh gets further because the answers are cached.

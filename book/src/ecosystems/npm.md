@@ -403,10 +403,9 @@ npm's freshness signal (gated by `freshness.enabled`, default `true`) issues an 
 additional full-packument fetch** per package, not a marginal delta — the abbreviated
 packument `get_versions` already fetches carries no publish dates, so freshness attaches a
 separately-fetched, TTL'd (1 hour) `{version: date}` map derived from the full packument's
-`time` field instead. npm is the one ecosystem in this project where `freshness.enabled:
-false` genuinely removes a whole request per hover/completion round, not just a conditional
-revalidation. See [NuGet](nuget.md#release-freshness-coverage) for the other half of this
-shared signal.
+`time` field instead. Setting `freshness.enabled: false` removes that whole request per
+hover/completion round, not just a conditional revalidation. See
+[NuGet](nuget.md#release-freshness-coverage) for the other half of this shared signal.
 
 The freshness cooldown asks for publish times from `registry.npmjs.org` and from a registry you
 declared yourself: a URL your `~/.npmrc` declares, including a project `.npmrc` URL equal to one.

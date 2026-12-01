@@ -8,7 +8,7 @@ tags:
   - security
   - npm
 created: 2026-09-02
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[023-cargo-custom-registries/plan|023-cargo-custom-registries plan]]"

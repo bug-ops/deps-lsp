@@ -140,14 +140,15 @@ impl CandidateTagSource {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use std::sync::Arc;
     /// use deps_core::lsp_helpers::{CandidateTagSource, SiblingScope, TagIndex};
     ///
     /// let source = CandidateTagSource::commit_pin(Arc::new(TagIndex::default()));
-    /// assert!(matches!(
+    /// assert_matches!(
     ///     source,
     ///     CandidateTagSource::Indexed { scope: SiblingScope::WholeCommit, .. }
-    /// ));
+    /// );
     /// ```
     #[must_use]
     pub const fn commit_pin(index: Arc<TagIndex>) -> Self {
@@ -163,14 +164,15 @@ impl CandidateTagSource {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use std::sync::Arc;
     /// use deps_core::lsp_helpers::{CandidateTagSource, SiblingScope, TagIndex};
     ///
     /// let source = CandidateTagSource::tag_pin(Arc::new(TagIndex::default()));
-    /// assert!(matches!(
+    /// assert_matches!(
     ///     source,
     ///     CandidateTagSource::Indexed { scope: SiblingScope::WholeCommit, .. }
-    /// ));
+    /// );
     /// ```
     #[must_use]
     pub const fn tag_pin(index: Arc<TagIndex>) -> Self {
@@ -257,10 +259,11 @@ impl CandidateTagSource {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::lsp_helpers::CandidateTagSource;
     ///
     /// let merged = CandidateTagSource::NotTagBased.merge(CandidateTagSource::NotYetIndexed);
-    /// assert!(matches!(merged, CandidateTagSource::NotYetIndexed));
+    /// assert_matches!(merged, CandidateTagSource::NotYetIndexed);
     /// ```
     #[must_use]
     pub fn merge(self, other: Self) -> Self {

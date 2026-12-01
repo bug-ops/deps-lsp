@@ -376,9 +376,15 @@ jobs:
       - name: Guard against assert!(matches!(..)) in tests
         # `assert_matches!` (std, 1.96) prints the value's Debug on failure; the
         # multi-line form (rustfmt splits long calls) is why this uses a -z PCRE.
-        # Doc-comment lines are exempt.
+        # Plain `//` comments are exempt; `///` and `//!` doc examples are checked,
+        # with a second pass over the prefix-stripped doc lines so a call that
+        # rustfmt split across `///` lines is still caught.
         run: |
-          hits=$(grep -rPzl --include='*.rs' --exclude-dir=deps-zed '(?m)^(?!\s*//)[^\n]*assert!\(\s*matches!\(' crates | tr '\0' '\n')
+          hits=$(grep -rPzl --include='*.rs' --exclude-dir=deps-zed '(?m)^(?!\s*//(?![/!]))[^\n]*assert!\(\s*matches!\(' crates | tr '\0' '\n')
+          doc_hits=$(grep -rl --include='*.rs' --exclude-dir=deps-zed -E '^\s*//[/!]' crates | while read -r f; do
+            if sed -n -E 's,^[[:space:]]*//[/!] ?,,p' "$f" | grep -Pzq 'assert!\(\s*matches!\('; then echo "$f"; fi
+          done)
+          hits=$(printf '%s\n%s\n' "$hits" "$doc_hits" | sed '/^$/d' | sort -u)
           if [ -n "$hits" ]; then
             echo "::error::use assert_matches! (import it with use std::assert_matches;) instead of assert!(matches!(..)); debug_assert!(matches!(..)) and production code are flagged too:"
             echo "$hits"
@@ -1297,7 +1303,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.workflows == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1317,7 +1323,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check with MSRV
-        run: cargo check --workspace --all-features
+        run: cargo check --workspace --all-features --all-targets
 
   benchmark:
     name: Check Benchmarks

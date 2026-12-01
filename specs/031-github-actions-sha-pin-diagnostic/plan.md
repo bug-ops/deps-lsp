@@ -7,7 +7,7 @@ tags:
   - github-actions
   - security
 created: 2026-09-02
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[constitution]]"

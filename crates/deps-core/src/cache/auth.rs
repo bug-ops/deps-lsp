@@ -263,15 +263,11 @@ impl<'a> RequestAuth<'a> {
     pub(super) fn ensure_within(&self, url: &str, prefix: &TrustedPrefix) -> Result<()> {
         match self {
             Self::Anonymous { .. } => Ok(()),
-            Self::Credential { .. } => {
-                if Url::parse(url).is_ok_and(|parsed| prefix.permits(&parsed)) {
-                    Ok(())
-                } else {
-                    Err(DepsError::CredentialOutsideTrustedPrefix {
-                        url: RedactedUrl::new(url),
-                    })
-                }
-            }
+            Self::Credential { .. } => Url::parse(url)
+                .is_ok_and(|parsed| prefix.permits(&parsed))
+                .ok_or_else(|| DepsError::CredentialOutsideTrustedPrefix {
+                    url: RedactedUrl::new(url),
+                }),
         }
     }
 

@@ -8,6 +8,7 @@ use deps_core::position::Range;
 /// # Examples
 ///
 /// ```no_run
+/// # use std::assert_matches;
 /// use deps_composer::parser::parse_composer_json;
 /// use deps_composer::types::ComposerSection;
 /// use url::Url;
@@ -18,7 +19,7 @@ use deps_core::position::Range;
 /// let dep = &result.dependencies[0];
 ///
 /// assert_eq!(dep.name, "symfony/console");
-/// assert!(matches!(dep.section, ComposerSection::Require));
+/// assert_matches!(dep.section, ComposerSection::Require);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,10 +61,11 @@ deps_core::impl_dependency!(ComposerDependency {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_composer::types::ComposerSection;
 ///
 /// let section = ComposerSection::Require;
-/// assert!(matches!(section, ComposerSection::Require));
+/// assert_matches!(section, ComposerSection::Require);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,7 +8,7 @@ tags:
   - deps-cli
   - security
 created: 2026-09-16
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
 ---

@@ -321,17 +321,17 @@ fn check_berry_metadata(doc: &Yaml) -> Result<()> {
             ),
         )
     })?;
-    if (MIN_BERRY_METADATA_VERSION..=MAX_BERRY_METADATA_VERSION).contains(&version) {
-        Ok(())
-    } else {
-        Err(lockfile_parse_error(
-            FILE_TYPE,
-            &format!(
-                "unsupported __metadata.version '{version}' (supported \
-             {MIN_BERRY_METADATA_VERSION}..={MAX_BERRY_METADATA_VERSION})"
-            ),
-        ))
-    }
+    (MIN_BERRY_METADATA_VERSION..=MAX_BERRY_METADATA_VERSION)
+        .contains(&version)
+        .ok_or_else(|| {
+            lockfile_parse_error(
+                FILE_TYPE,
+                &format!(
+                    "unsupported __metadata.version '{version}' (supported \
+                 {MIN_BERRY_METADATA_VERSION}..={MAX_BERRY_METADATA_VERSION})"
+                ),
+            )
+        })
 }
 
 fn parse_berry(content: &str) -> Result<ResolvedPackages> {

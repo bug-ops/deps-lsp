@@ -3819,6 +3819,55 @@ mod tests {
             [("v1.117.0", SHA_V117), ("v1.120.0", SHA_V120)]
         }
 
+        /// A held `latest` is not replaced by an older release through the update-all lens: with
+        /// the production reparse, GitLab CI has no requirement model to verify a substitute
+        /// against, so nothing is written (`update_all` above passes no reparse).
+        #[tokio::test]
+        async fn test_update_all_writes_no_substitute_for_a_held_latest() {
+            let content = project_pin("v1.117.0");
+            let mut fixture = CommentFixture::new(&content, &v117_v120_tags(), "v1.120.0").await;
+            let now = deps_core::PublishTime::now();
+            let held = deps_core::PackageVersions::new(
+                deps_core::ConcreteVersion::new("v1.120.0"),
+                Arc::from(vec![
+                    deps_core::ConcreteVersion::new("v1.120.0"),
+                    deps_core::ConcreteVersion::new("v1.117.0"),
+                ]),
+            )
+            .with_published_at(deps_core::PublishTime::from_unix_secs(
+                now.as_unix_secs() - 60,
+            ))
+            .with_cooldown_fallback(deps_core::lsp_helpers::CooldownFallback::new(
+                deps_core::ConcreteVersion::new("v1.117.0"),
+                deps_core::PublishTime::from_unix_secs(now.as_unix_secs() - 100 * 86_400),
+            ));
+            for versions in fixture.cached.values_mut() {
+                *versions = held.clone();
+            }
+            let erased: Arc<dyn deps_core::Ecosystem> =
+                Arc::new(GitlabCiEcosystem::new(Arc::new(HttpCache::new())));
+            let reparse = deps_core::edit::EcosystemReparse {
+                ecosystem: &erased,
+                uri: &fixture.uri,
+            };
+            let resolved = std::collections::HashMap::new();
+            let update_all = |freshness| {
+                deps_core::lsp_helpers::collect_update_all_edits(
+                    &fixture.parse_result,
+                    &fixture.content,
+                    deps_core::VersionData::new(&fixture.cached, &resolved),
+                    freshness,
+                    &fixture.eco.formatter,
+                    &reparse,
+                )
+            };
+
+            let unheld = update_all(deps_core::FreshnessSettings::Disabled);
+            assert_eq!(unheld.len(), 1, "{unheld:?}");
+            let held = update_all(deps_core::FreshnessSettings::default());
+            assert!(held.is_empty(), "{held:?}");
+        }
+
         /// #1743: updating a commented SHA `ref:` to `v1.120.0` rewrites the SHA and the trailing
         /// comment in one edit, and the result is stable (not outdated again). The code action
         /// builds its text through the same `replacement_text` path as update-all, but also

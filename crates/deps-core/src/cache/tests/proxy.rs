@@ -157,7 +157,6 @@ fn test_proxy_route_table() {
 
 #[test]
 fn test_connect_timeout_is_shorter_than_the_request_timeout() {
-    const { assert!(HTTP_CONNECT_TIMEOUT_SECS == 10) };
     const { assert!(HTTP_CONNECT_TIMEOUT_SECS < HTTP_TIMEOUT_SECS) };
 }
 
@@ -278,6 +277,6 @@ async fn test_pinned_tier_preflight_refuses_a_private_target_before_the_proxy() 
 fn test_connect_timeout_is_applied_to_the_shared_client_builder() {
     let builder = base_client_builder(&ProxyRoute::Bypass);
     let debug = format!("{builder:?}");
-    assert!(debug.contains("connect_timeout: 10s"), "{debug}");
+    assert!(debug.contains("connect_timeout: 15s"), "{debug}");
     assert!(debug.contains("timeout: 30s"), "{debug}");
 }

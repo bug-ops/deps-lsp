@@ -1,5 +1,6 @@
-//! Reading of a declared requirement string as a PEP 440 specifier set, accepting the Poetry
-//! shapes (`2.1.0`, `1.2.*`, `*`, `^1.2`, `~1.2`) that PEP 440 does not know.
+//! Reading of a declared requirement string as PEP 440 specifier sets, accepting the Poetry
+//! shapes (`2.1.0`, `=2.1.0`, `1.2.*`, `*`, `^1.2`, `~1.2`, space-separated clauses and `||`
+//! unions) that PEP 440 does not know.
 //!
 //! The translation follows `poetry-core`'s `constraints.version.parser`. No dialect flag is
 //! needed for PEP 621 and `requirements.txt`: those shapes fail PEP 508 parsing there, so they
@@ -16,6 +17,8 @@ enum Term {
     Any,
     /// A bare `1.2.3`, an exact requirement.
     Exact(Version),
+    /// `=1.2.3`, Poetry's single-equals spelling of an exact requirement.
+    EqualsSign(Version),
     /// A bare `1.2.*`
     Prefix(Version),
     /// `^1.2.3`: up to the next change of the leftmost non-zero segment.
@@ -48,6 +51,11 @@ impl Term {
         if let Ok(version) = Version::from_str(term) {
             return Some(Self::Exact(version));
         }
+        if let Some(rest) = term.strip_prefix('=')
+            && let Ok(version) = Version::from_str(rest.trim())
+        {
+            return Some(Self::EqualsSign(version));
+        }
         VersionSpecifier::from_str(term).ok().map(Self::Specifier)
     }
 
@@ -55,7 +63,9 @@ impl Term {
     fn into_specifiers(self) -> Option<Vec<VersionSpecifier>> {
         Some(match self {
             Self::Any => Vec::new(),
-            Self::Exact(version) => vec![VersionSpecifier::equals_version(version)],
+            Self::Exact(version) | Self::EqualsSign(version) => {
+                vec![VersionSpecifier::equals_version(version)]
+            }
             Self::Prefix(version) => {
                 vec![VersionSpecifier::from_version(Operator::EqualStar, version).ok()?]
             }
@@ -104,6 +114,8 @@ fn tilde_upper_bound(version: &Version) -> Option<Version> {
 pub(crate) enum RewriteShape {
     /// A bare version.
     Exact,
+    /// `=` followed by a version.
+    EqualsSign,
     /// A single `^` clause, with the version it names.
     Caret(Version),
     /// A single `~` clause, with the version it names.
@@ -114,26 +126,107 @@ pub(crate) enum RewriteShape {
 pub(crate) fn rewrite_shape(requirement: &str) -> Option<RewriteShape> {
     match Term::parse(requirement)? {
         Term::Exact(_) => Some(RewriteShape::Exact),
+        Term::EqualsSign(_) => Some(RewriteShape::EqualsSign),
         Term::Caret(version) => Some(RewriteShape::Caret(version)),
         Term::Tilde(version) => Some(RewriteShape::Tilde(version)),
         Term::Any | Term::Prefix(_) | Term::Specifier(_) => None,
     }
 }
 
-/// Reads `requirement` as a PEP 440 specifier set, falling back to the Poetry shapes.
-///
-/// A comma joins clauses that must all hold. `None` for anything else, including Poetry's `||`
-/// unions and space-separated clauses.
-pub(crate) fn parse_requirement(requirement: &str) -> Option<VersionSpecifiers> {
-    if let Ok(specifiers) = VersionSpecifiers::from_str(requirement) {
-        return Some(specifiers);
+/// A Poetry requirement: a non-empty union of PEP 440 specifier sets, satisfied by a version
+/// that satisfies any one of them. Without `||` it has a single branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PoetryRequirement {
+    first: VersionSpecifiers,
+    rest: Vec<VersionSpecifiers>,
+}
+
+impl From<VersionSpecifiers> for PoetryRequirement {
+    fn from(branch: VersionSpecifiers) -> Self {
+        Self {
+            first: branch,
+            rest: Vec::new(),
+        }
     }
+}
+
+impl PoetryRequirement {
+    fn branches(&self) -> impl Iterator<Item = &VersionSpecifiers> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    /// Whether the requirement has several `||` branches, which no single version can replace
+    /// without dropping the others.
+    pub(crate) const fn is_union(&self) -> bool {
+        !self.rest.is_empty()
+    }
+
+    /// Every specifier of every branch.
+    pub(crate) fn specifiers(&self) -> impl Iterator<Item = &VersionSpecifier> {
+        self.branches().flat_map(|branch| branch.iter())
+    }
+
+    /// Whether some branch admits `version`.
+    pub(crate) fn contains(&self, version: &Version) -> bool {
+        self.branches().any(|branch| branch.contains(version))
+    }
+
+    /// Whether some branch bans `version` with a `!=`/`!=X.*` specifier. Any branch counts, not
+    /// all: the caller rejects a fallback on `true`, so an ambiguous union fails closed.
+    pub(crate) fn explicitly_excludes(&self, version: &Version) -> bool {
+        self.specifiers().any(|spec| {
+            matches!(spec.operator(), Operator::NotEqual | Operator::NotEqualStar)
+                && !spec.contains(version)
+        })
+    }
+}
+
+/// Splits one union branch into clauses on commas and whitespace. A token made only of operator
+/// characters (`^`, `>=`) is joined to the token after it, so `^ 1.2` and `>= 1.2` stay whole.
+/// `None` for an empty branch or a dangling operator.
+fn clauses(branch: &str) -> Option<Vec<String>> {
+    let mut clauses = Vec::new();
+    let mut pending = String::new();
+    for token in branch
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+    {
+        pending.push_str(token);
+        if !token.chars().all(|c| "^~=<>!".contains(c)) {
+            clauses.push(std::mem::take(&mut pending));
+        }
+    }
+    (pending.is_empty() && !clauses.is_empty()).then_some(clauses)
+}
+
+fn parse_branch(branch: &str) -> Option<VersionSpecifiers> {
     let mut specifiers = Vec::new();
-    // `poetry-core` tolerates a trailing comma.
-    for term in requirement.trim().trim_end_matches(',').split(',') {
-        specifiers.extend(Term::parse(term)?.into_specifiers()?);
+    for clause in clauses(branch)? {
+        specifiers.extend(Term::parse(&clause)?.into_specifiers()?);
     }
     Some(specifiers.into_iter().collect())
+}
+
+/// Reads `requirement` as PEP 440 specifier sets, falling back to the Poetry shapes.
+///
+/// Clauses of one branch are joined by a comma or whitespace and must all hold; `||` or `|`
+/// separates branches, any of which may hold. `None` for anything else.
+pub(crate) fn parse_requirement(requirement: &str) -> Option<PoetryRequirement> {
+    if let Ok(specifiers) = VersionSpecifiers::from_str(requirement) {
+        return Some(specifiers.into());
+    }
+    let mut branches = requirement
+        .trim()
+        .replace("||", "|")
+        .split('|')
+        .map(parse_branch)
+        .collect::<Option<Vec<_>>>()?
+        .into_iter();
+    let first = branches.next()?;
+    Some(PoetryRequirement {
+        first,
+        rest: branches.collect(),
+    })
 }
 
 #[cfg(test)]
@@ -141,7 +234,12 @@ mod tests {
     use super::*;
 
     fn specifiers(requirement: &str) -> Option<String> {
-        parse_requirement(requirement).map(|s| s.to_string())
+        parse_requirement(requirement).map(|r| {
+            r.branches()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" || ")
+        })
     }
 
     #[test]
@@ -177,17 +275,52 @@ mod tests {
         for requirement in [">=1.0,<2.0", "~=1.2", "==1.2.*", "!=1.5.0", "===1.2.3", ""] {
             assert_eq!(
                 parse_requirement(requirement),
-                VersionSpecifiers::from_str(requirement).ok(),
+                VersionSpecifiers::from_str(requirement)
+                    .ok()
+                    .map(PoetryRequirement::from),
                 "{requirement}"
             );
         }
     }
 
     #[test]
+    fn unions_and_space_separated_clauses_translate_to_pep440() {
+        for (requirement, expected) in [
+            ("^1.0 || ^3.0", ">=1.0, <2 || >=3.0, <4"),
+            ("^1.0 | ^3.0", ">=1.0, <2 || >=3.0, <4"),
+            (">=2.0 <3.0", ">=2.0, <3.0"),
+            (">= 2.0, < 3.0", ">=2.0, <3.0"),
+            ("^ 1.2 !=1.5", ">=1.2, !=1.5, <2"),
+            ("=2.34.2", "==2.34.2"),
+            ("* || ^1", " || >=1, <2"),
+        ] {
+            assert_eq!(
+                specifiers(requirement).as_deref(),
+                Some(expected),
+                "{requirement}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_matches_any_branch_and_excludes_on_any_ban() {
+        let requirement = parse_requirement("^1.0,!=1.5 || ^3.0").unwrap();
+        let version = |v: &str| Version::from_str(v).unwrap();
+
+        assert!(requirement.contains(&version("1.2")));
+        assert!(requirement.contains(&version("3.1")));
+        assert!(!requirement.contains(&version("1.5")));
+        assert!(!requirement.contains(&version("2.0")));
+        assert!(requirement.explicitly_excludes(&version("1.5")));
+        assert!(!requirement.explicitly_excludes(&version("2.0")));
+    }
+
+    #[test]
     fn unmodelled_requirements_are_rejected() {
         for requirement in [
-            "^1.2 || ^2.0",
-            "^1.2 <1.5",
+            "^1.2 ||",
+            "|| ^1.2",
+            "^1.2 || ^",
             "=>1",
             "^",
             "~",

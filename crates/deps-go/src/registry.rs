@@ -113,9 +113,12 @@ impl InfoSource for ProxyInfo<'_> {
 }
 
 /// Fills `published_at` on the newest stable entries of `versions` (sorted newest first),
-/// stopping at the first one older than `cooldown`, a failed lookup, [`MAX_INFO_REQUESTS`]
-/// requests or `cutoff`; the entries a failure or limit left undated are marked
-/// [`MissingPublishTime::LookupCut`].
+/// stopping [`DATED_BELOW_STOP`] versions after the first one older than `cooldown`, at a
+/// failed lookup, after [`MAX_INFO_REQUESTS`] requests or at `cutoff`; the entries a failure or
+/// limit left undated are marked [`MissingPublishTime::LookupCut`].
+///
+/// Semver order is not publish order, so the versions right below the stop point are dated
+/// too: a backport for an older minor line sorts there. One further below stays undated.
 async fn date_newest(
     source: &(impl InfoSource + Sync),
     versions: &mut [GoVersion],
@@ -124,16 +127,24 @@ async fn date_newest(
 ) {
     let now = PublishTime::now();
     let mut requests = 0;
+    let mut below_stop_left: Option<usize> = None;
     let mut stable = versions
         .iter_mut()
         .filter(|v| !v.retracted && !deps_core::Version::is_prerelease(*v));
 
     while let Some(version) = stable.next() {
+        if let Some(left) = below_stop_left.as_mut() {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
+        }
         // The `/@latest` fallback entry already carries its date.
         if version.published_at.is_none() {
             let number = version.version.as_str();
             let Some(info) = lookup_info(source, number, &mut requests, cutoff).await else {
-                for undated in std::iter::once(version).chain(stable) {
+                let window_rest = below_stop_left.unwrap_or(usize::MAX);
+                for undated in std::iter::once(version).chain(stable.take(window_rest)) {
                     undated.missing_publish_time = Some(MissingPublishTime::LookupCut);
                 }
                 return;
@@ -141,7 +152,9 @@ async fn date_newest(
             version.published_at = info.published_at;
         }
         match version.published_at {
-            Some(at) if !cooldown.contains(at.age_secs_from(now)) => return,
+            Some(at) if below_stop_left.is_none() && !cooldown.contains(at.age_secs_from(now)) => {
+                below_stop_left = Some(DATED_BELOW_STOP);
+            }
             Some(_) => {}
             None => version.missing_publish_time = Some(MissingPublishTime::LookupCut),
         }
@@ -246,6 +259,9 @@ const UNDEADLINED_LOOKUP_BUDGET: Duration = Duration::from_millis(800);
 
 /// Most `.info` requests one enrichment sends; cached responses do not count.
 const MAX_INFO_REQUESTS: usize = 16;
+
+/// Stable versions dated below the first one older than the cooldown window (#2219).
+const DATED_BELOW_STOP: usize = 4;
 
 /// Validates a module path for length and basic format.
 ///
@@ -3274,19 +3290,40 @@ mod tests {
         mock_list(&mut server, &owned(&["v1.0.0", "v1.1.0", "v1.2.0"])).await;
         let newest = mock_info(&mut server, "v1.2.0", RECENT, 1).await;
         let old = mock_info(&mut server, "v1.1.0", OLD, 1).await;
-        let beyond = mock_info(&mut server, "v1.0.0", OLD, 0).await;
+        let beyond = mock_info(&mut server, "v1.0.0", OLD, 1).await;
 
         let versions = public_registry(&server)
             .get_versions_with(MODULE, FreshnessSettings::default())
             .await
             .unwrap();
 
-        assert_eq!(dated(&versions), ["v1.2.0", "v1.1.0"]);
+        assert_eq!(dated(&versions), ["v1.2.0", "v1.1.0", "v1.0.0"]);
         assert!(lookup_cut(&versions).is_empty());
         assert_eq!(versions.len(), 3);
         newest.assert_async().await;
         old.assert_async().await;
         beyond.assert_async().await;
+    }
+
+    /// #2219: `v1.10.0` is old, a backport `v1.9.5` was cut yesterday, 7-day cooldown.
+    #[tokio::test]
+    async fn test_recent_backport_below_an_old_release_is_dated_and_inside_the_window() {
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.9.4", "v1.9.5", "v1.10.0"])).await;
+        let _newest = mock_info(&mut server, "v1.10.0", OLD, 1).await;
+        let _backport = mock_info(&mut server, "v1.9.5", RECENT, 1).await;
+        let _held = mock_info(&mut server, "v1.9.4", OLD, 1).await;
+        let cooldown = CooldownWindow::from_secs(7 * 24 * 3600);
+
+        let versions = public_registry(&server)
+            .get_versions_with(MODULE, FreshnessSettings::Enabled { cooldown })
+            .await
+            .unwrap();
+
+        let backport = versions.iter().find(|v| v.version == "v1.9.5").unwrap();
+        let published = backport.published_at.expect("the backport must be dated");
+        assert!(cooldown.contains(published.age_secs_from(PublishTime::now())));
+        assert!(lookup_cut(&versions).is_empty());
     }
 
     #[tokio::test]
@@ -3338,6 +3375,36 @@ mod tests {
         assert!(lookup_cut(&second).is_empty());
         assert_eq!(dated(&fetch().await.unwrap()).len(), 20);
         info.assert_async().await;
+    }
+
+    /// A plain registry source goes through the public proxy and comes back dated, not only
+    /// the cooldown-aware `get_versions_with` entry point.
+    #[tokio::test]
+    async fn test_get_versions_from_public_route_dates_the_newest_versions() {
+        use deps_core::Registry;
+
+        let mut server = mockito::Server::new_async().await;
+        mock_list(&mut server, &owned(&["v1.0.0", "v1.1.0"])).await;
+        let newest = mock_info(&mut server, "v1.1.0", RECENT, 1).await;
+        let older = mock_info(&mut server, "v1.0.0", OLD, 1).await;
+
+        let versions = public_registry(&server)
+            .get_versions_from(
+                &deps_core::PackageName::new(MODULE),
+                &DependencySource::Registry,
+                FreshnessSettings::default(),
+            )
+            .await
+            .unwrap();
+
+        let dated: Vec<_> = versions
+            .iter()
+            .filter(|v| v.published_at().is_some())
+            .map(|v| v.version_string().to_string())
+            .collect();
+        assert_eq!(dated, ["v1.1.0", "v1.0.0"]);
+        newest.assert_async().await;
+        older.assert_async().await;
     }
 
     #[tokio::test]
@@ -3469,6 +3536,104 @@ mod tests {
             tokio::time::sleep(self.latency).await;
             Self::answer(version)
         }
+    }
+
+    /// Answers each version with its date from `times`, else with `fallback`; with neither, the
+    /// lookup fails.
+    struct TimedInfo {
+        times: Vec<(&'static str, &'static str)>,
+        fallback: Option<&'static str>,
+        requested: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TimedInfo {
+        fn new(times: Vec<(&'static str, &'static str)>) -> Self {
+            Self {
+                times,
+                fallback: None,
+                requested: std::sync::Mutex::default(),
+            }
+        }
+
+        fn all(time: &'static str) -> Self {
+            Self {
+                fallback: Some(time),
+                ..Self::new(Vec::new())
+            }
+        }
+
+        fn requested(&self) -> Vec<String> {
+            self.requested.lock().unwrap().clone()
+        }
+    }
+
+    impl InfoSource for TimedInfo {
+        fn cached(&self, _version: &str) -> Option<Result<GoVersion>> {
+            None
+        }
+
+        fn fetch(&self, version: &str) -> impl Future<Output = Result<GoVersion>> + Send {
+            self.requested.lock().unwrap().push(version.to_string());
+            let answer = self
+                .times
+                .iter()
+                .find(|(listed, _)| *listed == version)
+                .map(|(_, time)| *time)
+                .or(self.fallback)
+                .ok_or_else(|| DepsError::not_found_locally(MODULE, "test source"))
+                .and_then(|time| {
+                    parse_version_info(
+                        MODULE,
+                        format!(r#"{{"Version":"{version}","Time":"{time}"}}"#).as_bytes(),
+                    )
+                });
+            std::future::ready(answer)
+        }
+    }
+
+    fn newest_first(names: &[&str]) -> Vec<GoVersion> {
+        parse_version_list(names.join("\n").as_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_backport_just_below_the_stop_point_is_dated() {
+        let source = TimedInfo::new(vec![("v1.10.0", OLD), ("v1.9.5", RECENT), ("v1.9.4", OLD)]);
+        let mut versions = newest_first(&["v1.10.0", "v1.9.5", "v1.9.4"]);
+
+        walk_timed(&source, &mut versions).await;
+
+        assert_eq!(dated(&versions), ["v1.10.0", "v1.9.5", "v1.9.4"]);
+    }
+
+    #[tokio::test]
+    async fn test_dating_stops_a_bounded_number_of_versions_below_the_stop_point() {
+        let names: Vec<String> = (0..12).rev().map(|minor| format!("v1.{minor}.0")).collect();
+        let source = TimedInfo::all(OLD);
+        let mut versions = newest_first(&names.iter().map(String::as_str).collect::<Vec<_>>());
+
+        walk_timed(&source, &mut versions).await;
+
+        assert_eq!(source.requested().len(), 1 + DATED_BELOW_STOP);
+        assert_eq!(dated(&versions).len(), 1 + DATED_BELOW_STOP);
+        assert!(lookup_cut(&versions).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_failed_lookup_below_the_stop_point_cuts_only_the_rest_of_the_window() {
+        let source = TimedInfo::new(vec![("v1.9.0", OLD), ("v1.8.0", OLD)]);
+        let mut versions = newest_first(&[
+            "v1.9.0", "v1.8.0", "v1.7.0", "v1.6.0", "v1.5.0", "v1.4.0", "v1.3.0",
+        ]);
+
+        walk_timed(&source, &mut versions).await;
+
+        assert_eq!(dated(&versions), ["v1.9.0", "v1.8.0"]);
+        assert_eq!(lookup_cut(&versions), ["v1.7.0", "v1.6.0", "v1.5.0"]);
+    }
+
+    async fn walk_timed(source: &TimedInfo, versions: &mut [GoVersion]) {
+        let cutoff = Instant::now() + Duration::from_secs(5);
+        date_newest(source, versions, CooldownWindow::DEFAULT, cutoff).await;
     }
 
     /// `v1.0.0` upwards, listed oldest first so the cached ones are reached first.

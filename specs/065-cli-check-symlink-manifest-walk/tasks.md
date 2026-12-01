@@ -7,7 +7,7 @@ tags:
   - deps-cli
   - security
 created: 2026-09-16
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[plan]]"
@@ -22,10 +22,10 @@ related:
 
 ## Progress
 
-- [ ] T001: Add `symlink_is_manifest_shaped` helper and warn-only detection (FR-001, FR-002)
-- [ ] T002: Add `--follow-symlinks` flag and thread it through the walk pipeline (FR-003, FR-006, FR-007)
-- [ ] T003: Add FR-004 escape-prevention check for resolved symlink targets
-- [ ] T004: Confirm and test FR-005 (symlink-loop reporting) plus the remaining edge-case tests
+- [x] T001: Add `symlink_is_manifest_shaped` helper and warn-only detection (FR-001, FR-002)
+- [x] T002: Add `--follow-symlinks` flag and thread it through the walk pipeline (FR-003, FR-006, FR-007)
+- [x] T003: Add FR-004 escape-prevention check for resolved symlink targets
+- [x] T004: Confirm and test FR-005 (symlink-loop reporting) plus the remaining edge-case tests
 
 ---
 

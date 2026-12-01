@@ -1115,14 +1115,7 @@ mod tests {
         }
     }
 
-    fn reported(
-        result: &impl deps_core::ParseResult,
-    ) -> Vec<(String, deps_core::InvalidDeclarationReason)> {
-        deps_core::ParseResult::invalid_declarations(result)
-            .into_iter()
-            .map(|occurrence| (occurrence.key, occurrence.reason))
-            .collect()
-    }
+    use deps_core::test_util::reported;
 
     #[test]
     fn test_unusable_imports_are_reported_but_non_registry_ones_are_not() {

@@ -250,17 +250,11 @@ impl PackageNaming for GithubActionsFormatter {
     ///
     /// Returns [`InvalidPackageName`] when `name` is none of the three accepted shapes.
     fn validate_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
-        if crate::is_valid_github_identity(name)
+        (crate::is_valid_github_identity(name)
             || name.starts_with("./")
             || name.starts_with(".\\")
-            || name.starts_with("docker://")
-        {
-            Ok(())
-        } else {
-            Err(InvalidPackageName::new(
-                "name must be a GitHub 'owner/repo' identifier",
-            ))
-        }
+            || name.starts_with("docker://"))
+        .ok_or_else(|| InvalidPackageName::new("name must be a GitHub 'owner/repo' identifier"))
     }
 }
 

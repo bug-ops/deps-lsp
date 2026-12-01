@@ -288,6 +288,9 @@ pub fn parse_cargo_toml_with_context(
     // Shared across every section/target/workspace-deps table below (#796) — per-document,
     // not per-section.
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    // Wrong-typed section notices are not dependencies, so they never displace one (#2222).
+    let mut invalid_budget =
+        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     let root_table = doc
         .as_table()
@@ -300,6 +303,7 @@ pub fn parse_cargo_toml_with_context(
         &mut dependencies,
         &mut invalid_declarations,
         &mut budget,
+        &mut invalid_budget,
     );
 
     // [target.<cfg-expr-or-triple>.dependencies/.dev-/.build-dependencies] (#392): each
@@ -310,7 +314,7 @@ pub fn parse_cargo_toml_with_context(
         content,
         &line_table,
         &mut invalid_declarations,
-        &mut budget,
+        &mut invalid_budget,
     ) {
         for target_spec in target_table.keys() {
             if let Some(target_spec_table) = section_table(
@@ -319,7 +323,7 @@ pub fn parse_cargo_toml_with_context(
                 content,
                 &line_table,
                 &mut invalid_declarations,
-                &mut budget,
+                &mut invalid_budget,
             ) {
                 parse_dependency_kind_tables(
                     target_spec_table,
@@ -328,6 +332,7 @@ pub fn parse_cargo_toml_with_context(
                     &mut dependencies,
                     &mut invalid_declarations,
                     &mut budget,
+                    &mut invalid_budget,
                 );
             }
         }
@@ -340,14 +345,14 @@ pub fn parse_cargo_toml_with_context(
         content,
         &line_table,
         &mut invalid_declarations,
-        &mut budget,
+        &mut invalid_budget,
     ) && let Some(workspace_deps) = section_table(
         workspace_table,
         "dependencies",
         content,
         &line_table,
         &mut invalid_declarations,
-        &mut budget,
+        &mut invalid_budget,
     ) {
         dependencies.extend(parse_dependencies_section(
             workspace_deps,
@@ -393,11 +398,11 @@ fn section_table<'a>(
     content: &str,
     line_table: &LineOffsetTable,
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
-    budget: &mut deps_core::DependencyBudget,
+    invalid_budget: &mut deps_core::DependencyBudget,
 ) -> Option<&'a Table<'a>> {
     let (found, value) = table.get_key_value(key)?;
     let section = value.as_table();
-    if section.is_none() && budget.allow() {
+    if section.is_none() && invalid_budget.allow() {
         invalid.push(deps_core::InvalidDeclarationOccurrence {
             range: span_to_range(content, line_table, found.span),
             key: key.to_owned(),
@@ -665,6 +670,7 @@ fn parse_dependency_kind_tables(
     dependencies: &mut Vec<CargoDependency>,
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: &mut deps_core::DependencyBudget,
+    invalid_budget: &mut deps_core::DependencyBudget,
 ) {
     for (key, section) in [
         ("dependencies", CargoDependencySection::Dependencies),
@@ -674,7 +680,8 @@ fn parse_dependency_kind_tables(
             CargoDependencySection::BuildDependencies,
         ),
     ] {
-        if let Some(deps) = section_table(table, key, content, line_table, invalid, budget) {
+        if let Some(deps) = section_table(table, key, content, line_table, invalid, invalid_budget)
+        {
             dependencies.extend(parse_dependencies_section(
                 deps, content, line_table, section, invalid, budget,
             ));
@@ -2633,14 +2640,7 @@ tokio = "1.0"
         assert!(output.contains("pkg.internal.corp"));
     }
 
-    fn reported(
-        result: &impl deps_core::ParseResult,
-    ) -> Vec<(String, deps_core::InvalidDeclarationReason)> {
-        deps_core::ParseResult::invalid_declarations(result)
-            .into_iter()
-            .map(|occurrence| (occurrence.key, occurrence.reason))
-            .collect()
-    }
+    use deps_core::test_util::reported;
 
     #[test]
     fn test_non_string_non_table_entries_are_reported() {

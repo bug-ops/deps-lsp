@@ -9,7 +9,7 @@ tags:
   - deps-cli
   - architecture
 created: 2026-09-15
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
   - "[[../063-deps-core-domain-boundary-hardening/spec]]"

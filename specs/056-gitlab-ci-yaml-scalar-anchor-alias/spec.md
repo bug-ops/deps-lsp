@@ -9,7 +9,7 @@ tags:
   - deps-gitlab-ci
   - yaml
 created: 2026-09-13
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
 ---

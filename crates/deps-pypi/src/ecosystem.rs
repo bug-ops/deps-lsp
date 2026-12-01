@@ -734,6 +734,33 @@ mod tests {
         );
     }
 
+    /// #2230: in a Poetry union a ban in ANY branch rejects the fallback. The non-excluding
+    /// branch comes first and nothing newer is listed, so only an any-branch
+    /// `explicitly_excludes` rejects it.
+    #[tokio::test]
+    async fn test_fallback_edit_excludes_newer_rejects_ban_in_a_later_union_branch() {
+        let ecosystem = Arc::new(PypiEcosystem::new(Arc::new(deps_core::HttpCache::new())))
+            as Arc<dyn deps_core::Ecosystem>;
+        let content = "[tool.poetry.dependencies]\npkg = \"^3.0 || ^1.0,!=1.5\"\n".to_string();
+        let uri = deps_core::test_util::test_uri("/test/pyproject.toml");
+        let verdict = deps_core::test_util::fallback_edit_outcome(
+            &ecosystem,
+            &PypiFormatter,
+            &uri,
+            &content,
+            "pkg",
+            "1.5",
+            &["1.5", "1.0"],
+        )
+        .await;
+        assert_eq!(
+            verdict,
+            deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
+            )
+        );
+    }
+
     /// Impl-critic fix-cycle S1: NO listed `available` entry strictly newer than the excluded
     /// `fallback` matches R0 here (2.0.0 fails the `<2.0` ceiling too), so a purely structural
     /// "does something newer also match" scan is vacuous — this only rejects because

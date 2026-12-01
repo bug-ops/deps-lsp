@@ -113,10 +113,7 @@ impl StoreFileKind {
         if tail.is_empty() {
             return Some(Self::Entry);
         }
-        let mut numbers = tail
-            .strip_prefix(".deps-cli-")?
-            .strip_suffix(".tmp")?
-            .split('-');
+        let mut numbers = tail.strip_circumfix(".deps-cli-", ".tmp")?.split('-');
         let (pid, nanos) = (numbers.next()?, numbers.next()?);
         (numbers.next().is_none() && is_decimal(pid) && is_decimal(nanos)).then_some(Self::Tmp)
     }

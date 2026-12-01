@@ -767,6 +767,7 @@ impl CommentCheck {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::lsp_helpers::{
     ///     CommentCheck, CommentTag, ClosingDelimiters, CommitSha, ShaPinComment, TagIndex,
     /// };
@@ -785,10 +786,10 @@ impl CommentCheck {
     ///     CommentCheck::evaluate(Some(&index), &sha, Some(&comment("v4"))),
     ///     CommentCheck::Confirmed
     /// );
-    /// assert!(matches!(
+    /// assert_matches!(
     ///     CommentCheck::evaluate(Some(&index), &sha, Some(&comment("v5.0.0"))),
     ///     CommentCheck::Mismatch(_)
-    /// ));
+    /// );
     /// assert_eq!(CommentCheck::evaluate(None, &sha, None), CommentCheck::NoComment);
     /// ```
     #[must_use]
