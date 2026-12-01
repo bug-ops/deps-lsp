@@ -1364,6 +1364,7 @@ serde = "0.9.0"
             use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
 
             let state = Arc::new(ServerState::new());
+            state.cache.set_offline(deps_core::NetworkMode::Offline);
             let url = deps_core::test_util::test_uri("/test/Package.swift");
             let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
