@@ -6,7 +6,7 @@ tags:
   - tasks
   - caching
 created: 2026-11-24
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[plan]]"
@@ -181,8 +181,8 @@ graph TD
 - [x] `CachePersistence { Memory, Disk }` (serde lowercase, unknown variants rejected, no `Default` impl yet); `PersistenceTarget { Memory, Disk(CacheDir) }` and `PersistenceTarget::from_config(CachePersistence, &impl EnvSource)` that returns `Memory` plus one warn when the directory cannot be resolved
 - [x] `persist` module carries `#![cfg_attr(not(test), expect(dead_code, reason = "wired by PR-B, #700"))]` (met in spirit, deviation: an unconditional `#![expect(dead_code, reason = "wired by PR-B, #700")]` is used; the `cfg_attr` form fails under `-D warnings` in test builds)
 - [x] No production behavior change: `HttpCache` untouched, workspace builds with `--all-features`
-- [ ] CHANGELOG: `### Added` one line for the deps-core primitives; the PR link is added in a follow-up commit once the PR exists (PR numbers do not exist while the three PRs are being implemented); PR text says "Part of #700" (entry written; PR link pending until the PR exists)
-- [ ] Full check suite passes: fmt, clippy `-D warnings`, nextest, doc gate (both `-D warnings` variants), `cargo tree -p deps-lsp -e features,no-dev` guard unchanged (pending until CI is green)
+- [x] CHANGELOG: `### Added` one line for the deps-core primitives; the PR link is added in a follow-up commit once the PR exists (PR numbers do not exist while the three PRs are being implemented); PR text says "Part of #700" (linked: #2144)
+- [x] Full check suite passes: fmt, clippy `-D warnings`, nextest, doc gate (both `-D warnings` variants), `cargo tree -p deps-lsp -e features,no-dev` guard unchanged (CI green on PR #2144)
 **Dependencies**: T002, T005
 **Files**: `crates/deps-core/src/policy_config.rs`, `crates/deps-core/src/cache/persist/mod.rs`, `CHANGELOG.md`
 **Complexity**: low
@@ -298,7 +298,7 @@ graph TD
 - [x] mockito + tempdir tests: restart inside the window sends 0 hits; after the window one conditional request returns 304 and restamps the mtime; offline restart serves with no request; `Accept` mismatch is a miss; credentialed, `Pinned` and `WorkspaceDeclared` entries never appear on disk; `CacheMode::Disabled` neither reads nor writes
 - [x] The two-process test exercises the `FileStore` CAS methods (`put_if_newer`, `restamp_if_matches`, `get`, `remove`) directly, not only `HttpCache`
 - [x] Two-process test in `crates/deps-core/src/cache/tests/`: re-spawn `current_exe()` with `--exact <test>` and a role env var (so `cfg(test)` holds in children); two children do N reads and writes on the same keys; zero decode failures (also with torn-read assertions)
-- [ ] Windows test: rename over a file another handle holds open succeeds (runs in the Windows nextest shards) (test written; pending the Windows nextest shards in CI)
+- [x] Windows test: rename over a file another handle holds open succeeds (runs in the Windows nextest shards) (Windows shards green on PR #2248)
 - [x] FIFO planted at an entry name does not block and is discarded (discarded by being replaced on the next put)
 - [x] First-wave test (SC-002): after a restart on a populated fresh directory, N concurrent first requests all resolve from disk with 0 mock hits
 **Dependencies**: T011
@@ -315,7 +315,7 @@ graph TD
 - [x] On macOS, a 1000-entry first session is run (`sync_all` maps to `F_FULLFSYNC`). Result, to be quoted in the PR description: "macOS, 1000-entry first session: 0 dropped puts in 5 runs, 10-12 s wall; no durability knob added."
 - [x] Only if more than 10% of puts are dropped, add `Durability::{Synced, Unsynced}` to `AtomicWrite` citing the numbers (otherwise no change, and say so in the PR text) (0% dropped: no change)
 - [x] CHANGELOG: `### Added` one line for the deps-core disk tier, ending with the PR link
-- [ ] Full check suite passes (same gates as T006), CI green (local gates green; CI pending)
+- [x] Full check suite passes (same gates as T006), CI green (PR #2248)
 **Dependencies**: T012
 **Files**: `crates/deps-core/src/fs_probe.rs` (only if the threshold is exceeded), `CHANGELOG.md`
 **Complexity**: low
@@ -448,8 +448,8 @@ graph TD
 **Acceptance criteria**:
 - [x] CHANGELOG `[Unreleased]`: `### Breaking` one `**behavior**:` line (deps-lsp and deps-cli persist public registry responses under the OS cache directory by default and reuse them for up to 10 minutes after a restart; `cache.persistence = "memory"` or `--cache-persistence memory` disables it) plus `### Added` for the CLI flag, each ending with the PR link, added in a follow-up commit once the PR exists; no version bump
 - [x] PR body carries one closing keyword per line for the issues it resolves and names #700 as tracking parent
-- [ ] `specs/MOC-specs.md` row 051 updated to `shipped` with the PR and issue reference after merge
-- [ ] Full check suite passes: fmt, clippy `-D warnings`, nextest, both rustdoc gates, doctests, `cargo deny`, no-dev tree guard; CI green (local gates green: fmt, clippy, nextest 11993/11993, doctests, both rustdoc gates, `cargo deny`, feature matrix 30/30; CI pending)
+- [x] `specs/MOC-specs.md` row 051 updated to `shipped` with the PR and issue reference after merge
+- [x] Full check suite passes: fmt, clippy `-D warnings`, nextest, both rustdoc gates, doctests, `cargo deny`, no-dev tree guard; CI green (PR #2248; local gates: fmt, clippy, nextest 11993/11993, doctests, both rustdoc gates, `cargo deny`, feature matrix 30/30)
 - [ ] Local build artifacts cleaned (`cargo clean`) after the PRs are created
 **Dependencies**: T020, T021
 **Files**: `CHANGELOG.md`, `specs/MOC-specs.md`

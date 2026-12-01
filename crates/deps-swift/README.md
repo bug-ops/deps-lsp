@@ -22,6 +22,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **GITHUB_TOKEN support** — Authenticated requests raise the rate limit from 60 to 5,000 requests/hour
 - **License hover** — SPDX license for the resolved and latest version via background pre-fetch, flagging a "License changed" when they differ
 - **Release-freshness signal (partial)** — `SwiftRegistry::get_versions_with` (invoked by the `Registry` trait impl of the same name when freshness rendering is enabled) attaches GitHub Release publish timestamps to tag-derived versions, memoized behind a TTL; requires `GITHUB_TOKEN` and covers only versions with a matching GitHub Release (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/swift.html#release-freshness-coverage-shared-with-github-actions))
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 > [!TIP]
 > Set `GITHUB_TOKEN` in your environment to avoid GitHub API rate limits when working with many Swift dependencies.
@@ -30,7 +31,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-swift = "6.0"
+deps-swift = "7.0"
 ```
 
 > [!IMPORTANT]

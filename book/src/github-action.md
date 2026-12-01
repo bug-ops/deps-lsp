@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bug-ops/deps-lsp/crates/github-action@v1.2.0
+      - uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
         id: deps-check
         with:
           fail-on: vulnerable,yanked,unsatisfiable
@@ -55,7 +55,7 @@ action, which GitHub Actions only runs on Linux.
 | Input | Description | Default |
 |-------|-------------|---------|
 | `paths` | Space-separated paths to walk | `deps-cli`'s own default (repository root) |
-| `fail-on` | Comma-separated categories that make `deps-cli` exit `1` — `outdated`, `yanked`, `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch` and `unknown-ref`, `license`, `deprecated`, `other` | `vulnerable,yanked,unsatisfiable` |
+| `fail-on` | Comma-separated categories that make `deps-cli` exit `1` — `outdated`, `yanked`, `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch` and `unknown-ref`, `license`, `deprecated`, `unchecked`, `other` | `vulnerable,yanked,unsatisfiable` |
 | `cooldown` | Overrides `freshness.cooldown_secs` for this run only (e.g. `3d`) | unset |
 | `config` | Path to a **fully-trusted** `deps.toml` — see the warning below | unset (falls back to `deps-cli`'s own hardened auto-discovery) |
 | `advisory-exemptions` | Path to an operator advisory-exemptions TOML file (`deps-cli check --advisory-exemptions`); requires action image 6.0.0 or later — see warning below | unset (no exemptions) |
@@ -87,7 +87,7 @@ action, which GitHub Actions only runs on Linux.
 ## How it maps to `deps-cli`
 
 The action is a thin wrapper: `action.yml` declares `using: docker`, pointing at
-`ghcr.io/bug-ops/deps-lsp-github-action:1` — an image that bundles a prebuilt `deps-cli`
+a digest of `ghcr.io/bug-ops/deps-lsp-github-action` — an image that bundles a prebuilt `deps-cli`
 binary, fetched from the matching GitHub release and SHA256-verified at build time. Each
 input becomes a `DEPS_CLI_*` environment variable the image's entrypoint script reads and
 translates into the equivalent `deps-cli check` flag:
@@ -102,8 +102,8 @@ translates into the equivalent `deps-cli check` flag:
 
 The entrypoint always runs `deps-cli check --format sarif --cache-persistence memory`. The
 container is thrown away after the run, so no [disk cache](configuration.md#disk-cache) is written
-into the runner's mounted home (from the next image release; there is no input to change it). The
-entrypoint redirects the output to
+into the runner's mounted home. This applies from action image 7.0.0 (earlier images have no disk
+cache), and there is no input to change it. The entrypoint redirects the output to
 `deps-lsp-results.sarif` in the scanned checkout. That output path is removed before every
 run — including a pre-existing regular file left by a prior step or a symlink placed there by
 the scanned checkout itself — so a stale or hostile file never leaks into the result; a
@@ -115,18 +115,27 @@ CI failure locally) — see [deps-cli's Docker section](cli.md#docker) for the c
 
 ## Image tags and supply-chain hardening
 
-Pin the `uses:` ref itself to a release tag (`@v1.2.0`, as in the examples above), not `@main` —
-per the [CI/CD Pinning](cross-ecosystem/ci-pinning.md) guidance `deps-lsp` itself gives for your
-other GitHub Actions dependencies, a branch ref can start running different code with no change
-to your workflow file. This is separate from the Docker image tag discussed next, which
-`action.yml` pins on your behalf.
+Pin the `uses:` ref itself to a release tag (`@v7.0.0`, as in the example above) or a commit SHA,
+not `@main` — per the [CI/CD Pinning](cross-ecosystem/ci-pinning.md) guidance `deps-lsp` itself
+gives for your other GitHub Actions dependencies, a branch ref can start running different code with
+no change to your workflow file. This is separate from the Docker image reference discussed next,
+which `action.yml` pins on your behalf.
 
 The image is rebuilt whenever a new `deps-lsp`/`deps-cli` release is tagged. Tags published:
-`latest`, a rolling major (`1`), and exact per-release tags (`X.Y`, `X.Y.Z`). `action.yml`
-pins the rolling major tag (`:1`) so this action tracks the latest `1.x.y` release without a
-manual bump; pin an exact tag yourself in your own workflow if you need full reproducibility.
+`latest`, a rolling major (`X`), and `X.Y`, `X.Y.Z`. `action.yml` pins an immutable digest, which a
+follow-up pull request repoints after each release. So `action.yml` at a release tag still pins the
+previous release's image: `@v7.0.0` runs image 6.0.0. To run image 7.0.0 through the action, pin
+`uses:` to the full SHA of the `main` commit that repoints the digest to it.
+
 Every image is scanned with Trivy for CRITICAL/HIGH vulnerabilities before publish — a finding
 blocks the publish and is reported to the repository's Security tab.
+
+> **Note:** the 7.0.0 `check` can report findings that earlier images missed (for example
+> `go.mod` `+incompatible` advisories and
+> [skipped invalid declarations](cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)),
+> and no longer reports versions held by a
+> [release-age window](cross-ecosystem/version-diagnostics.md#release-age-holds) as outdated, so
+> `--fail-on` results can change when you move to image 7.0.0.
 
 ## See also
 

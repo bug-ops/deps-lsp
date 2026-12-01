@@ -11,7 +11,7 @@ tags:
   - security
 created: 2026-09-03
 updated: 2026-09-04
-status: implemented
+status: shipped
 related:
   - "[[constitution]]"
   - "[[MOC-specs]]"

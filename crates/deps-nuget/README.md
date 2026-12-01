@@ -22,6 +22,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
 - **Fallback completion** — Raw-text attribute-value extraction offers package-name completion even when the surrounding XML fails to parse
 - **Private/custom feed resolution** — `NuGet.Config` `<packageSources>`/`<clear/>`/`<disabledPackageSources>`/`<packageSourceCredentials>`/`<packageSourceMapping>`, merged across every in-repo ancestor config file, fail closed on a bad/disabled/credentialed entry rather than falling back to `api.nuget.org` (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/nuget.html#privatecustom-feeds))
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 > [!IMPORTANT]
 > Requires Rust 1.98 or later.
@@ -30,7 +31,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-nuget = "6.0"
+deps-nuget = "7.0"
 ```
 
 ## Usage

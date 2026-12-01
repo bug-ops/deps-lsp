@@ -20,14 +20,15 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Node semver resolution** — Full `^`, `~`, `>=`, `<`, range, and tag specifier support, including `x`/`X`/`*` wildcard components and tilde/equals wildcard ranges; comparator ranges are no longer falsely reported outdated, and oversized or malformed ranges are rejected before parsing
 - **Scoped packages** — Support for `@scope/package` format
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
-- **Release-freshness signal** — Per-version ages in hover/completion, derived from a separately fetched, TTL'd full packument (the abbreviated packument used for the version list carries no publish dates)
+- **Release-freshness signal** — Per-version ages in hover/completion, derived from a separately fetched, TTL'd full packument (the abbreviated packument used for the version list carries no publish dates; up to 96 MiB is read). The freshness cooldown dates releases from `registry.npmjs.org` and from registries your `~/.npmrc` declares, and holds a version whose publish time cannot be checked
 - **Package-level deprecation diagnostic** — flags a package whose latest version carries npm's `deprecated` field
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 ## Installation
 
 ```toml
 [dependencies]
-deps-npm = "6.0"
+deps-npm = "7.0"
 ```
 
 > [!IMPORTANT]

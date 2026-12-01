@@ -33,6 +33,7 @@ pub fn parse_{manifest}(content: &str, uri: &Url) -> Result<{Ecosystem}ParseResu
     // 1. Track byte offsets for every dependency name and version
     // 2. Convert offsets to LSP Position using line_table.byte_offset_to_position(content, offset)
     // 3. Handle all dependency sections
+    // 4. Report malformed declarations instead of dropping them (see below)
 
     Ok({Ecosystem}ParseResult {
         dependencies: vec![],
@@ -41,3 +42,11 @@ pub fn parse_{manifest}(content: &str, uri: &Url) -> Result<{Ecosystem}ParseResu
 }
 ```
 
+## Report Declarations You Skip
+
+A declaration your parser cannot turn into a dependency should not vanish silently. Collect it as an
+`InvalidDeclarationOccurrence`, store the list in a field of the parse result, and name that field in
+the macro (`invalid_declarations: <field>`). Users then see the
+[Skipped Invalid Declarations](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)
+warning in the editor and in `deps-cli check`. Without it, `ParseResult::invalid_declarations`
+returns an empty list.

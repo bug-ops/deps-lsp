@@ -46,12 +46,14 @@ provides parsing and registry integration for `.gitlab-ci.yml` and `.gitlab/ci/*
   expression is never overwritten by a fix
 - **Per-host rate limiting** — one self-hosted instance rate-limiting or requiring
   authentication never disables lookups against `gitlab.com` or any other configured host
+- **No downgrades** — for a ref newer than the latest release, "Update to" offers only newer releases
+- **Malformed-include warnings** — a malformed `include:` entry is reported as a warning instead of being dropped silently
 
 ## Installation
 
 ```toml
 [dependencies]
-deps-gitlab-ci = "6.0"
+deps-gitlab-ci = "7.0"
 ```
 
 > [!IMPORTANT]

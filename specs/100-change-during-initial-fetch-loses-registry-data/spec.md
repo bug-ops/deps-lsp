@@ -219,6 +219,12 @@ Additional rows to run once: three rapid edits (20, 40, 60 ms); edit that change
 > - Issue: #1987.
 > - Cargo and GitHub Actions regression tests run against a mock sparse index (`.cargo/config.toml` alias) and a mock GitHub API (`GithubActionsEcosystem::for_test`, `test-util` feature of `deps-github-actions`, dev-dependency only); their calm-open expectations are the same cached-versions and no-`Unknown package` assertions.
 
+## Later changes
+
+- `didChange` commits are guarded per open and monotonic in version: a parse that finishes late is refused as `CommitRefusal::Superseded` and logged at debug (issue #2166, PR #2188).
+- Overlapping commits keep change tasks, diffs and license refreshes consistent (issues #2183, #2184, PR #2205).
+- `updateAllOutdated` and `pinAllToSha` refuse while a newer document version is pending (issue #2211, PR #2237).
+
 ## 10. See Also
 
 - [[constitution]] — project principles

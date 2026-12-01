@@ -21,12 +21,13 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Target-specific dependencies** — Parse `[target.<cfg-expr-or-triple>.dependencies]`/`.dev-dependencies`/`.build-dependencies` tables, same as top-level ones
 - **Git dependency refs** — `tag`/`branch`/`rev` keys on a git dependency populate `DependencySource::Git.rev`
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 ## Installation
 
 ```toml
 [dependencies]
-deps-cargo = "6.0"
+deps-cargo = "7.0"
 ```
 
 > [!IMPORTANT]

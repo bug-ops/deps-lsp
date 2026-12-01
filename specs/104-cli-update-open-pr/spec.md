@@ -55,7 +55,7 @@ related:
 - Updating or rebasing earlier deps-cli pull requests. Closing superseded ones is opt-in via `--close-superseded` (§10, #2073); without it a superseded pull request stays open.
 - Several pull requests from one run, or runs over several manifests.
 - A direct GitHub/GitLab REST client, configurable remote (`origin` is fixed), branch prefix, commit-message prefix, labels, reviewers, assignees.
-- `--open-pr` for lock file formats whose regeneration is refused (Yarn Classic and the other `unsupported` reasons of the regeneration module). Pipenv and Bun lock-file-only pins and NuGet mixed plans regenerate since #2114; NuGet lock-file-only pins stay refused (§10).
+- `--open-pr` for lock file formats whose regeneration is refused (Yarn Classic and the other `unsupported` reasons of the regeneration module). Pipenv and Bun lock-file-only pins and NuGet mixed plans regenerate since #2114, NuGet lock-file-only pins of floating declarations since #2134 (§10).
 - Groups under `--security-only`. Group rules by dependency type and by `*` name pattern ship since #2072 (§10).
 - Windows-specific testing (the code path has no shell and is expected to work; acceptance tests are unix-only).
 
@@ -258,6 +258,7 @@ None.
 | #2096 | `--close-superseded` (requires `--open-pr`): after opening a request, closes this author's open `deps-cli/<eco>/` requests only when six gates hold: same author, same repository, a `deps-cli/<eco>/` branch (narrowed to the manifest's directory part), exactly one commit, a hidden request marker of the same scope (same manifest, group and mode), and every target at or below the new one. At most 50 candidates are read per run, oldest first; any failed step is a warning and closes nothing |
 | #2096, #2106 | Lock files of workspace members and companion trees are staged and restored under `--open-pr` (member lock files allowed with repo-root containment) |
 | #2114 | GitLab superseded notes use `glab api` instead of the deprecated `mr note` flag |
+| #2134 | Legacy Gradle lock files created or deleted by the migration are published (staged as additions or removals) and listed in the commit and request body, dropped lock state separately; NuGet lock-file-only pins of floating declarations regenerate ([[068-cli-update-subcommand/spec|spec 068]]) |
 
 ## 11. See Also
 

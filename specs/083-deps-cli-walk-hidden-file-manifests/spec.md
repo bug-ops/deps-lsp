@@ -244,6 +244,10 @@ Known boundaries, intentionally not changed:
 - `ignore` re-admitted a dot-directory matched by a gitignore whitelist rule (`!.config/`) through its hidden filter.
   The walk now rejects every dot-directory not named by an ecosystem, whatever an ignore rule says.
 
+## Later changes
+
+- Besides the exact `manifest_filenames()` match, the walk admits a hidden version catalog that `settings.gradle(.kts)` declares, unless the walk excludes it (issue #2179, PR #2205).
+
 ## 10. See Also
 
 - [[constitution]] — project principles

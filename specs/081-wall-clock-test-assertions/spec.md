@@ -13,7 +13,7 @@ tags:
   - deps-gradle
   - deps-swift
 created: 2026-10-07
-status: implemented
+status: shipped
 related:
   - "[[constitution]]"
   - "[[MOC-specs]]"
@@ -305,6 +305,10 @@ CWE-407 case the guards exist for, clears the floor by more than 10x.
 - **OQ-6** N/A (no benchmark gate).
 - **OQ-7** The convention lives in the `scaling` module doc and `book/src/contributing/step-11-tests.md`;
   no CI grep guard.
+
+## Later changes
+
+- The `deps-core` redaction `*_is_linear_time` tests compare time ratios, so `.config/nextest.toml` now runs each of them alone (`threads-required = "num-test-threads"`) (issue #2198, PR #2224).
 
 ## 10. See Also
 

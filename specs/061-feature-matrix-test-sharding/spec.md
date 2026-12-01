@@ -227,6 +227,10 @@ matrix:
   residual risk in NFR-001 and the Edge Cases table rather than blocking
   implementation.]
 
+## Later changes
+
+- `deps-cli` has its own feature-matrix test job split into four legs (issue #2206, PR #2224).
+
 ## 10. See Also
 
 - [[constitution]] — project principles

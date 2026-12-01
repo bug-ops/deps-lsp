@@ -4,7 +4,7 @@
 [![CI](https://github.com/bug-ops/deps-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/bug-ops/deps-lsp/actions)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/bug-ops/deps-lsp/badge)](https://scorecard.dev/viewer/?uri=github.com/bug-ops/deps-lsp)
 [![codecov](https://codecov.io/gh/bug-ops/deps-lsp/graph/badge.svg?token=S71PTINTGQ)](https://codecov.io/gh/bug-ops/deps-lsp)
-[![Tests](https://img.shields.io/badge/tests-11201%20passed-brightgreen)](https://github.com/bug-ops/deps-lsp/actions)
+[![Tests](https://img.shields.io/badge/tests-12063%20passed-brightgreen)](https://github.com/bug-ops/deps-lsp/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.98-blue)](https://blog.rust-lang.org/)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
@@ -36,7 +36,13 @@ extensions to install and keep in sync.
   slopsquatting-risk warning for the pinned version.
 - **Safe upgrade recommendations** — every version offered as an update target is independently
   checked against OSV, so a flagged or malicious release is never suggested as a safe upgrade;
-  an unresolved version placeholder (`${VAR}`, `$(VAR)`, `%VAR%`) is never overwritten by a fix.
+  an unresolved version placeholder (`${VAR}`, `$(VAR)`, `%VAR%`) is never overwritten by a fix, and
+  a pin ahead of the latest release is not downgraded unless it is yanked.
+- **Release cooldown** — where publish dates are known, a version published in the last 3 days (or
+  inside your package manager's release-age window) is held back from hints, diagnostics and updates in favour of the newest
+  eligible one; security fixes are still offered, with a label.
+- **No silent gaps** — invalid dependency declarations that a parser has to skip are reported as
+  warnings.
 - **CI supply-chain pinning** — GitHub Actions and GitLab CI/CD SHA pins are resolved through the
   repository's tag index, so a pin is checked, flagged as outdated, or re-pinned to the latest
   release's SHA, and a `# vX` comment that does not match the pinned commit is reported.
@@ -64,7 +70,7 @@ extensions to install and keep in sync.
 | Ruby | Bundler | `Gemfile` |
 | Dart | Pub | `pubspec.yaml` |
 | Java | Maven | `pom.xml` |
-| Java | Gradle | `*.versions.toml`, `build.gradle.kts`, `build.gradle`, `settings.gradle` |
+| Java | Gradle | `*.versions.toml` and catalogs declared in `settings.gradle(.kts)`, `build.gradle(.kts)`, `settings.gradle(.kts)` |
 | Swift | SPM | `Package.swift` |
 | PHP | Composer | `composer.json` |
 | C# | NuGet | `.csproj`, `.fsproj`, `.vbproj`, `Directory.Packages.props`, `packages.config` |
@@ -161,7 +167,7 @@ Or run it via Docker, no install at all:
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:1 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:7 check
 ```
 
 - **Output formats**: human-readable table (default), versioned JSON, or SARIF 2.1.0 for

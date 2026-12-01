@@ -248,6 +248,10 @@ Aggregate targets: 100% of rows above pass; 0 byte differences in the existing t
 - **Q8 (resolved).** Audit result: Swift uses DSL forms, and Go, GitHub Actions and GitLab CI use tags with no operators, so none of them change.
 - **Q9 (resolved).** Composer `dev-*`, `as` aliases and `x-dev` produce no update edit; a regression test asserts no edit.
 
+## Later changes
+
+- The same rule applies to Poetry: bare, caret and tilde requirements are matched as ranges and keep their operator and precision when rewritten (issues #2213, #2220, PR #2237).
+
 ## 10. See Also
 
 - [[constitution]] — project principles
