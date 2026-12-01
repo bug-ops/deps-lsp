@@ -9,7 +9,7 @@ tags:
   - deps-gradle
   - completion
 created: 2026-09-13
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
 ---

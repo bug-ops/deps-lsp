@@ -194,6 +194,7 @@ pub fn github_rate_limit_error(verified: RateLimitEvidence) -> DepsError {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::DepsError;
 /// use deps_core::github::classify_tags_fetch_error;
 ///
@@ -202,7 +203,7 @@ pub fn github_rate_limit_error(verified: RateLimitEvidence) -> DepsError {
 ///     status: 404,
 /// };
 /// let classified = classify_tags_fetch_error(not_found, "owner/repo", "GitHub", true);
-/// assert!(matches!(classified, DepsError::PackageNotFound { .. }));
+/// assert_matches!(classified, DepsError::PackageNotFound { .. });
 /// ```
 #[must_use]
 pub fn classify_tags_fetch_error(

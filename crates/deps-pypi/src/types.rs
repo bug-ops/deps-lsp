@@ -9,6 +9,7 @@ use deps_core::position::Range;
 /// # Examples
 ///
 /// ```no_run
+/// # use std::assert_matches;
 /// use deps_pypi::PypiParser;
 /// use deps_pypi::types::PypiDependencySection;
 /// use url::Url;
@@ -19,7 +20,7 @@ use deps_core::position::Range;
 /// let dep = &result.dependencies[0];
 ///
 /// assert_eq!(dep.name, "requests");
-/// assert!(matches!(dep.section, PypiDependencySection::Dependencies));
+/// assert_matches!(dep.section, PypiDependencySection::Dependencies);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -130,10 +131,11 @@ impl PypiDependency {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_pypi::types::PypiDependencySection;
 ///
 /// let section = PypiDependencySection::Dependencies;
-/// assert!(matches!(section, PypiDependencySection::Dependencies));
+/// assert_matches!(section, PypiDependencySection::Dependencies);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]

@@ -270,7 +270,7 @@ dependency.
 | `1` | Policy violation — at least one finding matched `--fail-on`, `--fail-on unchecked` found a coverage gap, or an OSV query failed while `vulnerable` is gated |
 | `2` | Execution error — `--fail-on unchecked` combined with offline mode, a registry was unreachable, a `deps.toml`/manifest failed to parse, or a walked path was unreadable |
 
-An unreachable registry (DNS failure, connect timeout after 10 seconds, refused connection) is an
+An unreachable registry (DNS failure, connect timeout after 15 seconds, refused connection) is an
 execution error: `deps-cli check` exits `2` and reports "Registry lookup failed". A registry that the
 access policy blocks, for example a private address without an allowlist entry, is different: it is a
 policy decision, reported as an informational `other` finding naming the policy and the

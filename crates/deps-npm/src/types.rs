@@ -493,10 +493,11 @@ impl deps_core::Dependency for NpmDependency {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_npm::types::NpmDependencySection;
 ///
 /// let section = NpmDependencySection::Dependencies;
-/// assert!(matches!(section, NpmDependencySection::Dependencies));
+/// assert_matches!(section, NpmDependencySection::Dependencies);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

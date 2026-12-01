@@ -251,6 +251,7 @@ Aggregate targets: 100% of rows above pass; 0 byte differences in the existing t
 ## Later changes
 
 - The same rule applies to Poetry: bare, caret and tilde requirements are matched as ranges and keep their operator and precision when rewritten (issues #2213, #2220, PR #2237).
+- Poetry requirements read `||`/`|` unions, whitespace-separated clauses and `=1.0` as an exact pin. A union is a non-empty set of branches: a version is admitted if any branch admits it, and the fallback guard rejects a version if any branch explicitly excludes it (`!=`). A union is checked but never rewritten: it is reported as not rewritable (`Unplannable` with `NoOpRewrite`) and never written, in the update-all lens, `deps-cli update` and per-position actions. Space-separated clauses are rewritten like comma clauses (`>=X,<N`), and `=1.0` keeps its spelling (#2230).
 
 ## 10. See Also
 

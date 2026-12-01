@@ -17,7 +17,7 @@ use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesRef, Event};
 use std::collections::HashMap;
 use url::Url;
 
@@ -64,13 +64,18 @@ enum DeclarationElement {
 /// The group Maven assumes for a `<plugin>` that declares none.
 const DEFAULT_PLUGIN_GROUP_ID: &str = "org.apache.maven.plugins";
 
-/// An element's text, accumulated over its `Text` and `CDATA` fragments.
+/// An element's text, accumulated over its `Text`, `CDATA` and reference fragments.
+///
+/// Under `trim_text(true)` whitespace around a reference is lost (`a &amp; b` reads `a&b`);
+/// coordinates and versions carry none, so this never changes a package name.
 struct FieldText {
     value: String,
     /// Byte span from the first fragment to the last one. With several fragments it covers markup,
     /// so it never matches `value` and edits fail closed.
     start: usize,
     end: usize,
+    /// A reference could not be decoded, so `value` is not the element's text.
+    poisoned: bool,
 }
 
 impl FieldText {
@@ -82,6 +87,26 @@ impl FieldText {
         let (start, end) = content
             .substr_range(raw)
             .map_or_default(|range| (range.start, range.end));
+        Self::merge(slot, start, end, value);
+    }
+
+    /// Appends the decoded `reference` spanning `start..end`; an undecodable one poisons the text.
+    fn append_reference(
+        slot: &mut Option<Self>,
+        reference: &BytesRef<'_>,
+        start: usize,
+        end: usize,
+    ) {
+        let decoded = decode_reference(reference);
+        Self::merge(slot, start, end, decoded.as_deref().unwrap_or_default());
+        if let Some(text) = slot
+            && decoded.is_none()
+        {
+            text.poisoned = true;
+        }
+    }
+
+    fn merge(slot: &mut Option<Self>, start: usize, end: usize, value: &str) {
         match slot {
             Some(text) => {
                 text.value.push_str(value);
@@ -92,10 +117,69 @@ impl FieldText {
                     value: value.to_owned(),
                     start,
                     end,
+                    poisoned: false,
                 });
             }
         }
     }
+}
+
+/// Decodes a character reference or one of the five predefined entities; `None` for any other
+/// entity (a DTD-declared one cannot be resolved here) or an invalid character reference.
+fn decode_reference(reference: &BytesRef<'_>) -> Option<String> {
+    if reference.is_char_ref() {
+        return reference
+            .resolve_char_ref()
+            .ok()
+            .flatten()
+            .map(String::from);
+    }
+    let name: &str = reference.as_ref();
+    quick_xml::escape::resolve_predefined_entity(name).map(str::to_owned)
+}
+
+/// The element outside a dependency or plugin whose text is being read.
+enum ScalarTarget {
+    Property(String),
+    RepositoryUrl,
+    RootCoordinate(String),
+}
+
+/// The open property, repository `url` or root coordinate element and its accumulated text.
+#[derive(Default)]
+struct Scalar {
+    target: Option<ScalarTarget>,
+    text: Option<FieldText>,
+}
+
+impl Scalar {
+    fn begin(&mut self, target: Option<ScalarTarget>) {
+        self.target = target;
+        self.text = None;
+    }
+
+    /// Closes the open element. `None` when it had no text or its text held an undecodable
+    /// reference, so such a value is never used.
+    fn finish(&mut self) -> Option<(ScalarTarget, String)> {
+        let target = self.target.take()?;
+        let text = self.text.take()?;
+        (!text.poisoned).then_some((target, text.value))
+    }
+}
+
+/// The text slot that receives fragments in the current context, if any.
+fn text_slot<'a>(
+    ctx: Option<&ParseContext>,
+    open_elements: &'a mut [DepAccum],
+    scalar: &'a mut Scalar,
+) -> Option<&'a mut Option<FieldText>> {
+    if matches!(ctx, Some(ParseContext::Dependency | ParseContext::Plugin)) {
+        return open_elements
+            .last_mut()
+            .filter(|element| element.depth == 1)
+            .map(|element| &mut element.text);
+    }
+    scalar.target.is_some().then_some(&mut scalar.text)
 }
 
 /// Accumulator for a single dependency being parsed.
@@ -123,6 +207,8 @@ struct DepAccum {
     depth: usize,
     /// Text of the open direct child.
     text: Option<FieldText>,
+    /// A coordinate field's text held a reference that cannot be decoded.
+    malformed: bool,
 }
 
 /// Upper bound on how many distinct `file://` repository directories a single `pom.xml` can
@@ -205,9 +291,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
     let mut context_stack: Vec<ParseContext> = vec![ParseContext::Root];
     // Innermost last: a plugin stays open while its `<dependencies>` are parsed.
     let mut open_elements: Vec<DepAccum> = Vec::new();
-    let mut current_tag: Option<String> = None;
-    let mut current_prop_key: Option<String> = None;
-    let mut root_tag: Option<String> = None;
+    let mut scalar = Scalar::default();
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     // Raw `<repository><url>` text, resolved and scheme-checked only after the full parse
     // (#1503): properties referenced by a repository URL may be declared anywhere in the
@@ -255,17 +339,17 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                         context_stack.push(ParseContext::Properties);
                     }
                     (ParseContext::Properties, key) => {
-                        current_prop_key = Some(key.to_string());
+                        scalar.begin(Some(ScalarTarget::Property(key.to_string())));
                     }
                     (ParseContext::Root, "repositories") => {
                         context_stack.push(ParseContext::Repositories);
                     }
                     (ParseContext::Repositories, "repository") => {
                         context_stack.push(ParseContext::Repository);
-                        current_tag = None;
+                        scalar.begin(None);
                     }
                     (ParseContext::Repository, field) => {
-                        current_tag = Some(field.to_string());
+                        scalar.begin((field == "url").then_some(ScalarTarget::RepositoryUrl));
                     }
                     (ParseContext::Dependency | ParseContext::Plugin, field) => {
                         if let Some(element) = open_elements.last_mut() {
@@ -283,56 +367,30 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                         }
                     }
                     (ParseContext::Root, tag @ ("version" | "groupId" | "artifactId")) => {
-                        root_tag = Some(tag.to_string());
+                        scalar.begin(Some(ScalarTarget::RootCoordinate(tag.to_string())));
                     }
                     _ => {}
                 }
             }
             Event::Text(ref e) => {
                 let raw = e.trim();
-                let text = quick_xml::escape::unescape(raw)
-                    .map_or_else(|_| raw.to_owned(), std::borrow::Cow::into_owned);
-
-                let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
-
-                if matches!(ctx, ParseContext::Dependency | ParseContext::Plugin) {
-                    if let Some(element) = open_elements.last_mut()
-                        && element.depth == 1
-                    {
-                        FieldText::append(&mut element.text, content, raw, &text);
-                    }
-                } else if ctx == ParseContext::Properties
-                    && let Some(key) = current_prop_key.take()
+                if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
                 {
-                    deps_core::interpolation::insert_bounded(
-                        &mut properties,
-                        key,
-                        text,
-                        "maven property",
-                    );
-                } else if ctx == ParseContext::Repository && current_tag.as_deref() == Some("url") {
-                    repository_urls.push(text);
-                } else if ctx == ParseContext::Root
-                    && let Some(tag) = root_tag.take()
-                {
-                    let prop_key = format!("project.{tag}");
-                    deps_core::interpolation::insert_bounded(
-                        &mut properties,
-                        prop_key,
-                        text,
-                        "maven property",
-                    );
+                    FieldText::append(slot, content, raw, raw);
                 }
             }
             Event::CData(ref e) => {
-                if matches!(
-                    context_stack.last(),
-                    Some(ParseContext::Dependency | ParseContext::Plugin)
-                ) && let Some(element) = open_elements.last_mut()
-                    && element.depth == 1
+                let raw = e.trim();
+                if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
                 {
-                    let raw = e.trim();
-                    FieldText::append(&mut element.text, content, raw, raw);
+                    FieldText::append(slot, content, raw, raw);
+                }
+            }
+            Event::GeneralRef(ref e) => {
+                if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
+                {
+                    let end = reader.buffer_position();
+                    FieldText::append_reference(slot, e, pos as usize, end as usize);
                 }
             }
             Event::Empty(ref e) => {
@@ -358,6 +416,26 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 }
             }
             Event::End(ref e) => {
+                match scalar.finish() {
+                    Some((ScalarTarget::Property(key), value)) => {
+                        deps_core::interpolation::insert_bounded(
+                            &mut properties,
+                            key,
+                            value,
+                            "maven property",
+                        );
+                    }
+                    Some((ScalarTarget::RepositoryUrl, value)) => repository_urls.push(value),
+                    Some((ScalarTarget::RootCoordinate(tag), value)) => {
+                        deps_core::interpolation::insert_bounded(
+                            &mut properties,
+                            format!("project.{tag}"),
+                            value,
+                            "maven property",
+                        );
+                    }
+                    None => {}
+                }
                 let tag = e.local_name().as_ref().to_string();
                 let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
 
@@ -386,7 +464,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                         context_stack.pop();
                         if let Some(dep) = open_elements.pop() {
                             if let Some(occurrence) =
-                                missing_coordinate(&dep, element, content, &line_table)
+                                invalid_declaration(&dep, element, content, &line_table)
                             {
                                 if invalid_budget.allow() {
                                     invalid_declarations.push(occurrence);
@@ -415,10 +493,6 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                     }
                     (ParseContext::Repository, "repository") => {
                         context_stack.pop();
-                        current_tag = None;
-                    }
-                    (ParseContext::Repository, _) => {
-                        current_tag = None;
                     }
                     _ => {}
                 }
@@ -573,6 +647,11 @@ impl DepAccum {
 
     /// Stores the text of the closed child element `field`; the last occurrence wins.
     fn assign(&mut self, field: &str, text: FieldText) {
+        let is_coordinate = matches!(field, "groupId" | "artifactId" | "version");
+        if text.poisoned && !is_coordinate {
+            return;
+        }
+        self.malformed |= text.poisoned;
         match field {
             "groupId" => self.group_id = Some(text.value),
             "artifactId" => self.artifact_id = Some(text),
@@ -584,28 +663,38 @@ impl DepAccum {
     }
 }
 
-/// A notice for an element that cannot name a package. A plugin may omit `groupId`, which
+/// A notice for an element that cannot name a package: one with a field whose text held an
+/// undecodable reference, or one missing a coordinate. A plugin may omit `groupId`, which
 /// [`finalize_dep`] defaults, so it is not reported for that.
-fn missing_coordinate(
+fn invalid_declaration(
     dep: &DepAccum,
     element: DeclarationElement,
     content: &str,
     line_table: &LineOffsetTable,
 ) -> Option<deps_core::InvalidDeclarationOccurrence> {
+    let element_name = match element {
+        DeclarationElement::Plugin => "plugin",
+        DeclarationElement::Dependency => "dependency",
+    };
     let artifact_id = dep.artifact_id.as_ref().map(|text| text.value.as_str());
-    let key = match (dep.group_id.as_deref(), artifact_id) {
-        (Some(_), Some(_)) => return None,
-        (None, Some(_)) if element == DeclarationElement::Plugin => return None,
-        (group, artifact) => artifact.or(group).unwrap_or(match element {
-            DeclarationElement::Plugin => "plugin",
-            DeclarationElement::Dependency => "dependency",
-        }),
+    let (key, reason) = if dep.malformed {
+        (
+            element_name,
+            deps_core::InvalidDeclarationReason::MalformedCoordinate,
+        )
+    } else {
+        let key = match (dep.group_id.as_deref(), artifact_id) {
+            (Some(_), Some(_)) => return None,
+            (None, Some(_)) if element == DeclarationElement::Plugin => return None,
+            (group, artifact) => artifact.or(group).unwrap_or(element_name),
+        };
+        (key, deps_core::InvalidDeclarationReason::MissingCoordinate)
     };
     let (start, end) = dep.element_span;
     Some(deps_core::InvalidDeclarationOccurrence {
         range: byte_span_to_range(content, line_table, start, end),
         key: key.to_owned(),
-        reason: deps_core::InvalidDeclarationReason::MissingCoordinate,
+        reason,
     })
 }
 
@@ -2040,6 +2129,31 @@ mod tests {
         assert!(dep.version_range.is_some());
     }
 
+    /// #2216: an undecodable reference outside the coordinate fields only drops that field.
+    #[test]
+    fn test_undecodable_reference_in_a_non_coordinate_field_keeps_the_dependency() {
+        let (_, dep) = single_dependency(
+            "<groupId>g</groupId><artifactId>a</artifactId><version>1.0</version><scope>te&bogus;st</scope><classifier>x&#xD800;</classifier>",
+        );
+
+        assert_eq!(dep.name.as_str(), "g:a");
+        assert_eq!(dep.scope, MavenScope::Compile);
+    }
+
+    /// #2216: a version written with a reference is read decoded but keeps its raw span, which
+    /// never matches the decoded text, so every edit of it fails closed.
+    #[test]
+    fn test_decoded_version_reference_keeps_its_raw_span() {
+        let (xml, dep) = single_dependency(
+            "<groupId>g</groupId><artifactId>a</artifactId><version>1.&#55;.0</version>",
+        );
+
+        assert_eq!(dep.version_req.as_ref().map(|v| v.as_str()), Some("1.7.0"));
+        assert_eq!(version_slice(&xml, &dep), "1.&#55;.0");
+        let result = parse_pom_xml(&xml, &test_uri()).unwrap();
+        assert!(result.invalid_declarations.is_empty());
+    }
+
     /// `(name, version, version line)` of every parsed dependency; the version line is the only
     /// place an update can write.
     fn declared(xml: &str) -> Vec<(String, Option<String>, Option<u32>)> {
@@ -2353,14 +2467,7 @@ mod tests {
         );
     }
 
-    fn reported(
-        result: &impl deps_core::ParseResult,
-    ) -> Vec<(String, deps_core::InvalidDeclarationReason)> {
-        deps_core::ParseResult::invalid_declarations(result)
-            .into_iter()
-            .map(|occurrence| (occurrence.key, occurrence.reason))
-            .collect()
-    }
+    use deps_core::test_util::reported;
 
     #[test]
     fn test_elements_without_a_coordinate_are_reported() {

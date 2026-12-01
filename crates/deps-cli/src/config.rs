@@ -8,6 +8,8 @@ use deps_core::policy_config::{
     DiagnosticsConfig, KeychainCredentials, PolicyConfig, RegistriesConfig,
 };
 use serde::Deserialize;
+
+use crate::dir_path::parent_dir_or_dot;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -353,7 +355,7 @@ impl ConfigLookup {
         let dir = match paths {
             [only] if only.is_dir() => only.clone(),
             [only] if is_default_config_file(only) => return Self::CheckedFileIsDefault,
-            [only] => parent_dir_or_cwd(only).to_path_buf(),
+            [only] => parent_dir_or_dot(only).to_path_buf(),
             _ => PathBuf::from("."),
         };
         let default = dir.join(DEFAULT_CONFIG_FILENAME);
@@ -363,12 +365,6 @@ impl ConfigLookup {
             Self::Discover(dir)
         }
     }
-}
-
-fn parent_dir_or_cwd(file: &Path) -> &Path {
-    file.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Whether `file` is the [`DEFAULT_CONFIG_FILENAME`] of its own directory.
@@ -383,7 +379,7 @@ fn is_default_config_file(file: &Path) -> bool {
 
     match (
         std::fs::metadata(file),
-        std::fs::metadata(parent_dir_or_cwd(file).join(DEFAULT_CONFIG_FILENAME)),
+        std::fs::metadata(parent_dir_or_dot(file).join(DEFAULT_CONFIG_FILENAME)),
     ) {
         (Ok(checked), Ok(default)) => {
             checked.dev() == default.dev() && checked.ino() == default.ino()

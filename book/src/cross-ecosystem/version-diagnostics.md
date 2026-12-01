@@ -14,9 +14,10 @@ This is distinct from `Unknown package` (the package itself was not found) and f
 latest release). The two are mutually exclusive on the same dependency — a requirement is
 either up to date, outdated-but-satisfiable, or unsatisfiable, never more than one at once.
 
-The check is always on (no configuration flag) across 12 of the 13 ecosystems — GitHub
-Actions does not opt in (a pin is not a range, so there is no "requirement satisfies zero
-versions" question to ask) — and is deliberately conservative:
+The check is always on (no configuration flag) across 12 of the 15 ecosystems — Cargo,
+npm, Deno, PyPI, Go, Bundler, Dart, Maven, Gradle, Swift, Composer and NuGet. GitHub Actions,
+GitLab CI/CD and pre-commit do not opt in (a pin is not a range, so there is no "requirement
+satisfies zero versions" question to ask) — and is deliberately conservative:
 
 - **Suppressed while versions are still loading**, or if the registry fetch failed — an
   empty/unknown version list means "don't know yet", not "nothing published".

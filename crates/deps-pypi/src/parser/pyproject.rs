@@ -104,12 +104,17 @@ impl IndexContext<'_> {
         section
     }
 
+    /// Reports a wrong-typed section under the invalid-declaration cap, so a notice never
+    /// displaces a dependency (#2222).
     fn record_wrong_section(
         &self,
         key: &toml_span::value::Key<'_>,
         content: &str,
         line_table: &LineOffsetTable,
     ) {
+        if self.invalid_declarations.borrow().len() >= deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
+            return;
+        }
         self.record_invalid(
             span_to_range(content, line_table, key.span),
             &key.name,
@@ -414,9 +419,7 @@ impl PypiParser {
         let mut dependencies = Vec::new();
         for (group_key, group_val) in groups {
             let Some(values) = group_val.as_array() else {
-                if budget.allow() {
-                    ctx.record_wrong_section(group_key, content, line_table);
-                }
+                ctx.record_wrong_section(group_key, content, line_table);
                 continue;
             };
             let array = RequirementArray {
@@ -457,9 +460,7 @@ impl PypiParser {
 
         for (group_key, group_val) in dep_groups {
             let Some(values) = group_val.as_array() else {
-                if budget.allow() {
-                    ctx.record_wrong_section(group_key, content, line_table);
-                }
+                ctx.record_wrong_section(group_key, content, line_table);
                 continue;
             };
             let array = RequirementArray {
@@ -581,9 +582,7 @@ impl PypiParser {
         let mut dependencies = Vec::new();
         for (group_name_key, group_val) in groups_table {
             let Some(group) = group_val.as_table() else {
-                if budget.allow() {
-                    ctx.record_wrong_section(group_name_key, content, line_table);
-                }
+                ctx.record_wrong_section(group_name_key, content, line_table);
                 continue;
             };
             let Some(deps_table) =
@@ -3426,14 +3425,7 @@ dependencies = ["otherpkg >=< 2.0"]
         );
     }
 
-    fn reported(
-        result: &impl deps_core::ParseResult,
-    ) -> Vec<(String, deps_core::InvalidDeclarationReason)> {
-        deps_core::ParseResult::invalid_declarations(result)
-            .into_iter()
-            .map(|occurrence| (occurrence.key, occurrence.reason))
-            .collect()
-    }
+    use deps_core::test_util::reported;
 
     #[test]
     fn test_unreadable_requirements_are_reported_but_include_group_is_not() {

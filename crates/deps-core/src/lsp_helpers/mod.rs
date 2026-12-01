@@ -370,6 +370,7 @@ pub enum FixTargetAge {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use std::collections::HashMap;
 ///
 /// use deps_core::lsp_helpers::{FixTargetAge, fix_target_age};
@@ -394,7 +395,7 @@ pub enum FixTargetAge {
 ///     &ConcreteVersion::new("2.0.0"),
 ///     FreshnessSettings::default(),
 /// );
-/// assert!(matches!(note, Some(FixTargetAge::PublishTimeUnchecked)));
+/// assert_matches!(note, Some(FixTargetAge::PublishTimeUnchecked));
 /// ```
 #[must_use]
 pub fn fix_target_age(
@@ -516,6 +517,7 @@ pub enum CooldownPrecedence {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::{CooldownPrecedence, cooldown_precedence};
 /// use deps_core::{CooldownWindow, NormalizedName, PublishTime};
 ///
@@ -539,7 +541,7 @@ pub enum CooldownPrecedence {
 ///     CooldownWindow::from_secs(5_000),
 ///     PublishTime::from_unix_secs(2_000),
 /// );
-/// assert!(matches!(blocked, CooldownPrecedence::Blocked(_)));
+/// assert_matches!(blocked, CooldownPrecedence::Blocked(_));
 /// ```
 #[must_use]
 pub fn cooldown_precedence(
@@ -574,6 +576,7 @@ pub fn cooldown_precedence(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::{CooldownPrecedence, local_cooldown_precedence};
 /// use deps_core::{CooldownWindow, PublishTime};
 ///
@@ -588,10 +591,10 @@ pub fn cooldown_precedence(
 ///
 /// // Published recently: blocked.
 /// let recent = PublishTime::from_unix_secs(1_900);
-/// assert!(matches!(
+/// assert_matches!(
 ///     local_cooldown_precedence(Some(recent), cooldown, now),
 ///     CooldownPrecedence::Blocked(_)
-/// ));
+/// );
 ///
 /// // Age exactly equal to the window: cleared (the bound is exclusive).
 /// let at_boundary = PublishTime::from_unix_secs(1_500);
@@ -627,6 +630,7 @@ pub fn local_cooldown_precedence(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::{CooldownDisposition, PackageVersions, cooldown_disposition};
 /// use deps_core::{FreshnessSettings, NormalizedName, PublishTime};
 /// use std::sync::Arc;
@@ -659,7 +663,7 @@ pub fn local_cooldown_precedence(
 ///     None,
 ///     PublishTime::from_unix_secs(2_000),
 /// );
-/// assert!(matches!(blocked, CooldownDisposition::Blocked { .. }));
+/// assert_matches!(blocked, CooldownDisposition::Blocked { .. });
 /// ```
 #[must_use]
 pub fn cooldown_disposition<'a>(
@@ -2258,6 +2262,7 @@ pub(crate) fn version_range_is_synthetic_empty(dep: &dyn Dependency) -> bool {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::{
 ///     DiagnosticMessages, DiagnosticPolicy, OsvNaming, PackageNaming, PackageRendering,
 ///     RequirementResolution, SourcePolicy, resolve_scan_outcome,
@@ -2301,7 +2306,7 @@ pub(crate) fn version_range_is_synthetic_empty(dep: &dyn Dependency) -> bool {
 ///
 /// // No `VulnKeys` map: falls back straight to the normalized name.
 /// let outcome = resolve_scan_outcome(&vulnerabilities, &dep, None, &key);
-/// assert!(matches!(outcome, Some(ScanOutcome::Clean)));
+/// assert_matches!(outcome, Some(ScanOutcome::Clean));
 /// ```
 pub fn resolve_scan_outcome<'a>(
     vulnerabilities: &'a VulnerabilityMap,
@@ -2334,6 +2339,7 @@ fn resolve_by_vuln_key<'a, V>(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::resolve_latest_status;
 /// use deps_core::osv::{LatestStatusMap, UpgradeStatus};
 /// use deps_core::position::{Position, Range};
@@ -2378,7 +2384,7 @@ fn resolve_by_vuln_key<'a, V>(
 /// );
 ///
 /// let status = resolve_latest_status(&latest_status, &dep, None, &key);
-/// assert!(matches!(status, Some(UpgradeStatus::CandidateClean { .. })));
+/// assert_matches!(status, Some(UpgradeStatus::CandidateClean { .. }));
 /// ```
 pub fn resolve_latest_status<'a>(
     latest_status: &'a LatestStatusMap,
@@ -2587,6 +2593,7 @@ fn upgrade_status_to_verdict<F: DependencyFormatter>(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::resolve_candidate_status;
 /// use deps_core::osv::{CandidateStatusMap, UpgradeStatus};
 /// use deps_core::position::{Position, Range};
@@ -2640,10 +2647,10 @@ fn upgrade_status_to_verdict<F: DependencyFormatter>(
 /// let deps_core::osv::CandidateStatuses::PerVersion(per_version) = statuses else {
 ///     unreachable!()
 /// };
-/// assert!(matches!(
+/// assert_matches!(
 ///     per_version.get(&deps_core::ConcreteVersion::new("0.1.43")),
 ///     Some(UpgradeStatus::CandidateClean { .. })
-/// ));
+/// );
 /// ```
 #[must_use]
 pub fn resolve_candidate_status<'a>(
@@ -4100,6 +4107,7 @@ pub fn warn_rejected_value(gate: &str, context: &str, value: &str) {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::lsp_helpers::dot_segment_rejection_error;
 /// use deps_core::DepsError;
 ///
@@ -4109,7 +4117,7 @@ pub fn warn_rejected_value(gate: &str, context: &str, value: &str) {
 ///     "..",
 ///     "example",
 /// );
-/// assert!(matches!(err, DepsError::PackageNotFound { .. }));
+/// assert_matches!(err, DepsError::PackageNotFound { .. });
 /// ```
 #[must_use]
 pub fn dot_segment_rejection_error(

@@ -124,6 +124,7 @@ pub enum DependencySection<'v> {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::json_ast::JsonAst;
 /// use deps_core::json_helpers::{DependencySection, dependency_object};
 /// use deps_core::lsp_helpers::LineOffsetTable;
@@ -138,7 +139,7 @@ pub enum DependencySection<'v> {
 ///     &LineOffsetTable::new(content),
 /// );
 ///
-/// assert!(matches!(section, DependencySection::WrongType(found) if found.key == "require"));
+/// assert_matches!(section, DependencySection::WrongType(found) if found.key == "require");
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 #[must_use]

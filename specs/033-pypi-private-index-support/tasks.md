@@ -7,7 +7,7 @@ tags:
   - pypi
   - security
 created: 2026-09-02
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[plan]]"
@@ -49,21 +49,21 @@ related:
 
 ## Progress
 
-- [ ] T001: `PypiIndexUrl` validation type + `test-util` feature
-- [ ] T002: `PypiIndexConfig`/`ResolvedChain` data model and resolution logic
-- [ ] T003: `requirements.txt` two-pass `--index-url`/`--extra-index-url`/`-i` capture
-- [ ] T004: Poetry `[[tool.poetry.source]]` table + per-dependency `source =` parsing
-- [ ] T005: uv `[tool.uv.index]` + `[tool.uv.sources] { index = "<name>" }` parsing
-- [ ] T006: `PypiRegistry` chain infrastructure (`simple_base`, root-owned `alternates`, resolved `fallback_chain`)
-- [ ] T007: `Registry` trait overrides with chained fallback + failure taxonomy (FR-005)
-- [ ] T008: Tier guard on `search`/`warm_search_index`/`get_package_metadata`
-- [ ] T009: `PypiFormatter::can_resolve_source` override
-- [ ] T010: Ecosystem wiring — thread config into the two-pass parse pipeline
-- [ ] T011: Structural/unit tests — validation, resolution, chain-key uniqueness, credential-safety
-- [ ] T012: Integration tests — FR-005(a)/(b) ordering, failure taxonomy, `workspace_registries = off`
-- [ ] T013: Regression verification — zero change for public-only projects
-- [ ] T014: Documentation — CHANGELOG, ECOSYSTEM_GUIDE, testing knowledge base
-- [ ] T015: Live verification against a real/mocked private-index fixture
+- [x] T001: `PypiIndexUrl` validation type + `test-util` feature
+- [x] T002: `PypiIndexConfig`/`ResolvedChain` data model and resolution logic
+- [x] T003: `requirements.txt` two-pass `--index-url`/`--extra-index-url`/`-i` capture
+- [x] T004: Poetry `[[tool.poetry.source]]` table + per-dependency `source =` parsing
+- [x] T005: uv `[tool.uv.index]` + `[tool.uv.sources] { index = "<name>" }` parsing
+- [x] T006: `PypiRegistry` chain infrastructure (`simple_base`, root-owned `alternates`, resolved `fallback_chain`)
+- [x] T007: `Registry` trait overrides with chained fallback + failure taxonomy (FR-005)
+- [x] T008: Tier guard on `search`/`warm_search_index`/`get_package_metadata`
+- [x] T009: `PypiFormatter::can_resolve_source` override
+- [x] T010: Ecosystem wiring — thread config into the two-pass parse pipeline
+- [x] T011: Structural/unit tests — validation, resolution, chain-key uniqueness, credential-safety
+- [x] T012: Integration tests — FR-005(a)/(b) ordering, failure taxonomy, `workspace_registries = off`
+- [x] T013: Regression verification — zero change for public-only projects
+- [x] T014: Documentation — CHANGELOG, ECOSYSTEM_GUIDE, testing knowledge base
+- [x] T015: Live verification against a real/mocked private-index fixture
 
 ---
 

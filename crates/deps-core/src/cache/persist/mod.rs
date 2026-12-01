@@ -69,6 +69,7 @@ impl PersistenceTarget {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::cache::PersistenceTarget;
     /// use deps_core::net_policy::MapEnv;
     /// use deps_core::policy_config::CachePersistence;
@@ -79,7 +80,7 @@ impl PersistenceTarget {
     ///     .with_var("LOCALAPPDATA", &home);
     ///
     /// let disk = PersistenceTarget::from_config(CachePersistence::Disk, &env);
-    /// assert!(matches!(disk, PersistenceTarget::Disk(_)));
+    /// assert_matches!(disk, PersistenceTarget::Disk(_));
     ///
     /// // Without a cache directory to resolve, `Disk` degrades to `Memory`.
     /// let fallback = PersistenceTarget::from_config(CachePersistence::Disk, &MapEnv::new());

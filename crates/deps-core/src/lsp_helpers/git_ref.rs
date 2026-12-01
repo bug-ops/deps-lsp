@@ -525,7 +525,7 @@ fn comparable_version(tag: &str) -> Option<semver::Version> {
 /// A partial release core with a recognized pre-release suffix (`v2-beta`, `v2.1-rc`) is padded
 /// to three components (`2.0.0-beta`, `2.1.0-rc`); a bare partial release (`v4`) has no
 /// precedence of its own and yields `None`, as does a variant suffix (`v3-node20`).
-fn orderable_tag(tag: &str) -> Option<semver::Version> {
+fn orderable_tag(tag: &str) -> Option<TagOrder> {
     let normalized = crate::github::normalize_tag(tag);
     let mut version = match semver::Version::parse(normalized) {
         Ok(version) => version,
@@ -540,7 +540,99 @@ fn orderable_tag(tag: &str) -> Option<semver::Version> {
         Err(_) => return None,
     };
     version.build = semver::BuildMetadata::EMPTY;
-    Some(version)
+    Some(TagOrder(version))
+}
+
+/// One dot-separated pre-release identifier of a git tag, ordered for release precedence.
+///
+/// Differs from SemVer in one case: a numeric-dash-numeric identifier (`3-1`) is revision `1`
+/// of `3`, so it sorts between `3` and `4` instead of above every numeric identifier.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreIdent<'a> {
+    /// A number and its optional revision; no revision sorts below any revision.
+    Numeric(Digits<'a>, Option<Digits<'a>>),
+    Alphanumeric(&'a str),
+}
+
+/// A canonical decimal number (no leading zero) of any size, ordered numerically without
+/// parsing: by length, then lexicographically.
+#[derive(Debug, PartialEq, Eq)]
+struct Digits<'a>(&'a str);
+
+impl<'a> Digits<'a> {
+    fn parse(s: &'a str) -> Option<Self> {
+        let canonical = s == "0" || !s.starts_with('0');
+        (canonical && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(Self(s))
+    }
+}
+
+impl Ord for Digits<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .len()
+            .cmp(&other.0.len())
+            .then_with(|| self.0.cmp(other.0))
+    }
+}
+
+impl PartialOrd for Digits<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> PreIdent<'a> {
+    fn parse(ident: &'a str) -> Self {
+        if let Some(n) = Digits::parse(ident) {
+            return Self::Numeric(n, None);
+        }
+        if let Some((n, m)) = ident.split_once('-')
+            && let (Some(n), Some(m)) = (Digits::parse(n), Digits::parse(m))
+        {
+            return Self::Numeric(n, Some(m));
+        }
+        Self::Alphanumeric(ident)
+    }
+}
+
+/// A git tag's version with release precedence: SemVer order, except that pre-release
+/// identifiers follow [`PreIdent`].
+#[derive(Debug)]
+struct TagOrder(semver::Version);
+
+impl PartialEq for TagOrder {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for TagOrder {}
+
+impl Ord for TagOrder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        let (a, b) = (&self.0, &other.0);
+        (a.major, a.minor, a.patch)
+            .cmp(&(b.major, b.minor, b.patch))
+            .then_with(|| match (a.pre.is_empty(), b.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => a
+                    .pre
+                    .as_str()
+                    .split('.')
+                    .map(PreIdent::parse)
+                    .cmp(b.pre.as_str().split('.').map(PreIdent::parse)),
+            })
+    }
+}
+
+impl PartialOrd for TagOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Whether [`tag_pin_is_up_to_date`] can place `tag` on the version line at all.
@@ -582,7 +674,7 @@ pub fn tag_has_precedence(tag: &str) -> bool {
 /// ```
 #[must_use]
 pub fn compare_tags(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    let version = |tag| orderable_tag(tag).or_else(|| padded_release(tag));
+    let version = |tag| orderable_tag(tag).or_else(|| padded_release(tag).map(TagOrder));
     Some(version(a)?.cmp(&version(b)?))
 }
 
@@ -634,7 +726,7 @@ pub(crate) fn tag_pin_position(
     }
     let latest_version = orderable_tag(latest);
     if matches!(
-        (padded_release(written), &latest_version),
+        (padded_release(written).map(TagOrder), &latest_version),
         (Some(written), Some(latest)) if written > *latest
     ) {
         return TagPinPosition::Ahead;
@@ -970,13 +1062,14 @@ impl TagIndex {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::lsp_helpers::{CommitSha, PinResolution, TagIndex};
     /// use deps_core::pagination::ListCoverage;
     ///
     /// let sha = CommitSha::parse(&"a".repeat(40)).unwrap();
     /// let other = CommitSha::parse(&"b".repeat(40)).unwrap();
     /// let index = TagIndex::from_tags([("v1.0.0", &sha)]);
-    /// assert!(matches!(index.pin_resolution(&sha, None), PinResolution::Resolved { .. }));
+    /// assert_matches!(index.pin_resolution(&sha, None), PinResolution::Resolved { .. });
     /// assert_eq!(index.pin_resolution(&other, None), PinResolution::Untagged);
     /// assert_eq!(TagIndex::default().pin_resolution(&other, None), PinResolution::Unresolved);
     /// let truncated = TagIndex::from_tags([("v1.0.0", &sha)]).with_coverage(ListCoverage::Truncated);
@@ -1013,12 +1106,13 @@ impl TagIndex {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::lsp_helpers::{CommitSha, PinResolution, TagIndex};
     /// use deps_core::pagination::ListCoverage;
     ///
     /// let sha = CommitSha::parse(&"a".repeat(40)).unwrap();
     /// let complete = TagIndex::from_tags([("v4.8.0", &sha)]);
-    /// assert!(matches!(complete.exact_tag_resolution("v4.8.0"), PinResolution::Resolved { .. }));
+    /// assert_matches!(complete.exact_tag_resolution("v4.8.0"), PinResolution::Resolved { .. });
     /// assert_eq!(complete.exact_tag_resolution("v4.9.0"), PinResolution::Unpublished);
     /// assert_eq!(TagIndex::default().exact_tag_resolution("v4.9.0"), PinResolution::Unresolved);
     /// let truncated = TagIndex::from_tags([("v4.8.0", &sha)]).with_coverage(ListCoverage::Truncated);
@@ -1116,15 +1210,16 @@ impl TagIndex {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::EcosystemId;
     /// use deps_core::lsp_helpers::{CommitSha, PinResolution, TagIndex};
     ///
     /// let sha = CommitSha::parse(&"a".repeat(40)).unwrap();
     /// let index = TagIndex::from_tags([("v4", &sha), ("v4.8.0", &sha)]);
     /// let resolve = |written| index.tag_pin_resolution(written, EcosystemId::GitlabCi);
-    /// assert!(matches!(resolve("v4.8.0"), PinResolution::Resolved { .. }));
+    /// assert_matches!(resolve("v4.8.0"), PinResolution::Resolved { .. });
     /// assert_eq!(resolve("v4.9.0"), PinResolution::Unpublished);
-    /// assert!(matches!(resolve("v4"), PinResolution::Resolved { .. }));
+    /// assert_matches!(resolve("v4"), PinResolution::Resolved { .. });
     /// assert_eq!(resolve("main"), PinResolution::Unresolved);
     /// ```
     #[must_use]
@@ -2652,6 +2747,34 @@ mod tests {
         assert!(is_full_sha(&"a".repeat(40)));
         assert!(!is_full_sha(&"a".repeat(39)));
         assert!(!is_full_sha(&"g".repeat(40)));
+    }
+
+    #[test]
+    fn test_tag_order_leading_zero_revision_is_not_a_revision() {
+        let key = |tag: &str| orderable_tag(tag).unwrap();
+        // `3-01` is an ordinary alphanumeric identifier, above every numeric one.
+        assert!(key("v4.0.0-alpha.3-01") > key("v4.0.0-alpha.5"));
+        assert!(key("v4.0.0-alpha.3-1") < key("v4.0.0-alpha.5"));
+        assert_ne!(key("v4.0.0-alpha.3-01"), key("v4.0.0-alpha.3-1"));
+    }
+
+    #[test]
+    fn test_tag_order_numbers_beyond_u64_keep_their_numeric_order() {
+        let key = |tag: &str| orderable_tag(tag).unwrap();
+        let (max_minus_one, max) = ("18446744073709551614", "18446744073709551615");
+        assert!(
+            key(&format!("v4.0.0-alpha.3-{max_minus_one}")) < key(&format!("v4.0.0-alpha.3-{max}"))
+        );
+        // A huge revision is still a revision of 3: above `3-1`, below `4`.
+        let huge = "v4.0.0-alpha.3-99999999999999999999";
+        assert!(key(huge) > key("v4.0.0-alpha.3-1"));
+        assert!(key(huge) < key("v4.0.0-alpha.4"));
+        assert!(key(huge) < key("v4.0.0-alpha.5"));
+        // A plain numeric identifier above u64 stays numeric.
+        assert!(
+            key("v4.0.0-alpha.99999999999999999999") < key("v4.0.0-alpha.100000000000000000000")
+        );
+        assert!(key("v4.0.0-alpha.100000000000000000000") < key("v4.0.0-alpha.beta"));
     }
 
     #[test]

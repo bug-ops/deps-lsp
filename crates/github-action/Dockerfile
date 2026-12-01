@@ -29,8 +29,8 @@ RUN set -eu; \
 	fi; \
 	archive="deps-cli-${target}.tar.gz"; \
 	base_url="https://github.com/bug-ops/deps-lsp/releases/download/${version}"; \
-	curl -fsSL -o "${archive}" "${base_url}/${archive}"; \
-	curl -fsSL -o "${archive}.sha256" "${base_url}/${archive}.sha256"; \
+	curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${archive}" "${base_url}/${archive}"; \
+	curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "${archive}.sha256" "${base_url}/${archive}.sha256"; \
 	expected="$(awk '{print $1}' "${archive}.sha256")"; \
 	actual="$(sha256sum "${archive}" | awk '{print $1}')"; \
 	[ "${expected}" = "${actual}" ] || { echo "checksum mismatch for ${archive}: expected ${expected}, got ${actual}" >&2; exit 1; }; \

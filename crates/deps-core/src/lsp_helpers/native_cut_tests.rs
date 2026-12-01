@@ -22,6 +22,7 @@ struct Dep {
     name: PackageName,
     requirement: VersionReq,
     window: NativeCooldown,
+    window_applies: bool,
     restriction: Option<crate::RewriteRestriction>,
 }
 
@@ -39,6 +40,7 @@ impl Dep {
                 NativeLimit::MinAge(span),
                 NativeCooldownSource::NpmMinReleaseAge,
             ),
+            window_applies: true,
             restriction: None,
         }
     }
@@ -61,7 +63,7 @@ impl Dependency for Dep {
         crate::parser::DependencySource::Registry
     }
     fn native_cooldown(&self) -> Option<&NativeCooldown> {
-        Some(&self.window)
+        self.window_applies.then_some(&self.window)
     }
     fn rewrite_restriction(&self) -> Option<crate::RewriteRestriction> {
         self.restriction
@@ -373,4 +375,60 @@ fn a_cut_lookup_marks_every_version_only_when_no_version_is_dated() {
         Some(MissingPublishTime::LookupCut)
     );
     assert_eq!(mark(&cached(None)), None);
+}
+
+#[tokio::test]
+async fn hover_says_the_publish_time_could_not_be_checked() {
+    let cut = cached(Some(MissingPublishTime::LookupCut));
+    let resolved = HashMap::new();
+    let registry = MockRegistry::new();
+
+    let hover = generate_hover(
+        &parsed(),
+        Position::new(0, 8).into(),
+        VersionData::new(&cut, &resolved),
+        &registry,
+        &Formatter,
+        FreshnessSettings::Enabled {
+            cooldown: crate::CooldownWindow::DEFAULT,
+        },
+        PublishTime::now(),
+    )
+    .await;
+
+    let hover = format!("{hover:?}");
+    assert!(
+        hover.contains("Publish time could not be checked"),
+        "{hover}"
+    );
+}
+
+/// A lost publish time leaves no older version to name (`NewestEligible::Undetermined`), so the
+/// hint keeps reporting `latest` and claims no hold, both under a native window and under the
+/// freshness cooldown alone.
+#[test]
+fn inlay_hint_keeps_reporting_latest_when_the_publish_time_could_not_be_checked() {
+    let cut = cached(Some(MissingPublishTime::LookupCut));
+    let resolved = HashMap::new();
+    let enabled = FreshnessSettings::Enabled {
+        cooldown: crate::CooldownWindow::DEFAULT,
+    };
+
+    for (window_applies, freshness) in [(true, FreshnessSettings::Disabled), (false, enabled)] {
+        let mut parsed = parsed();
+        parsed.deps[0].window_applies = window_applies;
+
+        let hints = generate_inlay_hints(
+            &parsed,
+            VersionData::new(&cut, &resolved),
+            freshness,
+            crate::LoadingState::Loaded,
+            &crate::EcosystemConfig::default(),
+            &Formatter,
+        );
+
+        let hints = format!("{hints:?}");
+        assert!(hints.contains("2.0.0"), "{window_applies}: {hints}");
+        assert!(!hints.contains("held"), "{window_applies}: {hints}");
+    }
 }

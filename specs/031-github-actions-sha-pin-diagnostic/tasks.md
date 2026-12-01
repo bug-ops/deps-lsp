@@ -7,7 +7,7 @@ tags:
   - github-actions
   - security
 created: 2026-09-02
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[plan]]"
@@ -23,14 +23,14 @@ related:
 
 ## Progress
 
-- [ ] T001: Extend `DiagnosticSeverities` with `mutable_ref_pin`
-- [ ] T002: Extend `deps-lsp` `DiagnosticsConfig` with `mutable_ref_pin_severity`
-- [ ] T003: Add diagnostic code constant and SHA-replacement formatter helper
-- [ ] T004: Emit the mutable-ref-pin diagnostic
-- [ ] T005: Offer the "Pin to commit SHA" code action
-- [ ] T006: Unit test coverage
-- [ ] T007: Live test pass
-- [ ] T008: CI checks, CHANGELOG, docs gate
+- [x] T001: Extend `DiagnosticSeverities` with `mutable_ref_pin`
+- [x] T002: Extend `deps-lsp` `DiagnosticsConfig` with `mutable_ref_pin_severity`
+- [x] T003: Add diagnostic code constant and SHA-replacement formatter helper
+- [x] T004: Emit the mutable-ref-pin diagnostic
+- [x] T005: Offer the "Pin to commit SHA" code action
+- [x] T006: Unit test coverage
+- [x] T007: Live test pass
+- [x] T008: CI checks, CHANGELOG, docs gate
 
 ---
 

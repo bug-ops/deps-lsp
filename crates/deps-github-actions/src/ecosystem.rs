@@ -2412,6 +2412,76 @@ mod tests {
             );
         }
 
+        /// A held `latest` is not replaced by an older release through the update-all lens: with
+        /// the production reparse, GitHub Actions has no requirement model to verify a
+        /// substitute against, so nothing is written (the other tests pass no reparse).
+        #[tokio::test]
+        async fn test_update_all_writes_no_substitute_for_a_held_latest() {
+            let cache = Arc::new(deps_core::HttpCache::new());
+            let eco = Arc::new(GithubActionsEcosystem::new(cache));
+            let index = TagIndex::from_tags([
+                (
+                    "v6",
+                    &deps_core::lsp_helpers::CommitSha::parse(&"a".repeat(40)).unwrap(),
+                ),
+                (
+                    "v5",
+                    &deps_core::lsp_helpers::CommitSha::parse(&"b".repeat(40)).unwrap(),
+                ),
+            ]);
+            eco.formatter.tag_index.insert(
+                deps_core::PackageName::new("actions/checkout"),
+                Arc::new(index),
+            );
+            let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let content = "steps:\n  - uses: actions/checkout@v4\n";
+            let parse_result = eco.parse(content, &uri).await.unwrap();
+
+            let now = deps_core::PublishTime::now();
+            let mut cached = HashMap::new();
+            cached.insert(
+                deps_core::NormalizedName::for_test("actions/checkout"),
+                deps_core::PackageVersions::new(
+                    deps_core::ConcreteVersion::new("v6"),
+                    Arc::from(vec![
+                        deps_core::ConcreteVersion::new("v6"),
+                        deps_core::ConcreteVersion::new("v5"),
+                    ]),
+                )
+                .with_published_at(deps_core::PublishTime::from_unix_secs(
+                    now.as_unix_secs() - 60,
+                ))
+                .with_cooldown_fallback(
+                    deps_core::lsp_helpers::CooldownFallback::new(
+                        deps_core::ConcreteVersion::new("v5"),
+                        deps_core::PublishTime::from_unix_secs(now.as_unix_secs() - 100 * 86_400),
+                    ),
+                ),
+            );
+            let resolved = HashMap::new();
+            let erased: Arc<dyn deps_core::Ecosystem> = eco.clone();
+            let reparse = deps_core::edit::EcosystemReparse {
+                ecosystem: &erased,
+                uri: &uri,
+            };
+            let update_all = |freshness, reparse: &dyn deps_core::edit::ManifestReparse| {
+                deps_core::lsp_helpers::collect_update_all_edits(
+                    &ParsedView::new(&parse_result),
+                    content,
+                    deps_core::VersionData::new(&cached, &resolved),
+                    freshness,
+                    &eco.formatter,
+                    reparse,
+                )
+            };
+
+            let unheld = update_all(deps_core::FreshnessSettings::Disabled, &reparse);
+            assert_eq!(unheld.len(), 1, "{unheld:?}");
+            assert_eq!(unheld[0].new_text, "v6");
+            let held = update_all(deps_core::FreshnessSettings::default(), &reparse);
+            assert!(held.is_empty(), "{held:?}");
+        }
+
         /// #1720: full-SHA pins absent from the populated release index must be reported
         /// consistently by diagnostics, inlay hints, the update-all lens and hover, while a
         /// control pin on latest's commit gets none of them. Code actions are not driven here:
@@ -2546,6 +2616,10 @@ mod tests {
         /// planned update-all edits must agree, and applying the edit must re-parse as up to
         /// date with the quoting/flow structure intact.
         #[tokio::test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one scenario table covering every scalar style"
+        )]
         async fn test_sha_pin_update_edit_agrees_with_diagnostic_for_every_scalar_style() {
             let cache = Arc::new(deps_core::HttpCache::new());
             let eco = GithubActionsEcosystem::new(cache);
@@ -2670,6 +2744,7 @@ mod tests {
                 .filter_map(|candidate| match candidate {
                     deps_core::edit::UpdateCandidate::Planned(planned) => Some(planned),
                     deps_core::edit::UpdateCandidate::Held { .. }
+                    | deps_core::edit::UpdateCandidate::OneOfMultipleConstraints { .. }
                     | deps_core::edit::UpdateCandidate::Unplannable { .. } => None,
                 })
                 .collect::<Vec<_>>();
@@ -3200,6 +3275,7 @@ mod tests {
             .filter_map(|candidate| match candidate {
                 deps_core::edit::UpdateCandidate::Planned(planned) => Some(planned),
                 deps_core::edit::UpdateCandidate::Held { .. }
+                | deps_core::edit::UpdateCandidate::OneOfMultipleConstraints { .. }
                 | deps_core::edit::UpdateCandidate::Unplannable { .. } => None,
             })
             .collect::<Vec<_>>();

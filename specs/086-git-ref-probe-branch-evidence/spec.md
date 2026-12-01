@@ -261,6 +261,10 @@ pub enum UnpublishedRef { Release, Partial, NotABranch }
 - `CachedResponse.quota`: rejected; replays stale quota on cache hits and 304s.
 - Changing `DiagnosticKind`: none needed; `UnknownRef` exists.
 
+## Later changes
+
+- Git tag ordering (`compare_tags`, `tag_pin_position`) reads a pre-release identifier `<n>-<m>` (both numeric) as revision `m` of `n`, ordered between `n` and `n+1`, so `alpha.3-1` no longer outranks `alpha.5`; registry SemVer ordering is untouched (#2247).
+
 ## 12. See Also
 
 [[MOC-specs]] · [[087-commit-lineage-membership-probe/spec|087]] · issues #1778, #1766, #1873 · [[plan]] · [[tasks]]

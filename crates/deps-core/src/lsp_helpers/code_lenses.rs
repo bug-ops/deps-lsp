@@ -68,6 +68,10 @@ pub struct PinNoun {
 /// - the formatter's rewrite would be a no-op
 ///   ([`UnplannableReason::NoOpRewrite`](crate::edit::UnplannableReason::NoOpRewrite)).
 ///
+/// A dependency that is one of several constraints of one package
+/// ([`UpdateCandidate::OneOfMultipleConstraints`](crate::edit::UpdateCandidate::OneOfMultipleConstraints))
+/// is likewise neither counted nor edited.
+///
 /// Accepted edits are sorted by start position; a later edit whose start falls before the
 /// previous edit's end (an overlap — a `WorkspaceEdit` protocol violation) is dropped with
 /// a `tracing::warn!`. No current parser produces overlapping `version_range`s, so this is

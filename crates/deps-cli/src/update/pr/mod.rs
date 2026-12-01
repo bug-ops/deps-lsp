@@ -42,6 +42,7 @@ use super::regen::{
     Companion, DisplayLockPath, Interrupts, LockfileOutcome, ProcessGroup, Removal,
 };
 use super::{Outcome, UpdatePlan, UpdateRun};
+use crate::dir_path::parent_dir_or_dot;
 
 const BRANCH_PREFIX: &str = "deps-cli/";
 const BRANCH_PART_MAX_CHARS: usize = 48;
@@ -628,10 +629,7 @@ pub async fn preflight(manifest: &Path) -> Result<RepoContext, PrError> {
         #[cfg(test)]
         tool_dir: None,
     };
-    let manifest_dir = manifest
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let manifest_dir = parent_dir_or_dot(manifest);
     // A missing directory would make the spawn fail with `NotFound`, which reads as a missing git.
     if !manifest_dir.is_dir() {
         return Err(PrError::NotARepository);

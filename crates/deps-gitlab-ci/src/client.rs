@@ -173,6 +173,10 @@ pub struct GitlabApiClient {
     degraded_order_by_hosts: Arc<DashSet<String>>,
     /// One rate-limit meter per origin, fed by every live response from that origin.
     quota_meters: Arc<DashMap<String, Arc<QuotaMeter>>>,
+    /// The `page_role` of every request, in order: loopback hosts are not persistable, so the
+    /// declared role is otherwise unobservable from this crate (#2245).
+    #[cfg(test)]
+    declared_page_roles: Arc<std::sync::Mutex<Vec<Option<PageRole>>>>,
 }
 
 /// The first commit of a `merge_base` request.
@@ -236,6 +240,8 @@ impl GitlabApiClient {
             token,
             degraded_order_by_hosts: Arc::new(DashSet::new()),
             quota_meters: Arc::new(DashMap::new()),
+            #[cfg(test)]
+            declared_page_roles: Arc::default(),
         }
     }
 
@@ -256,6 +262,7 @@ impl GitlabApiClient {
             token,
             degraded_order_by_hosts: Arc::new(DashSet::new()),
             quota_meters: Arc::new(DashMap::new()),
+            declared_page_roles: Arc::default(),
         }
     }
 
@@ -444,6 +451,11 @@ impl GitlabApiClient {
         on_revalidation_failure: RevalidationFailure,
         page_role: Option<PageRole>,
     ) -> Result<Bytes> {
+        #[cfg(test)]
+        self.declared_page_roles
+            .lock()
+            .expect("test recorder lock is never poisoned")
+            .push(page_role);
         let prefix = host.trusted_prefix();
         let meter = self.quota_meter(host);
         let response = match self.route_for(host) {
@@ -710,6 +722,36 @@ mod tests {
             .unwrap();
         assert_eq!(parse_releases_page(&data).unwrap().len(), 1);
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_listing_requests_declare_the_listing_page_role() {
+        let mut server = mockito::Server::new_async().await;
+        let _tags = server
+            .mock("GET", "/api/v4/projects/org%2Fproj/repository/tags")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let _releases = server
+            .mock("GET", "/api/v4/projects/org%2Fproj/releases")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+
+        let client = GitlabApiClient::new(Arc::new(HttpCache::new()));
+        let host = test_host_for(&server.url());
+        client.fetch_tags_page(&host, "org/proj", 1).await.unwrap();
+        client
+            .fetch_releases_page(&host, "org/proj", 1)
+            .await
+            .unwrap();
+
+        let roles = client.declared_page_roles.lock().unwrap().clone();
+        assert_eq!(roles, vec![Some(PageRole::ListingPage); 2]);
     }
 
     // --- Token-host containment (spec FR-005a/§9.2 regression, security-relevant) ---

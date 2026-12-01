@@ -498,7 +498,9 @@ fn unwritten_latest_reasons(fixture: &Fixture) -> Vec<UnplannableReason> {
         .into_iter()
         .filter_map(|candidate| match candidate {
             UpdateCandidate::Unplannable { reason, .. } => Some(reason),
-            UpdateCandidate::Planned(_) | UpdateCandidate::Held { .. } => None,
+            UpdateCandidate::Planned(_)
+            | UpdateCandidate::Held { .. }
+            | UpdateCandidate::OneOfMultipleConstraints { .. } => None,
         })
         .collect()
 }
@@ -595,4 +597,232 @@ async fn latest_with_a_lost_publish_time_is_written_by_neither_writer() {
             && d.message().contains("publish time could not be checked")),
         "{diagnostics:?}"
     );
+}
+
+fn foo_rows(plan: &UpdatePlan) -> Vec<&super::PlannedUpdateItem> {
+    plan.items
+        .iter()
+        .filter(|item| item.name == "foo")
+        .collect()
+}
+
+fn plan_with(
+    fixture: &Fixture,
+    ignore_rules: &IgnoreRules,
+    freshness: FreshnessSettings,
+) -> UpdatePlan {
+    let reparse = EcosystemReparse {
+        ecosystem: &fixture.ecosystem,
+        uri: &fixture.analysis.uri,
+    };
+    plan_updates(
+        &fixture.analysis,
+        &fixture.content,
+        &reparse,
+        &["foo".to_string()],
+        ignore_rules,
+        freshness,
+        fixture.analysis.now,
+    )
+}
+
+/// #2221: a flagged `latest` is reported under its own reason, not hidden behind the
+/// multiple-constraints one.
+#[tokio::test]
+async fn flagged_latest_of_poetry_multiple_constraints_is_reported_as_flagged() {
+    let mut fixture = poetry().await;
+    fixture.analysis.latest_status =
+        Some(status(&[("foo", "3.0.0", true), ("bar", "3.0.0", false)]));
+
+    let plan = plan_with(&fixture, &IgnoreRules::empty(), FreshnessSettings::Disabled);
+
+    let rows = foo_rows(&plan);
+    assert_eq!(rows.len(), 2, "{plan:?}");
+    for row in rows {
+        assert_matches!(
+            row.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(UnplannableReason::LatestFlaggedByOsv),
+                target: None,
+            },
+            "{row:?}"
+        );
+    }
+}
+
+/// #2221: under a release-age window the rows still name their constraint and the target.
+#[tokio::test]
+async fn held_poetry_multiple_constraints_name_their_constraint_and_target() {
+    let fixture = poetry().await;
+
+    let plan = plan_with(&fixture, &IgnoreRules::empty(), COOLDOWN);
+
+    let rows = foo_rows(&plan);
+    assert_eq!(rows.len(), 2, "{plan:?}");
+    for row in &rows {
+        assert_matches!(
+            &row.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                target: Some(target),
+            } if target.as_str() == "3.0.0",
+            "{row:?}"
+        );
+    }
+    assert_matches!(
+        &rows[0].current,
+        super::CurrentVersion::Declared(req) if req.as_str() == "^1.0"
+    );
+    assert_matches!(
+        &rows[1].current,
+        super::CurrentVersion::Declared(req) if req.as_str() == "^2.0"
+    );
+}
+
+/// #2221: the ignore rule is matched against the update's real kind, not `Unknown`.
+#[tokio::test]
+async fn ignore_rule_of_a_poetry_multiple_constraint_uses_the_real_update_kind() {
+    let mut fixture = poetry().await;
+    let foo = key(&fixture, "foo");
+    fixture
+        .analysis
+        .resolved_versions
+        .insert(foo, ConcreteVersion::new("1.0.0"));
+    let rule = |kind| {
+        IgnoreRules::new(
+            vec![crate::config::IgnoreRule {
+                name: "foo".to_string(),
+                update_types: Some(vec![kind]),
+            }],
+            fixture.analysis.parse_result.formatter(),
+        )
+    };
+
+    let major = plan_with(
+        &fixture,
+        &rule(crate::config::UpdateTypeToken::Major),
+        FreshnessSettings::Disabled,
+    );
+    let minor = plan_with(
+        &fixture,
+        &rule(crate::config::UpdateTypeToken::Minor),
+        FreshnessSettings::Disabled,
+    );
+
+    for row in foo_rows(&major) {
+        assert_matches!(
+            row.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::IgnoreRule,
+                ..
+            },
+            "{row:?}"
+        );
+    }
+    for row in foo_rows(&minor) {
+        assert_matches!(
+            row.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                ..
+            },
+            "{row:?}"
+        );
+    }
+}
+
+/// #2231: the number of reparses does not depend on how many dependencies are held.
+#[tokio::test]
+async fn update_planning_reparses_a_constant_number_of_times_for_held_dependencies() {
+    const HELD: usize = 30;
+    let names: Vec<String> = (0..HELD).map(|i| format!("dep{i}")).collect();
+    let content = format!(
+        "[dependencies]\n{}",
+        names
+            .iter()
+            .map(|name| format!("{name} = \"0.9.0\"\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    );
+    let mut fixture = fixture(EcosystemId::Cargo, "Cargo.toml", &content, None).await;
+    for name in &names {
+        let package = versions(
+            fixture.analysis.now,
+            &["2.0.0", "1.1.0", "0.9.0"],
+            Some("1.1.0"),
+        );
+        let normalized = key(&fixture, name);
+        fixture.analysis.cached_versions.insert(normalized, package);
+    }
+    let inner = EcosystemReparse {
+        ecosystem: &fixture.ecosystem,
+        uri: &fixture.analysis.uri,
+    };
+    let calls = std::cell::Cell::new(0_usize);
+    let counting = |edited: &str| {
+        calls.set(calls.get() + 1);
+        deps_core::edit::ManifestReparse::reparse(&inner, edited)
+    };
+
+    let plan = plan_updates(
+        &fixture.analysis,
+        &fixture.content,
+        &counting,
+        &[],
+        &IgnoreRules::empty(),
+        COOLDOWN,
+        fixture.analysis.now,
+    );
+
+    let applied = plan
+        .items
+        .iter()
+        .filter(|item| matches!(item.outcome, Outcome::Applied { .. }))
+        .count();
+    assert_eq!(applied, HELD, "{plan:?}");
+    assert!(
+        calls.get() <= 2,
+        "{} reparses for {HELD} held dependencies",
+        calls.get()
+    );
+}
+
+/// Both rows of `foo` are reported under `reason`, with no target.
+fn assert_foo_rows_unplannable(plan: &UpdatePlan, reason: UnplannableReason) {
+    let rows = foo_rows(plan);
+    assert_eq!(rows.len(), 2, "{plan:?}");
+    for row in rows {
+        assert_matches!(
+            row.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(found),
+                target: None,
+            } if found == reason,
+            "{row:?}"
+        );
+    }
+}
+
+/// #2221: an unverified `latest` is reported as unverified, not as multiple constraints.
+#[tokio::test]
+async fn unverified_latest_of_poetry_multiple_constraints_is_reported_as_unverified() {
+    let mut fixture = poetry().await;
+    fixture.analysis.latest_status = Some(status(&[("bar", "3.0.0", false)]));
+
+    let plan = plan_with(&fixture, &IgnoreRules::empty(), FreshnessSettings::Disabled);
+
+    assert_foo_rows_unplannable(&plan, UnplannableReason::LatestUnverified);
+}
+
+/// #2221: an unsafe `latest` is reported as unsafe, not as multiple constraints.
+#[tokio::test]
+async fn unsafe_latest_of_poetry_multiple_constraints_is_reported_as_unsafe() {
+    let mut fixture = poetry().await;
+    let package = versions(fixture.analysis.now, &["3.0.0\"", "2.0.0", "1.0.0"], None);
+    let foo = key(&fixture, "foo");
+    fixture.analysis.cached_versions.insert(foo, package);
+
+    let plan = plan_with(&fixture, &IgnoreRules::empty(), FreshnessSettings::Disabled);
+
+    assert_foo_rows_unplannable(&plan, UnplannableReason::UnsafeLatestVersion);
 }

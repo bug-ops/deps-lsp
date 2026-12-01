@@ -311,6 +311,8 @@ struct RawEntry {
     /// [`Self::abandoned`]: the two failure modes have different blast radii (one entry vs.
     /// one merge sequence) and must not be conflated into one flag.
     merge_poison: bool,
+    /// Where the entry's mapping starts (marker line, column), anchoring a notice about it.
+    at: Option<(usize, usize)>,
 }
 
 /// Which precedence rule [`fold_merged`] applies — selected by the closing frame's
@@ -538,12 +540,16 @@ impl GitlabCiReceiver {
         }
     }
 
-    fn push_container(&mut self, kind: FrameKind) {
+    fn push_container(&mut self, kind: FrameKind, marker: Marker) {
         // Computed from the stack's state *before* `FrameStack::push` transitions the
         // parent (a complex YAML key's subtree included) — matching `key_for`'s own
         // reliance on the parent's still-live `pending_key`/`role`.
         let role = self.child_role(kind);
-        self.stack.push(kind, role, RawEntry::default());
+        let entry = RawEntry {
+            at: Some((marker.line(), marker.col())),
+            ..RawEntry::default()
+        };
+        self.stack.push(kind, role, entry);
     }
 
     /// Reports a non-string scalar as the `include` value or one of its items; strings
@@ -739,7 +745,7 @@ impl GitlabCiReceiver {
         }
         self.replay_depth += 1;
         debug_assert!(!self.stack.is_complex_key_position());
-        self.push_container(FrameKind::Mapping);
+        self.push_container(FrameKind::Mapping, marker);
 
         let mut abandoned = false;
         for (event, event_marker) in events {
@@ -810,8 +816,8 @@ impl MarkedEventReceiver for GitlabCiReceiver {
             }
         }
         match event {
-            Event::MappingStart(..) => self.push_container(FrameKind::Mapping),
-            Event::SequenceStart(..) => self.push_container(FrameKind::Sequence),
+            Event::MappingStart(..) => self.push_container(FrameKind::Mapping, marker),
+            Event::SequenceStart(..) => self.push_container(FrameKind::Sequence, marker),
             Event::MappingEnd | Event::SequenceEnd => self.pop_container(),
             Event::Scalar(value, style, anchor_id, tag) => {
                 // FR-001: recorded regardless of scalar position — an anchor can be
@@ -1277,7 +1283,7 @@ enum Rejection {
     /// The coordinate itself is invalid and is reported.
     Malformed,
     /// A value's source span cannot be located (a folded or escaped scalar), which says nothing
-    /// about the coordinate.
+    /// about the coordinate; the entry is reported as not checked.
     Unlocatable,
 }
 
@@ -1491,11 +1497,11 @@ fn build_component_dependency(
     ))
 }
 
-/// One entry's outcome: a dependency, a malformed `project:`/`component:` to report, or
+/// One entry's outcome: a dependency, an invalid `project:`/`component:` to report, or
 /// nothing (a deliberately non-pinnable include).
 enum EntryOutcome {
     Dependency(Box<(GitlabCiDependency, Option<(String, GitlabRoute)>)>),
-    Malformed(InvalidDeclarationOccurrence),
+    Invalid(InvalidDeclarationOccurrence),
     Skipped,
 }
 
@@ -1539,11 +1545,27 @@ fn malformed_field(
     let Some((start, end)) = field.span(content, line_table) else {
         return EntryOutcome::Skipped;
     };
-    EntryOutcome::Malformed(InvalidDeclarationOccurrence {
+    EntryOutcome::Invalid(InvalidDeclarationOccurrence {
         range: byte_span_to_range(content, line_table, start, end),
         key: field.text().to_owned(),
         reason: InvalidDeclarationReason::MalformedCoordinate,
     })
+}
+
+/// The byte span from where an include entry starts to the end of that line; empty at the
+/// start of the document for an entry without a recorded position.
+fn entry_span(
+    content: &str,
+    table: &LineOffsetTable,
+    at: Option<(usize, usize)>,
+) -> (usize, usize) {
+    let Some((line, col)) = at else {
+        return (0, 0);
+    };
+    let start = marker_byte_offset(content, table, line, col);
+    let rest = content.get(start..).unwrap_or_default();
+    let line_text = rest.split('\n').next().unwrap_or_default();
+    (start, start + line_text.trim_end().len())
 }
 
 fn build_dependency(
@@ -1559,6 +1581,7 @@ fn build_dependency(
     if entry.has_template || entry.has_remote || entry.has_local {
         return EntryOutcome::Skipped;
     }
+    let entry_at = entry.at;
     let built = if let Some(component_field) = entry.component {
         build_component_dependency(
             content,
@@ -1587,7 +1610,14 @@ fn build_dependency(
         Err((Rejection::Malformed, kind, field)) => {
             malformed_field(content, line_table, kind, &field)
         }
-        Err((Rejection::Unlocatable, ..)) => EntryOutcome::Skipped,
+        Err((Rejection::Unlocatable, _, field)) => {
+            let (start, end) = entry_span(content, line_table, entry_at);
+            EntryOutcome::Invalid(InvalidDeclarationOccurrence {
+                range: byte_span_to_range(content, line_table, start, end),
+                key: field.into_text(),
+                reason: InvalidDeclarationReason::UnsupportedValue,
+            })
+        }
     }
 }
 
@@ -1679,8 +1709,10 @@ pub fn parse_gitlab_ci_yaml(
             entry,
         ) {
             EntryOutcome::Dependency(built) => *built,
-            EntryOutcome::Malformed(occurrence) => {
-                invalid_declarations.push(occurrence);
+            EntryOutcome::Invalid(occurrence) => {
+                if invalid_budget.allow() {
+                    invalid_declarations.push(occurrence);
+                }
                 continue;
             }
             EntryOutcome::Skipped => continue,
@@ -1810,18 +1842,57 @@ mod tests {
         );
     }
 
-    /// A value whose source span cannot be located (folded or escaped scalar) is not a
-    /// malformed coordinate.
+    /// A value whose source span cannot be located (escaped scalar) is reported as
+    /// unsupported, never as a malformed coordinate.
     #[test]
-    fn test_unlocatable_ref_or_component_span_is_not_reported_as_malformed() {
+    fn test_unlocatable_ref_or_component_span_is_reported_as_unsupported() {
         for content in [
-            "include:\n  - project: group/proj\n    ref: >-\n      v1.0.0\n",
             "include:\n  - project: group/proj\n    ref: \"v1\\x2e0.0\"\n",
-            "include:\n  - component: >-\n      gitlab.com/group/proj/comp@1.0.0\n",
             "include:\n  - component: \"gitlab.com/group/proj/comp@1\\x2e0.0\"\n",
         ] {
-            let found = invalid_includes(content);
-            assert!(found.is_empty(), "{content}: {found:?}");
+            let reasons: Vec<_> = invalid_includes(content)
+                .into_iter()
+                .map(|o| o.reason)
+                .collect();
+            assert_eq!(
+                reasons,
+                [InvalidDeclarationReason::UnsupportedValue],
+                "{content}"
+            );
+        }
+    }
+
+    /// The notice for an unlocatable include sits on the entry itself, never at the document
+    /// start, even when no other field of the entry is locatable.
+    #[test]
+    fn test_unlocatable_include_notice_is_anchored_on_the_entry() {
+        let content = "stages:\n  - build\n\ninclude:\n  - component: \"gitlab.com/group/proj/comp@1\\x2e0.0\"\n    inputs: {}\n";
+
+        let found = invalid_includes(content);
+
+        let [notice] = &found[..] else {
+            panic!("one notice expected, got {found:?}");
+        };
+        assert_eq!(notice.range.start.line, 4);
+        assert_eq!(notice.range.end.line, 4);
+        assert!(notice.range.end.character > notice.range.start.character);
+    }
+
+    /// A folded block scalar is locatable, so it is checked and never reported.
+    #[test]
+    fn test_folded_ref_or_component_is_checked_without_a_notice() {
+        for content in [
+            "include:\n  - project: group/proj\n    ref: >-\n      v1.0.0\n",
+            "include:\n  - component: >-\n      gitlab.com/group/proj/comp@1.0.0\n",
+        ] {
+            let (policy, host) = ctx();
+            let result = parse_gitlab_ci_yaml(content, &test_uri(), &policy, &host).unwrap();
+            assert!(
+                result.invalid_declarations.is_empty(),
+                "{content}: {:?}",
+                result.invalid_declarations
+            );
+            assert_eq!(result.dependencies.len(), 1, "{content}");
         }
     }
 
@@ -2707,6 +2778,20 @@ mod tests {
         let result = parse_gitlab_ci_yaml(content, &test_uri(), &policy, &instance_host).unwrap();
         assert_eq!(result.dependencies.len(), 1, "{:?}", result.dependencies);
         assert_eq!(result.dependencies[0].project_path, "org/p");
+    }
+
+    /// A sequence anchor aliased as the `include:` value is not a mapping and must not be
+    /// replayed as one, and a document after it still parses.
+    #[test]
+    fn test_sequence_anchor_aliased_as_include_value_is_not_replayed() {
+        let (policy, instance_host) = ctx();
+        let content = ".l: &l [5]\ninclude: *l\n";
+        let result = parse_gitlab_ci_yaml(content, &test_uri(), &policy, &instance_host).unwrap();
+        assert!(result.dependencies.is_empty(), "{:?}", result.dependencies);
+
+        let content = ".l: &l [5]\nx: *l\ninclude:\n  - project: org/p\n    ref: v1.0.0\n";
+        let result = parse_gitlab_ci_yaml(content, &test_uri(), &policy, &instance_host).unwrap();
+        assert_eq!(result.dependencies.len(), 1, "{:?}", result.dependencies);
     }
 
     /// spec 058 EC-001/US-001 (supersedes the old #912-era EC-007 non-goal pinning): `-

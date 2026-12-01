@@ -202,11 +202,12 @@ impl PinStyle {
     /// # Examples
     ///
     /// ```
+    /// # use std::assert_matches;
     /// use deps_core::lsp_helpers::CommitSha;
     /// use deps_gitlab_ci::PinStyle;
     ///
     /// let sha = CommitSha::parse(&"a".repeat(40)).unwrap();
-    /// assert!(matches!(PinStyle::sha_without_comment(sha), PinStyle::Sha { .. }));
+    /// assert_matches!(PinStyle::sha_without_comment(sha), PinStyle::Sha { .. });
     /// ```
     #[must_use]
     pub const fn sha_without_comment(sha: CommitSha) -> Self {

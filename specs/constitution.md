@@ -58,7 +58,10 @@ status: active
    compatibility contract with downstream consumers, and a breaking change is
    not a same-version edit:
    - Any breaking change to a published crate's public API requires a major
-     version bump (standard semver) for that crate.
+     bump of the shared workspace version (every published crate inherits it,
+     so one crate cannot be bumped alone) at the next release. The change
+     itself adds the `### Breaking` changelog entry under `[Unreleased]` and
+     does not bump the version.
    - Breaking changes are documented in `CHANGELOG.md` under a clearly
      labeled "Breaking" entry — never folded silently into an unrelated
      "Changed"/"Fixed" line — so a downstream consumer scanning the changelog

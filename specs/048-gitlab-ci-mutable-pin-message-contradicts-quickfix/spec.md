@@ -7,7 +7,7 @@ tags:
   - bug
   - deps-gitlab-ci
 created: 2026-09-05
-status: approved
+status: shipped
 related:
   - "[[constitution]]"
   - "[[030-gitlab-ci-ecosystem/spec]]"

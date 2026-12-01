@@ -271,10 +271,11 @@ pub use ecosystem::{
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{
-    EcosystemReparse, EditSpan, FixTargetContext, ManifestEdit, ManifestReparse, PlannedUpdate,
-    UnplannableReason, UpdateCandidate, UpdateKind, VulnFixSkip, apply_edits, classify_update,
-    collect_update_candidates, dedup_overlapping_edits, held_fallback_update, plan_verified_fix,
-    plan_vulnerability_fix, resolve_recommended_fix, resolve_verified_fix, writable_fallback_edit,
+    EcosystemReparse, EditSpan, FixTargetContext, HeldFallbackRequest, ManifestEdit,
+    ManifestReparse, PlannedUpdate, UnplannableReason, UpdateCandidate, UpdateKind, VulnFixSkip,
+    apply_edits, classify_update, collect_update_candidates, dedup_overlapping_edits,
+    held_fallback_update, held_fallback_updates, plan_verified_fix, plan_vulnerability_fix,
+    resolve_recommended_fix, resolve_verified_fix, writable_fallback_edit,
 };
 pub use endpoint_contact::{EndpointObserver, observe_endpoint};
 pub use error::{

@@ -42,10 +42,12 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
     let mut dependencies = Vec::new();
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut invalid_declarations = Vec::new();
+    let mut invalid_budget =
+        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut section_table = |key: &str| {
         let (found, value) = doc.as_table()?.get_key_value(key)?;
         let table = value.as_table();
-        if table.is_none() && budget.allow() {
+        if table.is_none() && invalid_budget.allow() {
             invalid_declarations.push(InvalidDeclarationOccurrence {
                 range: span_to_range(content, &line_table, found.span),
                 key: key.to_owned(),

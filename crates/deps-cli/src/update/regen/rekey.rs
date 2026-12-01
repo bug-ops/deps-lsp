@@ -139,7 +139,7 @@ impl Header {
         let body = line.trim_end_matches(['\r', '\n']);
         let ending = line.strip_prefix(body).unwrap_or_default();
         let key = body.strip_suffix(':')?;
-        let (key, quoted) = match key.strip_prefix('"').and_then(|k| k.strip_suffix('"')) {
+        let (key, quoted) = match key.strip_circumfix('"', '"') {
             Some(inner) => (inner, true),
             None => (key, false),
         };

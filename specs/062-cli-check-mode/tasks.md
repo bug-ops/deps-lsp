@@ -8,7 +8,7 @@ tags:
   - cli
   - ci
 created: 2026-09-14
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[plan]]"
@@ -42,34 +42,34 @@ mapping.
 - [x] T001: Extract `deps_core::policy_config` (PR 1a) — **implemented**
 - [x] T002: `deps-lsp::config::DepsConfig` composes `PolicyConfig` (PR 1a) — **implemented**
 - [x] T003: PR 1a verification gate — **implemented**
-- [ ] T004: Create `deps-engine` crate; move composition (`setup`) verbatim (PR 1b-i)
-- [ ] T005: Compile-only public-API-path non-breakage test (PR 1b-i)
-- [ ] T006: CI guard — extend `test-util` leak check to `deps-engine`/`deps-cli` (PR 1b-i)
-- [ ] T007: CI guard — adapter-isolation check (PR 1b-i)
-- [ ] T008: PR 1b-i verification gate
-- [ ] T009: `EcosystemRuntime::from_policy` + de-duplicate `server.rs` wiring (PR 1b-ii)
-- [ ] T010: PR 1b-ii verification gate
+- [x] T004: Create `deps-engine` crate; move composition (`setup`) verbatim (PR 1b-i)
+- [x] T005: Compile-only public-API-path non-breakage test (PR 1b-i)
+- [x] T006: CI guard — extend `test-util` leak check to `deps-engine`/`deps-cli` (PR 1b-i)
+- [x] T007: CI guard — adapter-isolation check (PR 1b-i)
+- [x] T008: PR 1b-i verification gate
+- [x] T009: `EcosystemRuntime::from_policy` + de-duplicate `server.rs` wiring (PR 1b-ii)
+- [x] T010: PR 1b-ii verification gate
 - [x] T011: Design `deps_engine::progress` port + move `resolved.rs` pure helpers (PR 1c-i) — **implemented**
 - [x] T012: Move `osv_scan.rs` pure helpers (PR 1c-ii) — **implemented**
 - [x] T013: Move `fetch.rs` pure functions (PR 1c-iii) — **implemented**
 - [x] T014: Move `merge_registry_fetch_result`'s pure half + `diff.rs` helpers (PR 1c-iv) — **implemented**
 - [x] T015: PR 1c verification gate — **implemented**
-- [ ] T016: Scaffold `deps-cli` crate
-- [ ] T017: `cli.rs` — clap argument surface
-- [ ] T018: `config.rs` — `CliConfig` + `deps.toml` loading
-- [ ] T019: `walk.rs` — `.gitignore`-aware directory walk + ecosystem routing
-- [ ] T020: `report.rs` — `CheckReport`/`CheckFinding`/`Category`/`FailOnPolicy` + classification orchestrator
-- [ ] T021: `exit.rs` — exit-code mapping
-- [ ] T022: `format/table.rs`
-- [ ] T023: `format/json.rs`
-- [ ] T024: `main.rs` — wire `check` subcommand end to end
-- [ ] T025: Integration + cross-tool-parity (FR-005) tests for PR 2
-- [ ] T026: PR 2 verification gate
-- [ ] T027: `format/sarif.rs`
-- [ ] T028: SARIF schema validation test
-- [ ] T029: `.pre-commit-hooks.yaml`
-- [ ] T030: GitHub Action composite wrapper
-- [ ] T031: Docs + CHANGELOG + PR 3 verification gate
+- [x] T016: Scaffold `deps-cli` crate
+- [x] T017: `cli.rs` — clap argument surface
+- [x] T018: `config.rs` — `CliConfig` + `deps.toml` loading
+- [x] T019: `walk.rs` — `.gitignore`-aware directory walk + ecosystem routing
+- [x] T020: `report.rs` — `CheckReport`/`CheckFinding`/`Category`/`FailOnPolicy` + classification orchestrator
+- [x] T021: `exit.rs` — exit-code mapping
+- [x] T022: `format/table.rs`
+- [x] T023: `format/json.rs`
+- [x] T024: `main.rs` — wire `check` subcommand end to end
+- [x] T025: Integration + cross-tool-parity (FR-005) tests for PR 2
+- [x] T026: PR 2 verification gate
+- [x] T027: `format/sarif.rs`
+- [x] T028: SARIF schema validation test
+- [x] T029: `.pre-commit-hooks.yaml`
+- [x] T030: GitHub Action composite wrapper
+- [x] T031: Docs + CHANGELOG + PR 3 verification gate
 
 ---
 

@@ -9,7 +9,7 @@ tags:
   - pnpm
   - ecosystem-parity
 created: 2026-09-04
-status: ready
+status: shipped
 related:
   - "[[constitution]]"
 ---

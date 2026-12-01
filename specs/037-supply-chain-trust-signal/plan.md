@@ -9,7 +9,7 @@ tags:
   - supply-chain-risk
 created: 2026-09-03
 updated: 2026-09-03
-status: draft
+status: shipped
 related:
   - "[[spec|037 Supply-Chain Trust Signal spec]]"
   - "[[MOC-specs]]"

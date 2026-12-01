@@ -7,7 +7,7 @@ tags:
   - deps-core
   - deps-cli
 created: 2026-09-15
-status: draft
+status: shipped
 related:
   - "[[spec]]"
   - "[[plan]]"
@@ -22,16 +22,16 @@ related:
 
 ## Progress
 
-- [ ] T000: `deps_core::diagnostic` module (`Diagnostic`, `Severity`, `RelatedInformation`, `CodeDescription`)
-- [ ] T001: Retype `lsp_helpers/diagnostics.rs` + `DiagnosticSeverities` to the domain type
-- [ ] T002: Retype `Ecosystem::generate_diagnostics` trait default method
-- [ ] T003: Retype the 3 ecosystem overrides (`deps-npm`, `deps-github-actions`, `deps-gitlab-ci`)
-- [ ] T004: `deps-lsp/src/lsp_types_interop.rs` conversion functions + `handlers/diagnostics.rs`
-- [ ] T005: `tower-lsp-server` optional in `deps-core` (`lsp-responses` feature)
-- [ ] T006: `deps-engine`/`deps-lsp` Cargo.toml feature forwarding
-- [ ] T007: Retype `deps-cli`'s `report.rs`/`config.rs`/`exit.rs`/`format/*.rs`; drop its direct `tower-lsp-server` dependency
-- [ ] T008: CI dependency-tree guard (FR-007)
-- [ ] T009: Full check suite, live verification, `lib.rs` doc fix (FR-009), `CHANGELOG.md`
+- [x] T000: `deps_core::diagnostic` module (`Diagnostic`, `Severity`, `RelatedInformation`, `CodeDescription`)
+- [x] T001: Retype `lsp_helpers/diagnostics.rs` + `DiagnosticSeverities` to the domain type
+- [x] T002: Retype `Ecosystem::generate_diagnostics` trait default method
+- [x] T003: Retype the 3 ecosystem overrides (`deps-npm`, `deps-github-actions`, `deps-gitlab-ci`)
+- [x] T004: `deps-lsp/src/lsp_types_interop.rs` conversion functions + `handlers/diagnostics.rs`
+- [x] T005: `tower-lsp-server` optional in `deps-core` (`lsp-responses` feature)
+- [x] T006: `deps-engine`/`deps-lsp` Cargo.toml feature forwarding
+- [x] T007: Retype `deps-cli`'s `report.rs`/`config.rs`/`exit.rs`/`format/*.rs`; drop its direct `tower-lsp-server` dependency
+- [x] T008: CI dependency-tree guard (FR-007)
+- [x] T009: Full check suite, live verification, `lib.rs` doc fix (FR-009), `CHANGELOG.md`
 
 ---
 

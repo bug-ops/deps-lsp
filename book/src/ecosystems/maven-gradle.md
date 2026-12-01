@@ -26,8 +26,17 @@ without a `<groupId>` is reported as declaring no coordinate). Elements nested i
 or `<configuration>` never replace the coordinates or version of the entry around them.
 
 Coordinates and versions written as `<![CDATA[...]]>` are read, and an update rewrites the text
-inside the CDATA section. A value split into several text or CDATA fragments is read but never
-rewritten. CDATA in other places, such as `<properties>`, is not read.
+inside the CDATA section. The same applies to `<properties>` values, repository `<url>` values
+and the project's own coordinates. A value split into several text or CDATA fragments is read but
+never rewritten.
+
+XML character references (`&#46;`) and the five predefined entities (`&amp;`, `&lt;`, `&gt;`,
+`&quot;`, `&apos;`) are decoded. A version written with one is checked like any other, but it is
+never edited. An unknown entity (`&custom;`) or an invalid character reference makes the value
+unreadable: in a `<groupId>`, `<artifactId>` or `<version>` it marks the dependency or plugin as
+an invalid declaration, in another child element such as `<scope>` it is ignored, a property
+with one is not defined (so a `${...}` use of it stays unresolved) and a repository URL with
+one is ignored.
 
 Hovering over `commons-lang3` or `3.14.0` queries **Maven Central**
 (`repo1.maven.org/maven2`) for the artifact's `maven-metadata.xml`, showing the latest

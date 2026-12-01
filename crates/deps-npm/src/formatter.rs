@@ -296,6 +296,7 @@ fn classify_token_shape(token: &str) -> Option<TokenShape> {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_npm::parse_range_safe;
 ///
 /// assert!(parse_range_safe("^1.0.0").is_ok());
@@ -319,10 +320,10 @@ fn classify_token_shape(token: &str) -> Option<TokenShape> {
 /// // #1653: an oversized requirement is rejected before parsing.
 /// use deps_core::lsp_helpers::MAX_REQUIREMENT_LEN;
 /// use deps_npm::RangeParseError;
-/// assert!(matches!(
+/// assert_matches!(
 ///     parse_range_safe(&"1".repeat(MAX_REQUIREMENT_LEN + 1)),
 ///     Err(RangeParseError::TooLong { max: MAX_REQUIREMENT_LEN })
-/// ));
+/// );
 /// ```
 pub fn parse_range_safe(requirement: &str) -> Result<node_semver::Range, RangeParseError> {
     if requirement_len_exceeds_cap(requirement) {

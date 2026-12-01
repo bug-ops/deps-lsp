@@ -481,6 +481,7 @@ struct Admitted<'a> {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// # #[cfg(feature = "test-util")] {
 /// use deps_core::lsp_helpers::{
 ///     AuxiliaryLookup, FetchContext, InteractiveFetch, InteractiveFetchRequest,
@@ -525,7 +526,7 @@ struct Admitted<'a> {
 ///     request,
 ///     AuxiliaryLookup::PinResolution,
 /// ));
-/// assert!(matches!(result, InteractiveFetch::Live(42)));
+/// assert_matches!(result, InteractiveFetch::Live(42));
 /// # }
 /// ```
 pub async fn await_interactive_fetch<T, E: InteractiveFetchError, R: Registry + ?Sized>(
@@ -605,7 +606,10 @@ pub async fn await_interactive_fetch<T, E: InteractiveFetchError, R: Registry + 
 ///     request,
 ///     FreshnessSettings::Disabled,
 /// ));
-/// assert!(matches!(result, InteractiveFetch::Live(list) if list.len() == 1));
+/// let InteractiveFetch::Live(list) = result else {
+///     panic!("the registry answered, so the list is live");
+/// };
+/// assert_eq!(list.len(), 1);
 /// # }
 /// ```
 pub async fn await_interactive_versions<R: Registry + ?Sized>(

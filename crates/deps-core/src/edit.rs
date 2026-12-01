@@ -628,8 +628,9 @@ pub enum UnplannableReason {
     /// planned.
     LatestUnverified,
     /// The dependency's [`Dependency::rewrite_restriction`] is set: one of several constraints
-    /// of one package. The restriction takes precedence over the OSV check, so a flagged
-    /// `latest` on such a declaration is reported under this reason, without its advisory.
+    /// of one package, so no single rewrite is safe. Reported by `deps-cli update` for an
+    /// [`UpdateCandidate::OneOfMultipleConstraints`] row; a flagged, unverified or unsafe
+    /// `latest` is reported under its own reason instead.
     MultipleConstraints,
 }
 
@@ -660,6 +661,22 @@ pub enum UpdateCandidate {
         target: ConcreteVersion,
         /// Which window holds it.
         hold: CooldownHold,
+    },
+    /// The dependency is one of several constraints of one package
+    /// ([`RewriteRestriction::OneOfMultipleConstraints`]) and its safe, verified `latest` is
+    /// newer than its own constraint: reported with its current and target, never written. A
+    /// flagged, unverified or unsafe `latest` is [`Self::Unplannable`] instead, and a `latest`
+    /// held by a release-age window is still reported here, as the restriction outranks it.
+    OneOfMultipleConstraints {
+        /// The dependency's declared and normalized names.
+        key: PackageKey,
+        /// The dependency name's span in the manifest source.
+        name_range: crate::position::Range,
+        /// The in-use version, as for [`PlannedUpdate::current`]; the constraint's own
+        /// requirement ([`PlannedCurrent::Declared`]) when none resolves.
+        current: PlannedCurrent,
+        /// The safe, verified `latest`.
+        target: ConcreteVersion,
     },
     /// The dependency is `Outdated` but no edit could be safely produced — callers that
     /// report per-dependency outcomes (`deps-cli update`) must surface this rather than
@@ -697,7 +714,8 @@ pub enum UpdateCandidate {
 /// gates that predicate consults.
 ///
 /// A dependency that is [`RewriteRestriction::OneOfMultipleConstraints`] is reported as
-/// [`UnplannableReason::MultipleConstraints`] and never planned; a
+/// [`UpdateCandidate::OneOfMultipleConstraints`] and never planned (an unsafe, flagged or
+/// unverified `latest` is [`UpdateCandidate::Unplannable`] with its own reason); a
 /// [`RewriteRestriction::VersionSelector`] or [`RewriteRestriction::ReplacementPin`] one is not
 /// a candidate at all.
 #[must_use]
@@ -728,8 +746,7 @@ where
 /// the two cannot be told apart, so neither is guessed.
 ///
 /// All substitutes are guarded together, so `reparse` does not run once per held dependency
-/// (#2214). The number of runs still grows with the largest repetition of one name, since
-/// same-named edits are never verified together (#2232).
+/// (#2214) or per repetition of one name (#2232).
 #[cfg(feature = "lsp-responses")]
 pub(crate) fn collect_bulk_updates<P, F>(
     parse_result: &P,
@@ -758,64 +775,37 @@ where
         *occurrences.entry(identity(dep)).or_insert(0_usize) += 1;
     }
 
-    enum Slot<S> {
+    enum Slot {
         Latest(PlannedUpdate),
-        Substitute(S),
+        Substitute,
     }
 
+    let mut substitutes = Vec::new();
     let slots: Vec<_> = deps
         .iter()
         .filter_map(|dep| match planner.plan_dependency(dep, versions)? {
             UpdateCandidate::Planned(planned) => Some(Slot::Latest(planned)),
-            UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => {
-                (occurrences.get(&identity(dep)) == Some(&1))
-                    .then(|| planner.plan_substitute(dep, versions))
-                    .flatten()
-                    .map(Slot::Substitute)
-            }
+            UpdateCandidate::Held { .. }
+            | UpdateCandidate::OneOfMultipleConstraints { .. }
+            | UpdateCandidate::Unplannable { .. } => (occurrences.get(&identity(dep)) == Some(&1))
+                .then(|| planner.plan_substitute(dep, versions))
+                .flatten()
+                .map(|request| {
+                    substitutes.push(request);
+                    Slot::Substitute
+                }),
         })
         .collect();
 
-    let requests: Vec<FallbackRequest<'_, '_>> = slots
-        .iter()
-        .filter_map(|slot| match slot {
-            Slot::Latest(_) => None,
-            Slot::Substitute(substitute) => Some(substitute.request()),
-        })
-        .collect();
-    let mut guarded = writable_fallback_edits(reparse, content, &requests).into_iter();
+    let mut guarded = held_fallback_updates(&substitutes, reparse, content).into_iter();
     let planned = slots
-        .iter()
+        .into_iter()
         .filter_map(|slot| match slot {
-            Slot::Latest(planned) => Some(planned.clone()),
-            Slot::Substitute(substitute) => guarded.next().flatten().map(|edit| PlannedUpdate {
-                edit,
-                ..substitute.planned.clone()
-            }),
+            Slot::Latest(planned) => Some(planned),
+            Slot::Substitute => guarded.next().flatten(),
         })
         .collect();
     dedup_overlapping_edits(planned, "collect_update_all_edits")
-}
-
-/// A substitute update that still has to pass the fallback guard.
-#[cfg(feature = "lsp-responses")]
-struct Substitute<'a, F: DependencyFormatter> {
-    bound: crate::lsp_helpers::BoundDependency<'a, F>,
-    planned: PlannedUpdate,
-    available: &'a [ConcreteVersion],
-}
-
-#[cfg(feature = "lsp-responses")]
-impl<F: DependencyFormatter> Substitute<'_, F> {
-    fn request(&self) -> FallbackRequest<'_, '_> {
-        FallbackRequest {
-            bound: &self.bound,
-            candidate: &self.planned.edit,
-            target: &self.planned.target,
-            available: self.available,
-            package_key: &self.planned.key,
-        }
-    }
 }
 
 /// The inputs every dependency of one document is planned with.
@@ -899,16 +889,14 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             })
         };
 
-        match dep.rewrite_restriction() {
-            Some(RewriteRestriction::OneOfMultipleConstraints) => {
-                return unplannable(key, UnplannableReason::MultipleConstraints);
-            }
+        let one_of_multiple = match dep.rewrite_restriction() {
+            Some(RewriteRestriction::OneOfMultipleConstraints) => true,
             // Nothing a bulk update may move, so not a candidate at all.
             Some(RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin) => {
                 return None;
             }
-            None => {}
-        }
+            None => false,
+        };
 
         if !is_safe_version_string(latest.as_str()) {
             warn_rejected_value(
@@ -941,6 +929,21 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             crate::lsp_helpers::LatestVerdict::Unverified => {
                 return unplannable(key, UnplannableReason::LatestUnverified);
             }
+        }
+
+        // The restriction outranks every release-age window: the row is never written either way.
+        if one_of_multiple {
+            // The declared constraint is what tells the rows of one package apart.
+            let current = match planned_current(dep, &key, &versions, version_req, formatter) {
+                PlannedCurrent::Unresolved => PlannedCurrent::Declared(version_req.clone()),
+                known @ (PlannedCurrent::Resolved(_) | PlannedCurrent::Declared(_)) => known,
+            };
+            return Some(UpdateCandidate::OneOfMultipleConstraints {
+                current,
+                target: latest.clone(),
+                name_range,
+                key,
+            });
         }
 
         // A held `latest` is reported, never written.
@@ -992,7 +995,7 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         &self,
         dep: &'s F::Dep,
         versions: VersionData<'s>,
-    ) -> Option<Substitute<'s, F>>
+    ) -> Option<HeldFallbackRequest<'s>>
     where
         'a: 's,
     {
@@ -1010,12 +1013,12 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             package.to_fallback(eligible),
         )]);
         let fallback = self.plan_dependency(dep, versions.for_fallback(&view));
-        let planned = planned_for(fallback.as_ref(), eligible)?.clone();
-        Some(Substitute {
-            bound: BoundDependency::new(self.formatter, dep),
-            planned,
-            available: &package.available,
-        })
+        HeldFallbackRequest::new(
+            fallback.as_ref(),
+            eligible,
+            &BoundDependency::new(self.formatter, dep),
+            &package.available,
+        )
     }
 }
 
@@ -1028,16 +1031,123 @@ fn planned_for<'a>(
         UpdateCandidate::Planned(planned) if planned.target == eligible.version => Some(planned),
         UpdateCandidate::Planned(_)
         | UpdateCandidate::Held { .. }
+        | UpdateCandidate::OneOfMultipleConstraints { .. }
         | UpdateCandidate::Unplannable { .. } => None,
     }
+}
+
+/// One held dependency's substitute update, pre-rendered for the fallback guard.
+///
+/// Built by [`HeldFallbackRequest::new`] while the dependency's [`FormattedDependency`] is
+/// bound, so [`held_fallback_updates`] can verify many of them against one edited copy of the
+/// document (#2231).
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::PublishTime;
+/// use deps_core::edit::HeldFallbackRequest;
+/// use deps_core::lsp_helpers::{BoundDependency, CooldownFallback};
+/// use deps_core::test_util::{StubDependency, StubFormatter};
+///
+/// let formatter = StubFormatter::DEFAULT;
+/// let dep = StubDependency::new("serde");
+/// let eligible = CooldownFallback::new("1.1.0".into(), PublishTime::from_unix_secs(1_000));
+///
+/// // Nothing was planned for the substitute, so there is nothing to guard.
+/// let request =
+///     HeldFallbackRequest::new(None, &eligible, &BoundDependency::new(&formatter, &dep), &[]);
+/// assert!(request.is_none());
+/// ```
+pub struct HeldFallbackRequest<'a> {
+    dep: &'a dyn Dependency,
+    formatter: &'a dyn EcosystemFormatter,
+    planned: PlannedUpdate,
+    floor_safe: Option<ManifestEdit>,
+    available: &'a [ConcreteVersion],
+}
+
+impl<'a> HeldFallbackRequest<'a> {
+    /// The request guarding `fallback`, the candidate planned against the substitute view.
+    ///
+    /// `None` exactly when [`held_fallback_update`] would return `None` without reparsing:
+    /// `fallback` is not [`UpdateCandidate::Planned`] for exactly `eligible`. `available` is
+    /// every version the registry lists for the package.
+    #[must_use]
+    pub fn new<'b: 'a>(
+        fallback: Option<&UpdateCandidate>,
+        eligible: &CooldownFallback,
+        bound: &dyn FormattedDependency<'b>,
+        available: &'a [ConcreteVersion],
+    ) -> Option<Self> {
+        let planned = planned_for(fallback, eligible)?.clone();
+        let floor_safe = floor_safe_candidate(bound, &planned.edit, &planned.target);
+        Some(Self {
+            dep: bound.dependency(),
+            formatter: bound.formatter(),
+            planned,
+            floor_safe,
+            available,
+        })
+    }
+
+    fn request(&self) -> FallbackRequest<'_> {
+        FallbackRequest {
+            dep: self.dep,
+            formatter: self.formatter,
+            candidate: self.floor_safe.clone(),
+            target: &self.planned.target,
+            available: self.available,
+            package_key: &self.planned.key,
+        }
+    }
+}
+
+/// The writes of many held dependencies' substitutes against one document, in order.
+///
+/// Element `i` equals [`held_fallback_update`] for `requests[i]` alone, but the substitutes
+/// share one verification and the exact-pin retries another: at most two runs of `reparse`,
+/// plus the splits that isolate an edit spoiling its group, and none for an empty `requests`.
+/// A returned edit reparses to a requirement admitting the target and excluding every newer
+/// entry of the request's `available`.
+///
+/// Every request must come from the dependencies of the document `content` was parsed into.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::edit::held_fallback_updates;
+///
+/// // No held dependency, so no reparse and no write.
+/// let writes = held_fallback_updates(&[], &|_: &str| None, "");
+/// assert!(writes.is_empty());
+/// ```
+#[must_use]
+pub fn held_fallback_updates(
+    requests: &[HeldFallbackRequest<'_>],
+    reparse: &dyn ManifestReparse,
+    content: &str,
+) -> Vec<Option<PlannedUpdate>> {
+    let guard_requests: Vec<FallbackRequest<'_>> =
+        requests.iter().map(HeldFallbackRequest::request).collect();
+    writable_fallback_edits(reparse, content, &guard_requests)
+        .into_iter()
+        .zip(requests)
+        .map(|(edit, request)| {
+            edit.map(|edit| PlannedUpdate {
+                edit,
+                ..request.planned.clone()
+            })
+        })
+        .collect()
 }
 
 /// The write of a held or flagged `latest`'s substitute, or `None` when it must not be written.
 ///
 /// `fallback` is the candidate planned against the substitute view and `eligible` the version
 /// the dependency's own windows leave eligible. A write requires `fallback` to be
-/// [`UpdateCandidate::Planned`] for exactly `eligible`, and its edit to pass
-/// [`writable_fallback_edit`]; the returned edit is that guarded one.
+/// [`UpdateCandidate::Planned`] for exactly `eligible`, and its edit to pass the fallback
+/// guard; the returned edit is that guarded one. [`held_fallback_updates`] is the batch form.
 ///
 /// # Examples
 ///
@@ -1071,20 +1181,10 @@ pub fn held_fallback_update(
     content: &str,
     available: &[ConcreteVersion],
 ) -> Option<PlannedUpdate> {
-    let planned = planned_for(fallback, eligible)?;
-    let edit = writable_fallback_edit(
-        reparse,
-        content,
-        bound,
-        &planned.edit,
-        &planned.target,
-        available,
-        &planned.key,
-    )?;
-    Some(PlannedUpdate {
-        edit,
-        ..planned.clone()
-    })
+    let request = HeldFallbackRequest::new(fallback, eligible, bound, available)?;
+    held_fallback_updates(&[request], reparse, content)
+        .pop()
+        .flatten()
 }
 
 /// `candidate` re-rendered so its requirement keeps the floor at the fallback `target`
@@ -1154,8 +1254,9 @@ pub fn writable_fallback_edit(
     package_key: &PackageKey,
 ) -> Option<ManifestEdit> {
     let request = FallbackRequest {
-        bound,
-        candidate,
+        dep: bound.dependency(),
+        formatter: bound.formatter(),
+        candidate: floor_safe_candidate(bound, candidate, target),
         target,
         available,
         package_key,
@@ -1165,30 +1266,33 @@ pub fn writable_fallback_edit(
         .flatten()
 }
 
-/// The arguments of one [`writable_fallback_edit`].
-struct FallbackRequest<'a, 'd> {
-    bound: &'a dyn FormattedDependency<'d>,
-    candidate: &'a ManifestEdit,
+/// One edit awaiting the fallback guard, its first rendering already floor-safe.
+struct FallbackRequest<'a> {
+    dep: &'a dyn Dependency,
+    formatter: &'a dyn EcosystemFormatter,
+    candidate: Option<ManifestEdit>,
     target: &'a ConcreteVersion,
     available: &'a [ConcreteVersion],
     package_key: &'a PackageKey,
 }
 
-/// [`writable_fallback_edit`] for many requests against one document and formatter, in order.
+/// The one implementation of the fallback guard: [`writable_fallback_edit`],
+/// [`held_fallback_updates`] and the bulk planner all end here. `requests` come from one
+/// document, so they share the formatter of the first.
 ///
 /// The first renderings share a verification, as do the exact-pin retries.
 fn writable_fallback_edits(
     reparse: &dyn ManifestReparse,
     content: &str,
-    requests: &[FallbackRequest<'_, '_>],
+    requests: &[FallbackRequest<'_>],
 ) -> Vec<Option<ManifestEdit>> {
-    let Some(formatter) = requests.first().map(|request| request.bound.formatter()) else {
+    let Some(formatter) = requests.first().map(|request| request.formatter) else {
         return Vec::new();
     };
 
     let candidates: Vec<Option<ManifestEdit>> = requests
         .iter()
-        .map(|request| floor_safe_candidate(request.bound, request.candidate, request.target))
+        .map(|request| request.candidate.clone())
         .collect();
     let verdicts = guard_edits(formatter, reparse, content, requests, &candidates);
 
@@ -1220,8 +1324,7 @@ fn writable_fallback_edits(
             continue;
         }
         *retry = request
-            .bound
-            .dependency()
+            .dep
             .version_requirement()
             .and_then(|current| {
                 formatter.format_version_exact_pin_replacing(request.target, current.as_str())
@@ -1247,7 +1350,7 @@ fn guard_edits(
     formatter: &dyn EcosystemFormatter,
     reparse: &dyn ManifestReparse,
     content: &str,
-    requests: &[FallbackRequest<'_, '_>],
+    requests: &[FallbackRequest<'_>],
     edits: &[Option<ManifestEdit>],
 ) -> Vec<Option<FallbackEditVerdict>> {
     let mut verdicts = vec![None; requests.len()];
@@ -1259,7 +1362,7 @@ fn guard_edits(
         };
         match GuardCandidate::new(
             formatter,
-            request.bound.dependency(),
+            request.dep,
             edit.clone(),
             request.target,
             request.available,
@@ -2291,7 +2394,9 @@ mod tests {
             .into_iter()
             .filter_map(|candidate| match candidate {
                 UpdateCandidate::Planned(planned) => Some(planned),
-                UpdateCandidate::Held { .. } | UpdateCandidate::Unplannable { .. } => None,
+                UpdateCandidate::Held { .. }
+                | UpdateCandidate::OneOfMultipleConstraints { .. }
+                | UpdateCandidate::Unplannable { .. } => None,
             })
             .collect()
         }

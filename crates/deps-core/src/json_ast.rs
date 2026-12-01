@@ -225,6 +225,7 @@ pub fn parse_jsonc_typed<T: serde::de::DeserializeOwned>(
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::json_ast::find_last_prop;
 /// use jsonc_parser::ast::Value;
 /// use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
@@ -234,7 +235,7 @@ pub fn parse_jsonc_typed<T: serde::de::DeserializeOwned>(
 /// let Some(Value::Object(root)) = parsed.value else { panic!("expected an object") };
 ///
 /// let prop = find_last_prop(&root, "a").unwrap();
-/// assert!(matches!(&prop.value, Value::NumberLit(lit) if lit.value == "2"));
+/// assert_matches!(&prop.value, Value::NumberLit(lit) if lit.value == "2");
 /// ```
 #[must_use]
 pub fn find_last_prop<'a, 'b>(object: &'a Object<'b>, key: &str) -> Option<&'a ObjectProp<'b>> {

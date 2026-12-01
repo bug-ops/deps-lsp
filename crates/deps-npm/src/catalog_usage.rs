@@ -708,8 +708,19 @@ mod tests {
         assert_eq!(index.completeness(), Completeness::Truncated);
     }
 
-    #[tokio::test]
-    async fn test_expired_slot_serves_the_stale_index_while_refreshing() {
+    #[test]
+    fn test_expired_slot_serves_the_stale_index_while_refreshing() {
+        // One blocking thread, held by the test: the rebuild cannot start until the stale
+        // read has been asserted, whatever the scheduler does (#2276).
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(expired_slot_serves_stale_while_refreshing());
+    }
+
+    async fn expired_slot_serves_stale_while_refreshing() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
         let cache = CatalogUsageCache::default();
@@ -722,8 +733,19 @@ mod tests {
         write(dir.path(), "packages/b/package.json", &pkg(REACT));
         cache.slots.get_mut(dir.path()).unwrap().started =
             Instant::now().checked_sub(INDEX_TTL * 2).unwrap();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+
         let stale = cache.usage(&selected, Duration::ZERO).await.unwrap();
         assert!(Arc::ptr_eq(&first, &stale));
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
 
         let refreshed = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

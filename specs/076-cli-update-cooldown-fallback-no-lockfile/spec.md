@@ -489,6 +489,10 @@ tracking proxy):
 3. **PyPI/Composer `!=X` exclusion specifiers** (§1 Out of Scope, spec 075 round-1 critic M6). A
    pre-existing gap on spec 075's lockfile path, unchanged by this spec — filed as its own issue.
 
+## Later changes
+
+- The fallback-batch verification assumption is restated as "a re-parsed occurrence's requirement is read from its own version span only, so another occurrence's edit, same-named or not, does not change it". It holds because the literal-span gate runs before any substitute is planned; occurrences with the same name no longer start a new verification round, so reparses no longer scale with repeated names (#2232). `deps-cli update` guards all held-dependency substitutes in one batch (#2231).
+
 ## 12. See Also
 
 - [[075-cli-update-cooldown-fallback/spec]] — amended by §10 above; the spec this one extends.

@@ -299,17 +299,18 @@ fn classify_parse_error(error: toml_span::Error) -> CheckedTomlError {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::parser::{CheckedTomlError, parse_toml_checked};
 ///
 /// assert!(parse_toml_checked("a = [1, 2, 3]").is_ok());
 ///
 /// let deeply_nested = format!("a = {}1{}", "[".repeat(100), "]".repeat(100));
-/// assert!(matches!(
+/// assert_matches!(
 ///     parse_toml_checked(&deeply_nested),
 ///     Err(CheckedTomlError::NestingTooDeep { .. })
-/// ));
+/// );
 ///
-/// assert!(matches!(parse_toml_checked("a = "), Err(CheckedTomlError::Syntax(_))));
+/// assert_matches!(parse_toml_checked("a = "), Err(CheckedTomlError::Syntax(_)));
 /// ```
 pub fn parse_toml_checked(
     content: &str,

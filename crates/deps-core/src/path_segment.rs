@@ -134,6 +134,7 @@ impl std::fmt::Display for SafePathSegment<'_> {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::path_segment::{SafePathSegment, SegmentedPathName};
 ///
 /// let bare = SegmentedPathName::Single(SafePathSegment::new("left-pad").unwrap());
@@ -141,8 +142,8 @@ impl std::fmt::Display for SafePathSegment<'_> {
 ///     SafePathSegment::new("monolog").unwrap(),
 ///     SafePathSegment::new("monolog").unwrap(),
 /// );
-/// assert!(matches!(bare, SegmentedPathName::Single(_)));
-/// assert!(matches!(prefixed, SegmentedPathName::Prefixed(_, _)));
+/// assert_matches!(bare, SegmentedPathName::Single(_));
+/// assert_matches!(prefixed, SegmentedPathName::Prefixed(_, _));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentedPathName<'a> {

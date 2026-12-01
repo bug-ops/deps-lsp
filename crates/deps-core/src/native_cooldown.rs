@@ -159,9 +159,10 @@ pub enum TimeSpanError {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::native_cooldown::{TimeSpanError, TimeSpanValue, parse_time_span};
 ///
-/// assert!(matches!(parse_time_span("7 days"), Ok(TimeSpanValue::Span(_))));
+/// assert_matches!(parse_time_span("7 days"), Ok(TimeSpanValue::Span(_)));
 /// assert_eq!(parse_time_span("0"), Ok(TimeSpanValue::Disabled));
 /// assert_eq!(parse_time_span("1.5 days"), Err(TimeSpanError::Malformed));
 /// ```
@@ -190,10 +191,11 @@ pub fn parse_time_span(raw: &str) -> Result<TimeSpanValue, TimeSpanError> {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::native_cooldown::{TimeSpanError, TimeSpanValue, parse_uv_span};
 ///
-/// assert!(matches!(parse_uv_span("7 days"), Ok(TimeSpanValue::Span(_))));
-/// assert!(matches!(parse_uv_span("PT36H"), Ok(TimeSpanValue::Span(_))));
+/// assert_matches!(parse_uv_span("7 days"), Ok(TimeSpanValue::Span(_)));
+/// assert_matches!(parse_uv_span("PT36H"), Ok(TimeSpanValue::Span(_)));
 /// assert_eq!(parse_uv_span("0 days"), Ok(TimeSpanValue::Disabled));
 /// assert_eq!(parse_uv_span("1 month"), Err(TimeSpanError::Malformed));
 /// ```
@@ -222,10 +224,11 @@ pub fn parse_uv_span(raw: &str) -> Result<TimeSpanValue, TimeSpanError> {
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::native_cooldown::{TimeSpanError, TimeSpanValue, parse_yarn_duration};
 ///
-/// assert!(matches!(parse_yarn_duration("7d"), Ok(TimeSpanValue::Span(_))));
-/// assert!(matches!(parse_yarn_duration("1.5h"), Ok(TimeSpanValue::Span(_))));
+/// assert_matches!(parse_yarn_duration("7d"), Ok(TimeSpanValue::Span(_)));
+/// assert_matches!(parse_yarn_duration("1.5h"), Ok(TimeSpanValue::Span(_)));
 /// assert_eq!(parse_yarn_duration("0"), Ok(TimeSpanValue::Disabled));
 /// assert_eq!(parse_yarn_duration("${AGE}"), Err(TimeSpanError::Malformed));
 /// ```

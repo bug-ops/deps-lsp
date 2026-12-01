@@ -11,6 +11,7 @@
 pub mod analyze;
 pub mod cli;
 pub mod config;
+mod dir_path;
 pub mod exit;
 pub mod format;
 pub mod report;

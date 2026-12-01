@@ -94,11 +94,12 @@ type ExactVersions = Option<Arc<[ConcreteVersion]>>;
 /// # Examples
 ///
 /// ```
+/// # use std::assert_matches;
 /// use deps_core::native_cooldown::{Exemption, ExemptionSyntax, parse_exemptions};
 ///
 /// let list = parse_exemptions(&["@types/*", "lodash@4.17.21"], ExemptionSyntax::Npm).unwrap();
 /// assert_eq!(list.lookup("@types/node"), Exemption::AllVersions);
-/// assert!(matches!(list.lookup("lodash"), Exemption::Versions(versions) if versions.len() == 1));
+/// assert_matches!(list.lookup("lodash"), Exemption::Versions(versions) if versions.len() == 1);
 /// assert_eq!(list.lookup("express"), Exemption::None);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]

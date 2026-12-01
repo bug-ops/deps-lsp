@@ -1,6 +1,9 @@
 //! A didChange on an unsupported file that arrives while its didOpen is still resolving is
 //! dropped quietly: the client gets no "Change rejected" error message.
+#![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/blocking_pool.rs"]
+mod blocking_pool;
 #[path = "common/isolated.rs"]
 mod isolated;
 
@@ -16,8 +19,12 @@ use tower_lsp_server::ls_types::{
     TextDocumentContentChangeEvent, TextDocumentItem, VersionedTextDocumentIdentifier,
 };
 
-#[tokio::test]
-async fn change_during_unsupported_open_is_not_reported_to_the_client() {
+#[test]
+fn change_during_unsupported_open_is_not_reported_to_the_client() {
+    blocking_pool::run_with_one_blocking_thread(unsupported_change_during_open());
+}
+
+async fn unsupported_change_during_open() {
     let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("rustfmt.toml");
@@ -43,6 +50,7 @@ async fn change_during_unsupported_open_is_not_reported_to_the_client() {
     });
 
     let backend = service.inner();
+    let probe_held = blocking_pool::hold_blocking_pool();
     let open = backend.did_open(DidOpenTextDocumentParams {
         text_document: TextDocumentItem {
             uri: uri.clone(),
@@ -57,6 +65,7 @@ async fn change_during_unsupported_open_is_not_reported_to_the_client() {
         Poll::Pending,
         "open must still be probing"
     );
+    drop(probe_held);
 
     let change = backend.did_change(DidChangeTextDocumentParams {
         text_document: VersionedTextDocumentIdentifier {

@@ -44,25 +44,46 @@ fn fixture() -> Fixture {
     }
 }
 
+/// Runs `test` with one blocking thread, held while `hold_probe_pool` is alive, so a probe offloaded
+/// to `spawn_blocking` cannot finish before the poll that must see it pending.
+fn run_with_held_probe_pool(test: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+fn hold_probe_pool() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(tokio::task::spawn_blocking(move || held.recv()));
+    release
+}
+
 fn gradle_document() -> DocumentState {
     DocumentState::new_without_parse_result(EcosystemId::Gradle, CATALOG.to_owned())
 }
 
-#[tokio::test]
-async fn reserve_and_resolve_exposes_the_reservation_while_the_probe_is_pending() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let fx = fixture();
-    let state = Arc::new(ServerState::new());
+#[test]
+fn reserve_and_resolve_exposes_the_reservation_while_the_probe_is_pending() {
+    run_with_held_probe_pool(async {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+        let fx = fixture();
+        let state = Arc::new(ServerState::new());
 
-    let mut open = std::pin::pin!(reserve_and_resolve(&state, &fx.declared, None));
-    let first_poll = futures::poll!(open.as_mut());
+        let probe_held = hold_probe_pool();
+        let mut open = std::pin::pin!(reserve_and_resolve(&state, &fx.declared, None));
+        let first_poll = futures::poll!(open.as_mut());
+        drop(probe_held);
 
-    assert!(
-        first_poll.is_pending(),
-        "the probe must still be running, or this test proves nothing"
-    );
-    assert!(state.capture_open_epoch(&fx.declared).is_some());
-    assert!(state.get_document(&fx.declared).is_none());
+        assert!(
+            first_poll.is_pending(),
+            "the probe must still be running, or this test proves nothing"
+        );
+        assert!(state.capture_open_epoch(&fx.declared).is_some());
+        assert!(state.get_document(&fx.declared).is_none());
+    });
 }
 
 #[tokio::test]
@@ -198,22 +219,26 @@ async fn reserve_and_resolve_rejects_an_undeclared_toml_and_releases_the_reserva
     assert_eq!(state.capture_open_epoch(&fx.undeclared), None);
 }
 
-#[tokio::test]
-async fn reserve_and_resolve_dropped_while_probing_releases_the_reservation() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let fx = fixture();
-    let state = Arc::new(ServerState::new());
+#[test]
+fn reserve_and_resolve_dropped_while_probing_releases_the_reservation() {
+    run_with_held_probe_pool(async {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+        let fx = fixture();
+        let state = Arc::new(ServerState::new());
 
-    {
-        let mut open = std::pin::pin!(reserve_and_resolve(&state, &fx.undeclared, None));
-        assert!(
-            futures::poll!(open.as_mut()).is_pending(),
-            "the probe must still be running, or this test proves nothing"
-        );
-        assert!(state.capture_open_epoch(&fx.undeclared).is_some());
-    }
+        {
+            let probe_held = hold_probe_pool();
+            let mut open = std::pin::pin!(reserve_and_resolve(&state, &fx.undeclared, None));
+            assert!(
+                futures::poll!(open.as_mut()).is_pending(),
+                "the probe must still be running, or this test proves nothing"
+            );
+            drop(probe_held);
+            assert!(state.capture_open_epoch(&fx.undeclared).is_some());
+        }
 
-    assert_eq!(state.capture_open_epoch(&fx.undeclared), None);
+        assert_eq!(state.capture_open_epoch(&fx.undeclared), None);
+    });
 }
 
 #[tokio::test]

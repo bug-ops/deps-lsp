@@ -6,6 +6,9 @@
 #[path = "common/isolated.rs"]
 mod isolated;
 
+#[path = "common/blocking_pool.rs"]
+mod blocking_pool;
+
 mod log_capture;
 
 use std::assert_matches;
@@ -92,31 +95,37 @@ impl Harness {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn did_change_with_older_version_finishing_last_does_not_overwrite_newer_commit() {
-    let h = opened_at_v1().await;
+/// One blocking thread, held by the test, keeps the older change suspended in its parse until it
+/// has been polled.
+#[test]
+fn did_change_with_older_version_finishing_last_does_not_overwrite_newer_commit() {
+    blocking_pool::run_with_one_blocking_thread(async {
+        let h = opened_at_v1().await;
 
-    let older = handle_document_change(
-        h.uri.clone(),
-        manifest(2),
-        Some(2),
-        Arc::clone(&h.state),
-        h.client.clone(),
-        Arc::clone(&h.config),
-    );
-    let mut older = std::pin::pin!(older);
-    assert_matches!(
-        futures::poll!(older.as_mut()),
-        Poll::Pending,
-        "the older change must be suspended in its parse"
-    );
+        let parse_held = blocking_pool::hold_blocking_pool();
+        let older = handle_document_change(
+            h.uri.clone(),
+            manifest(2),
+            Some(2),
+            Arc::clone(&h.state),
+            h.client.clone(),
+            Arc::clone(&h.config),
+        );
+        let mut older = std::pin::pin!(older);
+        assert_matches!(
+            futures::poll!(older.as_mut()),
+            Poll::Pending,
+            "the older change must be suspended in its parse"
+        );
+        drop(parse_held);
 
-    assert!(h.change(3, Some(3)).await, "the newer change commits");
-    let older_task = older.await.unwrap();
+        assert!(h.change(3, Some(3)).await, "the newer change commits");
+        let older_task = older.await.unwrap();
 
-    assert!(older_task.is_none(), "a superseded change returns no task");
-    assert_eq!(h.content(), manifest(3), "the stale change overwrote v3");
-    assert_eq!(h.version(), Some(3));
+        assert!(older_task.is_none(), "a superseded change returns no task");
+        assert_eq!(h.content(), manifest(3), "the stale change overwrote v3");
+        assert_eq!(h.version(), Some(3));
+    });
 }
 
 /// Whatever order the parses of a burst finish in, the stored document is the highest version,
@@ -126,12 +135,7 @@ async fn did_change_with_older_version_finishing_last_does_not_overwrite_newer_c
 /// none can commit before the chosen order awaits it.
 #[test]
 fn did_change_burst_keeps_the_highest_version_in_every_commit_order() {
-    tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(burst_in_every_commit_order());
+    blocking_pool::run_with_one_blocking_thread(burst_in_every_commit_order());
 }
 
 async fn burst_in_every_commit_order() {
@@ -157,15 +161,13 @@ async fn burst_in_every_commit_order() {
                 )))
             })
             .collect();
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let holder = tokio::task::spawn_blocking(move || held.recv());
+        let parse_held = blocking_pool::hold_blocking_pool();
         // Every change has captured the open and queued its parse before any commits.
         for change in &mut changes {
             let change = change.as_mut().unwrap();
             assert_matches!(futures::poll!(change.as_mut()), Poll::Pending);
         }
-        release.send(()).unwrap();
-        holder.await.unwrap().unwrap();
+        drop(parse_held);
         // The pool is FIFO with one thread: once this runs, every queued parse has finished.
         tokio::task::spawn_blocking(|| {}).await.unwrap();
 
