@@ -66,7 +66,7 @@ outputs:
       exit code other than 0 or 1.
 runs:
   using: docker
-  image: docker://ghcr.io/bug-ops/deps-lsp-github-action@sha256:99c688c0741f6a91ac7c63e3a6388405269de3ec53a76689be97d0479fd7ac38
+  image: docker://ghcr.io/bug-ops/deps-lsp-github-action@sha256:a056f3b7f562e11fe66c8562d8f0f9f4f3ea6a05d4597e57c9acd4ac1bf8b062
   env:
     DEPS_CLI_PATHS: ${{ inputs.paths }}
     DEPS_CLI_FAIL_ON: ${{ inputs.fail-on }}
