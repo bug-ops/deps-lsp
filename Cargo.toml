@@ -9,7 +9,7 @@ exclude = ["crates/deps-zed", "crates/github-action", "fuzz"]
 resolver = "3"
 
 [workspace.package]
-version = "6.0.0"
+version = "7.0.0"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Andrei G"]
@@ -25,24 +25,24 @@ bytes = "1"
 clap = "4.6"
 criterion = "0.8"
 dashmap = "6.2"
-deps-bundler = { version = "6.0.0", path = "crates/deps-bundler" }
-deps-cargo = { version = "6.0.0", path = "crates/deps-cargo" }
-deps-composer = { version = "6.0.0", path = "crates/deps-composer" }
-deps-core = { version = "6.0.0", path = "crates/deps-core" }
-deps-core-macros = { version = "6.0.0", path = "crates/deps-core-macros" }
-deps-dart = { version = "6.0.0", path = "crates/deps-dart" }
-deps-deno = { version = "6.0.0", path = "crates/deps-deno" }
-deps-engine = { version = "6.0.0", path = "crates/deps-engine" }
-deps-github-actions = { version = "6.0.0", path = "crates/deps-github-actions" }
-deps-gitlab-ci = { version = "6.0.0", path = "crates/deps-gitlab-ci" }
-deps-go = { version = "6.0.0", path = "crates/deps-go" }
-deps-gradle = { version = "6.0.0", path = "crates/deps-gradle" }
-deps-maven = { version = "6.0.0", path = "crates/deps-maven" }
-deps-npm = { version = "6.0.0", path = "crates/deps-npm" }
-deps-nuget = { version = "6.0.0", path = "crates/deps-nuget" }
-deps-precommit = { version = "6.0.0", path = "crates/deps-precommit" }
-deps-pypi = { version = "6.0.0", path = "crates/deps-pypi" }
-deps-swift = { version = "6.0.0", path = "crates/deps-swift" }
+deps-bundler = { version = "7.0.0", path = "crates/deps-bundler" }
+deps-cargo = { version = "7.0.0", path = "crates/deps-cargo" }
+deps-composer = { version = "7.0.0", path = "crates/deps-composer" }
+deps-core = { version = "7.0.0", path = "crates/deps-core" }
+deps-core-macros = { version = "7.0.0", path = "crates/deps-core-macros" }
+deps-dart = { version = "7.0.0", path = "crates/deps-dart" }
+deps-deno = { version = "7.0.0", path = "crates/deps-deno" }
+deps-engine = { version = "7.0.0", path = "crates/deps-engine" }
+deps-github-actions = { version = "7.0.0", path = "crates/deps-github-actions" }
+deps-gitlab-ci = { version = "7.0.0", path = "crates/deps-gitlab-ci" }
+deps-go = { version = "7.0.0", path = "crates/deps-go" }
+deps-gradle = { version = "7.0.0", path = "crates/deps-gradle" }
+deps-maven = { version = "7.0.0", path = "crates/deps-maven" }
+deps-npm = { version = "7.0.0", path = "crates/deps-npm" }
+deps-nuget = { version = "7.0.0", path = "crates/deps-nuget" }
+deps-precommit = { version = "7.0.0", path = "crates/deps-precommit" }
+deps-pypi = { version = "7.0.0", path = "crates/deps-pypi" }
+deps-swift = { version = "7.0.0", path = "crates/deps-swift" }
 dirs = "7.0"
 futures = "0.3"
 globset = "0.4"

@@ -60,12 +60,14 @@ or `.github/actions/<name>/`, issue #706), and implements `deps_core::Ecosystem`
   tag-derived versions via the shared `deps_core::github::ReleaseDatesCache` (also used
   by `deps-swift`), memoized behind a TTL; requires `GITHUB_TOKEN` and covers only
   versions with a matching GitHub Release (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/github-actions.html#release-freshness-coverage-shared-with-swift))
+- **No downgrades** — for a ref newer than the latest release, "Update to" offers only newer releases
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 ## Installation
 
 ```toml
 [dependencies]
-deps-github-actions = "6.0"
+deps-github-actions = "7.0"
 ```
 
 > [!IMPORTANT]

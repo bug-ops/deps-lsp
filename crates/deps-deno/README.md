@@ -18,12 +18,13 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Scoped packages** — `@scope/pkg` names for both registries
 - **Freshness at zero extra cost** — JSR's `meta.json` carries per-version publish dates in the same response `get_versions` already fetches
 - **License hover** — SPDX license for the resolved and latest version via background pre-fetch, flagging a "License changed" when they differ
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 ## Installation
 
 ```toml
 [dependencies]
-deps-deno = "6.0"
+deps-deno = "7.0"
 ```
 
 > [!IMPORTANT]

@@ -11,7 +11,7 @@ tags:
   - deps-gradle
   - supply-chain
 created: 2026-10-06
-status: implemented
+status: shipped
 related:
   - "[[constitution]]"
   - "[[MOC-specs]]"

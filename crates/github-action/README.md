@@ -17,7 +17,7 @@ after it in your own workflow.
 > the image tag instead (see below).
 
 > [!TIP]
-> Pin `uses:` to a released tag (e.g. `@v1.2.0`) rather than `@main` — `main` is a mutable ref,
+> Pin `uses:` to a released tag (e.g. `@v7.0.0`) rather than `@main` — `main` is a mutable ref,
 > so a workflow pinned to it re-runs whatever is currently on that branch, including unreviewed
 > or in-progress changes. Check the [releases page](https://github.com/bug-ops/deps-lsp/releases)
 > for the latest tag.
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bug-ops/deps-lsp/crates/github-action@v2.0.0
+      - uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
         id: deps-check
         with:
           fail-on: vulnerable,yanked,unsatisfiable
@@ -63,7 +63,10 @@ the image, publishes rolling tags (`X`, `X.Y`, `X.Y.Z`, and `latest`) for consum
 to reference the action by tag directly, then opens a pull request against `main` repointing
 `action.yml` at the newly published image's digest. A maintainer needs to review and merge that
 PR (checks don't run automatically on a PR opened by the default `GITHUB_TOKEN`, so it isn't
-merged automatically) for the action's own reference to catch up to the release.
+merged automatically) for the action's own reference to catch up to the release. As a result,
+`action.yml` at a release tag still pins the previous release's image: `@v7.0.0` runs image 6.0.0.
+To run image 7.0.0 through the action, pin `uses:` to the full SHA of the `main` commit that
+repoints the digest to it.
 
 Every image is scanned with [Trivy](https://github.com/aquasecurity/trivy) for CRITICAL/HIGH
 vulnerabilities before it's pushed — a finding blocks the publish and is reported to this
@@ -91,10 +94,10 @@ runs; neither `sarif-file` nor `exit-code` is set in that case.
 | Input | Description | Default |
 |-------|-------------|---------|
 | `paths` | Space-separated paths to walk | `deps-cli`'s own default (repository root) |
-| `fail-on` | Comma-separated categories that exit 1 (`outdated,yanked,vulnerable,unsatisfiable,mutable-ref,sha-comment-mismatch,unknown-ref,license,deprecated,other`); `sha-comment-mismatch` and `unknown-ref` require the next release of the action image | `vulnerable,yanked,unsatisfiable` |
+| `fail-on` | Comma-separated categories that exit 1 (`outdated,yanked,vulnerable,unsatisfiable,mutable-ref,sha-comment-mismatch,unknown-ref,license,deprecated,unchecked,other`); `sha-comment-mismatch` and `unknown-ref` require action image 3.0.0 or later | `vulnerable,yanked,unsatisfiable` |
 | `cooldown` | Overrides `freshness.cooldown_secs` (e.g. `3d`) | unset |
 | `config` | Path to a **fully-trusted** `deps.toml` config file — see warning below | unset (`deps-cli`'s own hardened auto-discovery of `./deps.toml`) |
-| `advisory-exemptions` | Path to an operator advisory-exemptions TOML file (`deps-cli check --advisory-exemptions`); requires the next release of the action image — see warning below | unset (no exemptions) |
+| `advisory-exemptions` | Path to an operator advisory-exemptions TOML file (`deps-cli check --advisory-exemptions`); requires action image 6.0.0 or later — see warning below | unset (no exemptions) |
 
 > [!NOTE]
 > A `config` that sets `registries.workspace_registries = "all"` reaches private hosts only if
@@ -120,8 +123,8 @@ runs; neither `sarif-file` nor `exit-code` is set in that case.
 > container, so check the scanned repository out with `path:` and keep the file elsewhere in the
 > workspace (for example a trusted checkout of a separate repository), as advised for `config`.
 
-The action runs `deps-cli` with `--cache-persistence memory`, so it writes no registry cache to
-disk (from the next image release).
+From action image 7.0.0, the action runs `deps-cli` with `--cache-persistence memory`, so it writes
+no registry cache to disk; there is no input to change this. Earlier images have no disk cache.
 
 ## Outputs
 

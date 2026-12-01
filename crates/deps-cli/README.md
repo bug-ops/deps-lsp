@@ -56,7 +56,8 @@ version-requirement edits to one manifest.
   refused rather than silently substituted
 - **Freshness cooldown** — `update` skips a version published within `freshness.cooldown_secs`
   (default 3 days) and targets the newest already-cooled-down, verified candidate instead; `check`
-  judges `outdated` against that candidate
+  judges `outdated` against that candidate. A Go or npm release whose publish time cannot be checked is
+  held too
 - **Package-manager release-age window** — a `latest` held back by Cargo's `min-publish-age`
   (`.cargo/config.toml`), npm's `min-release-age`/`before` (root `.npmrc`), pnpm's
   `minimumReleaseAge` (`pnpm-workspace.yaml`), Bun's `minimumReleaseAge` (`bunfig.toml`), Yarn's
@@ -130,7 +131,7 @@ the Action's own `check --format sarif` contract, so override it to run `deps-cl
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:1 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:7 check
 ```
 
 `linux/amd64` and `linux/arm64` only. Tags: `latest`, `X`, `X.Y`, `X.Y.Z` — see
@@ -150,7 +151,7 @@ To drive the `check` pipeline programmatically:
 
 ```toml
 [dependencies]
-deps-cli = "6.0"
+deps-cli = "7.0"
 ```
 
 > [!IMPORTANT]
@@ -267,7 +268,7 @@ github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
   against OSV, and classifies every vulnerable dependency as `applied`,
   `requires-lockfile-update`, or `unfixable`. It overrides every `[update].ignore` rule. When the
   declared requirement already admits the fix, `--lockfile regenerate` moves only the lock file
-  (Cargo, npm, pnpm, Yarn Berry, Bun, Go, PyPI, Pipenv, Bundler, Deno, Composer, Dart, Gradle, SwiftPM; NuGet only for pins whose manifest is edited): the item becomes `applied` (exit `0`) once the lock file holds the fix
+  (Cargo, npm, pnpm, Yarn Berry, Bun, Go, PyPI, Pipenv, Bundler, Deno, Composer, Dart, Gradle, SwiftPM; NuGet for edited pins and for lock-file-only pins of floating `*` declarations): the item becomes `applied` (exit `0`) once the lock file holds the fix
   or, for npm and pnpm, a newer in-range version that every advisory affecting the locked
   version places outside its affected ranges; otherwise it stays `requires-lockfile-update`.
 - **`[update].ignore`** (`{ name = "tokio", update_types = ["major"] }`) is honored only from
@@ -277,7 +278,8 @@ github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
   in the manifest's directory after the write and verifies that the lockfile holds every
   applied version; the JSON report always carries a `lockfile` object. It does nothing under
   `--dry-run` or `--offline`, never creates a lockfile, and reports `unsupported` for Yarn Classic,
-  Maven, NuGet plans of lock-file-only pins, and the other refusals listed in the mdBook.
+  Maven, NuGet plans made only of other lock-file-only pins, and the other refusals listed in the mdBook.
+  A legacy `gradle/dependency-locks` layout is migrated to `gradle.lockfile` first.
   npm, pnpm and Yarn Berry workspace members are regenerated. Run it only on repositories you trust: the tool executes repository files such as
   `.pnpmfile.cjs`, a `Gemfile` or `.cargo/config.toml`, with your full environment. On unix a
   timeout, SIGINT or SIGTERM sends SIGTERM to the tool's process group, waits 2 seconds, then
@@ -336,7 +338,7 @@ a Docker-based action. It writes a SARIF file but does not upload it — wire
 tag rather than `@main` — see the action's own README for why:
 
 ```yaml
-- uses: bug-ops/deps-lsp/crates/github-action@v2.0.0
+- uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
   id: deps-check
   with:
     fail-on: vulnerable,yanked,unsatisfiable

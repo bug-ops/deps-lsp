@@ -5,7 +5,7 @@ tags:
   - deps-core
   - cross-ecosystem
 created: 2026-10-21
-status: implemented
+status: shipped
 related:
   - "[[spec]]"
   - "[[tasks]]"

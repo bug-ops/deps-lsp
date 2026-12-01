@@ -7,7 +7,7 @@ tags:
   - caching
   - performance
 created: 2026-11-24
-status: implemented
+status: shipped
 related:
   - "[[spec]]"
   - "[[tasks]]"

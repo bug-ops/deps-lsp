@@ -10,7 +10,7 @@ tags:
   - new-ecosystem
   - priority/p4
 created: 2026-09-02
-status: draft
+status: shipped
 related:
   - "[[MOC-specs]]"
   - "[[014-github-actions-ecosystem/spec]]"

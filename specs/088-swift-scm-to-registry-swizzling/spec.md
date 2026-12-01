@@ -12,7 +12,7 @@ tags:
   - deps-core
   - priority/p4
 created: 2026-10-21
-status: implemented
+status: shipped
 related:
   - "[[constitution]]"
   - "[[MOC-specs]]"

@@ -9,7 +9,7 @@ tags:
   - caching
   - performance
 created: 2026-09-09
-status: implemented
+status: shipped
 related:
   - "[[plan]]"
   - "[[tasks]]"
@@ -24,7 +24,7 @@ related:
 > **Branch**: `feat/2234-registry-ages-disk-cache`
 > **Issue**: #700
 > **Priority**: P4 (enhancement)
-> **Phase**: implemented (PR #2248), zero open clarification items
+> **Phase**: shipped (primitives PR #2144, #2149; wiring and default-on PR #2248; follow-ups PR #2257, #2262, #2267), zero open clarification items
 
 > [!abstract] Decisions fixed by the user (not re-litigated here)
 > - **R2 freshness**: a restored entry is served without a request for 10 minutes after its last validation (a 200 or a 304, restamped on 304).

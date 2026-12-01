@@ -43,15 +43,16 @@ vars — see [GitHub Action](github-action.md)), so running `deps-cli` directly 
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:1 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:7 check
 ```
 
 Mount the directory you want to scan at `/workspace`, then pass any normal `deps-cli`
 subcommand and flags after `check` — table output by default, or `--format json`/
 `--format sarif` as described under [Output formats](#output-formats). The image is
 Alpine-based, built for `linux/amd64` and `linux/arm64`, and tagged `latest`, major (`X`),
-minor (`X.Y`), and exact (`X.Y.Z`) — `ghcr.io/bug-ops/deps-lsp-github-action:1` tracks the
-latest `1.x.y` release, the same tag `action.yml` pins for the GitHub Action itself.
+minor (`X.Y`), and exact (`X.Y.Z`) — `ghcr.io/bug-ops/deps-lsp-github-action:7` tracks the
+latest `7.x.y` release. The GitHub Action itself pins an image digest instead (see
+[Image tags](github-action.md#image-tags-and-supply-chain-hardening)).
 
 ## Usage
 
@@ -479,7 +480,8 @@ explicit choice.
 
   The package manager's own release-age window is honored the same way, even with
   `[freshness] enabled = false`: `update` writes the newest eligible version, and reports the
-  dependency as `within-native-cooldown` only when there is none. `honor_native_cooldown = false`
+  dependency as `skipped` (`the latest version is held back by the package manager's own
+  publish-age window`) only when there is none. `honor_native_cooldown = false`
   turns that off. A skipped item reports its current and target version. `check` judges
   `outdated` against the same eligible version, see
   [Release-Age Holds](cross-ecosystem/version-diagnostics.md#release-age-holds).
@@ -498,14 +500,14 @@ explicit choice.
   is not rewritten to the deprecated version. Every vulnerable dependency is classified into
   exactly one of three outcomes:
   - `applied` — the fix was written to the manifest, or (with `--lockfile regenerate` for
-    Cargo, npm, pnpm, Yarn Berry, Bun, Go, PyPI (including Pipenv), Bundler, Deno, Composer, Dart, Gradle and SwiftPM, and NuGet for edited pins only) the lock file was moved to the fix target because the declared
+    Cargo, npm, pnpm, Yarn Berry, Bun, Go, PyPI (including Pipenv), Bundler, Deno, Composer, Dart, Gradle, SwiftPM and NuGet) the lock file was moved to the fix target because the declared
     requirement already admits it; the report's reason tells the two apart.
   - `requires-lockfile-update` — the declared requirement already admits the fix, so there
     is nothing to rewrite at the manifest level, and the lock file still resolves a vulnerable
     version. Pass `--lockfile regenerate` to let `update` move the lock file (Cargo, npm, pnpm,
-    Yarn Berry, Bun, Go, PyPI (including Pipenv), Bundler, Deno, Composer, Dart, Gradle and SwiftPM); for Maven,
-    Yarn Classic and a lock-file-only pin in NuGet,
-    update the lock file yourself.
+    Yarn Berry, Bun, Go, PyPI (including Pipenv), Bundler, Deno, Composer, Dart, Gradle, SwiftPM and
+    [some NuGet lock-file-only pins](#regenerating-the-lockfile---lockfile-regenerate)); for Maven,
+    Yarn Classic and the other NuGet lock-file-only pins, update the lock file yourself.
   - `unfixable` — no independently-verified fix target exists, the registry fetch for that
     dependency failed, the fix target is itself yanked, the declared requirement's syntax has
     no safe single-value rewrite and is confirmed not to already admit the fix target, or the

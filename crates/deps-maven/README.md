@@ -13,7 +13,8 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 ## Features
 
 - **XML parsing** — Parse `pom.xml` with byte-accurate position tracking via the `quick-xml` SAX reader
-- **Dependency sections** — Handle `<dependencies>`, `<dependencyManagement>`, and `<build><plugins>` blocks
+- **Dependency sections** — Handle `<dependencies>`, `<dependencyManagement>`, and `<build><plugins>` blocks, including plugin `<dependencies>`; a `<plugin>` without `<groupId>` is checked under `org.apache.maven.plugins`, and CDATA coordinates are read
+- **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 - **Maven Central registry** — Solr API client for version lookups and artifact search
 - **Version comparison** — Maven version qualifier support (`alpha`, `beta`, `RC`, `SNAPSHOT`, `GA`)
 - **Property resolution** — Resolve `${property}` placeholders defined in `<properties>`; each retained property value is bounded to 1 KiB, and an unresolved placeholder is never overwritten by a fix
@@ -25,7 +26,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-maven = "6.0"
+deps-maven = "7.0"
 ```
 
 > [!IMPORTANT]

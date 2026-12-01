@@ -8,7 +8,7 @@ tags:
   - lsp-completion
   - lsp-code-actions
 created: 2026-09-13
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
   - "[[017-hover-latest-marker-prerelease-mismatch/spec]]"

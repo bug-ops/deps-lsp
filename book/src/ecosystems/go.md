@@ -23,6 +23,18 @@ to its pkg.go.dev page; an outdated requirement gets an inlay hint and a diagnos
 "Update to latest version" code action. `require`/`replace`/`exclude` directives, both the
 single-line and grouped `(...)` block forms, are all parsed with position tracking.
 
+## `+incompatible` Versions
+
+A module released at v2 or later without a `/vN` path suffix is required with `+incompatible`:
+
+```text
+require github.com/golang-jwt/jwt v3.2.1+incompatible
+```
+
+Such a version is checked like any other, including its OSV advisories. Updates keep the marker
+that `go` requires: a newer v2-or-later release is written as `v3.2.2+incompatible`, while a v0 or
+v1 target is written without it.
+
 ## `replace` and `exclude`: Which Version Is Checked
 
 `go.mod` findings describe the version your build selects, which is not always the one a

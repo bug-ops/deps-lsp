@@ -11,7 +11,7 @@ tags:
   - competitive-parity
   - priority/p3
 created: 2026-10-06
-status: implemented
+status: shipped
 related:
   - "[[plan]]"
   - "[[tasks]]"

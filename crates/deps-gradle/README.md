@@ -12,7 +12,8 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ## Features
 
-- **Version Catalog** — Parse any `*.versions.toml` catalog (e.g. `gradle/libs.versions.toml`) with `[versions]`, `[libraries]`, and `[plugins]` sections
+- **Version Catalog** — Parse any `*.versions.toml` catalog (e.g. `gradle/libs.versions.toml`) with `[versions]`, `[libraries]` (table and `"group:artifact[:version]"` short notation), and `[plugins]` sections, plus catalogs declared under another name in `settings.gradle(.kts)` (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/maven-gradle.html#version-catalogs-gradle))
+- **Unreadable-entry warnings** — a malformed catalog entry is reported as a warning instead of being dropped silently
 - **Kotlin DSL** — Parse `build.gradle.kts` dependency declarations
 - **Groovy DSL** — Parse `build.gradle` dependency declarations
 - **Lock file** — `gradle.lockfile` (dependency locking) supplies the in-use version, read from the manifest's own directory (a catalog in `<project>/gradle/` also checks the project root); `buildscript-gradle.lockfile` supplies the in-use version of `buildscript { }` classpath dependencies; when neither exists, the legacy `gradle/dependency-locks/<configuration>.lockfile` set is read instead
@@ -30,7 +31,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-gradle = "6.0"
+deps-gradle = "7.0"
 ```
 
 > [!IMPORTANT]

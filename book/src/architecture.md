@@ -64,6 +64,12 @@ documented contract enforced by code review, not a compiler-enforced wall.
      needs the full path, so it's reachable only from `EcosystemRegistry::for_uri`, never
      `for_filename`.
 
+  Some manifests cannot be recognized by name: a `*.toml` file that `settings.gradle` declares as a
+  version catalog, for example. For these, `EcosystemRegistry::for_uri_blocking` falls back to
+  asking each ecosystem's `claims_unrouted_manifest`, bounded by an optional `ClaimBound`
+  directory. It reads the filesystem, so it runs only from a blocking context (document open, cold
+  start and the CLI walk); `for_uri` stays pure.
+
   A separate, single-purpose lookup, `EcosystemRegistry::for_lockfile`, matches an ecosystem's
   `lockfile_filenames()` (`Cargo.lock`, `package-lock.json`, ...) so file-watcher events on a
   lock file route to the right ecosystem for a resolved-version refresh without a full
@@ -75,7 +81,7 @@ documented contract enforced by code review, not a compiler-enforced wall.
 
 ### LSP response generation
 
-`hover` / `diagnostics` / `code_actions` / `code_lenses` /
+`hover` / `diagnostics` / `code_actions` /
 `inlay_hints` (behind the erased `ParsedManifest::generate_*`) are built by the free functions
 `deps_core::ecosystem::{hover, diagnostics, code_actions}` and the `TypedEcosystem` defaults, which delegate to shared logic in
 `deps-core::lsp_helpers`; an ecosystem adds only its optional `decorate_*` hooks (hover uses `HoverDecoration`), driven by the ecosystem's own `own_formatter()` (a `DependencyFormatter`
@@ -83,6 +89,11 @@ implementation, see below) and `registry()` (a `Registry` implementation) — mo
 crates only need to supply parsing plus a formatter and a registry client, not reimplement LSP
 response generation. Override a hook only for genuine ecosystem-specific
 behavior.
+
+The "Update N outdated dependencies" lens is not a `generate_*` method: `deps-lsp` counts the
+edits from `ParsedManifest::collect_update_all_edits`, which takes the freshness settings so that
+held versions are planned like `deps-cli update` plans them, and builds the lens with
+`lsp_helpers::update_all_lens`.
 
 `completions` has **no default that every ecosystem inherits for free** in the way the
 other `generate_*` methods do — the trait provides a default dispatch, but every ecosystem is
@@ -200,6 +211,8 @@ concurrency limits bound outbound registry traffic:
 handlers built on the `Ecosystem` trait, eliminating what used to be per-ecosystem duplication.
 A `didChange` is debounced by `DID_CHANGE_DEBOUNCE` (100ms) before triggering a re-fetch, so a
 burst of keystrokes coalesces into one registry round-trip rather than one per keystroke.
+A parse commits only if no newer document version (or reopen) has taken over, so a slow parse never
+overwrites newer text.
 `ColdStartLimiter` separately rate-limits *disk-load* cold starts (a document an editor restores
 without an explicit `didOpen`, see `cold_start.rate_limit_ms` in
 [Configuration](configuration.md)) per URI, to prevent a client that thrashes file loads from

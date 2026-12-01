@@ -10,7 +10,7 @@ tags:
   - cross-ecosystem
   - deps-core
 created: 2026-10-19
-status: implemented
+status: shipped
 related:
   - "[[constitution]]"
   - "[[MOC-specs]]"
