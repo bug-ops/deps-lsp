@@ -198,7 +198,7 @@ WHEN `ServerState::from_env_source(source)` is constructed THE SYSTEM SHALL reso
 
 ### FR-012
 
-WHEN persisting a put or a 304 restamp THE SYSTEM SHALL carry the op's `validated_at`, drop an op older than the file's mtime, restamp (set mtime) only through one handle that also verified that the stored header and the stored body both equal the revalidated response, and otherwise write the full entry with mtime equal to `validated_at`. A full write SHALL write and flush a temp file, close it, rename it to a second temp name, set the mtime there, rename it onto the target and SHALL NOT flush after the stamp ([[#Network filesystems (#2241)]]); both temp names SHALL be removed on failure. After a crash or power loss the file MAY carry its write time instead. A file that is not trusted (FIFO, symlink, group- or world-writable) SHALL NOT be read, restamped or removed by the writer, and a full put SHALL replace its name; keys known to be older on disk (`stale_on_disk`) SHALL always enqueue a full put and SHALL NOT be read through.
+WHEN persisting a put or a 304 restamp THE SYSTEM SHALL carry the op's `validated_at`, drop an op older than the file's mtime, restamp (set mtime) only through one handle that also verified that the stored header and the stored body both equal the revalidated response, and otherwise write the full entry with mtime equal to `validated_at`. A full write SHALL write and flush a temp file (where the filesystem rejects the full flush as unsupported, with a plain `fsync` instead; the flush is never skipped and its failure fails the write), close it, rename it to a second temp name, set the mtime there, rename it onto the target and SHALL NOT flush after the stamp ([[#Network filesystems (#2241)]]); both temp names SHALL be removed on failure. After a crash or power loss the file MAY carry its write time instead. A file that is not trusted (FIFO, symlink, group- or world-writable) SHALL NOT be read, restamped or removed by the writer, and a full put SHALL replace its name; keys known to be older on disk (`stale_on_disk`) SHALL always enqueue a full put and SHALL NOT be read through.
 
 **Priority**: must
 
@@ -216,7 +216,7 @@ WHEN opening the cache directory on Unix THE SYSTEM SHALL: obtain the probe uid 
 
 ### FR-015
 
-WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per disk tier instance naming path and reason (a directory that cannot be resolved warns once per resolution, naming the reason), report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (the `info!` is once per process and target, also across a live `memory` then `disk` toggle; a re-toggle creates a new tier and is a real retry, so it may warn again).
+WHEN the cache directory cannot be resolved or used (no `HOME`, read-only filesystem, insecure or foreign directory, probe failure), the first disk read exceeds the 250 ms read timeout, or 8 consecutive persistent write failures occur (`StorageFull`, `QuotaExceeded`, `ReadOnlyFilesystem`, `Unsupported`, which on Apple targets includes the raw `ENOTSUP` errno; `PermissionDenied` and Windows sharing violations are transient and never counted) THE SYSTEM SHALL fall back to `Memory` for the session with at most one `tracing::warn!` per disk tier instance naming path and reason (a directory that cannot be resolved warns once per resolution, naming the reason), report nothing over LSP, and leave deps-cli exit codes and output unchanged; the first successful use SHALL log one `info!` naming the directory (the `info!` is once per process and target, also across a live `memory` then `disk` toggle; a re-toggle creates a new tier and is a real retry, so it may warn again).
 
 **Priority**: must
 
@@ -258,11 +258,11 @@ Security (Unix): directories 0700 and files 0600 (`FileMode::OwnerOnly` never co
 
 ### NFR-005
 
-Portability: the same OS matrix as CI (ubuntu, macos, windows, i686, musl and win-arm64 cross targets); std-only filesystem code, no new C dependency; `u64` length and time fields go through `try_from`.
+Portability: the same OS matrix as CI (ubuntu, macos, windows, i686, musl and win-arm64 cross targets); std-only filesystem code (one exception: on Apple targets the plain `fsync` fallback of FR-012 uses the workspace `rustix` crate), no new C dependency; `u64` length and time fields go through `try_from`.
 
 ### NFR-006
 
-Maintainability: no new dependency; `unsafe_code = "forbid"`; typed `thiserror` errors; exhaustive enums without catch-all arms; private constants `RESTORED_FRESHNESS_WINDOW` (10 min) and `MAX_PERSISTED_AGE` (7 days).
+Maintainability: no new dependency (one exception, suggested by #2258: the workspace `rustix` crate becomes a direct dependency of `deps-core` on Apple targets only, with no new package in `Cargo.lock`; see [[#NFR-005]]); `unsafe_code = "forbid"`; typed `thiserror` errors; exhaustive enums without catch-all arms; private constants `RESTORED_FRESHNESS_WINDOW` (10 min) and `MAX_PERSISTED_AGE` (7 days).
 
 ### NFR-007
 
@@ -301,8 +301,9 @@ Dependency-tree guard: no new `test-util` surface; test admission of loopback ho
 | Older op arrives after a later validation | Dropped (mtime later than `validated_at`) |
 | Clock moved backward or file from the future | `FromFuture`: deleted, miss |
 | Oversize 200 follows a stored smaller one | Old disk copy is in `stale_on_disk`, not read through, removed |
-| ENOSPC, quota, read-only filesystem | After 8 consecutive persistent failures `Unavailable` for the session, one warn |
+| ENOSPC, quota, read-only filesystem, unsupported operation | After 8 consecutive persistent failures `Unavailable` for the session, one warn. Known limitation: a full macOS SMB share reports `ENXIO` instead, which counts as transient, so the tier stays on and nothing is warned (#2265) |
 | Antivirus rename failure on Windows | Transient, never counted |
+| Full flush unsupported (`F_FULLFSYNC` returns `ENOTSUP` on macOS `smbfs`) | Plain `fsync`, then the write continues ([[spec#FR-012]], #2258) |
 | Offline at startup | Disk read is local; `Fresh` and `Revalidate` served |
 | `cache.persistence = "memory"` applied live | Reads and writes stop immediately; files remain |
 | Credentialed GitHub request (`GITHUB_TOKEN`) | Never persisted (5000/h quota, free 304s) |
@@ -359,20 +360,27 @@ None. All clarification items from the research draft are resolved below.
 
 ### Network filesystems (#2241)
 
-Measured (#2241, #2254, #2255) with Linux `7.0.14-linuxkit` clients against `knfsd` and Samba 4.22.11 servers on the same kernel and clock (the last row is a macOS client against Samba in Docker):
+Measured (#2241, #2254, #2255, #2258, #2259). All servers are containers in one Docker VM; the Linux clients (kernel `7.0.14-linuxkit`) share the servers' clock and the macOS client is 27.2 (arm64). "Samba versions" means 4.15.13, 4.17.12, 4.19.5, 4.22.11, 4.23.8 and 4.25.1. "Exact" means within 100 ns on SMB and 0 ns on NFS. "End to end" means `deps-cli check --cache-persistence disk`.
 
-| Setup | Result |
-|-------|--------|
-| NFSv3 and NFSv4.2, `knfsd`: default, `noac`, `actimeo=0`, `actimeo=600` | Stamps read back exactly; a second client that opens the file sees a restamp at once (a plain `stat` showed the previous stamp with default and `actimeo=600`); the disk tier works. New entries with the current two renames read back exactly with default options; `noac` and `actimeo` were measured for them with a single rename only |
-| SMB 3.1.1, 3.0, 2.1 with `dir_mode=0700,file_mode=0600`, each with and without `nostrictsync` | New entries read back within 100 ns on the writing client; no old write time was observed on the server or a second client while rewriting. Also held on 3.1.1 with `actimeo=0`, `cache=none`, `closetimeo=30` and `nostrictsync,closetimeo=30` |
-| SMB restamps | Within 100 ns on the writing client and the server (3.1.1, 3.0 and 2.1; on 3.1.1 also with `nostrictsync`) |
-| SMB, second client after a restamp | Can read the previous (older) stamp while its deferred close is pending (`closetimeo`, default 1 s); re-opening every 50 ms kept it for over 90 s. It costs a revalidation and never extends freshness. Not measured with `nostrictsync` |
-| SMB 3.1.1, default mount modes | The disk tier disables itself (cache directory not private) |
-| macOS 27.2 (arm64) `smbfs`, SMB 3.1.1 | Restamps are exact; writing a new entry fails with `ENOTSUP` from the flush, so nothing new is persisted (#2258). Measured with a single rename |
+| Client, server and options | Result |
+|----------------------------|--------|
+| Linux NFSv3 and NFSv4.2, `knfsd`: default, `noac`, `actimeo=0`, `actimeo=600` | New entries (two renames) and restamps are exact; a second client that opens the file reads the current stamp (with `actimeo=600` a plain `stat` showed the previous stamp until expiry). End to end: persist, 304 restamp, hit |
+| Linux SMB 3.1.1, 3.0, 2.1 against Samba 4.22.11 with `dir_mode=0700,file_mode=0600`, each with and without `nostrictsync` (#2241, #2254; 3.0 and 2.1 not re-run in #2259) | New entries are exact on the writing client; no old write time was observed on the server or a second client while rewriting. Also held on 3.1.1 with `actimeo=0`, `cache=none`, `closetimeo=30` and `nostrictsync,closetimeo=30`. Restamps are exact on the writing client and the server (with `nostrictsync` measured on 3.1.1 only) |
+| Linux SMB 3.1.1, Samba 4.22.11, `0700/0600` plus `seal`, `closetimeo=0`, `nolease`, `cache=loose` or `actimeo=60` | New entries and restamps are exact. End to end: persist, 304 restamp, hit |
+| Linux SMB 3.1.1, all Samba versions, with and without `nostrictsync` | New entries and restamps are exact. End to end: persist, 304 restamp, hit |
+| Linux SMB, second client after a restamp | Can read the previous (older) stamp: right after the restamp with default options (current after 2 s idle) and with `seal`; with `cache=loose` or `actimeo=60` right after the restamp (current after 65 s); with `closetimeo=0` or `nolease` the current stamp at once on open. Re-opening every 50 ms can keep the previous stamp: for over 90 s with default options (#2241, #2255), and for the whole 95 s with `nostrictsync` (also with `closetimeo=30`). It costs a revalidation and never extends freshness |
+| Linux SMB 3.1.1, default mount modes | The disk tier disables itself (cache directory not private) |
+| macOS `smbfs`, SMB 3.1.1, Samba 4.22.11, `-d 0700 -f 0600` | New entries and restamps are exact on the client, the server and after a remount. End to end: update, persist, 304 restamp, hit |
+| macOS `smbfs`, SMB 3.0 and 2.1 (4.22.11), and SMB 3.1.1 against the other Samba versions | New entries and restamps are exact on the client, the server and after a remount. End to end: update, persist (304 restamp and hit not run) |
+| macOS `smbfs`, SMB 3.1.1, Samba 4.22.11, default mount modes | The tier stays on, unlike on Linux: the client sees directories and entries as `0700` while the server has `755`/`744`, so the privacy check sees client-side modes only. Entry mtime was inside the run window and equal on client and server (no stamp probe, no restamp). End to end: update, persist |
+| Stamps one hour in the past and in the future: Linux SMB and NFS, macOS `smbfs` (4.22.11) | Preserved exactly (on Linux, on a second client after its cache expired) |
+| Skewed reader clock (Linux SMB, `faketime` in the reading client) | No skew: no request. 30 s behind: revalidated, file kept, stamp not moved back. 5 min behind: pruned and refetched. 11 min ahead: revalidated and restamped 11 min ahead; the next normal client revalidated once and restamped to now |
 
 On SMB the client may send written data, and with it the server's write time, after the stamp: on a flush or, with `nostrictsync`, on the deferred close that a rename forces. A new entry is therefore stamped on a handle opened after the writing handle was closed and the file renamed once, and nothing flushes afterwards (FR-012, #2254).
 
-`cache.persistence = "memory"` is the guidance for macOS SMB mounts and for any network setup not measured above. Windows clients, macOS NFS clients, NAS appliances, Windows Server, macOS servers, other Samba versions, Kerberos and skewed client and server clocks are unverified (#2259). The macOS NFS client stays unmeasured because the mount attempt was blocked by the test harness permission classifier before `mount_nfs` ran.
+macOS `smbfs` rejects `F_FULLFSYNC`, which `sync_all` issues on Apple targets, with `ENOTSUP` (#2258). The atomic writer, used by the disk tier and by `deps-cli update`, then flushes with a plain `fsync`, which does not cover the drive's write cache; the flush is never skipped. The errno is matched raw on Apple because rustc 1.98 maps it to `Uncategorized`, not `Unsupported`. The disk-tier breaker for a rejected plain `fsync` is covered by unit tests only (no measured mount rejects it).
+
+`cache.persistence = "memory"` is the guidance for any network setup not measured above. Unmeasured (#2264): Windows SMB clients, Windows Server, NAS appliances, macOS servers, macOS NFS clients (the mount attempt was blocked by the test harness permission classifier before `mount_nfs` ran), Kerberos mounts, real clock skew between hosts, real non-loopback networks, multichannel, persistent handles, Samba 4.13 and older, other Linux kernels, x86_64 clients, other macOS releases, a second macOS client, and macOS client options other than the default and `-d`/`-f`.
 
 ### Backend revisit triggers
 
@@ -383,13 +391,14 @@ D-1 is revisited, and a move to `rusqlite` (bundled; WAL, `synchronous=NORMAL`, 
 - [ ] (c) A query other than get-by-key is needed (invalidation by host or prefix, statistics).
 - [ ] (d) The two-process tests (T012) find FR-012 races that need atomicity across several keys.
 - [ ] (e) After #2173, two or more further filesystem or Windows defects are found in `fs_probe`.
-- [ ] (f) #2241 confirms that the mtime stamp is unreliable on NFS/SMB and there is no acceptable workaround without a database (a freshness field in the header, or a memory-only mode on network filesystems, is considered first). Not met: NFS is exact (#2241), and the SMB write stamp, including `nostrictsync`, is fixed by stamping a closed, once-renamed file (#2254).
+- [ ] (f) #2241 confirms that the mtime stamp is unreliable on NFS/SMB and there is no acceptable workaround without a database (a freshness field in the header, or a memory-only mode on network filesystems, is considered first). Not met: NFS is exact (#2241), and the SMB write stamp, including `nostrictsync`, is fixed by stamping a closed, once-renamed file (#2254); macOS `smbfs` is exact with the plain `fsync` fallback (#2258, #2259).
 
 > [!note] Migration cost
 > The migration is cheap because this is a cache: the `v1` directory can be discarded ([[spec#NFR-003]]) and there is no data to carry over. `redb` and `fjall` stay unsuitable (exclusive process lock, US-003). `turso` stays unsuitable until proven otherwise: its multi-process access readiness has not been verified (unverified, not rejected on evidence).
 
 Change record: [[051-disk-persistent-registry-cache/changes/archive/2026-11-30-network-filesystem-mtime-measurement|delta, 2026-11-30]] (issue #2241).
 Change record: [[051-disk-persistent-registry-cache/changes/archive/2026-11-30-smb-stamp-order|delta, 2026-11-30]] (issues #2254, #2255, #2244).
+Change record: [[051-disk-persistent-registry-cache/changes/archive/2026-12-01-smb-full-flush-fallback|delta, 2026-12-01]] (issues #2258, #2259).
 
 ## 10. See Also
 

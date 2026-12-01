@@ -764,13 +764,16 @@ fn open_no_follow_with(
 /// function ever gets to widen the permissions back. `path`'s original permissions are then
 /// copied onto the **open temp handle** before writing any content, widening `0600` back to
 /// the original's actual mode (e.g. `0644`) if that was ever narrower than the default. The
-/// content is written and `sync_all`ed, then [`std::fs::rename`]d over `path`. On non-Unix
+/// content is written and flushed (`sync_all`, or a plain `fsync` where the filesystem rejects
+/// the `F_FULLFSYNC` that `sync_all` issues on Apple targets, as macOS `smbfs` does), then
+/// [`std::fs::rename`]d over `path`. On non-Unix
 /// platforms the permission-copy step is skipped entirely (no Unix mode bits exist to copy)
 /// — the destination directory's inherited ACL governs the renamed file instead. The temp
 /// file is removed on every error path before returning.
 ///
-/// **Accepted limitations**: `sync_all` covers only the temp file's own content durability,
-/// not the `rename`'s directory-entry durability — that would additionally need the parent
+/// **Accepted limitations**: the flush covers only the temp file's own content durability (and
+/// after the plain `fsync` fallback not the drive's write cache), not the `rename`'s
+/// directory-entry durability — that would additionally need the parent
 /// directory itself fsynced, which this function does not do. This function alone does not
 /// close the write-time TOCTOU window either: callers that need to detect a concurrent
 /// modification between planning and writing must re-read and byte-compare the original
@@ -868,12 +871,26 @@ fn write_atomic_content(
 /// A trait so tests can model a filesystem that replaces the modification time behind the
 /// writer's back.
 trait StagedFile: Write {
-    fn flush_to_disk(&self) -> std::io::Result<()>;
+    /// The strongest flush the platform offers.
+    fn full_sync(&self) -> std::io::Result<()>;
+    /// `fsync(2)`, which differs from [`Self::full_sync`] only on Apple targets.
+    fn plain_sync(&self) -> std::io::Result<()>;
     fn stamp(&self, modified: std::time::SystemTime) -> std::io::Result<()>;
 }
 
 impl StagedFile for std::fs::File {
-    fn flush_to_disk(&self) -> std::io::Result<()> {
+    fn full_sync(&self) -> std::io::Result<()> {
+        self.sync_all()
+    }
+
+    // `sync_all` is `fcntl(F_FULLFSYNC)` here, which macOS `smbfs` rejects.
+    #[cfg(target_vendor = "apple")]
+    fn plain_sync(&self) -> std::io::Result<()> {
+        rustix::io::retry_on_intr(|| rustix::fs::fsync(self)).map_err(Into::into)
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn plain_sync(&self) -> std::io::Result<()> {
         self.sync_all()
     }
 
@@ -963,7 +980,35 @@ fn write_and_publish(
 /// Writes and flushes `content`; takes the handle by value so it is closed on return.
 fn write_and_close(mut file: impl StagedFile, content: &[u8]) -> std::io::Result<()> {
     file.write_all(content)?;
-    file.flush_to_disk()
+    flush_to_disk(&file)
+}
+
+/// The error a filesystem without `F_FULLFSYNC` returns: on Apple the raw errno, not a kind.
+#[cfg(test)]
+pub(crate) fn unsupported_rejection() -> std::io::Error {
+    #[cfg(target_vendor = "apple")]
+    return std::io::Error::from_raw_os_error(libc::ENOTSUP);
+    #[cfg(not(target_vendor = "apple"))]
+    std::io::ErrorKind::Unsupported.into()
+}
+
+/// Whether the filesystem rejected the operation itself.
+pub(crate) fn is_unsupported(error: &std::io::Error) -> bool {
+    // std on the MSRV leaves Apple's `ENOTSUP` uncategorized instead of `Unsupported`.
+    #[cfg(target_vendor = "apple")]
+    if error.raw_os_error() == Some(libc::ENOTSUP) {
+        return true;
+    }
+    error.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// Flushes `file`, falling back to the plain flush where the full one is unsupported (#2258).
+/// Never skips it: without a flush before the stamp, the stamp is lost on SMB.
+fn flush_to_disk(file: &impl StagedFile) -> std::io::Result<()> {
+    match file.full_sync() {
+        Err(error) if is_unsupported(&error) => file.plain_sync(),
+        result => result,
+    }
 }
 
 /// Whether `path` exists and is a regular file — `false` on any error, including a missing
@@ -1191,6 +1236,9 @@ mod tests {
         /// `nostrictsync`: a flush is a no-op; written data reaches the server, replacing the
         /// mtime, only when a rename forces the deferred close.
         NoStrictSync,
+        /// macOS `smbfs`: `F_FULLFSYNC` is unsupported, a plain `fsync` behaves as `Strict`
+        /// (#2258).
+        NoFullSync,
     }
 
     /// The step of the staging flow that fails.
@@ -1198,6 +1246,7 @@ mod tests {
     enum Fault {
         Write,
         Flush,
+        PlainFlush,
         FirstRename,
         Open,
         Stamp,
@@ -1209,6 +1258,7 @@ mod tests {
         content: Vec<u8>,
         modified: Option<std::time::SystemTime>,
         unsent: bool,
+        flushed: bool,
     }
 
     const STAGED: &str = "entry.tmp1";
@@ -1228,6 +1278,19 @@ mod tests {
 
     fn server_now() -> std::time::SystemTime {
         std::time::SystemTime::now()
+    }
+
+    impl FakeHandle<'_> {
+        /// A flush the mount accepts.
+        fn accepted_flush(&self) {
+            let mut files = self.fs.files.borrow_mut();
+            let inode = files.get_mut(&self.path).expect("open file");
+            inode.flushed = true;
+            if self.fs.mount != Mount::NoStrictSync {
+                inode.modified = Some(server_now());
+                inode.unsent = false;
+            }
+        }
     }
 
     impl FakeSmb {
@@ -1282,14 +1345,18 @@ mod tests {
     }
 
     impl StagedFile for FakeHandle<'_> {
-        fn flush_to_disk(&self) -> std::io::Result<()> {
+        fn full_sync(&self) -> std::io::Result<()> {
             self.fs.check(Fault::Flush)?;
-            if self.fs.mount == Mount::Strict {
-                let mut files = self.fs.files.borrow_mut();
-                let inode = files.get_mut(&self.path).expect("open file");
-                inode.modified = Some(server_now());
-                inode.unsent = false;
+            if self.fs.mount == Mount::NoFullSync {
+                return Err(unsupported_rejection());
             }
+            self.accepted_flush();
+            Ok(())
+        }
+
+        fn plain_sync(&self) -> std::io::Result<()> {
+            self.fs.check(Fault::PlainFlush)?;
+            self.accepted_flush();
             Ok(())
         }
 
@@ -1337,7 +1404,7 @@ mod tests {
     #[test]
     fn requested_stamp_survives_smb_flush_semantics() {
         let stamp = std::time::SystemTime::UNIX_EPOCH;
-        for mount in [Mount::Strict, Mount::NoStrictSync] {
+        for mount in [Mount::Strict, Mount::NoStrictSync, Mount::NoFullSync] {
             let fs = FakeSmb::new(mount, None);
 
             fs.publish(Some(stamp)).unwrap();
@@ -1346,7 +1413,34 @@ mod tests {
             let target = fs.files.borrow()[Path::new(TARGET)].clone();
             assert_eq!(target.content, b"payload", "{mount:?}");
             assert_eq!(target.modified, Some(stamp), "{mount:?}");
+            assert!(target.flushed, "{mount:?}");
         }
+    }
+
+    #[test]
+    fn unstamped_write_succeeds_without_full_sync() {
+        let fs = FakeSmb::new(Mount::NoFullSync, None);
+
+        fs.publish(None).unwrap();
+
+        assert!(fs.files.borrow()[Path::new(TARGET)].flushed);
+    }
+
+    #[test]
+    fn failed_fallback_flush_fails_the_write() {
+        let fs = FakeSmb::new(Mount::NoFullSync, Some(Fault::PlainFlush));
+
+        let error = fs.publish(None).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(fs.names(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn plain_sync_succeeds_on_a_local_file() {
+        let file = tempfile::tempfile().unwrap();
+
+        StagedFile::plain_sync(&file).unwrap();
     }
 
     #[test]

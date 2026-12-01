@@ -7,7 +7,7 @@
 //! the host cannot produce the setup the test skips locally and panics on GitHub Actions, so CI
 //! cannot go green without having run the check.
 
-#![cfg(windows)]
+#![cfg(all(windows, feature = "test-util"))]
 
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;

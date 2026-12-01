@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: std-only Windows `CacheDir::open` for the disk cache, relying on the per-user `%LOCALAPPDATA%` ACL (#2145, #2149)
 
 ### Fixed
+- **deps-core**, **deps-cli**: manifest updates and disk cache writes work on macOS SMB shares, where the full flush is unsupported (#2258)
 - **deps-core**: the disk cache keeps the validation time of new entries on Linux SMB mounts (#2254, #2255, #2262)
 - **deps-core**: the disk cache announces itself once per process and target, also after toggling `cache.persistence` (#2244, #2262)
 - **deps-core**: response bodies are no longer copied and hashed on async workers when written to the disk cache (#2243, #2262)

@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 /// A complete file ending in a NUL byte: the zero-filled tail of a partial rehydration.
+#[expect(clippy::unwrap_used, reason = "test code")]
 fn zero_tailed(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("Cargo.toml");
     std::fs::write(&path, b"[a]\n\0").unwrap();

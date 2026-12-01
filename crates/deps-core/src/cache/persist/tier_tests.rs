@@ -8,7 +8,7 @@ use super::file_store::{FileStore, StoreSeams, WriteResult};
 use super::format::{PendingEntry, PersistedEntry, StoredHeaders};
 use super::freshness::ValidatedAt;
 use super::key::PersistKey;
-use super::tier::{DiskOp, DiskTier, QUEUE_OPS, TierState};
+use super::tier::{DiskOp, DiskTier, QUEUE_OPS, TierState, WriteFailure};
 use crate::cache::CacheTier;
 use crate::cache::auth::KeyAuth;
 use crate::net_policy::MapEnv;
@@ -547,6 +547,24 @@ async fn transient_write_errors_never_trip_the_breaker() {
     fail_writes(&tier, io::ErrorKind::PermissionDenied, 20).await;
 
     assert_matches!(tier.state(), TierState::Ready(_));
+}
+
+#[tokio::test]
+async fn unsupported_writes_trip_the_breaker() {
+    let root = root();
+    let tier = DiskTier::new(root.dir.clone(), Arc::default());
+    ready(&tier).await;
+
+    fail_writes(&tier, io::ErrorKind::Unsupported, 12).await;
+
+    assert_matches!(tier.state(), TierState::Unavailable);
+}
+
+#[test]
+fn rejected_operation_is_a_persistent_failure() {
+    let error = crate::fs_probe::unsupported_rejection();
+
+    assert_eq!(WriteFailure::of(&error), WriteFailure::Persistent);
 }
 
 #[cfg(feature = "test-util")]

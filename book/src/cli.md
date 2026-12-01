@@ -333,8 +333,8 @@ deps-cli check --cache-persistence memory
 
 `--cache-persistence <memory|disk>` works on `check` and `update` and overrides
 `cache.persistence`. Use `memory` in CI, when a run must see a release published in the last few
-minutes, or when the cache directory is on a macOS SMB share or an unverified network filesystem
-(see the network filesystem notes in [Configuration](configuration.md#disk-cache)).
+minutes, or when the cache directory is on an unverified network filesystem (see the network
+filesystem notes in [Configuration](configuration.md#disk-cache)).
 
 > **Warning:** never cache or restore the cache directory across trust boundaries, for example with
 > `actions/cache` in a `pull_request_target` workflow. A restored file is trusted as if this
@@ -1065,11 +1065,13 @@ this step have not been run against a real host.
 
 Writes are atomic: a temp file is created in the manifest's own directory
 (`O_CREAT|O_EXCL`), permissions are copied from the original before any content is written
-(Unix only), the content is fsynced, then renamed over the original. A manifest path whose
-final component is itself a symlink is refused before any temp file is created. The manifest
-is re-read and byte-compared against the content the plan was computed against immediately
-before writing; a mismatch (something else modified the file in the meantime) aborts without
-writing.
+(Unix only), the content is fsynced, then renamed over the original. On macOS, a filesystem that
+rejects the full flush (an SMB share) gets a plain `fsync` instead, which does not guarantee that
+the drive has emptied its write cache. A failed flush fails the write and leaves the manifest as it
+was; on a full SMB share macOS reports `Device not configured (os error 6)`. A manifest path whose
+final component is itself a symlink is refused before any temp file is created. The manifest is
+re-read and byte-compared against the content the plan was computed against immediately before
+writing; a mismatch (something else modified the file in the meantime) aborts without writing.
 
 | Exit code | Meaning |
 |---|---|

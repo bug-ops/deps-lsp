@@ -8,6 +8,7 @@ use super::file_store::{FileStore, WriteResult};
 use super::format::{PendingEntry, PersistedEntry};
 use super::freshness::ValidatedAt;
 use super::key::PersistKey;
+use crate::fs_probe::is_unsupported;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -410,13 +411,16 @@ impl DiskTier {
 
 /// How a failed write counts against the breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteFailure {
+pub(super) enum WriteFailure {
     Persistent,
     Transient,
 }
 
 impl WriteFailure {
-    fn of(error: &io::Error) -> Self {
+    pub(super) fn of(error: &io::Error) -> Self {
+        if is_unsupported(error) {
+            return Self::Persistent;
+        }
         match error.kind() {
             io::ErrorKind::StorageFull
             | io::ErrorKind::QuotaExceeded

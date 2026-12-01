@@ -533,29 +533,44 @@ applies at once; files already written stay until you delete them.
 responses, so nothing else is lost.
 
 **Network filesystems.** The 10-minute window relies on file modification times. This was measured
-against test servers on the same machine: Linux clients (kernel 7.0.14, sharing the servers' clock)
-with Samba 4.22.11 and the Linux kernel NFS server, and a macOS 27.2 client with the same Samba
-version in Docker.
+only against test servers running in containers on the same machine as the clients: a Linux client
+(kernel 7.0.14) with Samba and the Linux kernel NFS server, and a macOS 27.2 client (Apple silicon)
+with Samba. "Samba" below means 4.15.13, 4.17.12, 4.19.5, 4.22.11, 4.23.8 and 4.25.1.
 
 | Where the cache directory is | What to do |
 | ---------------------------- | ---------- |
-| NFSv3 or NFSv4.2 (default options, `noac`, `actimeo=0` or `600`) | Keep the disk cache on: times are kept exactly |
-| Linux SMB mount (3.1.1, 3.0 or 2.1, with or without `nostrictsync`) with private modes, for example `dir_mode=0700,file_mode=0600` | Keep the disk cache on: entry times are kept |
+| macOS SMB share (SMB 3.1.1 with these Samba versions; 3.0 and 2.1 with 4.22.11) | Keep the disk cache on: entry times are kept. With default mount modes, read the note below |
+| Linux SMB mount with private modes, for example `dir_mode=0700,file_mode=0600` (SMB 3.1.1 with these Samba versions; 3.0 and 2.1 with 4.22.11) | Keep the disk cache on: entry times are kept |
 | Linux SMB mount with default modes | Nothing to do: the disk cache turns itself off and logs one warning |
-| SMB share mounted on macOS | Set `"memory"`: new entries fail to write, so nothing new is saved |
+| Linux NFSv3 or NFSv4.2 (default options, `noac`, `actimeo=0` or `600`) | Keep the disk cache on: times are kept exactly |
 
-On Linux SMB, a second client can briefly read an entry's previous time after it changes (measured
-without `nostrictsync`). This is tied to the deferred close (`closetimeo`, 1 second by default),
-not to `actimeo`, and lasts longer while that client keeps re-opening the file. The old time makes
-the entry look older, so the only cost is an extra re-check.
+**macOS default mount modes.** The disk cache stays on, unlike on a Linux mount with default modes.
+The privacy check sees only the permissions the client reports: the Mac shows `0700`, while the test
+server stored the same files as `755` and `744`. If other accounts can reach those files on the
+server, set `"memory"`.
 
-Anything else is unverified, including Windows SMB clients (such as redirected home folders), NFS on
-macOS, NAS appliances, Windows Server, macOS as the file server, other Samba versions, Kerberos
-mounts and clients whose clock differs from the server's. Set `"memory"` there.
+**A second client** sharing the directory can briefly read an entry's previous time after it changes.
+On Linux SMB, with default mount options as well as with `nostrictsync`, this lasted as long as that
+client kept re-opening the file (over 90 seconds in the tests). With `cache=loose` or `actimeo=60`,
+it read the previous time right after the change and the current one when checked 65 seconds later,
+so expect a delay of about a minute. On NFS with `actimeo=600`, a plain `stat` showed the previous
+time until the attribute cache expired, while opening the file showed the current one. The previous
+time makes an entry look older, never newer, so it does not extend the 10-minute window.
+
+Anything else is unverified. That includes Windows SMB clients (such as redirected home folders),
+Windows Server, NAS appliances, macOS as the file server, NFS on macOS, Samba 4.13 and older,
+Kerberos mounts, other macOS releases or SMB client settings (such as signing or encryption), other
+Linux kernels, x86_64 clients, real networks, and clients whose clock differs from the server's. Set
+`"memory"` there. These cases are tracked in
+[#2264](https://github.com/bug-ops/deps-lsp/issues/2264).
 
 **When the directory cannot be used** (no `HOME`, a read-only or full disk, a directory owned by
 another user or open to others), the cache stays in memory for that run. A single warning is
 logged; nothing is reported in the editor and `deps-cli` exit codes do not change.
+
+One exception: macOS reports a full SMB share as `Device not configured (os error 6)`, not as a full
+disk. The cache treats that error as temporary, so it logs no warning and stays on disk while its
+writes keep failing ([#2265](https://github.com/bug-ops/deps-lsp/issues/2265)).
 
 ### Slow or unreachable registries
 

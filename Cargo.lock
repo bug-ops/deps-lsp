@@ -709,6 +709,7 @@ dependencies = [
  "mockito",
  "proptest",
  "reqwest",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
