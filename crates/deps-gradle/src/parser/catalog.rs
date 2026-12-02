@@ -61,16 +61,26 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
     section_table("plugins");
 
     for (key, item) in libs_table.into_iter().flatten() {
-        if !budget.allow() {
+        // Over-cap entries are skipped unparsed (#796); below the cap an entry takes a slot only
+        // once it proves valid, so invalid ones never displace a dependency (#2283).
+        if budget.reject_if_exhausted() {
             continue;
         }
         match parse_library_entry(item, content, &line_table, &version_refs) {
-            Ok(dep) => dependencies.push(dep),
-            Err(reason) => invalid_declarations.push(InvalidDeclarationOccurrence {
-                range: span_to_range(content, &line_table, key.span),
-                key: key.name.to_string(),
-                reason,
-            }),
+            Ok(dep) => {
+                if budget.allow() {
+                    dependencies.push(dep);
+                }
+            }
+            Err(reason) => {
+                if invalid_budget.allow() {
+                    invalid_declarations.push(InvalidDeclarationOccurrence {
+                        range: span_to_range(content, &line_table, key.span),
+                        key: key.name.to_string(),
+                        reason,
+                    });
+                }
+            }
         }
     }
 
@@ -509,6 +519,24 @@ hilt-compiler = { group = "com.google.dagger", name = "hilt-compiler", version.r
                 .as_ref()
                 .map(deps_core::VersionReq::as_str),
             Some(at_cap.as_str())
+        );
+    }
+
+    /// #2283: unsupported-value library entries at the cap must not displace a valid one.
+    #[test]
+    fn test_invalid_libraries_at_cap_do_not_displace_dependency() {
+        let mut toml = String::from("[libraries]\n");
+        for i in 0..deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
+            toml.push_str(&format!("a{i:06} = 5\n"));
+        }
+        toml.push_str("zvalid = \"g:a:1.0\"\n");
+
+        let result = parse_version_catalog(&toml, &make_uri()).unwrap();
+
+        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(
+            result.invalid_declarations.len(),
+            deps_core::MAX_DEPENDENCIES_PER_DOCUMENT
         );
     }
 }

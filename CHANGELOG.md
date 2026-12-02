@@ -30,11 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-go**: publish dates cover 4 more versions below the cooldown stop point, so a recent backport is held (#2292)
 - **deps-core**: on macOS an `ENXIO` write failure disables the disk cache tier like a full disk (#2292)
 - **github-action**: the image build retries the `deps-cli` release downloads on transient errors (#2292)
+- **deps-pypi**: registry version selection reads Poetry `^`, `~` and union requirements like the rest of the crate (#TBD)
+- **deps-nuget**: character and entity references in a `<Version>` element are decoded, and `update` no longer writes a corrupted version (#TBD)
+- **deps-core**: the mtime-keyed file cache also compares file size, so a same-tick rewrite is not served stale (#TBD)
+- **deps-lsp**: completion and code actions return at once when no change of the document is in flight (#TBD)
+- **deps-cli**: `update` shows the release-age hold on Poetry multiple-constraint skips (#TBD)
+- **deps-cli**: `check` reports a walk error once per canonical location (#TBD)
+- **deps-core**: the git ref candidate list ranks pre-release tags like the version order (#TBD)
+- **deps-cargo, deps-gradle, deps-pypi**: invalid declarations no longer consume the dependency budget (#TBD)
 
 ### Changed
 - **workspace**: bumped `jsonschema` to 0.63, refreshed `Cargo.lock` and pinned GitHub Actions (#2274)
 - **deps-core**: the HTTP connect timeout is 15 s, so an unreachable registry yields an unverified result (#2292)
 - **workspace**: the `msrv` CI job checks all targets and the `assert!(matches!(..))` guard covers doc examples (#2292)
+- **deps-core**: the unreachable "publish time could not be checked" inlay hint arm is removed; the blocking-pool test helper is shared through `test_util` (#TBD)
+- **deps-cli**: `plan_updates` is split into a private `UpdatePlanner` (#TBD)
 
 ## [7.0.0] - 2026-12-01
 

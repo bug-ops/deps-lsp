@@ -34,6 +34,7 @@ mod git_probe;
 #[cfg(test)]
 mod git_probe_lineage_tests;
 mod git_ref;
+pub(crate) use git_ref::TagOrder;
 mod git_tags;
 #[cfg(feature = "lsp-responses")]
 mod hover;

@@ -361,6 +361,7 @@ pub fn parse_cargo_toml_with_context(
             CargoDependencySection::WorkspaceDependencies,
             &mut invalid_declarations,
             &mut budget,
+            &mut invalid_budget,
         ));
     }
 
@@ -683,7 +684,13 @@ fn parse_dependency_kind_tables(
         if let Some(deps) = section_table(table, key, content, line_table, invalid, invalid_budget)
         {
             dependencies.extend(parse_dependencies_section(
-                deps, content, line_table, section, invalid, budget,
+                deps,
+                content,
+                line_table,
+                section,
+                invalid,
+                budget,
+                invalid_budget,
             ));
         }
     }
@@ -691,7 +698,8 @@ fn parse_dependency_kind_tables(
 
 /// Parses a single dependency section (dependencies, dev-dependencies, or build-dependencies).
 ///
-/// `budget` is checked first in the loop body, before any per-entry work (#796): once
+/// `budget` is checked right after invalid declarations are diverted to `invalid_budget`
+/// (#2283), before any per-entry work (#796): once
 /// exhausted, an entry beyond the cap is neither range-computed nor allocated into a
 /// `CargoDependency`, not merely dropped after being built.
 fn parse_dependencies_section(
@@ -701,10 +709,23 @@ fn parse_dependencies_section(
     section: CargoDependencySection,
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: &mut deps_core::DependencyBudget,
+    invalid_budget: &mut deps_core::DependencyBudget,
 ) -> Vec<CargoDependency> {
     let mut deps = Vec::new();
 
     for (key, value) in table {
+        if value.as_str().is_none() && value.as_table().is_none() {
+            // Invalid declarations are not dependencies: own cap, no dependency slot (#2283).
+            if invalid_budget.allow() {
+                invalid.push(deps_core::InvalidDeclarationOccurrence {
+                    range: span_to_range(content, line_table, key.span),
+                    key: key.name.to_string(),
+                    reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+                });
+            }
+            continue;
+        }
+
         if !budget.allow() {
             continue;
         }
@@ -731,13 +752,6 @@ fn parse_dependencies_section(
             dep.version_range = Some(span_to_range(content, line_table, value.span));
         } else if let Some(t) = value.as_table() {
             parse_table_dependency(&mut dep, t, content, line_table);
-        } else {
-            invalid.push(deps_core::InvalidDeclarationOccurrence {
-                range: dep.name_range,
-                key: key.name.to_string(),
-                reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
-            });
-            continue;
         }
 
         deps.push(dep);
@@ -2665,6 +2679,25 @@ tokio = "1.0"
                     deps_core::InvalidDeclarationReason::UnsupportedValue
                 ),
             ]
+        );
+    }
+
+    /// #2283: unsupported-value declarations at the cap must not displace a valid dependency.
+    #[test]
+    fn test_invalid_declarations_at_cap_do_not_displace_dependency() {
+        let mut toml = String::from("[dependencies]\n");
+        for i in 0..deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
+            toml.push_str(&format!("a{i:06} = 5\n"));
+        }
+        toml.push_str("zvalid = \"1.0\"\n");
+
+        let result = parse_cargo_toml(&toml, &test_url()).unwrap();
+
+        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(result.dependencies[0].name.as_str(), "zvalid");
+        assert_eq!(
+            deps_core::ParseResult::invalid_declarations(&result).len(),
+            deps_core::MAX_DEPENDENCIES_PER_DOCUMENT
         );
     }
 }

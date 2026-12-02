@@ -161,6 +161,8 @@ impl PypiParser {
         let mut strong_signal = false;
         let mut failed_lines: usize = 0;
         let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        let mut invalid_budget =
+            deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
         let mut lines = content.lines().enumerate().peekable();
         while let Some((line_idx, raw_line)) = lines.next() {
@@ -267,7 +269,9 @@ impl PypiParser {
                 continue;
             }
 
-            if !budget.allow() {
+            // Over-cap lines are skipped unparsed (#796); below the cap a line takes a slot
+            // only once it parses as a valid dependency (#2283).
+            if budget.reject_if_exhausted() {
                 continue;
             }
 
@@ -279,6 +283,11 @@ impl PypiParser {
                 &line_table,
             ) {
                 Ok(mut dep) => {
+                    // Taken only for a valid requirement, so invalid lines never displace
+                    // a dependency (#2283).
+                    if !budget.allow() {
+                        continue;
+                    }
                     dep.section = PypiDependencySection::Requirements;
                     if had_continuation || had_hash_option {
                         dep.version_range = None;
@@ -332,7 +341,7 @@ impl PypiParser {
                         e.reason_for_log()
                     );
                     failed_lines += 1;
-                    if looks_like_requirement(req_text) {
+                    if looks_like_requirement(req_text) && invalid_budget.allow() {
                         invalid_declarations.push(deps_core::InvalidDeclarationOccurrence {
                             range: byte_span_to_range(content, &line_table, abs_start, abs_end),
                             key: super::invalid_requirement_key(req_text).to_owned(),
@@ -1667,5 +1676,20 @@ mod tests {
         );
 
         assert!(deps_core::ParseResult::invalid_declarations(&result).is_empty());
+    }
+
+    /// #2283: invalid requirement lines at the cap must not displace a valid dependency.
+    #[test]
+    fn test_invalid_requirements_at_cap_do_not_displace_dependency() {
+        let mut content = "bad==\n".repeat(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        content.push_str("pkg>=1.0\n");
+
+        let result = parse(&content);
+
+        assert_eq!(deps_core::ParseResult::dependencies(&result).len(), 1);
+        assert_eq!(
+            deps_core::ParseResult::invalid_declarations(&result).len(),
+            deps_core::MAX_DEPENDENCIES_PER_DOCUMENT
+        );
     }
 }

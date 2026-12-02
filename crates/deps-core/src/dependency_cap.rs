@@ -107,6 +107,36 @@ impl DependencyBudget {
         }
     }
 
+    /// Cheap pre-parse gate for parsers that must classify an entry as valid before taking a
+    /// slot (#2283). Returns `true` once every slot is taken, counting the entry as seen so
+    /// [`Self::truncation`] stays accurate; the caller then skips the entry without parsing it.
+    /// While a slot remains it returns `false` and consumes nothing — call [`Self::allow`]
+    /// only after the entry proved to be a valid dependency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::dependency_cap::{DependencyBudget, DependencyTruncation};
+    ///
+    /// let mut budget = DependencyBudget::new(1);
+    /// assert!(!budget.reject_if_exhausted(), "a slot remains, nothing consumed");
+    /// assert!(budget.allow(), "the entry proved valid and takes the slot");
+    /// assert!(budget.reject_if_exhausted(), "full: skip the next entry unparsed");
+    ///
+    /// assert_eq!(
+    ///     budget.truncation(),
+    ///     Some(DependencyTruncation { kept: 1, total: 2 })
+    /// );
+    /// ```
+    pub const fn reject_if_exhausted(&mut self) -> bool {
+        if self.kept >= self.cap {
+            self.total += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// A [`DependencyTruncation`] once more entries were seen than the budget allowed; `None` if
     /// every entry seen so far fit within the cap. Read by each ecosystem's `ParseResult`
     /// to populate [`ParseResult::dependency_truncation`].
@@ -155,6 +185,20 @@ impl DependencyTruncation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_if_exhausted_consumes_no_slot_until_full_then_counts_entries() {
+        let mut budget = DependencyBudget::new(1);
+        assert!(!budget.reject_if_exhausted());
+        assert!(!budget.reject_if_exhausted());
+        assert!(budget.allow());
+        assert!(budget.reject_if_exhausted());
+
+        assert_eq!(
+            budget.truncation(),
+            Some(DependencyTruncation { kept: 1, total: 2 })
+        );
+    }
 
     #[test]
     fn budget_allows_up_to_the_cap_and_refuses_beyond_it() {

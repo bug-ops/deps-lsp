@@ -394,10 +394,11 @@ const FULL_SEMVER_KIND: u8 = 2;
 /// [`tag_specificity_rank`] class kind of a partial numeric name (`v2`, `v2.9`).
 const PARTIAL_SEMVER_KIND: u8 = 1;
 
-/// Sort key of [`tag_specificity_rank`]: class, then numeric version order (lower wins), then name.
+/// Sort key of [`tag_specificity_rank`]: class, then release version order ([`TagOrder`], the same
+/// as [`compare_tags`]; lower wins), then name.
 type TagRank<'a> = (
     (u8, usize, bool),
-    std::cmp::Reverse<Option<semver::Version>>,
+    std::cmp::Reverse<Option<TagOrder>>,
     std::cmp::Reverse<Vec<u64>>,
     std::cmp::Reverse<&'a str>,
 );
@@ -413,8 +414,12 @@ type TagRank<'a> = (
 fn tag_specificity_rank(name: &str) -> TagRank<'_> {
     let normalized = crate::github::normalize_tag(name);
     let is_release = !normalized.contains(['-', '+']);
-    let (class, semver, numeric) = if let Ok(v) = semver::Version::parse(normalized) {
-        ((FULL_SEMVER_KIND, 0, is_release), Some(v), Vec::new())
+    let (class, semver, numeric) = if let Ok(version) = semver::Version::parse(normalized) {
+        (
+            (FULL_SEMVER_KIND, 0, is_release),
+            Some(TagOrder::new(version)),
+            Vec::new(),
+        )
     } else if is_partial_semver_shaped(name) {
         let numeric = normalized
             .split(['-', '+'])
@@ -527,7 +532,7 @@ fn comparable_version(tag: &str) -> Option<semver::Version> {
 /// precedence of its own and yields `None`, as does a variant suffix (`v3-node20`).
 fn orderable_tag(tag: &str) -> Option<TagOrder> {
     let normalized = crate::github::normalize_tag(tag);
-    let mut version = match semver::Version::parse(normalized) {
+    let version = match semver::Version::parse(normalized) {
         Ok(version) => version,
         Err(_) if is_partial_semver_shaped(tag) => {
             let (core, suffix) = normalized.split_at(normalized.find(['-', '+'])?);
@@ -539,8 +544,7 @@ fn orderable_tag(tag: &str) -> Option<TagOrder> {
         }
         Err(_) => return None,
     };
-    version.build = semver::BuildMetadata::EMPTY;
-    Some(TagOrder(version))
+    Some(TagOrder::new(version))
 }
 
 /// One dot-separated pre-release identifier of a git tag, ordered for release precedence.
@@ -598,7 +602,15 @@ impl<'a> PreIdent<'a> {
 /// A git tag's version with release precedence: SemVer order, except that pre-release
 /// identifiers follow [`PreIdent`].
 #[derive(Debug)]
-struct TagOrder(semver::Version);
+pub(crate) struct TagOrder(semver::Version);
+
+impl TagOrder {
+    /// The release order of `version`, build metadata ignored.
+    pub(crate) fn new(mut version: semver::Version) -> Self {
+        version.build = semver::BuildMetadata::EMPTY;
+        Self(version)
+    }
+}
 
 impl PartialEq for TagOrder {
     fn eq(&self, other: &Self) -> bool {
@@ -2741,6 +2753,38 @@ pub fn splice_sha_pin_hover_lines(
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// #2288: the candidate ranking orders `alpha.3-1` between `alpha.3` and `alpha.4`, like
+    /// `compare_tags`, so the two orders cannot diverge.
+    #[test]
+    fn test_specificity_rank_matches_compare_tags_for_revision_prereleases() {
+        let tags = [
+            "v4.0.0-alpha.8",
+            "v4.0.0-alpha.3-1",
+            "v4.0.0-alpha.5",
+            "v4.0.0-alpha.3",
+            "v4.0.0-alpha.7",
+            "v4.0.0-alpha.4",
+            "v4.0.0-alpha.6",
+        ];
+        let mut by_rank = tags.to_vec();
+        by_rank.sort_by(|a, b| tag_specificity_rank(b).cmp(&tag_specificity_rank(a)));
+        let mut by_compare = tags.to_vec();
+        by_compare.sort_by(|a, b| compare_tags(a, b).unwrap());
+        assert_eq!(by_rank, by_compare);
+        assert_eq!(
+            by_rank,
+            [
+                "v4.0.0-alpha.3",
+                "v4.0.0-alpha.3-1",
+                "v4.0.0-alpha.4",
+                "v4.0.0-alpha.5",
+                "v4.0.0-alpha.6",
+                "v4.0.0-alpha.7",
+                "v4.0.0-alpha.8",
+            ]
+        );
+    }
 
     #[test]
     fn test_is_full_sha_accepts_and_rejects() {

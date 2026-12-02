@@ -1163,10 +1163,6 @@ fn resolve_cooldown_fallback_view(
 /// assert_eq!(plan.items[0].target(), Some(&ConcreteVersion::from("1.2.0")));
 /// ```
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "three passes (latest view, guard batch, per-occurrence resolution) over shared lookup maps"
-)]
 pub fn plan_updates(
     analysis: &ManifestAnalysis,
     content: &str,
@@ -1176,219 +1172,16 @@ pub fn plan_updates(
     freshness: deps_core::FreshnessSettings,
     now: deps_core::PublishTime,
 ) -> UpdatePlan {
-    let formatter = analysis.parse_result.formatter();
-    let latest_candidates = analysis.parse_result.collect_update_candidates(
+    let mut planner = UpdatePlanner::new(
+        analysis,
         content,
-        analysis.version_data(),
+        package_filter,
+        ignore_rules,
         freshness,
+        now,
     );
-
-    // Spec 075 FR-007/FR-008: a fallback view of the registry data (only `latest` swapped for
-    // each dependency's stored cooldown-fallback candidate, when one exists) fed through the
-    // exact same planner — so a fallback candidate is verified/planned identically to `latest`,
-    // never through a separate code path. Only occurrences already present in
-    // `latest_candidates` (i.e. `Outdated` against real `latest`) ever look this up (FR-008).
-    // `resolve_cooldown_fallback_view` reuses `analysis.cooldown_fallback_view` when
-    // `analyze_manifest` already built it (issue #1551 finding 3), and gates the
-    // `collect_update_candidates` pass below on the same "something actually changed" check
-    // either way — `None` means no dependency is cooldown-blocked with a usable fallback.
-    let fallback_view = resolve_cooldown_fallback_view(analysis, freshness, now);
-    let fallback_candidates = match fallback_view.as_ref() {
-        Some(view) => analysis.parse_result.collect_update_candidates(
-            content,
-            analysis.version_data().for_fallback(view),
-            freshness,
-        ),
-        None => Vec::new(),
-    };
-
-    // Base identity every dependency carries unconditionally — `(normalized_name, name_range)`
-    // — grouped (not collapsed) so a genuine collision (two dependencies sharing both, e.g.
-    // Gradle/Composer's degraded-position parsing) stays visible instead of one silently
-    // shadowing the other. `occurrence_key` resolves each occurrence's `version_range` via
-    // `Dependency::version_range()` uniformly, rather than from whichever `UpdateCandidate`
-    // variant (`Planned`'s `edit.range`, or nothing at all for `Unplannable`) a given view
-    // happened to produce — but only when the group has exactly one member: code review traced
-    // a path where the earlier single-dep-per-pair map let a collision's downgrade guard
-    // (`fallback_satisfies_requirement`) silently run against the WRONG occurrence's declared
-    // requirement. `None` on a detected collision is deliberate — every lookup keyed on it
-    // (the downgrade guard, OSV advisory attribution) then fails closed instead of guessing.
-    let mut deps_by_name_range: HashMap<
-        (NormalizedName, deps_core::position::Range),
-        Vec<&dyn deps_core::Dependency>,
-    > = HashMap::new();
-    for dep in analysis.parse_result.dependencies() {
-        deps_by_name_range
-            .entry((
-                formatter.normalize_package_name(dep.name()),
-                dep.name_range(),
-            ))
-            .or_default()
-            .push(dep);
-    }
-    let occurrence_key = |normalized_name: &NormalizedName,
-                          name_range: deps_core::position::Range| {
-        let version_range = match deps_by_name_range
-            .get(&(normalized_name.clone(), name_range))
-            .map(Vec::as_slice)
-        {
-            Some([dep]) => dep.version_range(),
-            _ => None,
-        };
-        (normalized_name.clone(), name_range, version_range)
-    };
-
-    // Same collision guard as the unique-dependency check in the visitor below: a colliding occurrence's fallback candidate is
-    // excluded rather than collapsed with the other's, so both occurrences fall through to the
-    // same "fallback absent" (row 6) handling instead of one silently stealing the other's
-    // `SkipReason`/attribution in the `Unplannable` branch (impl-critic, rows 8/10/11).
-    let mut fallback_by_key: HashMap<OccurrenceKey, UpdateCandidate> = fallback_candidates
-        .into_iter()
-        .filter(|c| {
-            let (normalized_name, name_range) = candidate_identity(c);
-            deps_by_name_range
-                .get(&(normalized_name, name_range))
-                .is_some_and(|deps| deps.len() == 1)
-        })
-        .map(|c| {
-            let (normalized_name, name_range) = candidate_identity(&c);
-            (occurrence_key(&normalized_name, name_range), c)
-        })
-        .collect();
-
-    let vuln_keys = analysis.parse_result.vulnerability_keys(
-        &analysis.resolved_versions,
-        Some(&analysis.resolved_version_candidates),
-    );
-
-    // `FormattedDependency` is valid only inside the visitor callback, so every occurrence whose
-    // dependency is unambiguous is resolved there; the rest (collisions) resolve without one.
-    let mut occurrences: Vec<Occurrence> = latest_candidates
-        .into_iter()
-        .map(|candidate| {
-            let (normalized_name, name_range) = candidate_identity(&candidate);
-            Occurrence {
-                key: occurrence_key(&normalized_name, name_range),
-                candidate: Some(candidate),
-                item: None,
-            }
-        })
-        .collect();
-    let mut pending: HashMap<OccurrenceKey, Vec<usize>> = HashMap::new();
-    for (index, occurrence) in occurrences.iter().enumerate() {
-        pending
-            .entry(occurrence.key.clone())
-            .or_default()
-            .push(index);
-    }
-    let unambiguous_key = |dep: &dyn deps_core::Dependency| {
-        let identity = (
-            formatter.normalize_package_name(dep.name()),
-            dep.name_range(),
-        );
-        deps_by_name_range
-            .get(&identity)
-            .is_some_and(|deps| deps.len() == 1)
-            .then(|| occurrence_key(&identity.0, identity.1))
-    };
-
-    // Pass 1 (#2231): every occurrence that reaches the fallback guard is verified in one batch,
-    // so `reparse` runs a constant number of times however many dependencies are held.
-    let mut guard_requests = Vec::new();
-    let mut guard_keys = Vec::new();
-    analysis
-        .parse_result
-        .for_each_formatted_dependency(&mut |bound| {
-            let Some(key) = unambiguous_key(bound.dependency()) else {
-                return;
-            };
-            let Some(candidate) = pending
-                .get(&key)
-                .and_then(|indices| indices.first())
-                .and_then(|&index| occurrences.get(index))
-                .and_then(|occurrence| occurrence.candidate.as_ref())
-            else {
-                return;
-            };
-            if let Some(request) = fallback_guard_request(
-                candidate,
-                fallback_by_key.get(&key),
-                bound,
-                analysis,
-                package_filter,
-                freshness,
-                now,
-            ) {
-                guard_requests.push(request);
-                guard_keys.push(key);
-            }
-        });
-    let mut guarded: HashMap<OccurrenceKey, PlannedUpdate> = guard_keys
-        .into_iter()
-        .zip(held_fallback_updates(&guard_requests, reparse, content))
-        .filter_map(|(key, update)| Some((key, update?)))
-        .collect();
-
-    let resolve = |candidate: UpdateCandidate,
-                   key: OccurrenceKey,
-                   dep: Option<&dyn FormattedDependency<'_>>,
-                   fallback_by_key: &mut HashMap<OccurrenceKey, UpdateCandidate>,
-                   guarded: &mut HashMap<OccurrenceKey, PlannedUpdate>| {
-        let writable_fallback = guarded.remove(&key);
-        let item = resolve_occurrence(
-            candidate,
-            key,
-            fallback_by_key,
-            writable_fallback,
-            dep,
-            analysis,
-            formatter,
-            package_filter,
-            ignore_rules,
-            freshness,
-            &vuln_keys,
-            now,
-        );
-        with_cooldown_held(item, dep, analysis, freshness)
-    };
-    // Pass 2: each occurrence resolves against its guarded substitute.
-    analysis
-        .parse_result
-        .for_each_formatted_dependency(&mut |bound| {
-            let Some(key) = unambiguous_key(bound.dependency()) else {
-                return;
-            };
-            for index in pending.remove(&key).unwrap_or_default() {
-                let Some(occurrence) = occurrences.get_mut(index) else {
-                    continue;
-                };
-                if let Some(candidate) = occurrence.candidate.take() {
-                    occurrence.item = Some(resolve(
-                        candidate,
-                        key.clone(),
-                        Some(bound),
-                        &mut fallback_by_key,
-                        &mut guarded,
-                    ));
-                }
-            }
-        });
-    let mut items: Vec<PlannedUpdateItem> = occurrences
-        .into_iter()
-        .filter_map(|occurrence| {
-            occurrence.item.or_else(|| {
-                occurrence.candidate.map(|candidate| {
-                    resolve(
-                        candidate,
-                        occurrence.key,
-                        None,
-                        &mut fallback_by_key,
-                        &mut guarded,
-                    )
-                })
-            })
-        })
-        .collect();
+    planner.verify_fallbacks(reparse, content);
+    let mut items = planner.resolve_items();
 
     // FR-015: the overlap-collapsing pass runs AFTER per-occurrence view selection, over the
     // chosen `PlannedUpdate`s only — never over both views' raw candidates. This also makes
@@ -1399,6 +1192,294 @@ pub fn plan_updates(
     dedup_applied_items(&mut items);
 
     UpdatePlan { items }
+}
+
+/// Base identity every dependency carries unconditionally — `(normalized_name, name_range)` —
+/// grouped (not collapsed) so a genuine collision (two dependencies sharing both, e.g.
+/// Gradle/Composer's degraded-position parsing) stays visible instead of one silently
+/// shadowing the other. [`Self::key`] resolves each occurrence's `version_range` via
+/// `Dependency::version_range()` uniformly, rather than from whichever `UpdateCandidate`
+/// variant a given view happened to produce — but only when the group has exactly one member:
+/// code review traced a path where the earlier single-dep-per-pair map let a collision's
+/// downgrade guard (`fallback_satisfies_requirement`) silently run against the WRONG
+/// occurrence's declared requirement. `None` on a detected collision is deliberate — every
+/// lookup keyed on it (the downgrade guard, OSV advisory attribution) then fails closed
+/// instead of guessing.
+struct OccurrenceIndex<'a> {
+    formatter: &'a dyn EcosystemFormatter,
+    deps: HashMap<(NormalizedName, deps_core::position::Range), Vec<&'a dyn deps_core::Dependency>>,
+}
+
+impl<'a> OccurrenceIndex<'a> {
+    fn new(analysis: &'a ManifestAnalysis) -> Self {
+        let formatter = analysis.parse_result.formatter();
+        let mut deps: HashMap<_, Vec<&'a dyn deps_core::Dependency>> = HashMap::new();
+        for dep in analysis.parse_result.dependencies() {
+            deps.entry((
+                formatter.normalize_package_name(dep.name()),
+                dep.name_range(),
+            ))
+            .or_default()
+            .push(dep);
+        }
+        Self { formatter, deps }
+    }
+
+    fn key(
+        &self,
+        normalized_name: &NormalizedName,
+        name_range: deps_core::position::Range,
+    ) -> OccurrenceKey {
+        let version_range = match self
+            .deps
+            .get(&(normalized_name.clone(), name_range))
+            .map(Vec::as_slice)
+        {
+            Some([dep]) => dep.version_range(),
+            _ => None,
+        };
+        (normalized_name.clone(), name_range, version_range)
+    }
+
+    fn is_unique(
+        &self,
+        normalized_name: NormalizedName,
+        name_range: deps_core::position::Range,
+    ) -> bool {
+        self.deps
+            .get(&(normalized_name, name_range))
+            .is_some_and(|deps| deps.len() == 1)
+    }
+
+    /// One dependency of the colliding group `key` names, for what every member shares (its
+    /// release-age window).
+    fn group_dep(&self, key: &OccurrenceKey) -> Option<&'a dyn deps_core::Dependency> {
+        self.deps
+            .get(&(key.0.clone(), key.1))
+            .and_then(|group| group.first().copied())
+    }
+
+    fn unambiguous_key(&self, dep: &dyn deps_core::Dependency) -> Option<OccurrenceKey> {
+        let normalized_name = self.formatter.normalize_package_name(dep.name());
+        let name_range = dep.name_range();
+        self.is_unique(normalized_name.clone(), name_range)
+            .then(|| self.key(&normalized_name, name_range))
+    }
+}
+
+/// The planner behind [`plan_updates`]: owns the lookup maps shared by its passes (fallback
+/// verification, per-occurrence resolution).
+struct UpdatePlanner<'a> {
+    analysis: &'a ManifestAnalysis,
+    package_filter: &'a [String],
+    ignore_rules: &'a IgnoreRules,
+    freshness: deps_core::FreshnessSettings,
+    now: deps_core::PublishTime,
+    vuln_keys: deps_core::osv::VulnKeys,
+    index: OccurrenceIndex<'a>,
+    fallback_by_key: HashMap<OccurrenceKey, UpdateCandidate>,
+    occurrences: Vec<Occurrence>,
+    pending: HashMap<OccurrenceKey, Vec<usize>>,
+    guarded: HashMap<OccurrenceKey, PlannedUpdate>,
+}
+
+impl<'a> UpdatePlanner<'a> {
+    fn new(
+        analysis: &'a ManifestAnalysis,
+        content: &str,
+        package_filter: &'a [String],
+        ignore_rules: &'a IgnoreRules,
+        freshness: deps_core::FreshnessSettings,
+        now: deps_core::PublishTime,
+    ) -> Self {
+        let latest_candidates = analysis.parse_result.collect_update_candidates(
+            content,
+            analysis.version_data(),
+            freshness,
+        );
+
+        // Spec 075 FR-007/FR-008: a fallback view of the registry data (only `latest` swapped
+        // for each dependency's stored cooldown-fallback candidate, when one exists) fed
+        // through the exact same planner — so a fallback candidate is verified/planned
+        // identically to `latest`, never through a separate code path. Only occurrences already
+        // present in `latest_candidates` (i.e. `Outdated` against real `latest`) ever look this
+        // up (FR-008). `resolve_cooldown_fallback_view` reuses `analysis.cooldown_fallback_view`
+        // when `analyze_manifest` already built it (issue #1551 finding 3), and gates the
+        // `collect_update_candidates` pass below on the same "something actually changed" check
+        // either way — `None` means no dependency is cooldown-blocked with a usable fallback.
+        let fallback_view = resolve_cooldown_fallback_view(analysis, freshness, now);
+        let fallback_candidates = match fallback_view.as_ref() {
+            Some(view) => analysis.parse_result.collect_update_candidates(
+                content,
+                analysis.version_data().for_fallback(view),
+                freshness,
+            ),
+            None => Vec::new(),
+        };
+
+        let index = OccurrenceIndex::new(analysis);
+
+        // Same collision guard as `OccurrenceIndex::unambiguous_key`: a colliding occurrence's
+        // fallback candidate is excluded rather than collapsed with the other's, so both
+        // occurrences fall through to the same "fallback absent" (row 6) handling instead of
+        // one silently stealing the other's `SkipReason`/attribution in the `Unplannable`
+        // branch (impl-critic, rows 8/10/11).
+        let fallback_by_key: HashMap<OccurrenceKey, UpdateCandidate> = fallback_candidates
+            .into_iter()
+            .filter(|c| {
+                let (normalized_name, name_range) = candidate_identity(c);
+                index.is_unique(normalized_name, name_range)
+            })
+            .map(|c| {
+                let (normalized_name, name_range) = candidate_identity(&c);
+                (index.key(&normalized_name, name_range), c)
+            })
+            .collect();
+
+        let vuln_keys = analysis.parse_result.vulnerability_keys(
+            &analysis.resolved_versions,
+            Some(&analysis.resolved_version_candidates),
+        );
+
+        // `FormattedDependency` is valid only inside the visitor callback, so every occurrence
+        // whose dependency is unambiguous is resolved there; the rest (collisions) resolve
+        // without one.
+        let occurrences: Vec<Occurrence> = latest_candidates
+            .into_iter()
+            .map(|candidate| {
+                let (normalized_name, name_range) = candidate_identity(&candidate);
+                Occurrence {
+                    key: index.key(&normalized_name, name_range),
+                    candidate: Some(candidate),
+                    item: None,
+                }
+            })
+            .collect();
+        let mut pending: HashMap<OccurrenceKey, Vec<usize>> = HashMap::new();
+        for (position, occurrence) in occurrences.iter().enumerate() {
+            pending
+                .entry(occurrence.key.clone())
+                .or_default()
+                .push(position);
+        }
+
+        Self {
+            analysis,
+            package_filter,
+            ignore_rules,
+            freshness,
+            now,
+            vuln_keys,
+            index,
+            fallback_by_key,
+            occurrences,
+            pending,
+            guarded: HashMap::new(),
+        }
+    }
+
+    /// Pass 1 (#2231): every occurrence that reaches the fallback guard is verified in one
+    /// batch, so `reparse` runs a constant number of times however many dependencies are held.
+    fn verify_fallbacks(&mut self, reparse: &dyn ManifestReparse, content: &str) {
+        let mut guard_requests = Vec::new();
+        let mut guard_keys = Vec::new();
+        self.analysis
+            .parse_result
+            .for_each_formatted_dependency(&mut |bound| {
+                let Some(key) = self.index.unambiguous_key(bound.dependency()) else {
+                    return;
+                };
+                let Some(candidate) = self
+                    .pending
+                    .get(&key)
+                    .and_then(|indices| indices.first())
+                    .and_then(|&position| self.occurrences.get(position))
+                    .and_then(|occurrence| occurrence.candidate.as_ref())
+                else {
+                    return;
+                };
+                if let Some(request) = fallback_guard_request(
+                    candidate,
+                    self.fallback_by_key.get(&key),
+                    bound,
+                    self.analysis,
+                    self.package_filter,
+                    self.freshness,
+                    self.now,
+                ) {
+                    guard_requests.push(request);
+                    guard_keys.push(key);
+                }
+            });
+        self.guarded = guard_keys
+            .into_iter()
+            .zip(held_fallback_updates(&guard_requests, reparse, content))
+            .filter_map(|(key, update)| Some((key, update?)))
+            .collect();
+    }
+
+    /// Pass 2: each occurrence resolves against its guarded substitute; collisions resolve
+    /// afterwards without a bound dependency.
+    fn resolve_items(&mut self) -> Vec<PlannedUpdateItem> {
+        let analysis = self.analysis;
+        let mut occurrences = std::mem::take(&mut self.occurrences);
+        let mut pending = std::mem::take(&mut self.pending);
+        analysis
+            .parse_result
+            .for_each_formatted_dependency(&mut |bound| {
+                let Some(key) = self.index.unambiguous_key(bound.dependency()) else {
+                    return;
+                };
+                for position in pending.remove(&key).unwrap_or_default() {
+                    let Some(occurrence) = occurrences.get_mut(position) else {
+                        continue;
+                    };
+                    if let Some(candidate) = occurrence.candidate.take() {
+                        occurrence.item = Some(self.resolve(candidate, key.clone(), Some(bound)));
+                    }
+                }
+            });
+        occurrences
+            .into_iter()
+            .filter_map(|occurrence| {
+                occurrence.item.or_else(|| {
+                    occurrence
+                        .candidate
+                        .map(|candidate| self.resolve(candidate, occurrence.key, None))
+                })
+            })
+            .collect()
+    }
+
+    fn resolve(
+        &mut self,
+        candidate: UpdateCandidate,
+        key: OccurrenceKey,
+        dep: Option<&dyn FormattedDependency<'_>>,
+    ) -> PlannedUpdateItem {
+        let writable_fallback = self.guarded.remove(&key);
+        let group_dep = if dep.is_none() {
+            self.index.group_dep(&key)
+        } else {
+            None
+        };
+        let item = resolve_occurrence(
+            candidate,
+            key,
+            &mut self.fallback_by_key,
+            writable_fallback,
+            dep,
+            group_dep,
+            self.analysis,
+            self.index.formatter,
+            self.package_filter,
+            self.ignore_rules,
+            self.freshness,
+            &self.vuln_keys,
+            self.now,
+        );
+        with_cooldown_held(item, dep, self.analysis, self.freshness)
+    }
 }
 
 /// One latest-view candidate on its way to a [`PlannedUpdateItem`]: resolved inside the
@@ -1744,6 +1825,7 @@ fn resolve_occurrence(
     fallback_by_key: &mut HashMap<OccurrenceKey, UpdateCandidate>,
     writable_fallback: Option<PlannedUpdate>,
     dep: Option<&dyn FormattedDependency<'_>>,
+    group_dep: Option<&dyn deps_core::Dependency>,
     analysis: &ManifestAnalysis,
     formatter: &dyn EcosystemFormatter,
     package_filter: &[String],
@@ -1786,22 +1868,21 @@ fn resolve_occurrence(
         );
     }
 
-    // The restriction outranks every window: no pause or substitute applies to a declaration
-    // no bulk writer may rewrite.
-    if matches!(
-        latest_candidate,
-        UpdateCandidate::OneOfMultipleConstraints { .. }
-    ) {
-        let (current, outcome, advisory_ids) = resolve_from_latest(latest_candidate, ignore_rules);
-        return build(current, outcome, advisory_ids, None);
-    }
-
     let OccurrenceCooldown {
         package_versions,
         native_gate,
         disposition,
     } = occurrence_cooldown(
-        dep.map(|dep| dep.dependency()),
+        // ASSUMPTION: the constraints of one multiple-constraints declaration share one
+        // release-age window, so any member of the colliding group stands in for the missing `dep`.
+        dep.map(|dep| dep.dependency()).or_else(|| {
+            matches!(
+                latest_candidate,
+                UpdateCandidate::OneOfMultipleConstraints { .. }
+            )
+            .then_some(group_dep)
+            .flatten()
+        }),
         &package_key,
         analysis,
         freshness,
@@ -1820,6 +1901,15 @@ fn resolve_occurrence(
             }),
         _ => None,
     };
+    // The restriction outranks every window: no pause or substitute applies to a declaration
+    // no bulk writer may rewrite. The window still shows, as a note on the skipped row.
+    if matches!(
+        latest_candidate,
+        UpdateCandidate::OneOfMultipleConstraints { .. }
+    ) {
+        let (current, outcome, advisory_ids) = resolve_from_latest(latest_candidate, ignore_rules);
+        return build(current, outcome, advisory_ids, None).with_release_age_note(age_note);
+    }
     let hold_reason = match disposition {
         CooldownDisposition::NativeHeld { .. } => SkipReason::WithinNativeCooldown,
         CooldownDisposition::Blocked {

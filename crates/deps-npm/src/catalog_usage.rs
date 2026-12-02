@@ -710,14 +710,11 @@ mod tests {
 
     #[test]
     fn test_expired_slot_serves_the_stale_index_while_refreshing() {
-        // One blocking thread, held by the test: the rebuild cannot start until the stale
+        // The blocking thread is held by the test: the rebuild cannot start until the stale
         // read has been asserted, whatever the scheduler does (#2276).
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(expired_slot_serves_stale_while_refreshing());
+        deps_core::test_util::run_with_one_blocking_thread(
+            expired_slot_serves_stale_while_refreshing(),
+        );
     }
 
     async fn expired_slot_serves_stale_while_refreshing() {
@@ -734,18 +731,11 @@ mod tests {
         cache.slots.get_mut(dir.path()).unwrap().started =
             Instant::now().checked_sub(INDEX_TTL * 2).unwrap();
 
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let blocker = tokio::task::spawn_blocking(move || {
-            held_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-        held_rx.recv().unwrap();
+        let pool_held = deps_core::test_util::hold_blocking_pool();
 
         let stale = cache.usage(&selected, Duration::ZERO).await.unwrap();
         assert!(Arc::ptr_eq(&first, &stale));
-        release_tx.send(()).unwrap();
-        blocker.await.unwrap();
+        drop(pool_held);
 
         let refreshed = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

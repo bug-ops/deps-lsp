@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use deps_core::net_policy::{MapEnv, PRIVATE_REGISTRY_HOSTS_ENV};
 use deps_lsp::Backend;
@@ -236,14 +236,9 @@ async fn completion_is_withheld_when_a_received_change_never_commits() {
     fx.change(format!("{MANIFEST}# {}\n", "x".repeat(11_000_000)))
         .await;
 
-    let started = Instant::now();
     let completion = fx.completion(DEP_LINE).await;
 
     assert_withheld(&completion);
-    assert!(
-        started.elapsed() >= Duration::from_millis(200),
-        "completion waits for the change before giving up"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

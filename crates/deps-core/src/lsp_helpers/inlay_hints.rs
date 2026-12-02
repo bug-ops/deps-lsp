@@ -597,11 +597,14 @@ fn held_hint<F: DependencyFormatter>(
             by: CooldownBlocker::Local { .. },
             newest,
         } => ("release cooldown".to_string(), newest),
+        // An unchecked publish time always yields `NewestEligible::Undetermined`, which
+        // `judge_held_latest` reports as the ordinary latest hint.
         CooldownDisposition::Blocked {
             by: CooldownBlocker::PublishTimeUnknown,
-            newest,
-        } => ("publish time could not be checked".to_string(), newest),
-        CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => return None,
+            ..
+        }
+        | CooldownDisposition::NotEvaluated
+        | CooldownDisposition::Cleared => return None,
     };
     let held = format!(
         "{} is held: {window}",

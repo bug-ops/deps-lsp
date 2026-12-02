@@ -114,6 +114,7 @@ pub struct DiscoveredManifest {
 
 // `WalkOutcome` lives in its own submodule: field privacy is module-scoped, so this confines
 // the push bypass to a compile error anywhere else in `walk.rs`, not just a convention (#1305).
+use outcome::WalkErrorKind;
 pub use outcome::WalkOutcome;
 
 mod outcome {
@@ -174,14 +175,56 @@ mod outcome {
         /// Locations already reported through [`Self::push_ignored_manifest`] or
         /// [`Self::push_broken_manifest_symlink`], so overlapping roots report each once.
         reported_locations: std::collections::HashSet<(ReportedAs, PathBuf)>,
-        /// Sanitized messages already in `walk_errors`, so a repeat is dropped in O(1).
-        seen_walk_errors: std::collections::HashSet<String>,
+        /// Identities already in `walk_errors`, so a repeat is dropped in O(1).
+        seen_walk_errors: std::collections::HashSet<SeenWalkError>,
+    }
+
+    /// What kind of failure a walk error reports; together with the canonical location it
+    /// forms the de-duplication identity, so the spelling of the path in the message is
+    /// irrelevant.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) enum WalkErrorKind {
+        UnresolvableRoot,
+        UriConversion,
+        IgnoreUriConversion,
+        Io(std::io::ErrorKind),
+        Loop,
+        Other,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    enum SeenWalkError {
+        At(WalkErrorKind, PathBuf),
+        /// An error that carries no path: only its sanitized text identifies it.
+        Text(String),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum ReportedAs {
         Ignored,
         Broken,
+    }
+
+    fn ignore_error_location(error: &ignore::Error) -> Option<&Path> {
+        match error {
+            ignore::Error::WithPath { path, .. } => Some(path),
+            ignore::Error::Loop { child, .. } => Some(child),
+            ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+                ignore_error_location(err)
+            }
+            _ => None,
+        }
+    }
+
+    fn ignore_error_kind(error: &ignore::Error) -> WalkErrorKind {
+        match error {
+            ignore::Error::Loop { .. } => WalkErrorKind::Loop,
+            ignore::Error::WithPath { err, .. }
+            | ignore::Error::WithDepth { err, .. }
+            | ignore::Error::WithLineNumber { err, .. } => ignore_error_kind(err),
+            ignore::Error::Io(io) => WalkErrorKind::Io(io.kind()),
+            _ => WalkErrorKind::Other,
+        }
     }
 
     impl WalkOutcome {
@@ -234,10 +277,39 @@ mod outcome {
         /// sanitization for free instead of calling a separate helper at each push site.
         /// `pub(super)`, not `pub`: callable from anywhere in `walk.rs` (the parent module),
         /// never from `main.rs` or an external crate.
-        pub(super) fn push_walk_error(&mut self, error: String) {
-            let error = crate::sanitize::sanitize_message_for_display(&error);
-            if self.seen_walk_errors.insert(error.clone()) {
-                self.walk_errors.push(error);
+        ///
+        /// De-duplicated by `kind` plus the canonical identity of `location`, like
+        /// [`Self::push_ignored_manifest`], so one location reached through two spellings
+        /// warns once.
+        pub(super) fn push_walk_error(
+            &mut self,
+            kind: WalkErrorKind,
+            location: &Path,
+            message: &str,
+        ) {
+            let identity = SeenWalkError::At(kind, super::location_identity(location));
+            self.record_walk_error(identity, message);
+        }
+
+        /// [`Self::push_walk_error`] for an `ignore` crate error: the location and kind are
+        /// derived from the error itself, falling back to its text when it names no path.
+        pub(super) fn push_ignore_error(&mut self, error: &ignore::Error) {
+            let message = error.to_string();
+            let identity = match ignore_error_location(error) {
+                Some(location) => {
+                    SeenWalkError::At(ignore_error_kind(error), super::location_identity(location))
+                }
+                None => {
+                    SeenWalkError::Text(crate::sanitize::sanitize_message_for_display(&message))
+                }
+            };
+            self.record_walk_error(identity, &message);
+        }
+
+        fn record_walk_error(&mut self, identity: SeenWalkError, message: &str) {
+            if self.seen_walk_errors.insert(identity) {
+                self.walk_errors
+                    .push(crate::sanitize::sanitize_message_for_display(message));
             }
         }
 
@@ -484,8 +556,11 @@ fn walk_with_limit(
         // reported zero manifests. `display_path`s below are still derived relative to
         // `root` as given, so reported paths stay exactly as the caller typed them.
         let Ok(absolute_root) = std::path::absolute(root) else {
-            ctx.outcome
-                .push_walk_error(format!("could not resolve path: {}", root.display()));
+            ctx.outcome.push_walk_error(
+                WalkErrorKind::UnresolvableRoot,
+                root,
+                &format!("could not resolve path: {}", root.display()),
+            );
             continue;
         };
         let absolute_root = fold_parent_components(absolute_root);
@@ -958,7 +1033,7 @@ fn walk_directory(
                 // Bug 3 (background review): don't also emit the generic IO error once the
                 // specific broken-manifest warning already covers this path.
                 if !classified_as_broken {
-                    ctx.outcome.push_walk_error(error.to_string());
+                    ctx.outcome.push_ignore_error(&error);
                 }
             }
         }
@@ -1066,7 +1141,7 @@ fn detect_ignored_manifests(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                ctx.outcome.push_walk_error(error.to_string());
+                ctx.outcome.push_ignore_error(&error);
                 continue;
             }
         };
@@ -1103,11 +1178,15 @@ fn detect_ignored_manifests(
                 }
             }
             Err(()) => {
-                ctx.outcome.push_walk_error(format!(
-                    "could not convert to a file URI while checking for ignore-suppressed \
-                     manifests, skipping: {}",
-                    display.display()
-                ));
+                ctx.outcome.push_walk_error(
+                    WalkErrorKind::IgnoreUriConversion,
+                    path,
+                    &format!(
+                        "could not convert to a file URI while checking for ignore-suppressed \
+                         manifests, skipping: {}",
+                        display.display()
+                    ),
+                );
             }
         }
     }
@@ -1262,10 +1341,14 @@ fn route_file(route_path: &Path, read_path: &Path, display_path: &Path, ctx: &mu
     // reaches display-safety through this one chokepoint rather than at each call site.
     let display_path = crate::sanitize::sanitize_path_for_display(display_path);
     let Ok(uri) = url::Url::from_file_path(route_path) else {
-        ctx.outcome.push_walk_error(format!(
-            "could not convert to a file URI, skipping: {}",
-            display_path.display()
-        ));
+        ctx.outcome.push_walk_error(
+            WalkErrorKind::UriConversion,
+            route_path,
+            &format!(
+                "could not convert to a file URI, skipping: {}",
+                display_path.display()
+            ),
+        );
         return;
     };
     let declaring = ctx
@@ -2783,6 +2866,42 @@ mod tests {
             "a non-symlink, permission-denied directory must never be reported as symlink \
              tampering: {:?}",
             outcome.broken_manifest_symlinks()
+        );
+    }
+
+    /// Issue #2289: one unreadable directory reached through two spellings (a symlinked
+    /// root) is one location, so it must warn once, not once per spelling.
+    #[cfg(unix)]
+    #[test]
+    fn test_walk_error_deduplicated_by_canonical_location_across_spellings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let real = dir.path().join("real");
+        let locked = real.join("sub").join("locked");
+        fs::create_dir_all(&locked).expect("mkdir locked");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).expect("symlink alias");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let outcome = walk(
+            &[real, alias.join("sub")],
+            &test_registry(),
+            GitignorePolicy::Ignore,
+            SymlinkPolicy::Skip,
+        );
+        let effective = std::fs::read_dir(&locked).is_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore perms");
+
+        if !effective {
+            eprintln!("skipping: directory permissions did not block read_dir (likely root)");
+            return;
+        }
+        assert_eq!(
+            outcome.walk_errors().len(),
+            1,
+            "one location reached via two spellings must warn once: {:?}",
+            outcome.walk_errors()
         );
     }
 

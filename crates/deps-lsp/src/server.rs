@@ -1867,8 +1867,9 @@ impl LanguageServer for Backend {
         let version = params.text_document.version;
 
         tracing::info!("document opened: {:?}", uri);
-        self.state
-            .record_received_version(&uri, ReceivedVersion::new(version));
+        let _in_flight = self
+            .state
+            .begin_received_change(&uri, ReceivedVersion::new(version));
 
         self.handle_open(uri, content, version).await;
     }
@@ -1883,8 +1884,9 @@ impl LanguageServer for Backend {
             // Before the first await: a command dispatched after this change must see it, even
             // while the text is still being parsed. A change dropped later stays recorded, since
             // the server's text is then stale.
-            self.state
-                .record_received_version(&uri, ReceivedVersion::new(version));
+            let _in_flight = self
+                .state
+                .begin_received_change(&uri, ReceivedVersion::new(version));
 
             // See `did_open`'s equivalent check for why `from_lsp_uri` returning `None`
             // is treated the same as "no ecosystem handles this file type".
@@ -2641,28 +2643,8 @@ mod tests {
         (service, methods)
     }
 
-    /// A current-thread runtime with one blocking thread, so [`hold_blocking_pool`] can stall
-    /// every parse offloaded after it.
     #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
-    fn run_with_one_blocking_thread(test: impl std::future::Future<Output = ()>) {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap()
-            .block_on(test);
-    }
-
-    /// Occupies that thread until the returned sender is dropped. Without it, a parse can finish
-    /// before the first poll of its handle, and the future under test is never seen pending.
-    /// Release it right after that poll: an unpolled future cannot commit, and the command under
-    /// test needs the pool.
-    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
-    fn hold_blocking_pool() -> std::sync::mpsc::Sender<()> {
-        let (release, held) = std::sync::mpsc::channel();
-        drop(tokio::task::spawn_blocking(move || held.recv()));
-        release
-    }
+    use deps_core::test_util::{hold_blocking_pool, run_with_one_blocking_thread};
 
     /// Runs `command` on the committed version 1, again while a `didChange` to version 2 has
     /// been dispatched (polled once) but not committed, and again after a close and a reload.

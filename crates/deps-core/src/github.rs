@@ -12,7 +12,7 @@
 use crate::error::{DepsError, RateLimitEvidence, Result};
 use crate::freshness::PublishTime;
 use crate::lsp_helpers::{
-    COMPARE_BODY_LIMIT, CommitSha, ProbeRef, is_dot_segment, warn_rejected_value,
+    COMPARE_BODY_LIMIT, CommitSha, ProbeRef, TagOrder, is_dot_segment, warn_rejected_value,
 };
 use crate::rate_limit::{ProbeCredential, QuotaHeaders, QuotaMeter};
 use bytes::Bytes;
@@ -834,7 +834,11 @@ pub fn semver_tags_newest_first<S, T>(
     }
     let mut seen = std::collections::HashSet::new();
     built.retain(|(_, _, normalized)| seen.insert(normalized.clone()));
-    built.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    // Same release order as `compare_tags` (`alpha.3-1` between `alpha.3` and `alpha.4`); the full
+    // semver order only breaks ties, so build-metadata twins keep their order.
+    built.sort_by_cached_key(|(_, parsed, _)| {
+        std::cmp::Reverse((TagOrder::new(parsed.clone()), parsed.clone()))
+    });
     built.into_iter().map(|(item, _, _)| item).collect()
 }
 
@@ -1128,6 +1132,63 @@ mod tests {
     use std::assert_matches;
 
     // --- semver_tags_newest_first ---
+
+    fn newest_first(names: &[&str]) -> Vec<String> {
+        semver_tags_newest_first(names.iter().copied(), |n| n, |n, _, _| Some(n.to_string()))
+    }
+
+    /// #2288: a `-N` revision pre-release sits between its base and the next identifier.
+    #[test]
+    fn test_semver_tags_newest_first_orders_revision_prerelease_like_compare_tags() {
+        let names = [
+            "v4.0.0-alpha.4",
+            "v4.0.0-alpha.3",
+            "v4.0.0-alpha.8",
+            "v4.0.0-alpha.3-1",
+            "v4.0.0-alpha.6",
+            "v4.0.0-alpha.5",
+            "v4.0.0-alpha.7",
+        ];
+        assert_eq!(
+            newest_first(&names),
+            [
+                "v4.0.0-alpha.8",
+                "v4.0.0-alpha.7",
+                "v4.0.0-alpha.6",
+                "v4.0.0-alpha.5",
+                "v4.0.0-alpha.4",
+                "v4.0.0-alpha.3-1",
+                "v4.0.0-alpha.3",
+            ]
+        );
+    }
+
+    /// Without `-N` revisions the order is exactly `semver::Version`'s.
+    #[test]
+    fn test_semver_tags_newest_first_matches_semver_order_without_revisions() {
+        let names = [
+            "v1.0.0",
+            "v1.0.0-rc.1",
+            "v1.0.0-rc.10",
+            "v1.0.0-rc.2",
+            "v1.0.0-beta",
+            "v1.0.0-alpha.beta",
+            "v1.0.0+b",
+            "v1.0.0+a",
+            "v2.0.0",
+            "v0.9.9",
+            "v1.10.0",
+            "v1.2.0",
+            "v1.0.0-01x",
+        ];
+        let mut expected: Vec<semver::Version> = names
+            .iter()
+            .map(|n| semver::Version::parse(normalize_tag(n)).unwrap())
+            .collect();
+        expected.sort_by(|a, b| b.cmp(a));
+        let expected: Vec<String> = expected.iter().map(|v| format!("v{v}")).collect();
+        assert_eq!(newest_first(&names), expected);
+    }
 
     #[test]
     fn test_semver_tags_newest_first_sorts_descending() {

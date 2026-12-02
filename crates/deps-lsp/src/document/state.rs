@@ -393,6 +393,36 @@ impl std::fmt::Debug for OpenReservation<'_> {
     }
 }
 
+/// Marks a `didOpen` or `didChange` of one URI as being handled, from the moment its version is
+/// recorded until the handler returns (committed or dropped); see
+/// [`ServerState::begin_received_change`].
+pub(crate) struct InFlightChange<'a> {
+    state: &'a ServerState,
+    uri: Uri,
+}
+
+impl std::fmt::Debug for InFlightChange<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InFlightChange")
+            .field("uri", &self.uri)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for InFlightChange<'_> {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut slot) =
+            self.state.in_flight_changes.entry(self.uri.clone())
+        {
+            if *slot.get() <= 1 {
+                slot.remove();
+            } else {
+                *slot.get_mut() -= 1;
+            }
+        }
+    }
+}
+
 impl Drop for OpenReservation<'_> {
     fn drop(&mut self) {
         // Epoch-matched, so a newer open's reservation for the same URI is left alone.
@@ -1349,6 +1379,9 @@ pub struct ServerState {
     /// Newest version the client announced per open document, recorded before the text is
     /// parsed, so a command can tell that the committed document is about to be replaced (#2211).
     received_versions: DashMap<Uri, ReceivedVersion>,
+    /// Number of `didOpen`/`didChange` handlers currently running per URI; see
+    /// [`Self::begin_received_change`].
+    in_flight_changes: DashMap<Uri, usize>,
     /// Open documents keyed by canonical `Uri` (issue #1086): every `server.rs`
     /// `LanguageServer` trait method runs [`crate::lsp_types_interop::canonicalize_uri`]
     /// on a request's `textDocument.uri` before it ever reaches this map, so two requests
@@ -1697,6 +1730,7 @@ impl ServerState {
         Self {
             opening: DashMap::new(),
             received_versions: DashMap::new(),
+            in_flight_changes: DashMap::new(),
             documents: DashMap::new(),
             cache,
             persistence_dir,
@@ -2303,6 +2337,23 @@ impl ServerState {
         self.received_versions.insert(uri.clone(), version);
     }
 
+    /// Records `version` like [`Self::record_received_version`] and registers the calling
+    /// `didOpen`/`didChange` handler as in flight until the returned guard drops, so
+    /// [`Self::settle_pending_change`] can tell a change still being committed from one that was
+    /// dropped (#2281).
+    pub(crate) fn begin_received_change(
+        &self,
+        uri: &Uri,
+        version: ReceivedVersion,
+    ) -> InFlightChange<'_> {
+        *self.in_flight_changes.entry(uri.clone()).or_insert(0) += 1;
+        self.record_received_version(uri, version);
+        InFlightChange {
+            state: self,
+            uri: uri.clone(),
+        }
+    }
+
     /// Drops the received version of a document the client closed.
     pub(crate) fn forget_received_version(&self, uri: &Uri) {
         self.received_versions.remove(uri);
@@ -2336,8 +2387,9 @@ impl ServerState {
 
     /// Waits, at most `timeout`, until the committed text of `uri` is the newest one received.
     ///
-    /// Returns without suspending when it already is. A change that was recorded and then
-    /// dropped never settles.
+    /// Returns without suspending when it already is. Returns [`PendingChange::TimedOut`] as soon
+    /// as no open or change of `uri` is in flight (see [`Self::begin_received_change`]): a
+    /// received version that was recorded and then dropped never settles (#2281).
     pub(crate) async fn settle_pending_change(
         &self,
         uri: &Uri,
@@ -2349,13 +2401,22 @@ impl ServerState {
         };
         let settled = async {
             while !is_current() {
+                if !self.in_flight_changes.contains_key(uri) {
+                    // The commit lands before its guard drops, so a change that finished
+                    // between the two checks above is seen only by this re-check.
+                    return if is_current() {
+                        PendingChange::Settled
+                    } else {
+                        PendingChange::TimedOut
+                    };
+                }
                 tokio::time::sleep(OPEN_LANDING_POLL).await;
             }
+            PendingChange::Settled
         };
-        match tokio::time::timeout(timeout, settled).await {
-            Ok(()) => PendingChange::Settled,
-            Err(_) => PendingChange::TimedOut,
-        }
+        tokio::time::timeout(timeout, settled)
+            .await
+            .unwrap_or(PendingChange::TimedOut)
     }
 
     /// Reserves the epoch the open of `uri` now starting will carry, before its parse runs.
@@ -4561,7 +4622,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_change_that_never_commits_times_out() {
             let (state, uri) = state_at_version(Some(1));
-            state.record_received_version(&uri, ReceivedVersion::new(2));
+            let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
             let started = tokio::time::Instant::now();
 
             let outcome = state.settle_pending_change(&uri, WAIT).await;
@@ -4570,10 +4631,67 @@ mod tests {
             assert!(started.elapsed() >= WAIT);
         }
 
+        /// #2281: a recorded version with no open or change in flight can never settle.
+        #[tokio::test(start_paused = true)]
+        async fn a_dropped_change_times_out_without_waiting() {
+            let (state, uri) = state_at_version(None);
+            drop(state.begin_received_change(&uri, ReceivedVersion::new(1)));
+            let started = tokio::time::Instant::now();
+
+            let outcome = state.settle_pending_change(&uri, WAIT).await;
+
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_change_dropped_during_the_wait_ends_it() {
+            let (state, uri) = state_at_version(Some(1));
+            let in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+            let started = tokio::time::Instant::now();
+
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(in_flight);
+            });
+
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert!(started.elapsed() < WAIT);
+        }
+
+        /// A change that commits and then releases its guard between two polls settles; the exact
+        /// interleaving inside one poll cannot be forced from a test, so the re-check in
+        /// `settle_pending_change` is not pinned by it.
+        #[tokio::test(start_paused = true)]
+        async fn a_change_committed_then_released_between_polls_settles() {
+            let (state, uri) = state_at_version(Some(1));
+            let in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                commit_version(&state, &uri, 2);
+                drop(in_flight);
+            });
+
+            assert_eq!(outcome, PendingChange::Settled);
+        }
+
+        #[test]
+        fn overlapping_changes_stay_in_flight_until_the_last_finishes() {
+            let (state, uri) = state_at_version(Some(1));
+            let first = state.begin_received_change(&uri, ReceivedVersion::new(2));
+            let second = state.begin_received_change(&uri, ReceivedVersion::new(3));
+
+            drop(first);
+            assert!(state.in_flight_changes.contains_key(&uri));
+            drop(second);
+            assert!(!state.in_flight_changes.contains_key(&uri));
+        }
+
         #[tokio::test(start_paused = true)]
         async fn a_document_closed_during_the_wait_times_out() {
             let (state, uri) = state_at_version(Some(1));
-            state.record_received_version(&uri, ReceivedVersion::new(2));
+            let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
             let started = tokio::time::Instant::now();
 
             let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
@@ -4589,7 +4707,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_change_committed_during_the_wait_settles() {
             let (state, uri) = state_at_version(Some(1));
-            state.record_received_version(&uri, ReceivedVersion::new(2));
+            let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
 
             let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
                 tokio::time::sleep(Duration::from_millis(50)).await;

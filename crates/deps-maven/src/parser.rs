@@ -15,9 +15,10 @@
 use crate::types::{MavenDependency, MavenScope};
 use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
+use deps_core::xml_text::FieldText;
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
-use quick_xml::events::{BytesRef, Event};
+use quick_xml::events::Event;
 use std::collections::HashMap;
 use url::Url;
 
@@ -64,80 +65,6 @@ enum DeclarationElement {
 /// The group Maven assumes for a `<plugin>` that declares none.
 const DEFAULT_PLUGIN_GROUP_ID: &str = "org.apache.maven.plugins";
 
-/// An element's text, accumulated over its `Text`, `CDATA` and reference fragments.
-///
-/// Under `trim_text(true)` whitespace around a reference is lost (`a &amp; b` reads `a&b`);
-/// coordinates and versions carry none, so this never changes a package name.
-struct FieldText {
-    value: String,
-    /// Byte span from the first fragment to the last one. With several fragments it covers markup,
-    /// so it never matches `value` and edits fail closed.
-    start: usize,
-    end: usize,
-    /// A reference could not be decoded, so `value` is not the element's text.
-    poisoned: bool,
-}
-
-impl FieldText {
-    /// Appends a fragment; `raw` is its slice of `content`, `value` its decoded text.
-    fn append(slot: &mut Option<Self>, content: &str, raw: &str, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let (start, end) = content
-            .substr_range(raw)
-            .map_or_default(|range| (range.start, range.end));
-        Self::merge(slot, start, end, value);
-    }
-
-    /// Appends the decoded `reference` spanning `start..end`; an undecodable one poisons the text.
-    fn append_reference(
-        slot: &mut Option<Self>,
-        reference: &BytesRef<'_>,
-        start: usize,
-        end: usize,
-    ) {
-        let decoded = decode_reference(reference);
-        Self::merge(slot, start, end, decoded.as_deref().unwrap_or_default());
-        if let Some(text) = slot
-            && decoded.is_none()
-        {
-            text.poisoned = true;
-        }
-    }
-
-    fn merge(slot: &mut Option<Self>, start: usize, end: usize, value: &str) {
-        match slot {
-            Some(text) => {
-                text.value.push_str(value);
-                text.end = end;
-            }
-            None => {
-                *slot = Some(Self {
-                    value: value.to_owned(),
-                    start,
-                    end,
-                    poisoned: false,
-                });
-            }
-        }
-    }
-}
-
-/// Decodes a character reference or one of the five predefined entities; `None` for any other
-/// entity (a DTD-declared one cannot be resolved here) or an invalid character reference.
-fn decode_reference(reference: &BytesRef<'_>) -> Option<String> {
-    if reference.is_char_ref() {
-        return reference
-            .resolve_char_ref()
-            .ok()
-            .flatten()
-            .map(String::from);
-    }
-    let name: &str = reference.as_ref();
-    quick_xml::escape::resolve_predefined_entity(name).map(str::to_owned)
-}
-
 /// The element outside a dependency or plugin whose text is being read.
 enum ScalarTarget {
     Property(String),
@@ -163,7 +90,7 @@ impl Scalar {
     fn finish(&mut self) -> Option<(ScalarTarget, String)> {
         let target = self.target.take()?;
         let text = self.text.take()?;
-        (!text.poisoned).then_some((target, text.value))
+        (!text.is_poisoned()).then(|| (target, text.into_value()))
     }
 }
 
@@ -390,7 +317,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
                 {
                     let end = reader.buffer_position();
-                    FieldText::append_reference(slot, e, pos as usize, end as usize);
+                    FieldText::append_reference(slot, e.as_ref(), pos as usize, end as usize);
                 }
             }
             Event::Empty(ref e) => {
@@ -648,16 +575,16 @@ impl DepAccum {
     /// Stores the text of the closed child element `field`; the last occurrence wins.
     fn assign(&mut self, field: &str, text: FieldText) {
         let is_coordinate = matches!(field, "groupId" | "artifactId" | "version");
-        if text.poisoned && !is_coordinate {
+        if text.is_poisoned() && !is_coordinate {
             return;
         }
-        self.malformed |= text.poisoned;
+        self.malformed |= text.is_poisoned();
         match field {
-            "groupId" => self.group_id = Some(text.value),
+            "groupId" => self.group_id = Some(text.into_value()),
             "artifactId" => self.artifact_id = Some(text),
             "version" => self.version = Some(text),
-            "scope" => self.scope = Some(text.value),
-            "systemPath" => self.system_path = Some(text.value),
+            "scope" => self.scope = Some(text.into_value()),
+            "systemPath" => self.system_path = Some(text.into_value()),
             _ => {}
         }
     }
@@ -676,7 +603,7 @@ fn invalid_declaration(
         DeclarationElement::Plugin => "plugin",
         DeclarationElement::Dependency => "dependency",
     };
-    let artifact_id = dep.artifact_id.as_ref().map(|text| text.value.as_str());
+    let artifact_id = dep.artifact_id.as_ref().map(|text| text.value());
     let (key, reason) = if dep.malformed {
         (
             element_name,
@@ -712,12 +639,17 @@ fn finalize_dep(
     };
     let artifact = dep.artifact_id?;
     // name_range covers the artifactId text (primary hover/action target)
-    let name_range = byte_span_to_range(content, line_table, artifact.start, artifact.end);
-    let artifact_id = artifact.value;
+    let name_range = byte_span_to_range(content, line_table, artifact.span().0, artifact.span().1);
+    let artifact_id = artifact.into_value();
     let name = format!("{group_id}:{artifact_id}");
 
     let version_range = if let Some(v) = dep.version.as_ref() {
-        Some(byte_span_to_range(content, line_table, v.start, v.end))
+        Some(byte_span_to_range(
+            content,
+            line_table,
+            v.span().0,
+            v.span().1,
+        ))
     } else if let (Some(open), Some(close)) = (dep.version_open_pos, dep.version_close_pos) {
         // `<version></version>` (or whitespace-only content quick-xml elides entirely under
         // `trim_text(true)`) — there is no text span to use, so build the (possibly zero-width)
@@ -757,7 +689,7 @@ fn finalize_dep(
 
     let version_req = dep
         .version
-        .map(|v| resolve_properties(&v.value, properties));
+        .map(|v| resolve_properties(v.value(), properties));
 
     Some(MavenDependency {
         group_id,

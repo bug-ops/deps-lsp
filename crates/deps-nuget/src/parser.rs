@@ -30,9 +30,10 @@
 use crate::types::NuGetDependency;
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::position::Range;
+use deps_core::xml_text::FieldText;
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, BytesText, Event};
+use quick_xml::events::{BytesStart, Event};
 use url::Url;
 
 /// Parsed result of a single manifest file (`.csproj`, `Directory.Packages.props`,
@@ -243,6 +244,8 @@ struct DepAccum {
     name_span: (usize, usize),
     version: Option<String>,
     version_span: (usize, usize),
+    /// The `<Version>` child's text; takes precedence over the `Version` attribute.
+    version_text: Option<FieldText>,
     /// The element amends, removes or defines metadata for items declared elsewhere
     /// (`Update`/`Remove`, `ItemDefinitionGroup`, `Target`), so it legitimately carries no
     /// `Include`.
@@ -334,9 +337,25 @@ fn parse_reference_elements(
             }
             Event::Text(ref e) if in_version_child => {
                 if let Some(accum) = current.as_mut() {
-                    let text_end = reader.buffer_position();
-                    accum.version = Some(decode_text(e));
-                    accum.version_span = (text_pos as usize, text_end as usize);
+                    let raw = e.trim();
+                    FieldText::append(&mut accum.version_text, content, raw, &decode_text(raw));
+                }
+            }
+            Event::CData(ref e) if in_version_child => {
+                if let Some(accum) = current.as_mut() {
+                    let raw = e.trim();
+                    FieldText::append(&mut accum.version_text, content, raw, raw);
+                }
+            }
+            Event::GeneralRef(ref e) if in_version_child => {
+                if let Some(accum) = current.as_mut() {
+                    let end = reader.buffer_position() as usize;
+                    FieldText::append_reference(
+                        &mut accum.version_text,
+                        e.as_ref(),
+                        text_pos as usize,
+                        end,
+                    );
                 }
             }
             Event::End(ref e) => {
@@ -417,8 +436,15 @@ fn finalize_dep(
 ) -> Option<NuGetDependency> {
     let name = accum.name?;
     let name_range = span_to_range(content, line_table, accum.name_span);
+    let (version, version_span, poisoned) = match accum.version_text {
+        Some(text) => {
+            let (span, poisoned) = (text.span(), text.is_poisoned());
+            (Some(text.into_value()), span, poisoned)
+        }
+        None => (accum.version, accum.version_span, false),
+    };
     let (version_requirement, version_range) =
-        resolve_version_field(content, line_table, accum.version, accum.version_span);
+        resolve_version_field(content, line_table, version, version_span, poisoned);
 
     Some(NuGetDependency {
         name: name.into(),
@@ -441,9 +467,10 @@ fn resolve_version_field(
     line_table: &LineOffsetTable,
     version: Option<String>,
     span: (usize, usize),
+    poisoned: bool,
 ) -> (Option<String>, Option<Range>) {
     match version {
-        Some(ref v) if !v.trim().is_empty() && !is_msbuild_reference(v) => (
+        Some(ref v) if !poisoned && !v.trim().is_empty() && !is_msbuild_reference(v) => (
             Some(v.trim().to_string()),
             Some(span_to_range(content, line_table, span)),
         ),
@@ -477,11 +504,10 @@ fn decode_attr_value(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_string())
 }
 
-fn decode_text(e: &BytesText<'_>) -> String {
-    let s = e.trim().to_string();
-    quick_xml::escape::unescape(&s)
+fn decode_text(raw: &str) -> String {
+    quick_xml::escape::unescape(raw)
         .map(|c| c.into_owned())
-        .unwrap_or(s)
+        .unwrap_or_else(|_| raw.to_owned())
 }
 
 #[cfg(test)]
@@ -546,6 +572,89 @@ mod tests {
             result.dependencies[0].version_requirement,
             Some("3.1.1".into())
         );
+    }
+
+    /// #2286: a character reference splits the `<Version>` text into several events.
+    #[test]
+    fn test_parse_child_version_with_character_reference() {
+        let xml = "<Project><ItemGroup><PackageReference Include=\"Newtonsoft.Json\"><Version>13.0&#46;1</Version></PackageReference></ItemGroup></Project>";
+        let result = parse_project_file(xml, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        assert_eq!(dep.version_requirement, Some("13.0.1".into()));
+        let range = dep.version_range.expect("version range");
+        assert_eq!(range.start.character, 73);
+        assert_eq!(range.end.character, 83);
+    }
+
+    fn child_version_csproj(version_markup: &str) -> String {
+        format!(
+            "<Project><ItemGroup><PackageReference Include=\"X\"><Version>{version_markup}</Version></PackageReference></ItemGroup></Project>"
+        )
+    }
+
+    /// The text under the first dependency's version range; the markup is one line, so
+    /// `Position::character` is a byte offset.
+    fn version_span_text<'a>(xml: &'a str, dep: &NuGetDependency) -> &'a str {
+        let range = dep.version_range.expect("version range");
+        xml.get(range.start.character as usize..range.end.character as usize)
+            .expect("span on char boundaries")
+    }
+
+    #[test]
+    fn test_parse_child_version_with_cdata() {
+        let xml = child_version_csproj("<![CDATA[1.2.3]]>");
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        assert_eq!(dep.version_requirement, Some("1.2.3".into()));
+        assert_eq!(version_span_text(&xml, dep), "1.2.3");
+    }
+
+    #[test]
+    fn test_parse_child_version_with_predefined_entities() {
+        let xml = child_version_csproj("&gt;=1.0&amp;&lt;2.0");
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        assert_eq!(dep.version_requirement, Some(">=1.0&<2.0".into()));
+        assert_eq!(version_span_text(&xml, dep), "&gt;=1.0&amp;&lt;2.0");
+    }
+
+    #[test]
+    fn test_parse_child_version_with_reference_and_surrounding_whitespace() {
+        let xml = child_version_csproj("   13.0&#46;1   ");
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        assert_eq!(dep.version_requirement, Some("13.0.1".into()));
+        assert_eq!(version_span_text(&xml, dep), "13.0&#46;1");
+    }
+
+    #[test]
+    fn test_parse_child_version_with_text_cdata_and_reference_mixed() {
+        let xml = child_version_csproj("1<![CDATA[.2]]>&#46;3");
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        assert_eq!(
+            result.dependencies[0].version_requirement,
+            Some("1.2.3".into())
+        );
+    }
+
+    /// #2286: the span text must never equal the decoded version, so `plan_dependency`'s
+    /// literal-span gate (`NonLiteralSpan`) refuses to write over it.
+    #[test]
+    fn test_parse_child_version_with_reference_has_non_literal_span() {
+        let xml = child_version_csproj("13.0&#46;1");
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        let version = dep.version_requirement.as_ref().expect("version").as_str();
+        assert_ne!(version_span_text(&xml, dep), version);
+    }
+
+    /// #2286: an entity that cannot be decoded must not yield a half-read version.
+    #[test]
+    fn test_parse_child_version_with_undecodable_entity_has_no_version() {
+        let xml = "<Project><ItemGroup><PackageReference Include=\"X\"><Version>1.&nope;2</Version></PackageReference></ItemGroup></Project>";
+        let result = parse_project_file(xml, &test_uri()).unwrap();
+        assert_eq!(result.dependencies[0].version_requirement, None);
+        assert!(result.dependencies[0].version_range.is_none());
     }
 
     /// #1243: `quick_xml`'s `IllFormed::MismatchedEndTag` embeds the raw tag-name text

@@ -2,10 +2,10 @@
 //! dropped quietly: the client gets no "Change rejected" error message.
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-#[path = "common/blocking_pool.rs"]
-mod blocking_pool;
 #[path = "common/isolated.rs"]
 mod isolated;
+
+use deps_core::test_util as blocking_pool;
 
 use std::assert_matches;
 use std::sync::{Arc, Mutex};
