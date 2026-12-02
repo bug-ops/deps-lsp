@@ -55,6 +55,21 @@ lens, the same degraded-but-honest behavior a declared-but-unqueried registry ha
 had, just now applied to the correct dependencies instead of silently querying the wrong
 ones.
 
+## Discontinued Packages
+
+A package its maintainers retired on pub.dev (`isDiscontinued: true`) gets the
+[package deprecation diagnostic](../cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
+worded for pub.dev:
+
+```
+This package is discontinued
+```
+
+Severity comes from `diagnostics.deprecated_severity`, and the hover shows a `### Deprecated` section
+labelled `*(discontinued)*`. The flag belongs to the package, so every version of it is affected. When
+pub.dev names a successor in `replacedBy`, a `Replace with <package>` quick fix renames the dependency;
+an empty or blank `replacedBy` is ignored, as is `replacedBy` on a package that is not discontinued.
+
 ## Version Comparison
 
 `compare_versions` previously discarded everything after the first non-digit character in a

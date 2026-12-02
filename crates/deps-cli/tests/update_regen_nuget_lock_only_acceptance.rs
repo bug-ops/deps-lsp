@@ -350,7 +350,7 @@ fn nuget_requires_lockfile_update_reason_names_nuget_as_a_tool_that_can_move_the
             ecosystem: EcosystemId::NuGet,
         },
         vec![],
-        false,
+        deps_cli::update::IgnoreRuleOverride::NotOverridden,
         None,
         None,
     );

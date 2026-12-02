@@ -12,14 +12,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tower_lsp_server::ls_types::Uri;
 
-/// Ceiling on the typosquat pre-fetch's overall timeout, independent of the configured
-/// `fetch_timeout` (issue #1437 impl-critic S4/perf NFR-002) — mirrors
-/// `deps_core::osv`-scan-style timeout ceilings' exact rationale, bounding one document's whole
-/// pre-fetch fan-out (not any single deps.dev call, which has its own, separate
-/// `deps_core::deps_dev`-internal timeout) so a pathological manifest can't leave this
-/// background task running indefinitely.
-const TYPOSQUAT_PREFETCH_TIMEOUT_CEILING_SECS: u64 = 30;
-
 /// Whether a declared dependency's currently-resolved [`deps_core::parser::DependencySource`]
 /// is one `deps_core::lsp_helpers::EcosystemFormatter::source_is_public_registry_content`
 /// classifies as eligible for the deps.dev typosquat check (issue #1462) — folded into
@@ -246,7 +238,6 @@ pub(crate) async fn run_typosquat_prefetch(
 
     let Some(outcome) = super::prefetch_support::bounded_prefetch_fetch(
         fetch_timeout,
-        TYPOSQUAT_PREFETCH_TIMEOUT_CEILING_SECS,
         "typosquat",
         deps_core::lsp_helpers::fetch_typosquat_signals(
             ecosystem.ecosystem_id(),

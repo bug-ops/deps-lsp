@@ -1360,7 +1360,7 @@ pub fn assert_select_latest_matching_overridden(
 
 /// Poison trait for [`registry_conformance!`]'s `ty:` form (#834 critic S5).
 ///
-/// A blanket impl providing the same 4 method names as a no-op on every type. Without
+/// A blanket impl providing the same 3 method names as a no-op on every type. Without
 /// this, `<$ty>::get_versions` (etc.) resolves through *any* in-scope trait providing that
 /// name just as happily as through a true inherent method — so if a future contributor
 /// added a module-level `use deps_core::Registry;` to an ecosystem crate's `registry.rs`
@@ -1379,8 +1379,6 @@ pub fn assert_select_latest_matching_overridden(
 pub trait NotInherent {
     /// Poison stand-in for `get_versions`. See the trait's own doc.
     fn get_versions(&self) {}
-    /// Poison stand-in for `get_versions_with`. See the trait's own doc.
-    fn get_versions_with(&self) {}
     /// Poison stand-in for `get_latest_matching`. See the trait's own doc.
     fn get_latest_matching(&self) {}
     /// Poison stand-in for `search`. See the trait's own doc.
@@ -2117,10 +2115,10 @@ macro_rules! json_depth_conformance {
 ///   only duplicate that other crate's own conformance test.
 ///
 /// A third, unrelated form — `ty:` — takes only a type and asserts the canonical
-/// **inherent** registry-client method names (#834: `get_versions`, `get_versions_with`,
-/// `get_latest_matching`, `search`) exist on it, so a future rename or removal breaks this
+/// **inherent** registry-client method names (#834: `get_versions`, `get_latest_matching`,
+/// `search`) exist on it, so a future rename or removal breaks this
 /// crate's own `cargo check --tests` instead of silently reintroducing the pre-#834 naming
-/// drift. The four names are hardcoded in the macro expansion, not caller-supplied — a
+/// drift. The three names are hardcoded in the macro expansion, not caller-supplied — a
 /// misnamed or missing method on `$ty` cannot be worked around by pointing the macro at a
 /// different name, unlike a form that took the names as arguments would allow. Each is
 /// referenced as a plain path (`<$ty>::get_versions`), never called — this needs no live
@@ -2183,7 +2181,7 @@ macro_rules! json_depth_conformance {
 /// ```
 ///
 /// `ty:` — the canonical inherent-method-set check. `FakeInherentRegistry` here has nothing
-/// to do with [`crate::Registry`] at all; the macro only cares that these four method names
+/// to do with [`crate::Registry`] at all; the macro only cares that these three method names
 /// resolve on `$ty`, with any argument shape:
 ///
 /// ```
@@ -2191,7 +2189,6 @@ macro_rules! json_depth_conformance {
 /// # struct FakeInherentRegistry;
 /// # impl FakeInherentRegistry {
 /// #     async fn get_versions(&self, _name: &str) -> Vec<String> { vec![] }
-/// #     async fn get_versions_with(&self, _name: &str, _fresh: bool) -> Vec<String> { vec![] }
 /// #     async fn get_latest_matching(&self, _name: &str, _req: &str) -> Option<String> { None }
 /// #     async fn search(&self, _query: &str, _limit: usize) -> Vec<String> { vec![] }
 /// # }
@@ -2274,15 +2271,13 @@ macro_rules! registry_conformance {
             /// winner. `NotInherent` alone is not enough: a name reachable through exactly
             /// one trait resolves to that trait's method with **no error at all**, so a
             /// `$ty` missing the inherent method would pass silently once `Registry`
-            /// itself supplies `get_versions`/`get_versions_with`/`get_latest_matching`/
-            /// `search` as its own default-or-overridden trait methods (#834 critic,
+            /// itself supplies `get_versions`/`get_latest_matching`/`search` as its own default-or-overridden trait methods (#834 critic,
             /// rustc-verified: dropping this `use` was an earlier, broken version of this
             /// guard that always passed regardless of whether `$ty` had the inherent
             /// method).
             #[allow(dead_code)]
             fn canonical_registry_methods_exist() {
                 let _ = <$ty>::get_versions;
-                let _ = <$ty>::get_versions_with;
                 let _ = <$ty>::get_latest_matching;
                 let _ = <$ty>::search;
             }
@@ -2348,7 +2343,7 @@ macro_rules! registry_conformance {
 ///   and this PR had to add the missing `formatter` argument to that exact call site
 ///   (`crates/deps-gitlab-ci/src/ecosystem.rs`) alongside the other 8 originally-reported
 ///   ungated crates. It is still excluded from this macro specifically because
-///   `GitlabCiRegistry::get_versions_from` independently fails closed
+///   `GitlabCiRegistry::fetch_versions` independently fails closed
 ///   (`Err(PackageNotFound)`) for anything but a *registered* `AlternateRegistry` route,
 ///   with no host to dial in the first place for `CustomRegistry` — so a mock-server
 ///   `.expect(0)` here could never distinguish "the `can_resolve_source` gate held" from

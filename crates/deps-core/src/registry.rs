@@ -123,7 +123,8 @@ test_only_downcast!(
 /// canonical vocabulary going forward is:
 ///
 /// - `get_versions` — fetch all versions.
-/// - `get_versions_with` — fetch all versions plus extra data (e.g. publish dates).
+/// - `get_versions_with` — fetch all versions plus extra data (e.g. publish dates); inherent
+///   only, the trait-level entry point is [`Registry::fetch_versions`].
 /// - `get_latest_matching` — fetch the single version matching a requirement.
 /// - `search` — fetch search results for a query.
 /// - `register_alternate` — register an alternate/private registry source.
@@ -145,9 +146,9 @@ test_only_downcast!(
 /// `DenoMetadata`/`GoMetadata`, ...) — only the *method* name converges on
 /// `get_package_metadata`.
 ///
-/// [`crate::registry_conformance!`]'s `ty:` form asserts the first four names exist on a
-/// given registry type at compile time (and, since #834 critic S5, actually asserts they
-/// are *inherent* — see [`crate::conformance::NotInherent`]'s own doc), so a future
+/// [`crate::registry_conformance!`]'s `ty:` form asserts the names `get_versions`,
+/// `get_latest_matching` and `search` exist on a given registry type at compile time (and,
+/// since #834 critic S5, actually asserts they are *inherent* — see [`crate::conformance::NotInherent`]'s own doc), so a future
 /// ecosystem crate cannot silently reintroduce this drift. Wired directly into 9 of the 14
 /// ecosystem crates as of #834; `deps-gradle` reuses `deps-maven`'s `MavenCentralRegistry`
 /// unchanged and so is covered transitively through `deps-maven`'s own check. Four crates
@@ -235,117 +236,46 @@ pub trait Registry: Send + Sync + RegistryAny {
         name: &'a PackageName,
     ) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>>;
 
-    /// Like [`get_versions`](Self::get_versions), but lets a registry that can obtain
-    /// [`Version::published_at`] only through an *extra* request gate that request behind
-    /// `freshness.is_enabled()` instead of always paying for it.
-    ///
-    /// Implementors overriding this method MUST keep every other aspect of
-    /// [`get_versions`](Self::get_versions)'s behavior — set, order, and content of the
-    /// returned versions — identical; the only difference the override may introduce is
-    /// populating [`Version::published_at`]. Callers that render publish ages MUST call this
-    /// method rather than [`get_versions`](Self::get_versions): the default implementation
-    /// below simply forwards to `get_versions` and ignores `freshness`, so a caller that
-    /// keeps calling `get_versions` silently gets no freshness signal even from a registry
-    /// that implements this override.
-    ///
-    /// Default: forwards to [`get_versions`](Self::get_versions), ignoring `freshness`. This
-    /// keeps the ten registries with no extra publish-time source unchanged, and keeps
-    /// [`FreshnessSettings`](crate::freshness::FreshnessSettings) — a `Copy + 'static` DTO —
-    /// out of every `Registry::new` signature and the `register!` ecosystem-registration
-    /// macro.
-    fn get_versions_with<'a>(
-        &'a self,
-        name: &'a PackageName,
-        freshness: crate::freshness::FreshnessSettings,
-    ) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
-        let _ = freshness;
-        self.get_versions(name)
-    }
-
-    /// Like [`get_versions_with`](Self::get_versions_with), but additionally carries the
-    /// dependency's resolved [`DependencySource`], for a registry that routes a single
-    /// fetch across more than one underlying index (e.g. `deps-cargo`'s `CargoRegistry`,
-    /// which dispatches a `DependencySource::AlternateRegistry` to a private sparse index
-    /// instead of crates.io).
-    ///
-    /// Default: forwards to [`get_versions_with`](Self::get_versions_with), ignoring
-    /// `source` entirely. This keeps every registry with no per-dependency routing concept
-    /// — every ecosystem except Cargo today — bit-identical: `source` is accepted and
-    /// dropped, so a caller migrating to this method from `get_versions_with` changes no
-    /// observable behavior for them.
-    ///
-    /// Callers that know which source a dependency resolved to should call this rather
-    /// than [`get_versions_with`](Self::get_versions_with), even against a registry with no
-    /// override — the whole point is that call sites don't need to know which registries
-    /// route on source and which don't.
-    fn get_versions_from<'a>(
-        &'a self,
-        name: &'a PackageName,
-        source: &'a DependencySource,
-        freshness: crate::freshness::FreshnessSettings,
-    ) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
-        let _ = source;
-        self.get_versions_with(name, freshness)
-    }
-
     /// Whether this registry returns publish times only when asked through
-    /// [`get_versions_from_with_demand`](Self::get_versions_from_with_demand) with
-    /// [`PublishTimeDemand::NativeWindow`].
+    /// [`fetch_versions`](Self::fetch_versions) with [`PublishTimeDemand::NativeWindow`].
     ///
     /// A document whose demand rises is refetched in full only for such a registry: every other
     /// one already returns the times its window judges, so a refetch would only add requests.
     ///
-    /// Pairing: return `true` only if [`get_versions_from_with_demand`](Self::get_versions_from_with_demand)
-    /// fetches times it would not fetch otherwise. Returning `true` without that override makes
-    /// every demand rise refetch for nothing; overriding it without returning `true` leaves
-    /// cached versions undated when a window appears.
+    /// Pairing: return `true` only if [`fetch_versions`](Self::fetch_versions) fetches times it
+    /// would not fetch otherwise. Returning `true` without that override makes every demand
+    /// rise refetch for nothing; overriding it without returning `true` leaves cached versions
+    /// undated when a window appears.
     ///
     /// Default: `false`.
     fn honors_publish_time_demand(&self) -> bool {
         false
     }
 
-    /// Like [`get_versions_from`](Self::get_versions_from), additionally carrying whether the
-    /// caller needs publish times for a native release-age window.
+    /// Fetches the versions of one package, carrying everything a registry may use to shape
+    /// the request: routing `source`, `freshness`, publish-time `demand` and the caller's
+    /// `deadline`. See [`VersionQuery`].
     ///
-    /// With [`PublishTimeDemand::NotRequired`] this is identical to
-    /// [`get_versions_from`](Self::get_versions_from). An override may only add `published_at`
-    /// values and must not change the set, order or content of the returned versions.
+    /// Callers MUST use this method instead of [`get_versions`](Self::get_versions): the base
+    /// method drops every query field, and a clippy `disallowed-methods` entry rejects a direct
+    /// call. An override returns the same set, order and content as `get_versions` for the
+    /// fields it ignores and may only add [`Version::published_at`]. With `deadline: Some`, a
+    /// registry that does optional work after the version list stops it at
+    /// [`FetchDeadline::lookup_cutoff`] and returns what it has instead of being cancelled
+    /// with nothing; with `None` it applies its own bounded fallback. A `source` from another
+    /// ecosystem is undefined.
     ///
-    /// Default: ignores `demand` and forwards to [`get_versions_from`](Self::get_versions_from),
-    /// which is correct for every registry that already returns publish times regardless of
-    /// freshness settings.
-    fn get_versions_from_with_demand<'a>(
+    /// Default: forwards to [`get_versions`](Self::get_versions), which is correct for every
+    /// registry with no routing and no publish-time source of its own.
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a PackageName,
-        source: &'a DependencySource,
-        freshness: crate::freshness::FreshnessSettings,
-        demand: PublishTimeDemand,
+        query: VersionQuery<'a>,
     ) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
-        let _ = demand;
-        self.get_versions_from(name, source, freshness)
-    }
-
-    /// Like [`get_versions_from_with_demand`](Self::get_versions_from_with_demand), told when
-    /// the caller gives the whole call up.
-    ///
-    /// A registry that does optional work after the version list (looking publish times up one
-    /// version at a time, say) overrides this and stops that work at
-    /// [`FetchDeadline::lookup_cutoff`], returning what it has instead of being cancelled
-    /// with nothing. The returned versions are otherwise those of
-    /// `get_versions_from_with_demand`.
-    ///
-    /// Default: ignores `deadline` and forwards to `get_versions_from_with_demand`.
-    fn get_versions_within<'a>(
-        &'a self,
-        name: &'a PackageName,
-        source: &'a DependencySource,
-        freshness: crate::freshness::FreshnessSettings,
-        demand: PublishTimeDemand,
-        deadline: FetchDeadline,
-    ) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
-        let _ = deadline;
-        self.get_versions_from_with_demand(name, source, freshness, demand)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the default body is the one place the base fetch is the intended fallback"
+        )]
+        self.get_versions(query.name)
     }
 
     /// Finds the latest version matching a version requirement.
@@ -365,7 +295,7 @@ pub trait Registry: Send + Sync + RegistryAny {
     /// requirement.
     ///
     /// `selection_context` is the caller's [`crate::SelectionContext`] — opaque and
-    /// ecosystem-owned (see that type's own doc), mirroring [`get_versions_with`](Self::get_versions_with)'s
+    /// ecosystem-owned (see that type's own doc), mirroring [`fetch_versions`](Self::fetch_versions)'s
     /// [`FreshnessSettings`](crate::freshness::FreshnessSettings) precedent for "an optional
     /// extra parameter most registries ignore"; only the one registry that understands its
     /// contents (`PackagistRegistry`, via [`crate::SelectionContext::minimum_stability`])
@@ -396,15 +326,15 @@ pub trait Registry: Send + Sync + RegistryAny {
 
     /// Like [`get_latest_matching`](Self::get_latest_matching), but additionally carries the
     /// dependency's resolved [`DependencySource`] — the `get_latest_matching`-shaped
-    /// counterpart to [`get_versions_from`](Self::get_versions_from), covering the fallback
+    /// counterpart to [`fetch_versions`](Self::fetch_versions), covering the fallback
     /// path a caller takes when the list-based pick fails on a non-empty
-    /// [`get_versions_from`](Self::get_versions_from) result (see
+    /// [`fetch_versions`](Self::fetch_versions) result (see
     /// `deps_core::lsp_helpers::hover`'s `list_fallback_latest` and `deps-lsp`'s
     /// background-fetch fallback for the two call sites this exists for).
     ///
     /// Default: forwards to [`get_latest_matching`](Self::get_latest_matching), ignoring
     /// `source` — every registry with no per-dependency routing concept stays bit-identical,
-    /// exactly as [`get_versions_from`](Self::get_versions_from) does for the list-fetching
+    /// exactly as [`fetch_versions`](Self::fetch_versions) does for the list-fetching
     /// side.
     fn get_latest_matching_from<'a>(
         &'a self,
@@ -422,7 +352,7 @@ pub trait Registry: Send + Sync + RegistryAny {
     ///
     /// Two lookups with equal [`RegistryEndpoint::Resolved`] values must travel the same
     /// network path, so a stall of one is evidence about the other. An implementor must derive
-    /// the result from the same routing decision [`get_versions_from`](Self::get_versions_from)
+    /// the result from the same routing decision [`fetch_versions`](Self::fetch_versions)
     /// takes, never from a parallel rule, so the two cannot drift apart.
     ///
     /// Default: [`RegistryEndpoint::Unresolved`], which scopes the breaker to the manifest and
@@ -557,10 +487,42 @@ pub trait Registry: Send + Sync + RegistryAny {
     }
 }
 
+/// The full parameter set of one version fetch, see [`Registry::fetch_versions`].
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::parser::DependencySource;
+/// use deps_core::{FreshnessSettings, PackageName, PublishTimeDemand, VersionQuery};
+///
+/// let name = PackageName::new("serde");
+/// let query = VersionQuery {
+///     name: &name,
+///     source: &DependencySource::Registry,
+///     freshness: FreshnessSettings::Disabled,
+///     demand: PublishTimeDemand::NotRequired,
+///     deadline: None,
+/// };
+/// assert_eq!(query.name.as_str(), "serde");
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct VersionQuery<'a> {
+    /// The package to look up.
+    pub name: &'a PackageName,
+    /// The dependency's resolved source, for registries that route on it.
+    pub source: &'a DependencySource,
+    /// Whether an extra publish-time request is permitted.
+    pub freshness: crate::freshness::FreshnessSettings,
+    /// Whether the caller needs publish times for a native release-age window.
+    pub demand: PublishTimeDemand,
+    /// When the caller gives the whole call up, if it does.
+    pub deadline: Option<FetchDeadline>,
+}
+
 /// When a package fetch started and how long its caller waits for it.
 ///
 /// The caller creates it right before wrapping the fetch in a timeout of the same length, see
-/// [`Registry::get_versions_within`].
+/// [`Registry::fetch_versions`].
 ///
 /// # Examples
 ///

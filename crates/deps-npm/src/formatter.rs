@@ -780,7 +780,7 @@ impl SourcePolicy for NpmFormatter {
     /// FR-009: widens [`SourcePolicy::can_resolve_source`] so a `.npmrc`-resolved
     /// `AlternateRegistry` is resolvable alongside the default public `Registry` — gates
     /// hover/diagnostics/code-actions onto the router's per-source dispatch
-    /// (`NpmRegistry::get_versions_from`) instead of the source-blind path. `CustomRegistry`
+    /// (`NpmRegistry::fetch_versions`) instead of the source-blind path. `CustomRegistry`
     /// (FR-006's fail-closed state) keeps the default's `false`.
     fn resolves_alternate_registry(&self) -> bool {
         true

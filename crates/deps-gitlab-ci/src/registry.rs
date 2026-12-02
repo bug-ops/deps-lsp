@@ -658,7 +658,7 @@ impl GitlabCiRegistry {
     /// production call path that ladder was missing; previously it was exercised only by its
     /// own unit tests.
     ///
-    /// Fetches (and caches, via the same `Self::fetch_route` path `get_versions_from`
+    /// Fetches (and caches, via the same `Self::fetch_route` path `fetch_versions`
     /// uses) `route`'s full release list, never the raw tag list (FR-004/FR-007) — an
     /// unreleased tag is not a usable component version. `route.endpoint` is expected to be
     /// [`EndpointKind::Releases`]; called with a [`EndpointKind::Tags`] route this still
@@ -685,7 +685,7 @@ impl GitlabCiRegistry {
 
 impl deps_core::Registry for GitlabCiRegistry {
     /// Unconditional [`DepsError::PackageNotFound`], never a host guess (spec §7a) — this
-    /// crate's dependencies are only ever routable via `get_versions_from`'s
+    /// crate's dependencies are only ever routable via `fetch_versions`'s
     /// `AlternateRegistry` dispatch; a `&PackageName` alone carries no host.
     fn get_versions<'a>(
         &'a self,
@@ -699,14 +699,13 @@ impl deps_core::Registry for GitlabCiRegistry {
         })
     }
 
-    fn get_versions_from<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a PackageName,
-        source: &'a deps_core::parser::DependencySource,
-        _freshness: deps_core::FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
         Box::pin(async move {
-            let Some(route) = self.route(source) else {
+            let name = query.name;
+            let Some(route) = self.route(query.source) else {
                 return Err(DepsError::not_found_locally(
                     name.as_str(),
                     "gitlab-ci (no registered route)",
@@ -756,7 +755,13 @@ impl deps_core::Registry for GitlabCiRegistry {
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Option<Box<dyn deps_core::Version>>>> {
         Box::pin(async move {
             let versions: Vec<Box<dyn deps_core::Version>> = self
-                .get_versions_from(name, source, deps_core::FreshnessSettings::default())
+                .fetch_versions(deps_core::VersionQuery {
+                    name,
+                    source,
+                    freshness: deps_core::FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                })
                 .await?;
             let idx = self.select_latest_matching(&versions, req, selection_context);
             Ok(idx.and_then(|i| versions.into_iter().nth(i)))
@@ -910,6 +915,10 @@ mod tests {
     // --- get_versions / get_latest_matching: unconditional PackageNotFound (no route) ---
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "pins the base `get_versions` impl of this registry"
+    )]
     async fn test_get_versions_unconditional_package_not_found() {
         let registry = GitlabCiRegistry::new(test_client());
         let name = PackageName::new("gitlab.com/org/proj");
@@ -951,7 +960,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         match registry
-            .get_versions_from(&name, &source, deps_core::FreshnessSettings::default())
+            .fetch_versions(deps_core::VersionQuery {
+                name: &name,
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
         {
             Err(e) => assert_matches!(e, DepsError::PackageNotFound { .. }),

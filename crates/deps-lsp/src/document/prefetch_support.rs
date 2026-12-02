@@ -10,10 +10,9 @@
 //! between them (filter-and-keep vs. whole-drop on a mid-fetch edit, plus typosquat's extra
 //! debounce-gate cleanup on a timeout/incomplete result) that it stays with each caller.
 
-use deps_core::policy_config::FetchTimeout;
+use deps_core::policy_config::{FETCH_TIMEOUT_CEILING, FetchTimeout};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tower_lsp_server::ls_types::Uri;
 
@@ -34,15 +33,14 @@ pub(super) fn document_prefetch_snapshot<S>(
         .flatten()
 }
 
-/// Runs `fetch` bounded by `fetch_timeout`, capped at `timeout_ceiling_secs`. Returns
+/// Runs `fetch` bounded by `fetch_timeout`, capped at [`FETCH_TIMEOUT_CEILING`]. Returns
 /// `None` after logging `"{label} pre-fetch timed out"` on timeout.
 pub(super) async fn bounded_prefetch_fetch<T>(
     fetch_timeout: FetchTimeout,
-    timeout_ceiling_secs: u64,
     label: &str,
     fetch: impl Future<Output = T>,
 ) -> Option<T> {
-    let timeout_duration = Duration::from_secs(fetch_timeout.as_secs().min(timeout_ceiling_secs));
+    let timeout_duration = fetch_timeout.as_duration().min(FETCH_TIMEOUT_CEILING);
     match tokio::time::timeout(timeout_duration, fetch).await {
         Ok(value) => Some(value),
         Err(_) => {

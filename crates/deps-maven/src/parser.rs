@@ -15,7 +15,7 @@
 use crate::types::{MavenDependency, MavenScope};
 use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
-use deps_core::xml_text::FieldText;
+use deps_core::xml_text::{ElementText, FieldText, UndecodableText};
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -76,21 +76,21 @@ enum ScalarTarget {
 #[derive(Default)]
 struct Scalar {
     target: Option<ScalarTarget>,
-    text: Option<FieldText>,
+    text: ElementText,
 }
 
 impl Scalar {
     fn begin(&mut self, target: Option<ScalarTarget>) {
         self.target = target;
-        self.text = None;
+        self.text = ElementText::open();
     }
 
     /// Closes the open element. `None` when it had no text or its text held an undecodable
     /// reference, so such a value is never used.
     fn finish(&mut self) -> Option<(ScalarTarget, String)> {
         let target = self.target.take()?;
-        let text = self.text.take()?;
-        (!text.is_poisoned()).then(|| (target, text.into_value()))
+        let text = std::mem::take(&mut self.text).close()?.ok()?;
+        Some((target, text.into_value()))
     }
 }
 
@@ -99,7 +99,7 @@ fn text_slot<'a>(
     ctx: Option<&ParseContext>,
     open_elements: &'a mut [DepAccum],
     scalar: &'a mut Scalar,
-) -> Option<&'a mut Option<FieldText>> {
+) -> Option<&'a mut ElementText> {
     if matches!(ctx, Some(ParseContext::Dependency | ParseContext::Plugin)) {
         return open_elements
             .last_mut()
@@ -133,7 +133,7 @@ struct DepAccum {
     /// `<exclusions>` or `<configuration>` never overwrite the element's own coordinate.
     depth: usize,
     /// Text of the open direct child.
-    text: Option<FieldText>,
+    text: ElementText,
     /// A coordinate field's text held a reference that cannot be decoded.
     malformed: bool,
 }
@@ -285,7 +285,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                             } else {
                                 element.depth += 1;
                                 if element.depth == 1 {
-                                    element.text = None;
+                                    element.text = ElementText::open();
                                     if field == "version" {
                                         element.version_open_pos = Some(reader.buffer_position());
                                     }
@@ -303,21 +303,21 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 let raw = e.trim();
                 if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
                 {
-                    FieldText::append(slot, content, raw, raw);
+                    slot.push_fragment(content, raw, raw);
                 }
             }
             Event::CData(ref e) => {
                 let raw = e.trim();
                 if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
                 {
-                    FieldText::append(slot, content, raw, raw);
+                    slot.push_fragment(content, raw, raw);
                 }
             }
             Event::GeneralRef(ref e) => {
                 if let Some(slot) = text_slot(context_stack.last(), &mut open_elements, &mut scalar)
                 {
                     let end = reader.buffer_position();
-                    FieldText::append_reference(slot, e.as_ref(), pos as usize, end as usize);
+                    slot.push_reference(e.as_ref(), pos as usize, end as usize);
                 }
             }
             Event::Empty(ref e) => {
@@ -372,7 +372,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                     {
                         if let Some(element) = open_elements.last_mut() {
                             if element.depth == 1 {
-                                if let Some(text) = element.text.take() {
+                                if let Some(text) = std::mem::take(&mut element.text).close() {
                                     element.assign(field, text);
                                 }
                                 if field == "version" && element.version.is_none() {
@@ -573,12 +573,11 @@ impl DepAccum {
     }
 
     /// Stores the text of the closed child element `field`; the last occurrence wins.
-    fn assign(&mut self, field: &str, text: FieldText) {
-        let is_coordinate = matches!(field, "groupId" | "artifactId" | "version");
-        if text.is_poisoned() && !is_coordinate {
+    fn assign(&mut self, field: &str, text: std::result::Result<FieldText, UndecodableText>) {
+        let Ok(text) = text else {
+            self.malformed |= matches!(field, "groupId" | "artifactId" | "version");
             return;
-        }
-        self.malformed |= text.is_poisoned();
+        };
         match field {
             "groupId" => self.group_id = Some(text.into_value()),
             "artifactId" => self.artifact_id = Some(text),

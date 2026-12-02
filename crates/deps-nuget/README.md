@@ -13,6 +13,8 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 ## Features
 
 - **XML parsing** — Parse `PackageReference` (attribute and child-element form), `PackageVersion`, and `packages.config` entries with byte-accurate position tracking via the `quick-xml` SAX reader
+- **Conditional versions** — with a conditional `<Version>` child and several candidates, every candidate is a dependency scanned for vulnerabilities; empty, undecodable or `$(Property)` candidates collapse into one "not checked" entry; without a conditional child the last `<Version>` decides; items with several candidates are flagged per candidate but never rewritten by bulk updates (use the per-position quick fix)
+- **Package deprecation** — a deprecated latest version (registration `deprecation`) raises the package deprecation diagnostic, with a `Replace with` quick fix for nuget.org packages that name an alternate package
 - **NuGet V3 registry** — Service index resolution, flat-container version listing, and `SearchQueryService` search (`semVerLevel=2.0.0`)
 - **Version comparison** — 4-component NuGet versioning (`Major.Minor.Patch.Revision`), structural prerelease detection, interval range notation (`[1.0,2.0)`), and floating versions (`1.1.*`)
 - **Central Package Management** — `Directory.Packages.props`-managed dependencies parse with no inline version, so hover/completion on the package name still work

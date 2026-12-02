@@ -27,7 +27,7 @@ related:
 > **Issue**: #2308
 > **Branch**: suggested `feat/2308-nuget-dart-pypi-deprecation`
 > **Type**: enhancement, P2, cross-ecosystem parity gap
-> **Cycle mode**: `specs/MOC-specs.md` intentionally not edited by this run; the caller adds the row.
+> **Clarifications**: all 9 resolved 2026-12-02 (section 9); MOC row added.
 
 ## 1. Overview
 
@@ -300,13 +300,20 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 
 ## 9. Open Questions
 
-- [NEEDS CLARIFICATION: PyPI `archived` (PEP 792: no further updates expected) as a deprecation warning: this spec assumes yes, with reason text "project archived". Confirm severity expectation.]
-- [NEEDS CLARIFICATION: PyPI `quarantined` should probably become a separate, higher-severity security finding (files not installable); out of scope here, file as follow-up?]
-- [NEEDS CLARIFICATION: NuGet with freshness disabled: decouple the registration fetch from `freshness.is_enabled()` (plan default, adds a request) or stay silent when freshness is off?]
-- [NEEDS CLARIFICATION: after "Replace with X" the dependency keeps its old version requirement (as for Composer today), which usually does not exist for the new package (e.g. 5.2.0 for `Azure.Messaging.ServiceBus`). Rewrite only the name (consistent with Composer) or also the version?]
-- [NEEDS CLARIFICATION: exact PEP 792 JSON key for the reason (`project-status.reason`) and whether pypi.org serves it today for all statuses; verify live before implementation.]
-- [NEEDS CLARIFICATION: NuGet `reasons[]` exact value set on the wire (Legacy, CriticalBugs, Other observed in NuGet docs); verify live.]
-- [NEEDS CLARIFICATION: does deps.dev v3 expose `isDeprecated` / `deprecatedReason` on the `GetVersion` response for NuGet and PyPI exactly as named in the finding? Needed only if the deps.dev fallback is later pursued.]
+> [!success] All clarifications resolved (2026-12-02)
+> Each default proposed by the architect was approved by the user. No `[NEEDS CLARIFICATION]` item remains.
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | PyPI `archived` | A deprecation warning (severity `diagnostics.deprecated_severity`) with reason "project archived" (plus ": <reason>" when given) |
+| 2 | PyPI `quarantined` | No finding in this work; a separate follow-up issue (security, P3) |
+| 3 | NuGet with freshness disabled | The registration walk is decoupled from freshness (plan D3, typed `RegistrationNeeds`), so detection is independent of the cooldown setting |
+| 4 | Version after "Replace with X" | The package name only is rewritten (Composer parity); the version requirement is unchanged |
+| 5 | PEP 792 reason key | Verified live before implementation; the observed key is used; when it is absent, the reason is `None` |
+| 6 | NuGet `reasons[]` values | Verified live; the typed enum with an explicit `Unknown` absorbs any other value |
+| 7 | deps.dev `isDeprecated` / `deprecatedReason` | Not pursued (plan D6); native registry signals only |
+| 8 | Replacement for private NuGet feeds | Offered only for public nuget.org feeds (via `source_is_public_registry_content`); a private feed yields a `Deprecation` without a replacement (plan section 6) |
+| 9 | Completion latency with freshness disabled | Measured by the tester; on a regression, `RegistrationNeeds::Skip` on the completion path (plan section 8) |
 
 ## 10. See Also
 

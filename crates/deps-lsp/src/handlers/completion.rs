@@ -107,8 +107,18 @@ pub async fn handle_completion(
                 tracing::debug!("completion: document not loadable here");
                 return context_less_response();
             }
-            Ok(Err(DocumentUnavailable::NotLoaded)) | Err(_) => {
-                tracing::warn!("completion: document load failed or timed out");
+            Ok(Err(DocumentUnavailable::LoadInFlight)) => {
+                tracing::debug!(
+                    "completion: an open or cold start is in flight, withholding items"
+                );
+                return Some(withheld_response());
+            }
+            Ok(Err(DocumentUnavailable::NotLoaded)) => {
+                tracing::warn!("completion: document load failed");
+                return context_less_response();
+            }
+            Err(_) => {
+                tracing::warn!("completion: document load timed out");
                 return context_less_response();
             }
         }
@@ -852,6 +862,36 @@ mod tests {
         let result = handle_completion(state, params, client, config).await;
 
         assert_eq!(result, Some(withheld_response()));
+    }
+
+    #[tokio::test]
+    async fn completion_withholds_items_while_an_open_or_cold_start_is_in_flight() {
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
+        let params = || CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+
+        let state = Arc::new(ServerState::new());
+        let _open = state.reserve_open(&uri);
+        let (client, config) = create_test_client_and_config();
+        let during_open = handle_completion(Arc::clone(&state), params(), client, config).await;
+
+        let state = Arc::new(ServerState::new());
+        let _cold_start = state.try_reserve_cold_start(&uri).unwrap();
+        let (client, config) = create_test_client_and_config();
+        let during_cold_start =
+            handle_completion(Arc::clone(&state), params(), client, config).await;
+
+        assert_eq!(during_open, Some(withheld_response()));
+        assert_eq!(during_cold_start, Some(withheld_response()));
     }
 
     #[tokio::test]

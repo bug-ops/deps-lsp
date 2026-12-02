@@ -138,7 +138,8 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
     /// [`crate::edit::plan_verified_fix`] for a bulk writer, which rewrites no declaration
     /// carrying a [`Dependency::rewrite_restriction`]: where that function would plan a rewrite
     /// of one of several constraints, this returns [`VulnFixSkip::MultipleConstraints`] instead,
-    /// and for a replacement pin [`VulnFixSkip::ReplacementPin`].
+    /// for a replacement pin [`VulnFixSkip::ReplacementPin`] and for a peer range
+    /// [`VulnFixSkip::PeerRange`].
     ///
     /// Per-position code actions call [`crate::edit::plan_verified_fix`] directly instead, so a
     /// user can still apply a fix to the one constraint they picked.
@@ -366,6 +367,7 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
             }
             Some(RewriteRestriction::VersionSelector) => Err(VulnFixSkip::VersionSelector),
             Some(RewriteRestriction::ReplacementPin) => Err(VulnFixSkip::ReplacementPin),
+            Some(RewriteRestriction::PeerRange) => Err(VulnFixSkip::PeerRange),
             None => Ok(planned),
         }
     }

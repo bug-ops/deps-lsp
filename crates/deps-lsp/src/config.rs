@@ -323,6 +323,7 @@ const fn default_rate_limit_ms() -> u64 {
 /// # Defaults
 ///
 /// - `enabled`: `true`
+/// - `scoped_updates`: `false`
 ///
 /// # Examples
 ///
@@ -331,6 +332,7 @@ const fn default_rate_limit_ms() -> u64 {
 ///
 /// let config = CodeLensConfig::default();
 /// assert!(config.enabled);
+/// assert!(!config.scoped_updates);
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
@@ -338,12 +340,19 @@ pub struct CodeLensConfig {
     /// Whether the "Update N outdated dependencies" code lens is shown at all.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Whether the patch-only, minor-and-patch and major-only update lenses are shown next to
+    /// the "Update N outdated dependencies" one.
+    #[serde(default)]
+    pub scoped_updates: bool,
 }
 
 // Hand-written, not derived: a derived Default here would ship `enabled: false`, silently disabling the feature.
 impl Default for CodeLensConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            scoped_updates: false,
+        }
     }
 }
 
@@ -581,7 +590,10 @@ pub(crate) fn reparse_scope(
         fallback_to_hints: _,
         loading_text: _,
     } = new_loading_indicator;
-    let CodeLensConfig { enabled: _ } = new_code_lens;
+    let CodeLensConfig {
+        enabled: _,
+        scoped_updates: _,
+    } = new_code_lens;
 
     let PolicyConfigDiff {
         workspace_registries_changed,
@@ -1064,6 +1076,16 @@ mod tests {
     #[test]
     fn test_code_lens_config_defaults() {
         let config = CodeLensConfig::default();
+        assert!(config.enabled);
+        assert!(!config.scoped_updates);
+    }
+
+    #[test]
+    fn test_code_lens_scoped_updates_is_opt_in() {
+        let config: CodeLensConfig = serde_json::from_str("{}").unwrap();
+        assert!(!config.scoped_updates);
+        let config: CodeLensConfig = serde_json::from_str(r#"{"scoped_updates": true}"#).unwrap();
+        assert!(config.scoped_updates);
         assert!(config.enabled);
     }
 

@@ -759,6 +759,11 @@ pub enum RewriteRestriction {
     /// `replace`). It is the version in use, so it is checked, but only a per-position action
     /// may move it: a bulk update would change a pin the author chose deliberately.
     ReplacementPin,
+    /// The declaration is a peer requirement ([`DependencyKind::Peer`]): the host versions a
+    /// library supports, not a version it installs. A bulk update would narrow that contract to
+    /// the newest release or an exact pin, so it is reported and never written; a per-position
+    /// action may still rewrite it.
+    PeerRange,
 }
 
 impl RewriteRestriction {
@@ -771,12 +776,13 @@ impl RewriteRestriction {
     /// use deps_core::RewriteRestriction;
     ///
     /// assert!(RewriteRestriction::OneOfMultipleConstraints.is_bulk_candidate());
+    /// assert!(RewriteRestriction::PeerRange.is_bulk_candidate());
     /// assert!(!RewriteRestriction::ReplacementPin.is_bulk_candidate());
     /// ```
     #[must_use]
     pub const fn is_bulk_candidate(self) -> bool {
         match self {
-            Self::OneOfMultipleConstraints => true,
+            Self::OneOfMultipleConstraints | Self::PeerRange => true,
             Self::VersionSelector | Self::ReplacementPin => false,
         }
     }
@@ -795,7 +801,7 @@ impl RewriteRestriction {
     #[must_use]
     pub const fn forbids_picked_rewrite(self) -> bool {
         match self {
-            Self::OneOfMultipleConstraints | Self::ReplacementPin => false,
+            Self::OneOfMultipleConstraints | Self::ReplacementPin | Self::PeerRange => false,
             Self::VersionSelector => true,
         }
     }
@@ -817,7 +823,7 @@ impl RewriteRestriction {
     #[must_use]
     pub const fn checks_declared_version(self) -> bool {
         match self {
-            Self::OneOfMultipleConstraints | Self::ReplacementPin => true,
+            Self::OneOfMultipleConstraints | Self::ReplacementPin | Self::PeerRange => true,
             Self::VersionSelector => false,
         }
     }
@@ -859,8 +865,12 @@ pub trait Dependency: Send + Sync {
     /// outdated" lens, its command, `deps-cli update` and its `--security-only` mode) never write
     /// it. Per-position code actions may unless
     /// [`RewriteRestriction::forbids_picked_rewrite`].
+    ///
+    /// The default reports [`RewriteRestriction::PeerRange`] for a
+    /// [`DependencyKind::Peer`] dependency, so every ecosystem with peer sections gets the
+    /// policy from [`Self::kind`]. An override must keep that rule for the kinds it can report.
     fn rewrite_restriction(&self) -> Option<RewriteRestriction> {
-        None
+        (self.kind() == Some(crate::DependencyKind::Peer)).then_some(RewriteRestriction::PeerRange)
     }
 
     /// Role of this dependency within its manifest; `None` when unknown.

@@ -7,6 +7,7 @@ pub mod group;
 pub mod ignore;
 pub mod pr;
 pub mod regen;
+pub mod scope;
 pub mod security;
 
 #[cfg(test)]
@@ -575,6 +576,30 @@ pub enum SkipReason {
     /// ([`deps_core::RewriteRestriction::ReplacementPin`]), which bulk updates never move: the
     /// item carries the fix version for a manual edit, exit-neutral.
     ReplacementPin,
+    /// The declaration is a peer requirement
+    /// ([`deps_core::RewriteRestriction::PeerRange`]): the host versions a library supports.
+    /// Bulk updates report it and never rewrite it, in default and `--security-only` mode alike;
+    /// exit-neutral.
+    PeerRange,
+    /// (`--only`) The update is classified, but its size is outside the selected scope:
+    /// a deliberate exclusion, exit-neutral.
+    OutsideScope,
+    /// (`--only`) The update's size could not be determined: no in-use version resolved for
+    /// its requirement, so no scope can vouch for it. Left out, exit-neutral.
+    UnclassifiedUpdate,
+}
+
+impl SkipReason {
+    /// The skip reason of a candidate that is reported but never written.
+    #[must_use]
+    pub const fn from_report_only(reason: deps_core::edit::ReportOnlyReason) -> Self {
+        match reason {
+            deps_core::edit::ReportOnlyReason::MultipleConstraints => {
+                Self::NotSafelyEditable(UnplannableReason::MultipleConstraints)
+            }
+            deps_core::edit::ReportOnlyReason::PeerRange => Self::PeerRange,
+        }
+    }
 }
 
 /// Why a `--security-only` candidate could not be fixed.
@@ -683,6 +708,35 @@ impl Outcome {
     }
 }
 
+/// Whether a matching `[update].ignore` rule was overridden by `--security-only` (FR-008).
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::update::IgnoreRuleOverride;
+///
+/// assert!(IgnoreRuleOverride::Overridden.is_overridden());
+/// assert!(!IgnoreRuleOverride::NotOverridden.is_overridden());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreRuleOverride {
+    /// A rule matched and the run overrode it.
+    Overridden,
+    /// No rule matched, or the run was not overriding rules.
+    NotOverridden,
+}
+
+impl IgnoreRuleOverride {
+    /// Whether a rule was overridden.
+    #[must_use]
+    pub const fn is_overridden(self) -> bool {
+        match self {
+            Self::Overridden => true,
+            Self::NotOverridden => false,
+        }
+    }
+}
+
 impl PlannedUpdateItem {
     /// Builds a `PlannedUpdateItem` from its already-computed fields.
     ///
@@ -699,7 +753,7 @@ impl PlannedUpdateItem {
         current: CurrentVersion,
         outcome: Outcome,
         advisory_ids: Vec<deps_core::osv::OsvId>,
-        ignore_rule_overridden: bool,
+        ignore_rule: IgnoreRuleOverride,
         gossip_excluded_version: Option<deps_core::ConcreteVersion>,
         cooldown_fallback: Option<CooldownFallbackNote>,
     ) -> Self {
@@ -708,7 +762,7 @@ impl PlannedUpdateItem {
             current,
             outcome,
             advisory_ids,
-            ignore_rule_overridden,
+            ignore_rule_overridden: ignore_rule.is_overridden(),
             gossip_excluded_version,
             cooldown_fallback,
             osv_sibling_match: None,
@@ -769,7 +823,10 @@ impl PlannedUpdateItem {
                 | SkipReason::OverlapsAnotherEdit
                 | SkipReason::NotInGroup
                 | SkipReason::VersionSelector
-                | SkipReason::ReplacementPin => false,
+                | SkipReason::ReplacementPin
+                | SkipReason::PeerRange
+                | SkipReason::OutsideScope
+                | SkipReason::UnclassifiedUpdate => false,
                 SkipReason::NotSafelyEditable(_) => true,
             },
             Outcome::RequiresLockfileUpdate { .. } | Outcome::Unfixable(_) => true,
@@ -887,6 +944,22 @@ impl PlannedUpdateItem {
                 ..
             } => {
                 "pins the module of a go.mod replace directive; bulk updates never move it: edit the replace line (or use the editor's per-line action)"
+            }
+            Outcome::Skipped {
+                reason: SkipReason::OutsideScope,
+                ..
+            } => "outside the version scope selected with --only",
+            Outcome::Skipped {
+                reason: SkipReason::UnclassifiedUpdate,
+                ..
+            } => {
+                "left out by --only: the update type could not be determined (no in-use version resolved for this requirement)"
+            }
+            Outcome::Skipped {
+                reason: SkipReason::PeerRange,
+                ..
+            } => {
+                "a peer requirement lists the host versions the package supports; bulk updates leave it alone: edit it by hand (or use the editor's per-line action)"
             }
             Outcome::RequiresLockfileUpdate { .. } => {
                 "declared requirement already admits the fix target, but the lock file still resolves a vulnerable version; update the lock file"
@@ -1014,7 +1087,7 @@ fn gossip_excluded_version(
 /// built [`ManifestAnalysis`] directly, e.g. this module's own tests), the identical gate is
 /// applied here instead of computing the view unconditionally — `None` either way means
 /// `plan_updates` skips [`deps_core::ParsedManifest::collect_update_candidates`]'s full-manifest pass over the fallback
-/// view entirely, since [`resolve_occurrence`] only ever consults it when a dependency's own
+/// view entirely, since `resolve_occurrence` only ever consults it when a dependency's own
 /// [`cooldown_disposition`] names an eligible version.
 ///
 /// The reuse path (impl-critic m3) does *not* re-apply `freshness`/`now` to the already-built
@@ -1413,7 +1486,12 @@ impl<'a> UpdatePlanner<'a> {
             });
         self.guarded = guard_keys
             .into_iter()
-            .zip(held_fallback_updates(&guard_requests, reparse, content))
+            .zip(held_fallback_updates(
+                self.index.formatter,
+                &guard_requests,
+                reparse,
+                content,
+            ))
             .filter_map(|(key, update)| Some((key, update?)))
             .collect();
     }
@@ -1457,27 +1535,7 @@ impl<'a> UpdatePlanner<'a> {
         key: OccurrenceKey,
         dep: Option<&dyn FormattedDependency<'_>>,
     ) -> PlannedUpdateItem {
-        let writable_fallback = self.guarded.remove(&key);
-        let group_dep = if dep.is_none() {
-            self.index.group_dep(&key)
-        } else {
-            None
-        };
-        let item = resolve_occurrence(
-            candidate,
-            key,
-            &mut self.fallback_by_key,
-            writable_fallback,
-            dep,
-            group_dep,
-            self.analysis,
-            self.index.formatter,
-            self.package_filter,
-            self.ignore_rules,
-            self.freshness,
-            &self.vuln_keys,
-            self.now,
-        );
+        let item = self.resolve_occurrence(candidate, key, dep);
         with_cooldown_held(item, dep, self.analysis, self.freshness)
     }
 }
@@ -1525,7 +1583,7 @@ fn candidate_identity(candidate: &UpdateCandidate) -> (NormalizedName, deps_core
         UpdateCandidate::Held {
             key, name_range, ..
         }
-        | UpdateCandidate::OneOfMultipleConstraints {
+        | UpdateCandidate::ReportOnly {
             key, name_range, ..
         }
         | UpdateCandidate::Unplannable {
@@ -1539,7 +1597,7 @@ const fn candidate_key(candidate: &UpdateCandidate) -> &PackageKey {
     match candidate {
         UpdateCandidate::Planned(p) => &p.key,
         UpdateCandidate::Held { key, .. }
-        | UpdateCandidate::OneOfMultipleConstraints { key, .. }
+        | UpdateCandidate::ReportOnly { key, .. }
         | UpdateCandidate::Unplannable { key, .. } => key,
     }
 }
@@ -1552,7 +1610,7 @@ struct OccurrenceCooldown<'a> {
 }
 
 /// The one place an occurrence's [`CooldownDisposition`] is computed, shared by the guard
-/// batching pass and [`resolve_occurrence`] so they cannot disagree on which occurrences
+/// batching pass and `resolve_occurrence` so they cannot disagree on which occurrences
 /// reach the fallback guard.
 fn occurrence_cooldown<'a>(
     dep: Option<&'a dyn deps_core::Dependency>,
@@ -1583,9 +1641,44 @@ fn occurrence_cooldown<'a>(
     }
 }
 
-/// The fallback-guard request of an occurrence that [`resolve_occurrence`] would send to
-/// the fallback guard: requested, not one of several constraints, held with an eligible
-/// version, and with a planned fallback for exactly it. `None` for every other occurrence.
+/// What the planner does with an occurrence before any release-age window is consulted.
+///
+/// The one place that decides which occurrences may reach the fallback guard, shared by the
+/// guard batching pass and [`UpdatePlanner::resolve_occurrence`] so they cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OccurrenceGate {
+    /// Excluded by `--package`.
+    NotRequested,
+    /// Restricted ([`deps_core::edit::ReportOnlyReason`]): reported, never written, and no
+    /// window or substitute applies.
+    ReportOnly,
+    /// Requested and writable: the windows and the fallback guard decide.
+    Open,
+}
+
+impl OccurrenceGate {
+    fn of(
+        candidate: &UpdateCandidate,
+        package_filter: &[String],
+        formatter: &dyn EcosystemFormatter,
+    ) -> Self {
+        if !is_requested(
+            package_filter,
+            candidate_key(candidate).normalized(),
+            formatter,
+        ) {
+            Self::NotRequested
+        } else if matches!(candidate, UpdateCandidate::ReportOnly { .. }) {
+            Self::ReportOnly
+        } else {
+            Self::Open
+        }
+    }
+}
+
+/// The fallback-guard request of an occurrence that [`UpdatePlanner::resolve_occurrence`] would
+/// send to the fallback guard: an [`OccurrenceGate::Open`] one, held with an eligible version,
+/// and with a planned fallback for exactly it. `None` for every other occurrence.
 fn fallback_guard_request<'a>(
     latest_candidate: &UpdateCandidate,
     fallback_candidate: Option<&UpdateCandidate>,
@@ -1596,11 +1689,8 @@ fn fallback_guard_request<'a>(
     now: deps_core::PublishTime,
 ) -> Option<HeldFallbackRequest<'a>> {
     let package_key = candidate_key(latest_candidate);
-    if !is_requested(package_filter, package_key.normalized(), bound.formatter())
-        || matches!(
-            latest_candidate,
-            UpdateCandidate::OneOfMultipleConstraints { .. }
-        )
+    if OccurrenceGate::of(latest_candidate, package_filter, bound.formatter())
+        != OccurrenceGate::Open
     {
         return None;
     }
@@ -1637,7 +1727,7 @@ fn latest_current_target(candidate: &UpdateCandidate) -> (CurrentVersion, Option
         UpdateCandidate::Held {
             current, target, ..
         }
-        | UpdateCandidate::OneOfMultipleConstraints {
+        | UpdateCandidate::ReportOnly {
             current, target, ..
         } => (
             CurrentVersion::from_planned_current(current),
@@ -1711,7 +1801,8 @@ fn resolve_from_latest(
                 Vec::new(),
             )
         }
-        UpdateCandidate::OneOfMultipleConstraints {
+        UpdateCandidate::ReportOnly {
+            reason: report_only,
             key,
             current,
             target,
@@ -1719,9 +1810,9 @@ fn resolve_from_latest(
         } => {
             let current = CurrentVersion::from_planned_current(&current);
             let kind = current.update_kind_to(&target);
-            let reason = ignore_rules.skip_reason(key.normalized(), kind).unwrap_or(
-                SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
-            );
+            let reason = ignore_rules
+                .skip_reason(key.normalized(), kind)
+                .unwrap_or_else(|| SkipReason::from_report_only(report_only));
             (
                 current,
                 Outcome::Skipped {
@@ -1809,363 +1900,356 @@ fn with_cooldown_held(
 /// `Blocked` — consults `fallback_by_key` (removed so each fallback occurrence is used at most
 /// once) to pick between `latest` and the fallback candidate per spec 075 §6's decision table,
 /// before running `is_requested`/`ignore_rules` exactly once against the SELECTED target.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "every parameter is either the two views' shared lookup data or a planning \
-              knob already threaded through plan_updates; grouping into a struct would only \
-              move, not reduce, churn (mirrors deps-engine::classify::fetch's identical call)"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one decision tree over three lookup maps and the fallback candidate"
-)]
-fn resolve_occurrence(
-    latest_candidate: UpdateCandidate,
-    key: OccurrenceKey,
-    fallback_by_key: &mut HashMap<OccurrenceKey, UpdateCandidate>,
-    writable_fallback: Option<PlannedUpdate>,
-    dep: Option<&dyn FormattedDependency<'_>>,
-    group_dep: Option<&dyn deps_core::Dependency>,
-    analysis: &ManifestAnalysis,
-    formatter: &dyn EcosystemFormatter,
-    package_filter: &[String],
-    ignore_rules: &IgnoreRules,
-    freshness: deps_core::FreshnessSettings,
-    vuln_keys: &deps_core::osv::VulnKeys,
-    now: deps_core::PublishTime,
-) -> PlannedUpdateItem {
-    let package_key = candidate_key(&latest_candidate).clone();
-    let gossip_excluded = gossip_excluded_version(analysis, &package_key);
-    let fallback_candidate = fallback_by_key.remove(&key);
+impl UpdatePlanner<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one decision tree over three lookup maps and the fallback candidate"
+    )]
+    fn resolve_occurrence(
+        &mut self,
+        latest_candidate: UpdateCandidate,
+        key: OccurrenceKey,
+        dep: Option<&dyn FormattedDependency<'_>>,
+    ) -> PlannedUpdateItem {
+        let writable_fallback = self.guarded.remove(&key);
+        let fallback_candidate = self.fallback_by_key.remove(&key);
+        let group_dep = if dep.is_none() {
+            self.index.group_dep(&key)
+        } else {
+            None
+        };
+        let analysis = self.analysis;
+        let formatter = self.index.formatter;
+        let ignore_rules = self.ignore_rules;
+        let freshness = self.freshness;
+        let vuln_keys = &self.vuln_keys;
+        let package_key = candidate_key(&latest_candidate).clone();
+        let gossip_excluded = gossip_excluded_version(analysis, &package_key);
 
-    let dependency_kind = dep.and_then(|dep| dep.dependency().kind());
-    let build = |current: CurrentVersion,
-                 outcome: Outcome,
-                 advisory_ids: Vec<deps_core::osv::OsvId>,
-                 cooldown_fallback: Option<CooldownFallbackNote>| {
-        PlannedUpdateItem::new(
-            package_key.declared().as_str().to_string(),
-            current,
-            outcome,
-            advisory_ids,
-            false,
-            gossip_excluded.clone(),
-            cooldown_fallback,
-        )
-        .with_dependency_kind(dependency_kind)
-    };
-
-    if !is_requested(package_filter, package_key.normalized(), formatter) {
-        let (current, target) = latest_current_target(&latest_candidate);
-        return build(
-            current,
-            Outcome::Skipped {
-                reason: SkipReason::NotRequested,
-                target,
-            },
-            Vec::new(),
-            None,
-        );
-    }
-
-    let OccurrenceCooldown {
-        package_versions,
-        native_gate,
-        disposition,
-    } = occurrence_cooldown(
-        // ASSUMPTION: the constraints of one multiple-constraints declaration share one
-        // release-age window, so any member of the colliding group stands in for the missing `dep`.
-        dep.map(|dep| dep.dependency()).or_else(|| {
-            matches!(
-                latest_candidate,
-                UpdateCandidate::OneOfMultipleConstraints { .. }
+        let dependency_kind = dep.and_then(|dep| dep.dependency().kind());
+        let build = |current: CurrentVersion,
+                     outcome: Outcome,
+                     advisory_ids: Vec<deps_core::osv::OsvId>,
+                     cooldown_fallback: Option<CooldownFallbackNote>| {
+            PlannedUpdateItem::new(
+                package_key.declared().as_str().to_string(),
+                current,
+                outcome,
+                advisory_ids,
+                IgnoreRuleOverride::NotOverridden,
+                gossip_excluded.clone(),
+                cooldown_fallback,
             )
-            .then_some(group_dep)
-            .flatten()
-        }),
-        &package_key,
-        analysis,
-        freshness,
-        now,
-    );
-    let age_note = match (&disposition, &native_gate, package_versions) {
-        (CooldownDisposition::NativeHeld { cooldown, .. }, Some(gate), Some(versions)) => gate
-            .hold(
-                versions.published_at_of(&versions.latest),
-                &versions.latest,
-                gate.now(),
-            )
-            .map(|hold| ReleaseAgeNote::Held {
-                cooldown: (*cooldown).clone(),
-                hold,
+            .with_dependency_kind(dependency_kind)
+        };
+
+        let gate = OccurrenceGate::of(&latest_candidate, self.package_filter, formatter);
+        if gate == OccurrenceGate::NotRequested {
+            let (current, target) = latest_current_target(&latest_candidate);
+            return build(
+                current,
+                Outcome::Skipped {
+                    reason: SkipReason::NotRequested,
+                    target,
+                },
+                Vec::new(),
+                None,
+            );
+        }
+
+        let OccurrenceCooldown {
+            package_versions,
+            native_gate,
+            disposition,
+        } = occurrence_cooldown(
+            // ASSUMPTION: the constraints of one multiple-constraints declaration share one
+            // release-age window, so any member of the colliding group stands in for the missing `dep`.
+            dep.map(|dep| dep.dependency()).or_else(|| {
+                matches!(latest_candidate, UpdateCandidate::ReportOnly { .. })
+                    .then_some(group_dep)
+                    .flatten()
             }),
-        _ => None,
-    };
-    // The restriction outranks every window: no pause or substitute applies to a declaration
-    // no bulk writer may rewrite. The window still shows, as a note on the skipped row.
-    if matches!(
-        latest_candidate,
-        UpdateCandidate::OneOfMultipleConstraints { .. }
-    ) {
-        let (current, outcome, advisory_ids) = resolve_from_latest(latest_candidate, ignore_rules);
-        return build(current, outcome, advisory_ids, None).with_release_age_note(age_note);
-    }
-    let hold_reason = match disposition {
-        CooldownDisposition::NativeHeld { .. } => SkipReason::WithinNativeCooldown,
-        CooldownDisposition::Blocked {
-            by: CooldownBlocker::PublishTimeUnknown,
-            ..
-        } => SkipReason::PublishTimeUnknown,
-        CooldownDisposition::NotEvaluated
-        | CooldownDisposition::Cleared
-        | CooldownDisposition::Blocked {
-            by: CooldownBlocker::Gossip | CooldownBlocker::Local { .. },
-            ..
-        } => SkipReason::WithinFreshnessCooldown,
-    };
-    let latest_is_osv_unplannable = matches!(
-        &latest_candidate,
-        UpdateCandidate::Unplannable {
-            reason: UnplannableReason::LatestFlaggedByOsv | UnplannableReason::LatestUnverified,
-            ..
+            &package_key,
+            analysis,
+            freshness,
+            self.now,
+        );
+        let age_note = match (&disposition, &native_gate, package_versions) {
+            (CooldownDisposition::NativeHeld { cooldown, .. }, Some(gate), Some(versions)) => gate
+                .hold(
+                    versions.published_at_of(&versions.latest),
+                    &versions.latest,
+                    gate.now(),
+                )
+                .map(|hold| ReleaseAgeNote::Held {
+                    cooldown: (*cooldown).clone(),
+                    hold,
+                }),
+            _ => None,
+        };
+        // The restriction outranks every window: no pause or substitute applies to a declaration
+        // no bulk writer may rewrite. The window still shows, as a note on the skipped row.
+        if gate == OccurrenceGate::ReportOnly {
+            let (current, outcome, advisory_ids) =
+                resolve_from_latest(latest_candidate, ignore_rules);
+            return build(current, outcome, advisory_ids, None).with_release_age_note(age_note);
         }
-    );
-    // Fix-cycle item 6 (DRY): "never demote a flagged/unverified latest" is the shared shape
-    // behind rows 1/2/3/5/6/8/FR-003-reject — one closure instead of hand-rolled copies.
-    // #1767: the plain flagged-`latest` row carries the sibling-tag attribution of the verdict it
-    // refuses to write, like the cooldown-fallback rows that name the same verdict.
-    let resolve_latest_only = |latest_candidate: UpdateCandidate| {
-        let (current, outcome, advisory_ids) = resolve_from_latest(latest_candidate, ignore_rules);
-        let sibling_match = latest_is_osv_unplannable
-            .then(|| {
-                package_versions.and_then(|versions| {
-                    osv_verdict_details(
-                        analysis.latest_status.as_ref(),
-                        dep,
-                        vuln_keys,
-                        &package_key,
-                        versions.latest.as_str(),
-                        formatter,
-                    )
-                    .1
+        let hold_reason = match disposition {
+            CooldownDisposition::NativeHeld { .. } => SkipReason::WithinNativeCooldown,
+            CooldownDisposition::Blocked {
+                by: CooldownBlocker::PublishTimeUnknown,
+                ..
+            } => SkipReason::PublishTimeUnknown,
+            CooldownDisposition::NotEvaluated
+            | CooldownDisposition::Cleared
+            | CooldownDisposition::Blocked {
+                by: CooldownBlocker::Gossip | CooldownBlocker::Local { .. },
+                ..
+            } => SkipReason::WithinFreshnessCooldown,
+        };
+        let latest_is_osv_unplannable = matches!(
+            &latest_candidate,
+            UpdateCandidate::Unplannable {
+                reason: UnplannableReason::LatestFlaggedByOsv | UnplannableReason::LatestUnverified,
+                ..
+            }
+        );
+        // Fix-cycle item 6 (DRY): "never demote a flagged/unverified latest" is the shared shape
+        // behind rows 1/2/3/5/6/8/FR-003-reject — one closure instead of hand-rolled copies.
+        // #1767: the plain flagged-`latest` row carries the sibling-tag attribution of the verdict it
+        // refuses to write, like the cooldown-fallback rows that name the same verdict.
+        let resolve_latest_only = |latest_candidate: UpdateCandidate| {
+            let (current, outcome, advisory_ids) =
+                resolve_from_latest(latest_candidate, ignore_rules);
+            let sibling_match = latest_is_osv_unplannable
+                .then(|| {
+                    package_versions.and_then(|versions| {
+                        osv_verdict_details(
+                            analysis.latest_status.as_ref(),
+                            dep,
+                            vuln_keys,
+                            &package_key,
+                            versions.latest.as_str(),
+                            formatter,
+                        )
+                        .1
+                    })
                 })
-            })
-            .flatten();
-        build(current, outcome, advisory_ids, None).with_osv_sibling_match(sibling_match)
-    };
-    let fallback_hold = match &disposition {
-        CooldownDisposition::NativeHeld { cooldown, .. } => {
-            FallbackHold::Native((*cooldown).clone())
-        }
-        CooldownDisposition::NotEvaluated
-        | CooldownDisposition::Cleared
-        | CooldownDisposition::Blocked { .. } => FallbackHold::Freshness,
-    };
-    // DRY (code review finding): the routine "cooldown pause, targeting whatever `latest`
-    // itself carries" shape recurs across rows 4/6/(fb.target-mismatch)/(requirement rejected)/11
-    // — one closure instead of five hand-rolled copies.
-    let cooldown_skip_from_latest = |latest_candidate: &UpdateCandidate| {
-        let (current, target) = latest_current_target(latest_candidate);
-        build(
-            current,
-            Outcome::Skipped {
-                reason: hold_reason,
-                target,
-            },
-            Vec::new(),
-            None,
-        )
-        .with_release_age_note(age_note.clone())
-    };
+                .flatten();
+            build(current, outcome, advisory_ids, None).with_osv_sibling_match(sibling_match)
+        };
+        let fallback_hold = match &disposition {
+            CooldownDisposition::NativeHeld { cooldown, .. } => {
+                FallbackHold::Native((*cooldown).clone())
+            }
+            CooldownDisposition::NotEvaluated
+            | CooldownDisposition::Cleared
+            | CooldownDisposition::Blocked { .. } => FallbackHold::Freshness,
+        };
+        // DRY (code review finding): the routine "cooldown pause, targeting whatever `latest`
+        // itself carries" shape recurs across rows 4/6/(fb.target-mismatch)/(requirement rejected)/11
+        // — one closure instead of five hand-rolled copies.
+        let cooldown_skip_from_latest = |latest_candidate: &UpdateCandidate| {
+            let (current, target) = latest_current_target(latest_candidate);
+            build(
+                current,
+                Outcome::Skipped {
+                    reason: hold_reason,
+                    target,
+                },
+                Vec::new(),
+                None,
+            )
+            .with_release_age_note(age_note.clone())
+        };
 
-    match disposition {
-        CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => {
-            resolve_latest_only(latest_candidate)
-        }
-        CooldownDisposition::Blocked {
-            newest: NewestEligible::NoneEligible | NewestEligible::Undetermined,
-            ..
-        }
-        | CooldownDisposition::NativeHeld {
-            newest: NewestEligible::NoneEligible | NewestEligible::Undetermined,
-            ..
-        } => {
+        // "Never demote a flagged/unverified latest to a routine pause": the branch every
+        // held-without-a-writable-fallback row shares.
+        let hold_or_keep_attribution = |latest_candidate: UpdateCandidate| {
             if latest_is_osv_unplannable {
-                // Row 5: never demoted by a routine cooldown pause.
                 resolve_latest_only(latest_candidate)
             } else {
-                // Row 4.
                 cooldown_skip_from_latest(&latest_candidate)
             }
-        }
-        // `by` (GOSSIP vs. local) is deliberately unread here: the wording difference is
-        // `cooldown_disposition`'s own read-time concern (`apply_outdated_rule`), not this
-        // planner's — it only ever decides fallback-vs-latest, never which blocker to name.
-        CooldownDisposition::Blocked {
-            by: _,
-            newest: NewestEligible::Eligible(fallback),
-        }
-        | CooldownDisposition::NativeHeld {
-            cooldown: _,
-            newest: NewestEligible::Eligible(fallback),
-        } => {
-            let latest_version = package_versions.map(|v| v.latest.clone());
-            match fallback_candidate {
-                // Row 6 (FR-009): absent from the fallback view means the fallback already
-                // satisfies the declared requirement — never silently treat that as "use
-                // latest anyway". Fix-cycle item 2/S2: never demote a flagged/unverified
-                // latest to a routine cooldown pause just because no fallback view entry
-                // exists — that regresses #1517's "never masked by cooldown" invariant.
-                None => {
-                    if latest_is_osv_unplannable {
-                        resolve_latest_only(latest_candidate)
-                    } else {
-                        cooldown_skip_from_latest(&latest_candidate)
+        };
+
+        match disposition {
+            CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => {
+                resolve_latest_only(latest_candidate)
+            }
+            CooldownDisposition::Blocked {
+                newest: NewestEligible::NoneEligible | NewestEligible::Undetermined,
+                ..
+            }
+            | CooldownDisposition::NativeHeld {
+                newest: NewestEligible::NoneEligible | NewestEligible::Undetermined,
+                ..
+            } => {
+                // Row 4 (a flagged/unverified latest is row 5: never demoted by a routine pause).
+                hold_or_keep_attribution(latest_candidate)
+            }
+            // `by` (GOSSIP vs. local) is deliberately unread here: the wording difference is
+            // `cooldown_disposition`'s own read-time concern (`apply_outdated_rule`), not this
+            // planner's — it only ever decides fallback-vs-latest, never which blocker to name.
+            CooldownDisposition::Blocked {
+                by: _,
+                newest: NewestEligible::Eligible(fallback),
+            }
+            | CooldownDisposition::NativeHeld {
+                cooldown: _,
+                newest: NewestEligible::Eligible(fallback),
+            } => {
+                let latest_version = package_versions.map(|v| v.latest.clone());
+                match fallback_candidate {
+                    // Row 6 (FR-009): absent from the fallback view means the fallback already
+                    // satisfies the declared requirement — never silently treat that as "use
+                    // latest anyway". Fix-cycle item 2/S2: never demote a flagged/unverified
+                    // latest to a routine cooldown pause just because no fallback view entry
+                    // exists — that regresses #1517's "never masked by cooldown" invariant.
+                    None => hold_or_keep_attribution(latest_candidate),
+                    Some(UpdateCandidate::Planned(_)) => {
+                        // The one guard shared with the lens, run for all occurrences at once by
+                        // `plan_updates`: `held_fallback_updates` refuses a target other than this
+                        // occurrence's own eligible version (issue #1561 item 2, spec 076
+                        // FR-022/FR-023/FR-025) and an edit that would admit a newer one.
+                        if let Some(fb) = writable_fallback {
+                            let edit = fb.edit.clone();
+                            // Rows 7 & 9 (fix-cycle item 3/S3): `ignore_rules` now runs against
+                            // the SELECTED (fallback) target unconditionally, regardless of
+                            // whether latest is OSV-blocked — previously row 7 wrote the fallback
+                            // edit without ever consulting `[update].ignore`.
+                            let current = CurrentVersion::from_planned(&fb);
+                            let kind = current.update_kind_to(&fb.target);
+                            if let Some(reason) =
+                                ignore_rules.skip_reason(fb.key.normalized(), kind)
+                            {
+                                build(
+                                    current,
+                                    Outcome::Skipped {
+                                        reason,
+                                        target: Some(fb.target.clone()),
+                                    },
+                                    Vec::new(),
+                                    None,
+                                )
+                            } else if latest_is_osv_unplannable {
+                                // Row 7 (FR-012/OQ3): target the fallback, keep the
+                                // flagged/unverified latest's own attribution in the same row.
+                                let (advisory_ids, sibling_match) =
+                                    latest_version.as_ref().map_or_else(
+                                        || (Vec::new(), None),
+                                        |latest| {
+                                            osv_verdict_details(
+                                                analysis.latest_status.as_ref(),
+                                                dep,
+                                                vuln_keys,
+                                                &package_key,
+                                                latest.as_str(),
+                                                formatter,
+                                            )
+                                        },
+                                    );
+                                build(
+                                    current,
+                                    Outcome::Applied {
+                                        edit,
+                                        target: fb.target,
+                                    },
+                                    advisory_ids,
+                                    latest_version.map(|latest| {
+                                        CooldownFallbackNote::AppliedInsteadOf(
+                                            latest,
+                                            fallback_hold,
+                                        )
+                                    }),
+                                )
+                                .with_osv_sibling_match(sibling_match)
+                            } else {
+                                // Row 9: the ordinary cooldown-fallback substitution.
+                                build(
+                                    current,
+                                    Outcome::Applied {
+                                        edit,
+                                        target: fb.target,
+                                    },
+                                    Vec::new(),
+                                    latest_version.map(|latest| {
+                                        CooldownFallbackNote::AppliedInsteadOf(
+                                            latest,
+                                            fallback_hold,
+                                        )
+                                    }),
+                                )
+                            }
+                        } else {
+                            // FR-003 (A1) / fix-cycle item 2/S2: the compiled matcher rejects the
+                            // fallback as a downgrade (or is unavailable) — never write it, and
+                            // never demote a flagged/unverified latest here either.
+                            hold_or_keep_attribution(latest_candidate)
+                        }
                     }
-                }
-                Some(UpdateCandidate::Planned(_)) => {
-                    // The one guard shared with the lens, run for all occurrences at once by
-                    // `plan_updates`: `held_fallback_updates` refuses a target other than this
-                    // occurrence's own eligible version (issue #1561 item 2, spec 076
-                    // FR-022/FR-023/FR-025) and an edit that would admit a newer one.
-                    if let Some(fb) = writable_fallback {
-                        let edit = fb.edit.clone();
-                        // Rows 7 & 9 (fix-cycle item 3/S3): `ignore_rules` now runs against
-                        // the SELECTED (fallback) target unconditionally, regardless of
-                        // whether latest is OSV-blocked — previously row 7 wrote the fallback
-                        // edit without ever consulting `[update].ignore`.
-                        let current = CurrentVersion::from_planned(&fb);
-                        let kind = current.update_kind_to(&fb.target);
-                        if let Some(reason) = ignore_rules.skip_reason(fb.key.normalized(), kind) {
+                    // A fallback that is itself held cannot be written.
+                    Some(UpdateCandidate::Held { .. } | UpdateCandidate::ReportOnly { .. }) => {
+                        hold_or_keep_attribution(latest_candidate)
+                    }
+                    // FR-011: an OSV-flagged/unverified fallback must surface here even when
+                    // the fallback guard (never consulted in this arm) would also reject it.
+                    Some(UpdateCandidate::Unplannable {
+                        reason: fb_reason, ..
+                    }) => {
+                        if latest_is_osv_unplannable {
+                            // Row 8: both blocked — defer to latest's own attribution, exit 1,
+                            // never demoted regardless of why the fallback also failed.
+                            resolve_latest_only(latest_candidate)
+                        } else if let Some(rule_reason) =
+                            ignore_rules.skip_reason(package_key.normalized(), UpdateKind::Unknown)
+                        {
+                            // Fix-cycle item 4/S4: an ignored package's OSV-blocked fallback must
+                            // not exit non-zero — mirrors `resolve_from_latest`'s identical
+                            // Unplannable-candidate ignore-rule check (there is no concrete
+                            // current/target pair here either, the same fail-closed
+                            // `UpdateKind::Unknown` treatment applies).
                             build(
-                                current,
+                                CurrentVersion::Unknown,
                                 Outcome::Skipped {
-                                    reason,
-                                    target: Some(fb.target.clone()),
+                                    reason: rule_reason,
+                                    target: None,
                                 },
                                 Vec::new(),
                                 None,
                             )
-                        } else if latest_is_osv_unplannable {
-                            // Row 7 (FR-012/OQ3): target the fallback, keep the
-                            // flagged/unverified latest's own attribution in the same row.
-                            let (advisory_ids, sibling_match) =
-                                latest_version.as_ref().map_or_else(
-                                    || (Vec::new(), None),
-                                    |latest| {
-                                        osv_verdict_details(
-                                            analysis.latest_status.as_ref(),
-                                            dep,
-                                            vuln_keys,
-                                            &package_key,
-                                            latest.as_str(),
-                                            formatter,
-                                        )
-                                    },
-                                );
+                        } else if matches!(
+                            fb_reason,
+                            UnplannableReason::LatestFlaggedByOsv
+                                | UnplannableReason::LatestUnverified
+                        ) {
+                            // Row 10 (FR-011): the fallback itself is OSV-blocked — exit 1, naming
+                            // the fallback version, never a silent cooldown skip.
+                            let (advisory_ids, sibling_match) = osv_verdict_details(
+                                analysis.fallback_status.as_ref(),
+                                dep,
+                                vuln_keys,
+                                &package_key,
+                                fallback.version.as_str(),
+                                formatter,
+                            );
+                            let (current, _) = latest_current_target(&latest_candidate);
                             build(
                                 current,
-                                Outcome::Applied {
-                                    edit,
-                                    target: fb.target,
+                                Outcome::Skipped {
+                                    reason: SkipReason::NotSafelyEditable(fb_reason),
+                                    target: Some(fallback.version.clone()),
                                 },
                                 advisory_ids,
-                                latest_version.map(|latest| {
-                                    CooldownFallbackNote::AppliedInsteadOf(latest, fallback_hold)
+                                Some(CooldownFallbackNote::Blocked {
+                                    version: fallback.version.clone(),
                                 }),
                             )
                             .with_osv_sibling_match(sibling_match)
                         } else {
-                            // Row 9: the ordinary cooldown-fallback substitution.
-                            build(
-                                current,
-                                Outcome::Applied {
-                                    edit,
-                                    target: fb.target,
-                                },
-                                Vec::new(),
-                                latest_version.map(|latest| {
-                                    CooldownFallbackNote::AppliedInsteadOf(latest, fallback_hold)
-                                }),
-                            )
-                        }
-                    } else {
-                        // FR-003 (A1) / fix-cycle item 2/S2: the compiled matcher rejects the
-                        // fallback as a downgrade (or is unavailable) — never write it, and
-                        // never demote a flagged/unverified latest here either.
-                        if latest_is_osv_unplannable {
-                            resolve_latest_only(latest_candidate)
-                        } else {
+                            // Row 11: fallback blocked by a non-OSV structural reason.
                             cooldown_skip_from_latest(&latest_candidate)
                         }
-                    }
-                }
-                // A fallback that is itself held cannot be written.
-                Some(
-                    UpdateCandidate::Held { .. } | UpdateCandidate::OneOfMultipleConstraints { .. },
-                ) => {
-                    if latest_is_osv_unplannable {
-                        resolve_latest_only(latest_candidate)
-                    } else {
-                        cooldown_skip_from_latest(&latest_candidate)
-                    }
-                }
-                // FR-011: an OSV-flagged/unverified fallback must surface here even when
-                // the fallback guard (never consulted in this arm) would also reject it.
-                Some(UpdateCandidate::Unplannable {
-                    reason: fb_reason, ..
-                }) => {
-                    if latest_is_osv_unplannable {
-                        // Row 8: both blocked — defer to latest's own attribution, exit 1,
-                        // never demoted regardless of why the fallback also failed.
-                        resolve_latest_only(latest_candidate)
-                    } else if let Some(rule_reason) =
-                        ignore_rules.skip_reason(package_key.normalized(), UpdateKind::Unknown)
-                    {
-                        // Fix-cycle item 4/S4: an ignored package's OSV-blocked fallback must
-                        // not exit non-zero — mirrors `resolve_from_latest`'s identical
-                        // Unplannable-candidate ignore-rule check (there is no concrete
-                        // current/target pair here either, the same fail-closed
-                        // `UpdateKind::Unknown` treatment applies).
-                        build(
-                            CurrentVersion::Unknown,
-                            Outcome::Skipped {
-                                reason: rule_reason,
-                                target: None,
-                            },
-                            Vec::new(),
-                            None,
-                        )
-                    } else if matches!(
-                        fb_reason,
-                        UnplannableReason::LatestFlaggedByOsv | UnplannableReason::LatestUnverified
-                    ) {
-                        // Row 10 (FR-011): the fallback itself is OSV-blocked — exit 1, naming
-                        // the fallback version, never a silent cooldown skip.
-                        let (advisory_ids, sibling_match) = osv_verdict_details(
-                            analysis.fallback_status.as_ref(),
-                            dep,
-                            vuln_keys,
-                            &package_key,
-                            fallback.version.as_str(),
-                            formatter,
-                        );
-                        let (current, _) = latest_current_target(&latest_candidate);
-                        build(
-                            current,
-                            Outcome::Skipped {
-                                reason: SkipReason::NotSafelyEditable(fb_reason),
-                                target: Some(fallback.version.clone()),
-                            },
-                            advisory_ids,
-                            Some(CooldownFallbackNote::Blocked {
-                                version: fallback.version.clone(),
-                            }),
-                        )
-                        .with_osv_sibling_match(sibling_match)
-                    } else {
-                        // Row 11: fallback blocked by a non-OSV structural reason.
-                        cooldown_skip_from_latest(&latest_candidate)
                     }
                 }
             }
@@ -4190,7 +4274,7 @@ mod tests {
     /// Like [`fallback_scenario_analysis`], but with a caller-controlled declared requirement
     /// and full `available` list — needed to exercise [`RealSemverFormatter`]'s real
     /// `compile_bounded_requirement` guard (fix-cycle item 1/S1, tester Gap C) end to end through
-    /// [`plan_updates`]/[`resolve_occurrence`], not just the isolated helper.
+    /// [`plan_updates`]/`resolve_occurrence`, not just the isolated helper.
     fn real_semver_scenario(
         req: &str,
         available: &[&str],

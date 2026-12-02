@@ -640,9 +640,12 @@ macro_rules! impl_parse_result {
 /// boilerplate was independently hand-written ~11 times for `get_versions` and ~7 times for
 /// `get_versions_with` across the workspace's ecosystem crates before this macro).
 ///
-/// Requires an inherent method of the same name, taking `(&self, name: &str)` —
-/// `get_versions` — or `(&self, name: &str, freshness: FreshnessSettings)` —
-/// `get_versions_with` — and returning `Result<Vec<T>>` where `T: Version`. Use inside your
+/// Two arms. `(get_versions)` requires an inherent `get_versions(&self, name: &str)`.
+/// `(fetch_versions)` requires an inherent
+/// `get_versions_with(&self, name: &str, freshness: FreshnessSettings)` and forwards only
+/// `freshness` from the [`VersionQuery`](crate::VersionQuery), so it suits a registry with no
+/// per-source routing, no publish-time demand and no deadline-bounded work. Both return
+/// `Result<Vec<T>>` where `T: Version`. Use inside your
 /// own `impl deps_core::Registry for MyRegistry { ... }` block; every other trait method
 /// (`get_latest_matching`, `search`, ...) is unaffected and still hand-written, since their
 /// boxing shape is either `Option<Box<dyn Version>>` (a single value, not a `Vec`) or
@@ -655,7 +658,7 @@ macro_rules! impl_parse_result {
 ///
 /// impl deps_core::Registry for MyRegistry {
 ///     impl_registry_versions_method!(get_versions);
-///     impl_registry_versions_method!(get_versions_with);
+///     impl_registry_versions_method!(fetch_versions);
 ///     // ... get_latest_matching and search still hand-written ...
 /// }
 /// ```
@@ -678,17 +681,18 @@ macro_rules! impl_registry_versions_method {
             })
         }
     };
-    (get_versions_with) => {
-        fn get_versions_with<'a>(
+    (fetch_versions) => {
+        fn fetch_versions<'a>(
             &'a self,
-            name: &'a $crate::PackageName,
-            freshness: $crate::FreshnessSettings,
+            query: $crate::VersionQuery<'a>,
         ) -> $crate::ecosystem::BoxFuture<
             'a,
             $crate::error::Result<::std::vec::Vec<::std::boxed::Box<dyn $crate::Version>>>,
         > {
             ::std::boxed::Box::pin(async move {
-                let versions = self.get_versions_with(name.as_str(), freshness).await?;
+                let versions = self
+                    .get_versions_with(query.name.as_str(), query.freshness)
+                    .await?;
                 Ok(versions
                     .into_iter()
                     .map(|v| ::std::boxed::Box::new(v) as ::std::boxed::Box<dyn $crate::Version>)

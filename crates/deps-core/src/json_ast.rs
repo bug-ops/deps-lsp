@@ -364,14 +364,43 @@ impl<'a> JsonAst<'a> {
     /// ```
     #[must_use]
     pub fn section(&self, key: &str) -> Option<JsonSection<'_>> {
-        let Value::Object(section) = &find_last_prop(&self.root, key)?.value else {
+        self.nested_section(&[key])
+    }
+
+    /// [`Self::section`] for an object nested below the root: every segment of `path` must
+    /// resolve to an object, the last duplicate key winning at each level like
+    /// [`find_last_prop`]. `None` for an empty `path`, a missing segment, or a non-object value
+    /// at any segment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::json_ast::JsonAst;
+    /// use deps_core::lsp_helpers::LineOffsetTable;
+    ///
+    /// let content = r#"{"workspaces": {"catalogs": {"legacy": {"lodash": "4.17.0"}}}}"#;
+    /// let table = LineOffsetTable::new(content);
+    /// let ast = JsonAst::parse(content).unwrap();
+    ///
+    /// let legacy = ast.nested_section(&["workspaces", "catalogs", "legacy"]).unwrap();
+    /// assert!(legacy.position("lodash", content, &table).is_some());
+    /// assert!(ast.nested_section(&["workspaces", "catalog"]).is_none());
+    /// assert!(ast.nested_section(&[]).is_none());
+    /// ```
+    #[must_use]
+    pub fn nested_section(&self, path: &[&str]) -> Option<JsonSection<'_>> {
+        let (last, parents) = path.split_last()?;
+        let mut object = &self.root;
+        for key in parents {
+            let Value::Object(next) = &find_last_prop(object, key)?.value else {
+                return None;
+            };
+            object = next;
+        }
+        let Value::Object(section) = &find_last_prop(object, last)?.value else {
             return None;
         };
-        let mut by_name = HashMap::with_capacity(section.properties.len());
-        for prop in &section.properties {
-            by_name.insert(prop.name.as_str(), prop);
-        }
-        Some(JsonSection { by_name })
+        Some(JsonSection::of(section))
     }
 
     /// Looks up a **root-level** (not nested inside a section) property's own
@@ -423,7 +452,42 @@ pub struct JsonSection<'a> {
     by_name: HashMap<&'a str, &'a ObjectProp<'a>>,
 }
 
-impl JsonSection<'_> {
+impl<'a> JsonSection<'a> {
+    fn of(object: &'a Object<'a>) -> Self {
+        let mut by_name = HashMap::with_capacity(object.properties.len());
+        for prop in &object.properties {
+            by_name.insert(prop.name.as_str(), prop);
+        }
+        Self { by_name }
+    }
+
+    /// The section for the object-valued property `name` of this section, found through the
+    /// section's own index rather than a rescan of the document, so visiting every child of a
+    /// section stays linear in its size. `None` when `name` is missing or not an object.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::json_ast::JsonAst;
+    /// use deps_core::lsp_helpers::LineOffsetTable;
+    ///
+    /// let content = r#"{"catalogs": {"legacy": {"lodash": "4.17.0"}, "bad": "x"}}"#;
+    /// let table = LineOffsetTable::new(content);
+    /// let ast = JsonAst::parse(content).unwrap();
+    /// let catalogs = ast.section("catalogs").unwrap();
+    ///
+    /// let legacy = catalogs.object_section("legacy").unwrap();
+    /// assert!(legacy.position("lodash", content, &table).is_some());
+    /// assert!(catalogs.object_section("bad").is_none());
+    /// ```
+    #[must_use]
+    pub fn object_section(&self, name: &str) -> Option<Self> {
+        let Value::Object(object) = &self.by_name.get(name)?.value else {
+            return None;
+        };
+        Some(Self::of(object))
+    }
+
     /// Looks up `name`'s `(name_range, version_range)` LSP position pair within this section.
     ///
     /// `version_range` is `Some` only when the property's value is itself a plain string

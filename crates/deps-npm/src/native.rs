@@ -206,6 +206,22 @@ pub(crate) fn apply_to_workspace_buffer(
     }
 }
 
+/// Resolves the window of the catalog entries of an open `.yarnrc.yml` from its own buffer,
+/// never from disk.
+pub(crate) fn apply_to_yarnrc_buffer(
+    dependencies: &mut [NpmDependency],
+    uri: &Url,
+    content: &str,
+    ctx: &NpmParseContext,
+) {
+    if ctx.native_cooldown.get() == NativeCooldownMode::Ignore {
+        return;
+    }
+    if let Some(settings) = parse_yarnrc(Path::new(uri.path()), content) {
+        apply(dependencies, &settings);
+    }
+}
+
 fn apply(dependencies: &mut [NpmDependency], settings: &Settings) {
     for dep in dependencies {
         let registry_dependency = matches!(

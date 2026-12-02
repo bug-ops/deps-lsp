@@ -1334,7 +1334,13 @@ mod tier3_license_prefetch_parity {
             "test_live_swift_tier3_license_feeds_check_license_policy",
             ecosystem
                 .registry()
-                .get_versions(&deps_core::PackageName::new("apple/swift-nio")),
+                .fetch_versions(deps_core::VersionQuery {
+                    name: &deps_core::PackageName::new("apple/swift-nio"),
+                    source: &deps_core::parser::DependencySource::Registry,
+                    freshness: deps_core::FreshnessSettings::Disabled,
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                }),
         )
         .await
         {

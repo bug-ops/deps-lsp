@@ -43,19 +43,39 @@ pub const MAX_CACHED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 ///
 /// The length makes invalidation robust on filesystems with coarse timestamp granularity
 /// (e.g. Windows), where two writes in one tick share an mtime but usually differ in size.
-/// Known limitation: a rewrite of the same length within the same mtime tick is still not detected.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+/// Stamps are compared for equality, so an older mtime (a `git checkout` restoring an earlier
+/// file) also reads as a change. Known limitation: a rewrite of the same length within the same
+/// mtime tick is still not detected.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::FileStamp;
+///
+/// let dir = std::env::temp_dir();
+/// assert!(FileStamp::of_path(&dir.join("deps-core-no-such-file")).is_none());
+/// assert_eq!(FileStamp::of_path(&dir), FileStamp::of_path(&dir));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
     mtime: SystemTime,
     len: u64,
 }
 
 impl FileStamp {
-    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+    /// Stamps already-fetched `metadata`; `None` when the platform reports no mtime.
+    #[must_use]
+    pub fn of(metadata: &std::fs::Metadata) -> Option<Self> {
         Some(Self {
             mtime: metadata.modified().ok()?,
             len: metadata.len(),
         })
+    }
+
+    /// Stamps the file at `path`; `None` when it cannot be stat-ed or has no mtime.
+    #[must_use]
+    pub fn of_path(path: &Path) -> Option<Self> {
+        Self::of(&fs_probe::metadata(path).ok()?)
     }
 }
 

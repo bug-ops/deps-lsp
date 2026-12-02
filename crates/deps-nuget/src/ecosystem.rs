@@ -980,6 +980,7 @@ mod tests {
                 )),
                 source,
                 feed_route: None,
+                rewrite_restriction: None,
             }
         }
 
@@ -2027,7 +2028,13 @@ mod tests {
             let versions = eco
                 .registry
                 .as_ref()
-                .get_versions_from(&name, &source, deps_core::FreshnessSettings::default())
+                .fetch_versions(deps_core::VersionQuery {
+                    name: &name,
+                    source: &source,
+                    freshness: deps_core::FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                })
                 .await
                 .unwrap();
             assert_eq!(versions.len(), 1);
@@ -2369,6 +2376,9 @@ mod tests {
             let _corp_reg_mock = server
                 .mock("GET", "/corp/registrations/mycompany.internal/index.json")
                 .with_status(200)
+                // One walk for the version list (deprecation, #2308) and one for the unlisted
+                // decoration, as under default freshness.
+                .expect(2)
                 .with_body(
                     r#"{"count": 1, "items": [{"@id": "x", "count": 1, "items": [
                     {"catalogEntry": {"version": "1.2.3", "listed": false}}
@@ -2537,6 +2547,7 @@ mod tests {
                 version_range: None,
                 source: DependencySource::Registry,
                 feed_route: None,
+                rewrite_restriction: None,
             };
             let parse_result = NuGetParseResult {
                 dependencies: vec![dep],

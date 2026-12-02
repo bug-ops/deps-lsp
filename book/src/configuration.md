@@ -25,6 +25,7 @@ control, see [Conventions](cross-ecosystem/conventions.md).
 | `loading_indicator` | `fallback_to_hints` | `true` | Show loading in inlay hints if LSP progress unsupported |
 | `loading_indicator` | `loading_text` | `"..."` | Text shown during loading (max 100 chars) |
 | `code_lens` | `enabled` | `true` | Show the "Update N outdated dependencies" code lens, and (GitHub Actions/GitLab CI, gated additionally by `diagnostics.mutable_ref_pin_enabled`) the bulk "Pin N {noun} to commit SHA" code lens |
+| `code_lens` | `scoped_updates` | `false` | Show up to three more lenses next to "Update N outdated dependencies": `(patch only)`, `(minor and patch)` and `(major only)`. A lens appears only when it would update at least one dependency. Each runs `deps-lsp.updateAllOutdated` with a `scope` argument (`patch`, `minor_and_patch` or `major`) and is the editor counterpart of [`deps-cli update --only`](cli.md#selecting-one-semver-level---only). An exact pin is classified without a lock file; a range requirement with no lock file entry is left out of the scoped lenses because its update size is unknown. Peer ranges are never part of any lens |
 | `diagnostics` | `outdated_severity` | `"hint"` | Severity for the outdated-version diagnostic |
 | `diagnostics` | `unknown_severity` | `"warning"` | Severity for an unresolvable/unknown package or version |
 | `diagnostics` | `yanked_severity` | `"warning"` | Severity for the [yanked-version diagnostic](cross-ecosystem/yanked-and-vulnerabilities.md#yanked-version-diagnostic) |
@@ -328,7 +329,8 @@ An invalid `GITLAB_TOKEN_HOST` disables the token entirely. See
     "rate_limit_ms": 100
   },
   "code_lens": {
-    "enabled": true
+    "enabled": true,
+    "scoped_updates": false
   },
   "registries": {
     "workspace_registries": "public_only",
@@ -372,9 +374,11 @@ An invalid `GITLAB_TOKEN_HOST` disables the token entirely. See
 
 > **Note:** `diagnostics.deprecated_severity` flags a dependency whose *package* — not a specific
 > version — is reported as deprecated/abandoned (`This package is deprecated: <reason>`), with a
-> matching hover section and, for Composer packages naming a successor, a "Replace with X" quick
-> fix. Currently sourced from **npm**'s `deprecated` field and **Composer**'s `abandoned` field
-> only. See [Package Deprecation Diagnostics](cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
+> matching hover section and, for Composer, NuGet and Dart packages naming a successor, a "Replace with X" quick
+> fix. Currently sourced from **npm**'s `deprecated` field, **Composer**'s `abandoned` field,
+> **NuGet**'s registration `deprecation` object, **Dart**'s `isDiscontinued` flag (worded
+> `This package is discontinued`) and **PyPI**'s PEP 792 `project-status` (`deprecated` or
+> `archived`). See [Package Deprecation Diagnostics](cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
 > for the full ecosystem coverage table and how this differs from the yanked diagnostic above.
 
 > **Note:** `diagnostics.mutable_ref_pin_severity` flags a **GitHub Actions or GitLab CI**

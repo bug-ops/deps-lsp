@@ -7,7 +7,7 @@ Yarn — all three read the same `package.json` format.
 
 | | |
 |---|---|
-| Manifest file | `package.json`; `pnpm-workspace.yaml` for [catalog entries](#editing-pnpm-workspaceyaml-catalog-entries) |
+| Manifest file | `package.json`; `pnpm-workspace.yaml` and `.yarnrc.yml` for [catalog entries](#editing-pnpm-workspaceyaml-catalog-entries) (Bun keeps its catalogs in the root `package.json`, see [Bun and Yarn Catalogs](#bun-and-yarn-catalogs)) |
 | Lock file (in-use version) | `package-lock.json` (versions 2 and 3), `pnpm-lock.yaml`, `yarn.lock` (Yarn v1 and Berry) or `bun.lock` (Bun 1.2+) |
 | Registry | npm registry — packument API (`registry.npmjs.org/{package}`) for versions, search API (`registry.npmjs.org/-/v1/search`) for package-name search |
 | Version syntax | node-semver ranges: `^`, `~`, `=`, `<`, `<=`, `>`, `>=`, `*` |
@@ -15,6 +15,12 @@ Yarn — all three read the same `package.json` format.
 `deps-npm` parses `dependencies`, `devDependencies`, `peerDependencies`, and
 `optionalDependencies`, tracking each entry's exact key/value byte span for accurate
 hover/diagnostic/completion positioning.
+
+A `peerDependencies` range lists the host versions your package supports, not a version it
+installs. Bulk updates therefore report an outdated peer range and never rewrite it: `deps-cli
+update` prints it as `skipped` (a peer requirement lists the host versions the package supports;
+edit it by hand), without changing the exit code, and the "Update N outdated dependencies" code
+lens leaves it out. You can still update a peer range with the per-line code action.
 
 ```json
 {
@@ -27,8 +33,8 @@ hover/diagnostic/completion positioning.
 Hovering the version string shows the latest npm release and whether `^4.18.2` is satisfied;
 an outdated dependency gets an inlay hint and a diagnostic with an "Update to latest version"
 code action. Typing a version prefix completes from the real, live version list; typing a new
-dependency name searches the npm registry. `watched_configs` covers `.npmrc` and
-`pnpm-workspace.yaml` — editing either one externally (e.g. `git checkout`) triggers a reparse
+dependency name searches the npm registry. `watched_configs` covers `.npmrc`,
+`pnpm-workspace.yaml` and `.yarnrc.yml` — editing any of them externally (e.g. `git checkout`) triggers a reparse
 of every open `package.json` so pushed diagnostics stay current without waiting for the next
 in-editor edit.
 
@@ -308,6 +314,71 @@ never per-key-merges the two sections.
   `bun.lock` is (see [Lock Files](#lock-files)).
 - A `package.json` that is not a registered pnpm importer inherits its nearest ancestor importer's
   entries (the same walk-up `node_modules` resolution uses), not an arbitrary importer's.
+
+## Bun and Yarn Catalogs
+
+`catalog:` and `catalog:<name>` references resolve the same way for Bun and Yarn as for pnpm. The
+only difference is where the catalog is defined:
+
+| Package manager | Catalog definition | Default catalog | Named catalogs |
+|---|---|---|---|
+| pnpm | `pnpm-workspace.yaml` | `catalog:` (or `catalogs.default:`) | `catalogs.<name>:` |
+| Yarn (4.10+) | `.yarnrc.yml` | `catalog:` (or `catalogs.default:`) | `catalogs.<name>:` |
+| Bun | the root `package.json` | `catalog` | `catalogs.<name>` |
+
+Bun accepts both spellings at two places in the root `package.json`: at the top level, or inside
+the `workspaces` object.
+
+```json
+{
+  "name": "monorepo",
+  "workspaces": {
+    "packages": ["packages/*"],
+    "catalog": { "react": "^18.3.0" },
+    "catalogs": { "legacy": { "left-pad": "^1.0.0" } }
+  }
+}
+```
+
+A member `package.json` then writes `"react": "catalog:"` or `"left-pad": "catalog:legacy"`, and gets the
+same hover, diagnostics, completion and inlay hints as a literal range.
+
+**Which definition is used.** `deps-lsp` walks up from the member's directory and stops at the
+first directory that holds a catalog definition: a `pnpm-workspace.yaml`, a `.yarnrc.yml` that
+declares `catalog` or `catalogs`, or a `package.json` that declares `catalog`, `catalogs`,
+`workspaces.catalog` or `workspaces.catalogs`. When one directory holds several kinds, the lock file in
+that directory decides (`pnpm-lock.yaml` selects pnpm, `yarn.lock` selects Yarn, `bun.lock` or
+`bun.lockb` selects Bun). Without a deciding lock file, pnpm wins over Yarn, and Yarn over Bun.
+
+**Bun: `workspaces` replaces the top level.** When the root `workspaces` is an object that declares
+`catalog` or `catalogs`, only the `workspaces.*` fields define catalogs, and every top-level `catalog` and
+`catalogs` field is ignored as a whole (not entry by entry, and not name by name). When `workspaces`
+is an array, or an object without those fields, the top-level fields define the catalogs. This is
+how Bun itself resolves them. Ignored top-level entries still get their own findings as
+dependencies, but no `catalog:` reference resolves against them and no defect is reported.
+
+**Yarn: `catalogs.default`** is accepted as a synonym of `catalog:`. Unlike pnpm, defining both is not an
+error.
+
+**Editing the definition.** Open the definition file (`.yarnrc.yml` or the root `package.json`) and every
+registry-resolvable entry gets inlay hints, diagnostics, hover, completion and update code actions on
+its own version text. One edit updates every member that references the entry, and `deps-cli update`
+rewrites only the definition file.
+
+The fail-closed rule from [pnpm Catalogs](#pnpm-catalogs) applies unchanged: a reference that does not
+resolve never turns into a literal version. When no definition is found, the message names every
+supported place (`pnpm-workspace.yaml`, a `catalog`/`catalogs` section of `.yarnrc.yml`, a
+`catalog`/`catalogs` field of a root `package.json`). A message about a Bun or Yarn definition
+names that file, never `pnpm-workspace.yaml`.
+
+**Known limitations**:
+- A `catalog:` value inside Bun's `overrides` is not resolved.
+- Like any manifest, a definition file tracks at most `MAX_DEPENDENCIES_PER_DOCUMENT` (5000) catalog entries; Bun's four `package.json` sites share that cap, and entries beyond it are not checked.
+- The "Used by N packages" hover on a catalog entry and the pnpm-only duplicate-default-catalog error
+  exist for `pnpm-workspace.yaml` only.
+- `.yarnrc.yml` catalog values with a protocol prefix are not given special treatment.
+- Bun's in-use version comes from the text `bun.lock`, Yarn's from `yarn.lock`, and both use the
+  range-satisfies heuristic: no version is shown when none of the locked versions satisfies the entry.
 
 ## Editing `pnpm-workspace.yaml` Catalog Entries
 

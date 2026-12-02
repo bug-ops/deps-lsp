@@ -3,7 +3,7 @@
 //! without one (plan `20-24-32-architect` D2, `20-32-28-architect` N-M3).
 //!
 //! Written tests-first. Assumed seams: `deps_core::PublishTimeDemand` and
-//! `Registry::get_versions_from_with_demand(name, source, freshness, demand)`. Needs the
+//! `Registry::fetch_versions(name, source, freshness, demand)`. Needs the
 //! `test-util` feature (`NpmRegistry::with_public_base_for_test`), enabled by `--all-features`.
 
 #![cfg(feature = "test-util")]
@@ -57,12 +57,13 @@ async fn fetch(
     demand: PublishTimeDemand,
 ) -> Vec<Option<deps_core::PublishTime>> {
     let versions = registry
-        .get_versions_from_with_demand(
-            &PackageName::new("widget"),
-            &DependencySource::Registry,
+        .fetch_versions(deps_core::VersionQuery {
+            name: &PackageName::new("widget"),
+            source: &DependencySource::Registry,
             freshness,
             demand,
-        )
+            deadline: None,
+        })
         .await
         .unwrap();
     versions.iter().map(|v| v.published_at()).collect()
@@ -106,7 +107,7 @@ async fn not_required_demand_with_freshness_disabled_issues_only_the_abbreviated
 }
 
 #[tokio::test]
-async fn not_required_demand_is_byte_identical_to_get_versions_from() {
+async fn not_required_demand_is_byte_identical_to_the_default_route() {
     let mut server_a = Server::new_async().await;
     let mocks_a = mount(&mut server_a, 1, 0).await;
     let via_demand = fetch(
@@ -119,11 +120,13 @@ async fn not_required_demand_is_byte_identical_to_get_versions_from() {
     let mut server_b = Server::new_async().await;
     let mocks_b = mount(&mut server_b, 1, 0).await;
     let plain: Vec<_> = registry(&server_b)
-        .get_versions_from(
-            &PackageName::new("widget"),
-            &DependencySource::Registry,
-            FreshnessSettings::Disabled,
-        )
+        .fetch_versions(deps_core::VersionQuery {
+            name: &PackageName::new("widget"),
+            source: &DependencySource::Registry,
+            freshness: FreshnessSettings::Disabled,
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
         .unwrap()
         .iter()
@@ -143,12 +146,13 @@ async fn demand_never_changes_the_set_or_order_of_versions() {
     let _mocks = mount(&mut server, 1, 1).await;
     let registry = registry(&server);
     let demanded: Vec<String> = registry
-        .get_versions_from_with_demand(
-            &PackageName::new("widget"),
-            &DependencySource::Registry,
-            FreshnessSettings::Disabled,
-            PublishTimeDemand::NativeWindow,
-        )
+        .fetch_versions(deps_core::VersionQuery {
+            name: &PackageName::new("widget"),
+            source: &DependencySource::Registry,
+            freshness: FreshnessSettings::Disabled,
+            demand: PublishTimeDemand::NativeWindow,
+            deadline: None,
+        })
         .await
         .unwrap()
         .iter()

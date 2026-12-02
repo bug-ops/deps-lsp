@@ -190,7 +190,7 @@ fn applied_item(name: &str, kind: Option<DependencyKind>) -> PlannedUpdateItem {
             target: ConcreteVersion::from("1.1.0"),
         },
         Vec::new(),
-        false,
+        deps_cli::update::IgnoreRuleOverride::NotOverridden,
         None,
         None,
     )
@@ -232,7 +232,7 @@ fn planned_update_item_new_leaves_the_dependency_kind_unknown() {
             target: None,
         },
         Vec::new(),
-        false,
+        deps_cli::update::IgnoreRuleOverride::NotOverridden,
         None,
         None,
     );

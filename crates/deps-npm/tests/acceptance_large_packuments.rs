@@ -68,12 +68,15 @@ fn public(server: &ServerGuard) -> NpmRegistry {
 }
 
 async fn fetch(registry: &NpmRegistry) -> Vec<Box<dyn Version>> {
-    Registry::get_versions_from_with_demand(
+    Registry::fetch_versions(
         registry,
-        &PackageName::new("widget"),
-        &DependencySource::Registry,
-        FreshnessSettings::default(),
-        PublishTimeDemand::NotRequired,
+        deps_core::VersionQuery {
+            name: &PackageName::new("widget"),
+            source: &DependencySource::Registry,
+            freshness: FreshnessSettings::default(),
+            demand: PublishTimeDemand::NotRequired,
+            deadline: None,
+        },
     )
     .await
     .unwrap()
@@ -157,12 +160,15 @@ async fn trusted_declared_registry_still_follows_an_off_origin_redirect() {
         .unwrap();
     let registry = NpmRegistry::with_base(Arc::new(HttpCache::new()), &index);
 
-    let versions = Registry::get_versions_from_with_demand(
+    let versions = Registry::fetch_versions(
         &registry,
-        &PackageName::new("widget"),
-        &DependencySource::Registry,
-        FreshnessSettings::Disabled,
-        PublishTimeDemand::NativeWindow,
+        deps_core::VersionQuery {
+            name: &PackageName::new("widget"),
+            source: &DependencySource::Registry,
+            freshness: FreshnessSettings::Disabled,
+            demand: PublishTimeDemand::NativeWindow,
+            deadline: None,
+        },
     )
     .await
     .unwrap();
@@ -228,13 +234,15 @@ async fn get_versions_within_returns_the_versions_before_the_deadline() {
 
     let versions = tokio::time::timeout(
         timeout.as_duration(),
-        Registry::get_versions_within(
+        Registry::fetch_versions(
             &registry,
-            &name,
-            &DependencySource::Registry,
-            FreshnessSettings::default(),
-            PublishTimeDemand::NotRequired,
-            FetchDeadline::starting_now(timeout),
+            deps_core::VersionQuery {
+                name: &name,
+                source: &DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: PublishTimeDemand::NotRequired,
+                deadline: Some(FetchDeadline::starting_now(timeout)),
+            },
         ),
     )
     .await

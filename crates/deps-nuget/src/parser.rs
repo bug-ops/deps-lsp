@@ -30,7 +30,7 @@
 use crate::types::NuGetDependency;
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::position::Range;
-use deps_core::xml_text::FieldText;
+use deps_core::xml_text::{ElementText, FieldText};
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -234,6 +234,7 @@ fn parse_package_element(
         version_range,
         source: deps_core::parser::DependencySource::Registry,
         feed_route: None,
+        rewrite_restriction: None,
     })
 }
 
@@ -244,14 +245,107 @@ struct DepAccum {
     name_span: (usize, usize),
     version: Option<String>,
     version_span: (usize, usize),
-    /// The `<Version>` child's text; takes precedence over the `Version` attribute.
-    version_text: Option<FieldText>,
+    /// The `<Version>` children; they take precedence over the `Version` attribute.
+    version_children: VersionChildren,
+    /// The `<Version>` child that is currently open.
+    open_version: Option<OpenVersionChild>,
     /// The element amends, removes or defines metadata for items declared elsewhere
     /// (`Update`/`Remove`, `ItemDefinitionGroup`, `Target`), so it legitimately carries no
     /// `Include`.
     amends_item: bool,
     /// Byte span of the element's tag name, anchoring a notice about a nameless element.
     element_span: (usize, usize),
+}
+
+/// How one `<Version>` child closed.
+enum ChildOutcome {
+    Text(FieldText),
+    Empty,
+    Undecodable,
+}
+
+/// A `<Version>` child between its opening and closing tag.
+struct OpenVersionChild {
+    text: ElementText,
+    conditional: bool,
+}
+
+impl OpenVersionChild {
+    fn new(e: &BytesStart<'_>) -> Self {
+        Self {
+            text: ElementText::open(),
+            conditional: has_condition(e),
+        }
+    }
+
+    fn close(self) -> (bool, ChildOutcome) {
+        let outcome = match self.text.close() {
+            Some(Ok(text)) => ChildOutcome::Text(text),
+            Some(Err(_)) => ChildOutcome::Undecodable,
+            None => ChildOutcome::Empty,
+        };
+        (self.conditional, outcome)
+    }
+}
+
+/// What an item's `<Version>` element children add up to, in document order.
+#[derive(Default)]
+struct VersionChildren {
+    any_conditional: bool,
+    outcomes: Vec<ChildOutcome>,
+}
+
+impl VersionChildren {
+    fn record(&mut self, conditional: bool, outcome: ChildOutcome) {
+        self.any_conditional |= conditional;
+        self.outcomes.push(outcome);
+    }
+}
+
+/// An item's version after combining its `Version` attribute and `<Version>` children.
+enum VersionField {
+    Absent,
+    Unresolved,
+    Text(String, (usize, usize)),
+}
+
+/// The versions an item may take, in document order.
+///
+/// MSBuild applies the attribute and then each child in document order, and a child carrying
+/// a `Condition` may not apply. With several candidates and any conditional child no single
+/// version is knowable, so every candidate stays a candidate (each is scanned for
+/// vulnerabilities); otherwise the last child decides. An empty or undecodable candidate
+/// stays one unresolved entry.
+fn combine_version(
+    attribute: Option<(String, (usize, usize))>,
+    children: VersionChildren,
+) -> Vec<VersionField> {
+    let attribute = attribute.map(|(value, span)| VersionField::Text(value, span));
+    let child_field = |outcome: ChildOutcome| match outcome {
+        ChildOutcome::Text(text) => {
+            let span = text.span();
+            VersionField::Text(text.into_value(), span)
+        }
+        ChildOutcome::Empty | ChildOutcome::Undecodable => VersionField::Unresolved,
+    };
+    let candidates = children.outcomes.len() + usize::from(attribute.is_some());
+    if children.any_conditional && candidates >= 2 {
+        return attribute
+            .into_iter()
+            .chain(children.outcomes.into_iter().map(child_field))
+            .collect();
+    }
+    let decided = match children.outcomes.into_iter().last() {
+        Some(outcome) => child_field(outcome),
+        None => attribute.unwrap_or(VersionField::Absent),
+    };
+    vec![decided]
+}
+
+fn has_condition(e: &BytesStart<'_>) -> bool {
+    e.attributes()
+        .flatten()
+        .any(|attr| attr.key.local_name().as_ref() == "Condition")
 }
 
 /// Collects what the elements of one MSBuild file declare, under the shared budget.
@@ -279,10 +373,10 @@ impl Collected<'_> {
             }
             return;
         }
-        if let Some(dep) = finalize_dep(self.content, self.line_table, accum)
-            && self.budget.allow()
-        {
-            self.dependencies.push(dep);
+        for dep in finalize_dep(self.content, self.line_table, accum) {
+            if self.budget.allow() {
+                self.dependencies.push(dep);
+            }
         }
     }
 }
@@ -297,7 +391,6 @@ fn parse_reference_elements(
     reader.config_mut().trim_text(true);
 
     let mut current: Option<DepAccum> = None;
-    let mut in_version_child = false;
     let mut metadata_depth = 0usize;
     let mut collected = Collected {
         content,
@@ -321,6 +414,12 @@ fn parse_reference_elements(
                     let mut accum = accum_from_attrs(content, e);
                     accum.amends_item |= metadata_depth > 0;
                     collected.push(accum);
+                } else if let Some(accum) = current.as_mut()
+                    && e.local_name().as_ref() == "Version"
+                {
+                    accum
+                        .version_children
+                        .record(has_condition(e), ChildOutcome::Empty);
                 }
             }
             Event::Start(ref e) => {
@@ -331,31 +430,28 @@ fn parse_reference_elements(
                     let mut accum = accum_from_attrs(content, e);
                     accum.amends_item |= metadata_depth > 0;
                     current = Some(accum);
-                } else if current.is_some() && e.local_name().as_ref() == "Version" {
-                    in_version_child = true;
+                } else if let Some(accum) = current.as_mut()
+                    && e.local_name().as_ref() == "Version"
+                {
+                    accum.open_version = Some(OpenVersionChild::new(e));
                 }
             }
-            Event::Text(ref e) if in_version_child => {
-                if let Some(accum) = current.as_mut() {
+            Event::Text(ref e) => {
+                if let Some(open) = open_version_child(&mut current) {
                     let raw = e.trim();
-                    FieldText::append(&mut accum.version_text, content, raw, &decode_text(raw));
+                    open.text.push_fragment(content, raw, &decode_text(raw));
                 }
             }
-            Event::CData(ref e) if in_version_child => {
-                if let Some(accum) = current.as_mut() {
+            Event::CData(ref e) => {
+                if let Some(open) = open_version_child(&mut current) {
                     let raw = e.trim();
-                    FieldText::append(&mut accum.version_text, content, raw, raw);
+                    open.text.push_fragment(content, raw, raw);
                 }
             }
-            Event::GeneralRef(ref e) if in_version_child => {
-                if let Some(accum) = current.as_mut() {
+            Event::GeneralRef(ref e) => {
+                if let Some(open) = open_version_child(&mut current) {
                     let end = reader.buffer_position() as usize;
-                    FieldText::append_reference(
-                        &mut accum.version_text,
-                        e.as_ref(),
-                        text_pos as usize,
-                        end,
-                    );
+                    open.text.push_reference(e.as_ref(), text_pos as usize, end);
                 }
             }
             Event::End(ref e) => {
@@ -363,8 +459,12 @@ fn parse_reference_elements(
                 if is_metadata_scope(local.as_ref()) {
                     metadata_depth = metadata_depth.saturating_sub(1);
                 }
-                if local.as_ref() == "Version" && in_version_child {
-                    in_version_child = false;
+                if local.as_ref() == "Version"
+                    && let Some(accum) = current.as_mut()
+                    && let Some(open) = accum.open_version.take()
+                {
+                    let (conditional, outcome) = open.close();
+                    accum.version_children.record(conditional, outcome);
                 } else if local.as_ref() == tag_name
                     && let Some(accum) = current.take()
                 {
@@ -385,6 +485,10 @@ fn parse_reference_elements(
         dependency_truncation: collected.budget.truncation(),
         invalid_declarations: collected.invalid_declarations,
     })
+}
+
+fn open_version_child(current: &mut Option<DepAccum>) -> Option<&mut OpenVersionChild> {
+    current.as_mut()?.open_version.as_mut()
 }
 
 fn accum_from_attrs(content: &str, e: &BytesStart<'_>) -> DepAccum {
@@ -429,31 +533,46 @@ fn nameless_element(
     }
 }
 
+/// One dependency per usable version candidate, plus one unresolved dependency when any
+/// candidate is empty, undecodable or an unresolvable MSBuild reference (or none was given).
 fn finalize_dep(
     content: &str,
     line_table: &LineOffsetTable,
     accum: DepAccum,
-) -> Option<NuGetDependency> {
-    let name = accum.name?;
-    let name_range = span_to_range(content, line_table, accum.name_span);
-    let (version, version_span, poisoned) = match accum.version_text {
-        Some(text) => {
-            let (span, poisoned) = (text.span(), text.is_poisoned());
-            (Some(text.into_value()), span, poisoned)
-        }
-        None => (accum.version, accum.version_span, false),
+) -> Vec<NuGetDependency> {
+    let Some(name) = accum.name else {
+        return Vec::new();
     };
-    let (version_requirement, version_range) =
-        resolve_version_field(content, line_table, version, version_span, poisoned);
+    let name_range = span_to_range(content, line_table, accum.name_span);
+    let resolved: Vec<(Option<String>, Option<Range>)> = combine_version(
+        accum.version.map(|value| (value, accum.version_span)),
+        accum.version_children,
+    )
+    .into_iter()
+    .map(|field| resolve_version_field(content, line_table, field))
+    .collect();
+    let any_unresolved = resolved.iter().any(|(version, _)| version.is_none());
+    let usable = resolved
+        .into_iter()
+        .filter(|(version, _)| version.is_some());
+    let unresolved = any_unresolved.then_some((None, None));
 
-    Some(NuGetDependency {
-        name: name.into(),
-        name_range,
-        version_requirement: version_requirement.map(Into::into),
-        version_range,
-        source: deps_core::parser::DependencySource::Registry,
-        feed_route: None,
-    })
+    let candidates: Vec<_> = usable.chain(unresolved).collect();
+    let rewrite_restriction =
+        (candidates.len() > 1).then_some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
+
+    candidates
+        .into_iter()
+        .map(|(version_requirement, version_range)| NuGetDependency {
+            name: name.as_str().into(),
+            name_range,
+            version_requirement: version_requirement.map(Into::into),
+            version_range,
+            source: deps_core::parser::DependencySource::Registry,
+            feed_route: None,
+            rewrite_restriction,
+        })
+        .collect()
 }
 
 /// Unresolvable MSBuild reference expressions (`Version="$(SerilogVersion)"`,
@@ -465,12 +584,10 @@ fn finalize_dep(
 fn resolve_version_field(
     content: &str,
     line_table: &LineOffsetTable,
-    version: Option<String>,
-    span: (usize, usize),
-    poisoned: bool,
+    version: VersionField,
 ) -> (Option<String>, Option<Range>) {
     match version {
-        Some(ref v) if !poisoned && !v.trim().is_empty() && !is_msbuild_reference(v) => (
+        VersionField::Text(ref v, span) if !v.trim().is_empty() && !is_msbuild_reference(v) => (
             Some(v.trim().to_string()),
             Some(span_to_range(content, line_table, span)),
         ),
@@ -655,6 +772,260 @@ mod tests {
         let result = parse_project_file(xml, &test_uri()).unwrap();
         assert_eq!(result.dependencies[0].version_requirement, None);
         assert!(result.dependencies[0].version_range.is_none());
+    }
+
+    /// #2298: the version the first dependency of a `tag` item resolves to.
+    fn item_version(tag: &str, attrs: &str, body: &str) -> Option<String> {
+        let xml = format!(
+            "<Project><ItemGroup><{tag} Include=\"X\"{attrs}>{body}</{tag}></ItemGroup></Project>"
+        );
+        let parse = if tag == "PackageVersion" {
+            parse_directory_packages_props
+        } else {
+            parse_project_file
+        };
+        let result = parse(&xml, &test_uri()).unwrap();
+        assert_eq!(result.dependencies.len(), 1);
+        result.dependencies[0]
+            .version_requirement
+            .as_ref()
+            .map(ToString::to_string)
+    }
+
+    /// #2298: every dependency the single item resolves to, in document order.
+    fn item_versions(tag: &str, attrs: &str, body: &str) -> Vec<Option<String>> {
+        let xml = format!(
+            "<Project><ItemGroup><{tag} Include=\"X\"{attrs}>{body}</{tag}></ItemGroup></Project>"
+        );
+        let parse = if tag == "PackageVersion" {
+            parse_directory_packages_props
+        } else {
+            parse_project_file
+        };
+        parse(&xml, &test_uri())
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| dep.version_requirement.as_ref().map(ToString::to_string))
+            .collect()
+    }
+
+    fn texts(values: &[&str]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|value| Some((*value).to_owned()))
+            .collect()
+    }
+
+    const ITEM_TAGS: [&str; 2] = ["PackageReference", "PackageVersion"];
+
+    #[test]
+    fn test_two_unconditional_version_children_last_wins() {
+        for tag in ITEM_TAGS {
+            let body = "<Version>13.0.3</Version><Version>12.0.1</Version>";
+            assert_eq!(item_version(tag, "", body), Some("12.0.1".into()), "{tag}");
+            let body = "<Version>12.0.1</Version><Version>13.0.3</Version>";
+            assert_eq!(item_version(tag, "", body), Some("13.0.3".into()), "{tag}");
+        }
+    }
+
+    #[test]
+    fn test_two_conditional_version_children_stay_candidates_in_document_order() {
+        for tag in ITEM_TAGS {
+            let first = "<Version Condition=\"'$(A)'=='1'\">13.0.3</Version>";
+            let second = "<Version Condition=\"'$(A)'=='2'\">12.0.1</Version>";
+            assert_eq!(
+                item_versions(tag, "", &format!("{first}{second}")),
+                texts(&["13.0.3", "12.0.1"]),
+                "{tag}"
+            );
+            assert_eq!(
+                item_versions(tag, "", &format!("{second}{first}")),
+                texts(&["12.0.1", "13.0.3"]),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_conditional_pair_yields_a_dependency_per_candidate_with_its_own_range() {
+        let xml = "<Project><ItemGroup><PackageReference Include=\"X\"><Version Condition=\"A\">1.0.0</Version><Version Condition=\"B\">2.0.0</Version></PackageReference></ItemGroup></Project>";
+        let result = parse_project_file(xml, &test_uri()).unwrap();
+        assert_eq!(result.dependencies.len(), 2);
+        for (dep, expected) in result.dependencies.iter().zip(["1.0.0", "2.0.0"]) {
+            assert_eq!(dep.name, "X");
+            assert_eq!(
+                dep.version_requirement.as_ref().map(ToString::to_string),
+                Some(expected.to_owned())
+            );
+            assert_eq!(version_span_text(xml, dep), expected);
+        }
+    }
+
+    #[test]
+    fn test_version_attribute_with_conditional_child_yields_both_candidates() {
+        for tag in ITEM_TAGS {
+            let body = "<Version Condition=\"A\">13.0.3</Version>";
+            assert_eq!(
+                item_versions(tag, " Version=\"12.0.1\"", body),
+                texts(&["12.0.1", "13.0.3"]),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unconditional_then_conditional_child_yields_both_candidates() {
+        for tag in ITEM_TAGS {
+            let body = "<Version>13.0.3</Version><Version Condition=\"A\">12.0.1</Version>";
+            assert_eq!(
+                item_versions(tag, "", body),
+                texts(&["13.0.3", "12.0.1"]),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_conditional_then_unconditional_child_yields_both_candidates() {
+        let body = "<Version Condition=\"A\">13.0.3</Version><Version>12.0.1</Version>";
+        assert_eq!(
+            item_versions("PackageReference", "", body),
+            texts(&["13.0.3", "12.0.1"])
+        );
+    }
+
+    /// #2298: an empty, undecodable or MSBuild-reference candidate stays one unresolved entry
+    /// beside the readable candidates.
+    #[test]
+    fn test_unusable_candidates_collapse_into_one_unresolved_entry() {
+        for tag in ITEM_TAGS {
+            for unusable in [
+                "<Version Condition=\"B\"/>",
+                "<Version Condition=\"B\"></Version>",
+                "<Version Condition=\"B\">1.&nope;2</Version>",
+                "<Version Condition=\"B\">$(Pinned)</Version>",
+            ] {
+                let body = format!("<Version Condition=\"A\">13.0.3</Version>{unusable}{unusable}");
+                assert_eq!(
+                    item_versions(tag, "", &body),
+                    vec![Some("13.0.3".to_owned()), None],
+                    "{tag} {unusable}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_only_unusable_conditional_candidates_give_a_single_unresolved_entry() {
+        let body = "<Version Condition=\"A\"/><Version Condition=\"B\"></Version>";
+        assert_eq!(item_versions("PackageReference", "", body), vec![None]);
+    }
+
+    #[test]
+    fn test_candidate_sets_are_restricted_from_bulk_rewrites_and_single_versions_are_not() {
+        use deps_core::{Dependency, RewriteRestriction};
+
+        let restrictions = |tag: &str,
+                            attrs: &str,
+                            body: &str|
+         -> Vec<Option<RewriteRestriction>> {
+            let xml = format!(
+                "<Project><ItemGroup><{tag} Include=\"X\"{attrs}>{body}</{tag}></ItemGroup></Project>"
+            );
+            let parse = if tag == "PackageVersion" {
+                parse_directory_packages_props
+            } else {
+                parse_project_file
+            };
+            parse(&xml, &test_uri())
+                .unwrap()
+                .dependencies
+                .iter()
+                .map(Dependency::rewrite_restriction)
+                .collect()
+        };
+        let pair =
+            "<Version Condition=\"A\">1.0.0</Version><Version Condition=\"B\">2.0.0</Version>";
+        let set = Some(RewriteRestriction::OneOfMultipleConstraints);
+        for tag in ITEM_TAGS {
+            assert_eq!(restrictions(tag, "", pair), vec![set, set], "{tag}");
+            assert_eq!(
+                restrictions(
+                    tag,
+                    " Version=\"1.0.0\"",
+                    "<Version Condition=\"A\">2.0.0</Version>"
+                ),
+                vec![set, set],
+                "{tag}"
+            );
+            assert_eq!(
+                restrictions(tag, " Version=\"1.0.0\"", ""),
+                vec![None],
+                "{tag}"
+            );
+            assert_eq!(
+                restrictions(tag, "", "<Version Condition=\"A\">1.0.0</Version>"),
+                vec![None],
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_single_conditional_child_without_attribute_applies() {
+        for tag in ITEM_TAGS {
+            let body = "<Version Condition=\"A\">13.0.3</Version>";
+            assert_eq!(item_version(tag, "", body), Some("13.0.3".into()), "{tag}");
+        }
+    }
+
+    #[test]
+    fn test_attribute_with_unconditional_child_takes_the_child() {
+        for tag in ITEM_TAGS {
+            let body = "<Version>13.0.3</Version>";
+            assert_eq!(
+                item_version(tag, " Version=\"12.0.1\"", body),
+                Some("13.0.3".into()),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_later_empty_child_clears_an_earlier_version() {
+        for tag in ITEM_TAGS {
+            for empty in ["<Version/>", "<Version></Version>", "<Version>  </Version>"] {
+                let body = format!("<Version>13.0.3</Version>{empty}");
+                assert_eq!(item_version(tag, "", &body), None, "{tag} {empty}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_later_undecodable_child_makes_the_item_unresolved() {
+        for tag in ITEM_TAGS {
+            let body = "<Version>13.0.3</Version><Version>1.&nope;2</Version>";
+            assert_eq!(item_version(tag, "", body), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn test_earlier_empty_child_does_not_hide_a_later_version() {
+        let body = "<Version/><Version>12.0.1</Version>";
+        assert_eq!(
+            item_version("PackageReference", "", body),
+            Some("12.0.1".into())
+        );
+    }
+
+    #[test]
+    fn test_empty_child_with_attribute_is_unresolved() {
+        let body = "<Version/>";
+        assert_eq!(
+            item_version("PackageReference", " Version=\"12.0.1\"", body),
+            None
+        );
     }
 
     /// #1243: `quick_xml`'s `IllFormed::MismatchedEndTag` embeds the raw tag-name text

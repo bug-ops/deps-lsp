@@ -279,6 +279,51 @@ struct PackageResponse {
     name: String,
     latest: VersionDetail,
     versions: Vec<VersionEntry>,
+    #[serde(
+        default,
+        rename = "isDiscontinued",
+        deserialize_with = "lenient_or_default"
+    )]
+    is_discontinued: bool,
+    #[serde(
+        default,
+        rename = "replacedBy",
+        deserialize_with = "lenient_or_default"
+    )]
+    replaced_by: Option<String>,
+}
+
+/// A malformed value reads as the default (no finding) instead of failing the version list.
+fn lenient_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient<T> {
+        Valid(T),
+        Malformed(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::<T>::deserialize(deserializer)? {
+        Lenient::Valid(value) => value,
+        Lenient::Malformed(_) => T::default(),
+    })
+}
+
+/// The package-level deprecation pub.dev reports, built once and shared by every version.
+///
+/// `replacedBy` only matters for a discontinued package and is ignored when blank.
+fn discontinued_deprecation(
+    is_discontinued: bool,
+    replaced_by: Option<String>,
+) -> Option<Arc<deps_core::Deprecation>> {
+    is_discontinued.then(|| {
+        Arc::new(deps_core::Deprecation {
+            reason: None,
+            replacement: replaced_by.filter(|name| !name.trim().is_empty()),
+        })
+    })
 }
 
 #[derive(Deserialize)]
@@ -317,6 +362,7 @@ struct SearchEntry {
 
 fn parse_versions_response(data: &[u8]) -> Result<Vec<DartVersion>> {
     let response: PackageResponse = deps_core::parse_json_checked(data)?;
+    let deprecation = discontinued_deprecation(response.is_discontinued, response.replaced_by);
 
     let mut versions: Vec<DartVersion> = response
         .versions
@@ -328,6 +374,7 @@ fn parse_versions_response(data: &[u8]) -> Result<Vec<DartVersion>> {
                 .published
                 .as_deref()
                 .and_then(deps_core::PublishTime::parse_rfc3339),
+            deprecation: deprecation.clone(),
         })
         .collect();
 
@@ -373,6 +420,10 @@ impl deps_core::Version for DartVersion {
     fn published_at(&self) -> Option<deps_core::PublishTime> {
         self.published_at
     }
+
+    fn deprecation(&self) -> Option<&deps_core::Deprecation> {
+        self.deprecation.as_deref()
+    }
 }
 
 impl deps_core::Metadata for PackageInfo {
@@ -399,7 +450,6 @@ impl deps_core::Metadata for PackageInfo {
 
 impl deps_core::Registry for PubDevRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
 
     fn endpoint_for(
         &self,
@@ -506,6 +556,89 @@ mod tests {
         assert_eq!(versions[1].version, "1.1.0");
         assert_eq!(versions[2].version, "1.0.0");
         assert!(versions[3].retracted);
+    }
+
+    fn deprecation_of(extra_fields: &str) -> Vec<Option<deps_core::Deprecation>> {
+        use deps_core::Version as _;
+        let json = format!(
+            r#"{{"name": "p", "latest": {{"version": "1.1.0"}}, {extra_fields}
+                "versions": [{{"version": "1.0.0"}}, {{"version": "1.1.0"}}]}}"#
+        );
+        parse_versions_response(json.as_bytes())
+            .unwrap()
+            .iter()
+            .map(|version| version.deprecation().cloned())
+            .collect()
+    }
+
+    fn deprecation(replacement: Option<&str>) -> deps_core::Deprecation {
+        deps_core::Deprecation {
+            reason: None,
+            replacement: replacement.map(str::to_owned),
+        }
+    }
+
+    /// #2308: a discontinued package reports the same deprecation on every version.
+    #[test]
+    fn test_discontinued_package_marks_every_version_with_replacement() {
+        let found = deprecation_of(r#""isDiscontinued": true, "replacedBy": "lints","#);
+        assert_eq!(found, vec![Some(deprecation(Some("lints"))); 2]);
+    }
+
+    #[test]
+    fn test_discontinued_package_without_replacement() {
+        for fields in [
+            r#""isDiscontinued": true,"#,
+            r#""isDiscontinued": true, "replacedBy": "","#,
+            r#""isDiscontinued": true, "replacedBy": "  ","#,
+            r#""isDiscontinued": true, "replacedBy": null,"#,
+        ] {
+            assert_eq!(
+                deprecation_of(fields),
+                vec![Some(deprecation(None)); 2],
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_active_package_has_no_deprecation_even_with_replaced_by() {
+        for fields in [
+            "",
+            r#""isDiscontinued": false,"#,
+            r#""isDiscontinued": false, "replacedBy": "lints","#,
+            r#""replacedBy": "lints","#,
+        ] {
+            assert_eq!(deprecation_of(fields), vec![None, None], "{fields}");
+        }
+    }
+
+    #[test]
+    fn test_malformed_discontinuation_fields_are_no_finding_and_keep_the_version_list() {
+        for fields in [
+            r#""isDiscontinued": "yes","#,
+            r#""isDiscontinued": {"a": 1},"#,
+            r#""isDiscontinued": 1,"#,
+            r#""isDiscontinued": null,"#,
+        ] {
+            assert_eq!(deprecation_of(fields), vec![None, None], "{fields}");
+        }
+        assert_eq!(
+            deprecation_of(r#""isDiscontinued": true, "replacedBy": 5,"#),
+            vec![Some(deprecation(None)); 2]
+        );
+    }
+
+    #[test]
+    fn test_discontinued_versions_share_one_allocation() {
+        let json = r#"{"name": "p", "latest": {"version": "1.1.0"}, "isDiscontinued": true,
+            "versions": [{"version": "1.0.0"}, {"version": "1.1.0"}]}"#;
+        let versions = parse_versions_response(json.as_bytes()).unwrap();
+        let (first, second) = (
+            versions[0].deprecation.as_ref().unwrap(),
+            versions[1].deprecation.as_ref().unwrap(),
+        );
+        assert!(Arc::ptr_eq(first, second));
     }
 
     /// #1687: the newest `+N` build revision must sort first so it is selected as latest.
@@ -796,6 +929,7 @@ mod tests {
             version: "1.0.0".into(),
             retracted: true,
             published_at: None,
+            deprecation: None,
         };
         assert_eq!(ver.version_string(), "1.0.0");
         assert!(ver.removal_status().blocks_resolution());
@@ -829,11 +963,13 @@ mod tests {
                     version: "2.0.0".into(),
                     retracted: true,
                     published_at: None,
+                    deprecation: None,
                 }),
                 Box::new(DartVersion {
                     version: "1.0.0".into(),
                     retracted: false,
                     published_at: None,
+                    deprecation: None,
                 }),
             ];
             req: "*";
@@ -857,11 +993,13 @@ mod tests {
                 version: "2.0.0".into(),
                 retracted: true,
                 published_at: None,
+                deprecation: None,
             }),
             Box::new(DartVersion {
                 version: "1.0.0".into(),
                 retracted: true,
                 published_at: None,
+                deprecation: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -882,11 +1020,13 @@ mod tests {
                 version: "2.0.0-beta.1".into(),
                 retracted: false,
                 published_at: None,
+                deprecation: None,
             }),
             Box::new(DartVersion {
                 version: "1.0.0-alpha.1".into(),
                 retracted: false,
                 published_at: None,
+                deprecation: None,
             }),
         ];
         let req = VersionReq::new("*");

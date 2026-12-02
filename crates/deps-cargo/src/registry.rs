@@ -395,7 +395,7 @@ impl deps_core::Registry for SparseIndexClient {
 /// The value behind `CargoEcosystem::registry` (formerly a bare
 /// [`CratesIoRegistry`]). [`deps_core::Registry::get_versions`]/`get_latest_matching`/`search`
 /// (the source-blind trait methods) always mean crates.io, matching pre-1a behavior exactly
-/// (spec NFR-008); only the source-aware `get_versions_from`/`get_latest_matching_from`
+/// (spec NFR-008); only the source-aware `fetch_versions`/`get_latest_matching_from`
 /// entry points route to an alternate index, and only for a
 /// [`DependencySource::AlternateRegistry`] source.
 ///
@@ -614,6 +614,10 @@ impl CargoRegistry {
 }
 
 impl deps_core::Registry for CargoRegistry {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the base `get_versions` impl itself, forwarding to the inner registry's base method"
+    )]
     fn get_versions<'a>(
         &'a self,
         name: &'a PackageName,
@@ -621,23 +625,13 @@ impl deps_core::Registry for CargoRegistry {
         deps_core::Registry::get_versions(&self.crates_io, name)
     }
 
-    fn get_versions_with<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a PackageName,
-        freshness: deps_core::freshness::FreshnessSettings,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
-        deps_core::Registry::get_versions_with(&self.crates_io, name, freshness)
-    }
-
-    fn get_versions_from<'a>(
-        &'a self,
-        name: &'a PackageName,
-        source: &'a DependencySource,
-        freshness: deps_core::freshness::FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
         Box::pin(async move {
             let versions = self
-                .get_versions_for_source(name, source, freshness)
+                .get_versions_for_source(query.name, query.source, query.freshness)
                 .await?;
             Ok(versions
                 .into_iter()
@@ -898,11 +892,13 @@ mod tests {
         };
         let name = PackageName::new("internal-crate");
         let result = registry
-            .get_versions_from(
-                &name,
-                &source,
-                deps_core::freshness::FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &name,
+                source: &source,
+                freshness: deps_core::freshness::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
         assert_matches!(result.err(), Some(DepsError::PackageNotFound { .. }));
     }
@@ -915,7 +911,7 @@ mod tests {
     }
 
     /// The gate keys its breaker on `endpoint_for`, which must follow the same route
-    /// `get_versions_from` takes: crates.io by default and for an unregistered verified mirror,
+    /// `fetch_versions` takes: crates.io by default and for an unregistered verified mirror,
     /// the registered client's own index otherwise.
     #[test]
     fn test_endpoint_for_follows_the_dispatch_route() {
@@ -1060,11 +1056,11 @@ mod tests {
         mock.assert_async().await;
     }
 
-    /// Issue #588 critic M10: `get_versions_from` must not silently drop `freshness` for a
+    /// Issue #588 critic M10: `fetch_versions` must not silently drop `freshness` for a
     /// dependency routed through the default (plain crates.io) arm — a stub-registry test
     /// that ignores `source` (the plan's originally proposed shape) is precisely the class
     /// that would never catch this, since it never observes freshness at all. This asserts
-    /// against the real `CargoRegistry`/`CratesIoRegistry` call chain: `get_versions_from`
+    /// against the real `CargoRegistry`/`CratesIoRegistry` call chain: `fetch_versions`
     /// with a plain `Registry` source must reach the identical underlying fetch as
     /// `get_versions_with` for the same package and freshness setting.
     #[tokio::test]
@@ -1086,15 +1082,25 @@ mod tests {
         let freshness = deps_core::freshness::FreshnessSettings::default();
 
         let via_from = registry
-            .get_versions_from(&name, &DependencySource::Registry, freshness)
+            .fetch_versions(deps_core::VersionQuery {
+                name: &name,
+                source: &DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
-        let via_with = registry.get_versions_with(&name, freshness).await.unwrap();
+        let via_with = registry
+            .crates_io
+            .get_versions_with(name.as_str(), freshness)
+            .await
+            .unwrap();
 
         assert_eq!(via_from.len(), via_with.len());
         assert_eq!(
             via_from[0].version_string().as_str(),
-            via_with[0].version_string().as_str()
+            deps_core::Version::version_string(&via_with[0]).as_str()
         );
         mock.assert_async().await;
     }

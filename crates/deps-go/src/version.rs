@@ -217,7 +217,7 @@ pub fn try_compare_versions(a: &str, b: &str) -> Option<Ordering> {
     Some(strict_semver(a)?.cmp(&strict_semver(b)?))
 }
 
-fn strict_semver(version: &str) -> Option<semver::Version> {
+pub(crate) fn strict_semver(version: &str) -> Option<semver::Version> {
     let core = version.strip_suffix("+incompatible").unwrap_or(version);
     semver::Version::parse(core.strip_prefix('v')?)
         .ok()

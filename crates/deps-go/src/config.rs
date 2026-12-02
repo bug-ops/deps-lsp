@@ -1540,7 +1540,7 @@ pub fn resolve(cache: &GoEnvCache, policy: &RegistryAccessPolicy) -> GoEnvConfig
 /// [`GoParseContext::goenv_path`] instead of calling [`goenv_path`] itself.
 ///
 /// This is the seam `crate::parser::parse_go_mod_with_context` calls in production, and the
-/// way tests exercise the full parse -> resolve -> `register_alternate` -> `get_versions_from`
+/// way tests exercise the full parse -> resolve -> `register_alternate` -> `fetch_versions`
 /// path without depending on the real host `$GOENV`.
 #[must_use]
 pub fn resolve_with_context(ctx: &GoParseContext) -> GoEnvConfig {

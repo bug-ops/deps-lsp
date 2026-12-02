@@ -92,7 +92,7 @@ fn item(name: &str, current: &str, outcome: Outcome) -> PlannedUpdateItem {
         CurrentVersion::Resolved(ConcreteVersion::from(current)),
         outcome,
         vec![],
-        false,
+        crate::update::IgnoreRuleOverride::NotOverridden,
         None,
         None,
     )

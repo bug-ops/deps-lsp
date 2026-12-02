@@ -16,12 +16,6 @@ use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
 use tracing::Instrument;
 
-/// Ceiling on the GOSSIP pre-fetch's overall timeout, independent of the configured
-/// `fetch_timeout` — mirrors [`super::typosquat`]'s `TYPOSQUAT_PREFETCH_TIMEOUT_CEILING_SECS`
-/// exactly, bounding one document's whole batch call so a pathological manifest or a slow
-/// deps.dev response can't leave this background task running indefinitely.
-const GOSSIP_PREFETCH_TIMEOUT_CEILING_SECS: u64 = 30;
-
 /// Background pre-fetch of GOSSIP cooldown/low-usage findings for a document's declared
 /// dependencies (issue #1456, spec 072), gated on [`ServerState::gossip_checks`]
 /// (enabled and online) — checked here, before the document guard is even taken, so a
@@ -69,7 +63,6 @@ pub(crate) async fn run_gossip_prefetch(
 
     let Some(findings) = super::prefetch_support::bounded_prefetch_fetch(
         fetch_timeout,
-        GOSSIP_PREFETCH_TIMEOUT_CEILING_SECS,
         "GOSSIP",
         deps_core::lsp_helpers::fetch_gossip_findings_batch(
             ecosystem.ecosystem_id(),

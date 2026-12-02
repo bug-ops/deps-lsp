@@ -1669,7 +1669,7 @@ exclude github.com/bad/module v0.1.0
     }
 
     /// Integration test (issue #559 follow-up): the full parse -> resolve -> `register_alternate`
-    /// -> `get_versions_from` path, exercised end-to-end against a real fixture `$GOENV` file
+    /// -> `fetch_versions` path, exercised end-to-end against a real fixture `$GOENV` file
     /// via [`GoParseContext::goenv_path`] rather than the real host environment.
     #[tokio::test]
     async fn test_integration_parse_resolve_register_alternate_get_versions() {
@@ -1713,11 +1713,13 @@ exclude github.com/bad/module v0.1.0
 
         let source = result.dependencies[0].source.clone();
         let versions = registry
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
         assert_eq!(versions.len(), 1);

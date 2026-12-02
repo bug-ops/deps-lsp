@@ -68,9 +68,12 @@ pub struct PinNoun {
 /// - the formatter's rewrite would be a no-op
 ///   ([`UnplannableReason::NoOpRewrite`](crate::edit::UnplannableReason::NoOpRewrite)).
 ///
-/// A dependency that is one of several constraints of one package
-/// ([`UpdateCandidate::OneOfMultipleConstraints`](crate::edit::UpdateCandidate::OneOfMultipleConstraints))
-/// is likewise neither counted nor edited.
+/// A dependency that is reported but never written
+/// ([`UpdateCandidate::ReportOnly`](crate::edit::UpdateCandidate::ReportOnly): one of several
+/// constraints of one package, or a peer requirement) is likewise neither counted nor edited.
+///
+/// Only updates within `scope` are returned ([`crate::edit::UpdateScope`]); an update whose size
+/// cannot be determined is left out of every scope except [`UpdateScope::All`](crate::edit::UpdateScope::All).
 ///
 /// Accepted edits are sorted by start position; a later edit whose start falls before the
 /// previous edit's end (an overlap — a `WorkspaceEdit` protocol violation) is dropped with
@@ -168,6 +171,7 @@ pub struct PinNoun {
 ///     deps_core::FreshnessSettings::Disabled,
 ///     &MockFormatter,
 ///     &|_: &str| None,
+///     deps_core::edit::UpdateScope::All,
 /// );
 ///
 /// assert_eq!(edits.len(), 1);
@@ -180,6 +184,7 @@ pub fn collect_update_all_edits<P, F>(
     freshness: crate::freshness::FreshnessSettings,
     formatter: &F,
     reparse: &dyn crate::edit::ManifestReparse,
+    scope: crate::edit::UpdateScope,
 ) -> Vec<TextEdit>
 where
     P: TypedParseResult,
@@ -195,6 +200,7 @@ where
         freshness,
         formatter,
         reparse,
+        scope,
     )
     .into_iter()
     .filter(|planned| {
@@ -245,10 +251,49 @@ impl crate::edit::EditSpan for TextEdit {
 /// ```
 #[must_use]
 pub fn update_all_lens(count: usize, uri: &url::Url, command_id: &str) -> Option<CodeLens> {
-    let title = match count {
+    update_scope_lens(crate::edit::UpdateScope::All, count, uri, command_id)
+}
+
+/// Zero or one "Update N outdated" lens limited to `scope`, bound to `command_id`.
+///
+/// The title names the scope unless it is [`UpdateScope::All`](crate::edit::UpdateScope::All),
+/// whose lens is exactly [`update_all_lens`]. The command receives `scope` as an argument next
+/// to the URI so it plans the same edits the `count` was taken from; the `All` lens carries no
+/// scope argument.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::edit::UpdateScope;
+/// use deps_core::lsp_helpers::update_scope_lens;
+///
+/// let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
+/// assert!(update_scope_lens(UpdateScope::Patch, 0, &uri, "cmd").is_none());
+///
+/// let lens = update_scope_lens(UpdateScope::Patch, 2, &uri, "cmd").unwrap();
+/// assert_eq!(
+///     lens.command.unwrap().title,
+///     "Update 2 outdated dependencies (patch only)"
+/// );
+/// ```
+#[must_use]
+pub fn update_scope_lens(
+    scope: crate::edit::UpdateScope,
+    count: usize,
+    uri: &url::Url,
+    command_id: &str,
+) -> Option<CodeLens> {
+    let noun = match count {
         0 => return None,
         1 => "Update 1 outdated dependency".to_string(),
         _ => format!("Update {count} outdated dependencies"),
+    };
+    let (title, argument) = match scope_qualifier(scope) {
+        None => (noun, serde_json::json!({ "uri": uri.as_str() })),
+        Some(qualifier) => (
+            format!("{noun} ({qualifier})"),
+            serde_json::json!({ "uri": uri.as_str(), "scope": scope }),
+        ),
     };
 
     Some(CodeLens {
@@ -256,10 +301,22 @@ pub fn update_all_lens(count: usize, uri: &url::Url, command_id: &str) -> Option
         command: Some(Command {
             title,
             command: command_id.to_string(),
-            arguments: Some(vec![serde_json::json!({ "uri": uri.as_str() })]),
+            arguments: Some(vec![argument]),
         }),
         data: None,
     })
+}
+
+/// What a lens title says about `scope`, `None` for the unrestricted one.
+const fn scope_qualifier(scope: crate::edit::UpdateScope) -> Option<&'static str> {
+    use crate::edit::UpdateScope;
+
+    match scope {
+        UpdateScope::All => None,
+        UpdateScope::Patch => Some("patch only"),
+        UpdateScope::MinorAndPatch => Some("minor and patch"),
+        UpdateScope::Major => Some("major only"),
+    }
 }
 
 /// Zero or one lens for the bulk "Pin N {noun} to commit SHA" command, from an
@@ -328,12 +385,16 @@ mod tests {
             name: PackageName,
             version_req: Option<VersionReq>,
             version_range: Option<Range>,
+            kind: Option<crate::DependencyKind>,
         }
 
         crate::impl_unprobed_dependency!(UaeDep);
         impl Dependency for UaeDep {
             fn name(&self) -> &PackageName {
                 &self.name
+            }
+            fn kind(&self) -> Option<crate::DependencyKind> {
+                self.kind
             }
             fn name_range(&self) -> crate::position::Range {
                 Range::default().into()
@@ -382,7 +443,107 @@ mod tests {
                 name: PackageName::new(name),
                 version_req: req.map(VersionReq::new),
                 version_range: vr,
+                kind: None,
             }
+        }
+
+        fn peer_dep(name: &str, req: &str, vr: Range) -> UaeDep {
+            UaeDep {
+                kind: Some(crate::DependencyKind::Peer),
+                ..dep(name, Some(req), Some(vr))
+            }
+        }
+
+        fn bulk_edits(
+            pr: &UaeParseResult,
+            content: &str,
+            cached: &HashMap<NormalizedName, PackageVersions>,
+            scope: crate::edit::UpdateScope,
+        ) -> Vec<TextEdit> {
+            let resolved = HashMap::new();
+            collect_update_all_edits(
+                pr,
+                content,
+                VersionData::new(cached, &resolved),
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER.for_dependency(),
+                &|_: &str| None,
+                scope,
+            )
+        }
+
+        #[test]
+        fn a_peer_requirement_is_never_a_bulk_edit() {
+            let content = "vite = \"^3.0.0\"\nvite = \"^4.0.0\"\n";
+            let pr = parse_result(vec![
+                peer_dep("vite", "^3.0.0", range(0, 8, 0, 14)),
+                dep("vite", Some("^4.0.0"), Some(range(1, 8, 1, 14))),
+            ]);
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("vite"),
+                PackageVersions::latest_only("8.4.1"),
+            );
+            let edits = bulk_edits(&pr, content, &cached, crate::edit::UpdateScope::All);
+            assert_eq!(edits.len(), 1, "{edits:?}");
+            assert_eq!(edits[0].range, range(1, 8, 1, 14));
+        }
+
+        #[test]
+        fn a_peer_requirement_is_reported_not_planned() {
+            use crate::edit::{ReportOnlyReason, UpdateCandidate, collect_update_candidates};
+
+            let content = "vite = \"^3.0.0\"\n";
+            let pr = parse_result(vec![peer_dep("vite", "^3.0.0", range(0, 8, 0, 14))]);
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("vite"),
+                PackageVersions::latest_only("8.4.1"),
+            );
+            let resolved = HashMap::new();
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                VersionData::new(&cached, &resolved),
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER.for_dependency(),
+            );
+            let [UpdateCandidate::ReportOnly { reason, target, .. }] = candidates.as_slice() else {
+                panic!("expected one report-only candidate, got {candidates:?}");
+            };
+            assert_eq!(*reason, ReportOnlyReason::PeerRange);
+            assert_eq!(target.as_str(), "8.4.1");
+        }
+
+        #[test]
+        fn a_scoped_edit_set_is_a_subset_of_the_unscoped_one() {
+            use crate::edit::UpdateScope;
+
+            let content = "a = \"1.0.0\"\nb = \"1.0.0\"\n";
+            let pr = parse_result(vec![
+                dep("a", Some("1.0.0"), Some(range(0, 5, 0, 10))),
+                dep("b", Some("1.0.0"), Some(range(1, 5, 1, 10))),
+            ]);
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("a"),
+                PackageVersions::latest_only("1.0.7"),
+            );
+            cached.insert(
+                NormalizedName::for_test("b"),
+                PackageVersions::latest_only("2.0.0"),
+            );
+            let counts: Vec<_> = [
+                UpdateScope::All,
+                UpdateScope::Patch,
+                UpdateScope::MinorAndPatch,
+                UpdateScope::Major,
+            ]
+            .map(|scope| bulk_edits(&pr, content, &cached, scope).len())
+            .into();
+            // Without a lock file the in-use version is unknown for a range requirement, so
+            // neither update can be classified: only `All` writes them.
+            assert_eq!(counts, [2, 0, 0, 0]);
         }
 
         fn parse_result(deps: Vec<UaeDep>) -> UaeParseResult {
@@ -456,6 +617,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
 
@@ -489,6 +651,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(edits.len(), 2);
             assert_eq!(edits[0].range, range(0, 9, 0, 14));
@@ -528,6 +691,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             let lens = update_all_lens(edits.len(), pr.uri(), "deps-lsp.updateAllOutdated")
                 .expect("a lens for one edit");
@@ -555,6 +719,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
         }
@@ -580,6 +745,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(
                 edits.is_empty(),
@@ -605,6 +771,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
         }
@@ -629,6 +796,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(
                 edits.is_empty(),
@@ -654,6 +822,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
         }
@@ -678,6 +847,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
         }
@@ -702,6 +872,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
         }
@@ -727,6 +898,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &FloorFormatter,
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(edits.len(), 1);
             assert_eq!(edits[0].new_text, "1.0.0-forced");
@@ -796,6 +968,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &NoOpFormatter,
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(edits.is_empty());
         }
@@ -824,6 +997,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(
                 edits.is_empty(),
@@ -855,6 +1029,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(edits.len(), 1, "whitespace-only divergence must not skip");
         }
@@ -883,6 +1058,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(
                 edits.len(),
@@ -916,6 +1092,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(
                 edits.len(),
@@ -948,6 +1125,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(
                 edits.len(),
@@ -980,6 +1158,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(
                 edits.len(),
@@ -1012,6 +1191,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert!(
                 edits.is_empty(),
@@ -1048,6 +1228,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             let diagnostics = generate_diagnostics_from_cache(
                 &pr,
@@ -1094,6 +1275,7 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &MOCK_FORMATTER.for_dependency(),
                 &|_: &str| None,
+                crate::edit::UpdateScope::All,
             );
             assert_eq!(edits.len(), 1, "the overlapping later edit must be dropped");
         }

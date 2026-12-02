@@ -2491,9 +2491,12 @@ pub(crate) enum DocumentUnavailable {
     /// A statically routed file was not loaded because `cold_start.enabled` is off: user
     /// configuration, not a load failure.
     ColdStartDisabled,
-    /// A statically routed file could not be loaded (rate-limited, unreadable, rejected), or an
-    /// open that owns the URI has not landed yet.
+    /// A statically routed file could not be loaded (rate-limited, unreadable, rejected).
     NotLoaded,
+    /// An open or cold start of this document is still in flight and the document is not tracked
+    /// yet. Not a failure: the reservation is shared, so the in-flight load can be a `didOpen` or
+    /// another handler's concurrent cold start.
+    LoadInFlight,
 }
 
 /// Ensures a document is loaded in state; see `load_document` for the typed reason a load can
@@ -2582,8 +2585,11 @@ pub(crate) async fn load_document(
     // and a `didClose` cancels it, so the disk content can neither overwrite the editor's nor
     // resurrect a closed document (#2036). `None`: an open already owns this URI.
     let Some(reservation) = state.try_reserve_cold_start(uri) else {
-        tracing::debug!("Open in flight, skipping cold start: {:?}", uri);
-        return require_loaded(&state, uri);
+        tracing::debug!(
+            "An open or cold start is in flight, skipping cold start: {:?}",
+            uri
+        );
+        return require_loaded(&state, uri).map_err(|_| DocumentUnavailable::LoadInFlight);
     };
 
     let Some(domain_uri) = crate::lsp_types_interop::from_lsp_uri(uri) else {
@@ -2960,6 +2966,10 @@ mod commit_lineage_tests;
 #[cfg(all(test, feature = "gradle"))]
 #[path = "lifecycle_reroute_tests.rs"]
 mod reroute_tests;
+
+#[cfg(test)]
+#[path = "lifecycle_load_in_flight_tests.rs"]
+mod load_in_flight_tests;
 
 #[cfg(all(test, feature = "npm"))]
 #[path = "lifecycle_open_window_tests.rs"]

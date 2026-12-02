@@ -211,7 +211,7 @@ async fn mixed_child_main() {
                 CurrentVersion::Resolved(ConcreteVersion::from(current)),
                 outcome,
                 vec![],
-                false,
+                deps_cli::update::IgnoreRuleOverride::NotOverridden,
                 None,
                 None,
             )

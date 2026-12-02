@@ -50,6 +50,23 @@ target, unless your requirement itself asks for a pre-release. A pin that is alr
 release, such as `==2.1.0.dev1`, is kept unless it is yanked; see
 [Pins Ahead of the Latest Release](../cross-ecosystem/version-diagnostics.md#pins-ahead-of-the-latest-release).
 
+## Deprecated and Archived Projects
+
+A project can declare a lifecycle status (PEP 792 `project-status`) in the index response. `deprecated`
+and `archived` projects get the
+[package deprecation diagnostic](../cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
+(severity from `diagnostics.deprecated_severity`) and a `### Deprecated` hover section, for every version
+of the project:
+
+| `project-status` | Finding |
+|---|---|
+| `deprecated` | the project's own `reason`, when given |
+| `archived` | `project archived`, followed by the reason when given |
+| `active`, `quarantined`, an unknown value, or a malformed field | none |
+
+PEP 792 names no successor, so no `Replace with` quick fix is offered for PyPI. The finding is separate
+from PEP 592 yanked releases.
+
 ## Poetry Version Requirements
 
 Poetry's own spellings are read as version ranges, so a requirement that already admits the latest

@@ -22,7 +22,7 @@ related:
 > [!info] References
 > **Spec**: [[spec]]. Crates: `deps-npm` (almost everything), `deps-core` (one nested-JSON helper), `deps-cli` and `deps-lsp` (conformance pin and tests only). Docs: book `npm.md` via `tech-writer`.
 >
-> Unresolved `[NEEDS CLARIFICATION]` markers from the spec are carried into section 11 (non-interactive run); decisions D-3 to D-5 below are proposals pending those probes.
+> All spec clarifications are resolved (2026-12-02); decisions D-3 to D-5 are confirmed. The D-4 Bun probe is done and recorded in spec FR-007.
 
 ## 1. Architecture
 
@@ -63,13 +63,13 @@ graph TD
 |----|----------|--------|-----------|------------------------|
 | D-1 | Routing | One ecosystem, three formats. Add `.yarnrc.yml` to npm `manifest_filenames()`; `NpmManifestKind` gains `YarnRc`; no new `EcosystemId` | 078 D-1 precedent; a second `Ecosystem` forces a new `EcosystemId` arm everywhere and duplicates registry and formatter wiring | Separate `deps-yarn`/`deps-bun` crates (rejected: same registry, same formatter, same semver) |
 | D-2 | Definition kind | Exhaustive `CatalogSource { PnpmWorkspace, YarnRc, PackageJson }`, stored in the cached definition and on `CatalogOrigin` | NFR-MNT-002; messages and `related_information` name the right file; adding a manager breaks every match at compile time | Strings or bool flags (rejected: type-safety rule) |
-| D-3 | Several kinds in one directory | Lock file decides (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock`/`bun.lockb`, reusing the lock-file location logic of `native.rs::locate_root`/`lock_root`); with no deciding lock file the precedence is pnpm > Yarn > Bun. Proposal pending spec FR-002 | Extends the existing `lockless_manager` probe order (pnpm then bun then npm); a real project has one manager | Report ambiguity as a defect (rejected: noisy for transitional repos); consult all kinds and merge (rejected: shows versions no manager resolves, the 078 argument against merging) |
-| D-4 | Bun double definition | Proposal: treat top-level `catalog(s)` and `workspaces.catalog(s)` as two sites of the same catalog and, if both define the same dependency name in the same catalog, resolve by the manager's rule once probed. Until the probe, a same-name conflict resolves to `workspaces.*` and both entries stay located (FR-015). Pending spec FR-007 | Bun docs show both layouts but no precedence; Version Lens supports both | Merge silently; report a defect like pnpm (both depend on the probe) |
-| D-5 | Yarn `catalogs.default` | Proposal: accept `catalogs.default` as a synonym of `catalog:` and reuse `ConfigDefect::DuplicateDefaultCatalog` only if the probe shows Yarn rejects it; otherwise ignore the key silently. Pending spec FR-008 | Keeps one parser; defect only where the manager has it | Fail closed (rejected without evidence) |
+| D-3 | Several kinds in one directory | Lock file decides (`pnpm-lock.yaml`, `yarn.lock`, `bun.lock`/`bun.lockb`, reusing the lock-file location logic of `native.rs::locate_root`/`lock_root`); with no deciding lock file the precedence is pnpm > Yarn > Bun. Confirmed 2026-12-02 (spec FR-002) | Extends the existing `lockless_manager` probe order (pnpm then bun then npm); a real project has one manager | Report ambiguity as a defect (rejected: noisy for transitional repos); consult all kinds and merge (rejected: shows versions no manager resolves, the 078 argument against merging) |
+| D-4 | Bun double definition | Confirmed by live bun 1.4.5 probe: treat top-level `catalog(s)` and `workspaces.catalog(s)` as two sites of the same catalog and, if both define the same dependency name in the same catalog, Bun's rule is whole-object per definition site: when `workspaces` is an object declaring `catalog`/`catalogs`, only `workspaces.*` defines catalogs and all top-level `catalog`/`catalogs` are ignored (not per entry or per name); otherwise the top-level fields apply. Shadowed top-level entries stay located and checked as dependencies (FR-015) but are not used for resolution; no defect (spec FR-007) | Bun docs show both layouts but no precedence; Version Lens supports both | Merge silently; report a defect like pnpm (both depend on the probe) |
+| D-5 | Yarn `catalogs.default` | Decision: accept `catalogs.default` as a silent synonym of `catalog:`; no duplicate-default defect (spec FR-008) | Keeps one parser; defect only where the manager has it | Fail closed (rejected without evidence) |
 | D-6 | Where Bun entries come from | `parse_package_json_with_context` additionally reads the four JSON locations when the document is a root package.json and emits `NpmDependencyOrigin::CatalogEntry`; no new file kind for Bun | Bun's definition site is the same file as the manifest; one parse, one cache entry per document | A `BunRoot` manifest kind (rejected: a package.json is always a package.json, two parsers on one file) |
 | D-7 | Resolution cache | Generalize `PnpmWorkspaceCache` to a `CatalogDefinitionCache` over `MtimeFileCache<CatalogDefinition>` keyed by path, with the parser chosen from the path's `CatalogSource` | NFR-PERF-001; reuses the capped, mtime-gated primitive; one cache for all three kinds | Three caches (rejected: DRY) |
 | D-8 | Message text | `NoWorkspaceFile` keeps its name but its message names all three sites (FR-009); `MalformedWorkspaceFile` and the unknown-catalog / missing-entry messages name the file kind from `CatalogOrigin::source` | Additive: `CatalogOrigin` is `#[non_exhaustive]`, variants unchanged, so no public break beyond message text | Rename variants to `NoCatalogDefinition` (rejected unless review prefers it: public `#[non_exhaustive]` enum rename needs a CHANGELOG `### Breaking`) |
-| D-9 | package.json refresh | Prefer a restricted refresh over blanket `package.json` as a `Subtree` watched config; see risk R-3 and spec FR-019 | A blanket watch re-parses every package.json on every package.json save | Pull-only refresh (046 FR-007 contract) as the minimum fallback |
+| D-9 | package.json refresh | `package.json` is not a watched config; referencing documents refresh on pull (046 FR-007); `.yarnrc.yml` is a watched config (`RewritesRequirements`) (spec FR-019) | A blanket watch re-parses every package.json on every package.json save | Pull-only refresh (046 FR-007 contract) as the minimum fallback |
 
 ## 2. Project Structure
 
@@ -125,7 +125,7 @@ enum YamlCatalogFlavor { Pnpm, Yarn }   // Pnpm reads packages:/overrides:; Yarn
 
 `NpmDependencyOrigin::CatalogEntry { id, site }` is unchanged. The definition file of an entry is implied by the document kind (and by `CatalogSource` on the reference side), so no new origin variant is needed and the exhaustive matches keep their shape; the only new arms are the added `CatalogSite` variants.
 
-`ConfigDefect` gains no variant unless the D-4 or D-5 probes prove a Bun or Yarn duplicate-default rule. `CatalogOutcome` gains no variant.
+`ConfigDefect` gains no variant (D-5 decided: no Yarn duplicate-default defect; D-4 fallback reports no defect). `CatalogOutcome` gains no variant.
 
 ### Migrations
 
@@ -206,23 +206,23 @@ Constitution is not yet created in this project (`specs/constitution.md` is refe
 
 | Risk | Impact | Probability | Mitigation |
 |------|--------|-------------|------------|
-| Bun top-level vs `workspaces` precedence unknown (spec FR-007, D-4) | high | med | probe Bun 1.4.5 live before implementing; ship the conservative same-name rule and locate both entries |
-| Yarn `catalogs.default` / duplicate-default behavior unknown (FR-008, D-5) | med | med | probe `yarn install` 4.10+; default to silent acceptance, no new defect kind |
+| Bun top-level vs `workspaces` precedence (spec FR-007, D-4) | med | low | probed live (bun 1.4.5): whole-object `workspaces.*` wins; shadowed entries located, not resolved against; regression test per probe case |
+| Yarn `catalogs.default` behavior differs from the decided silent synonym (FR-008, D-5) | low | med | decided: silent acceptance, no new defect kind; a live Yarn gate confirms |
 | `.yarnrc.yml` as a manifest changes file-open behavior for every Yarn user (new diagnostics source) | med | med | silent when no `catalog`/`catalogs`; FR-022 test; release-age parsing untouched |
-| package.json as watched config re-parses all package.json on each save (FR-019, D-9) | med | med | restrict the refresh to documents that resolved a `catalog:` reference; fall back to pull-only refresh |
+| Stale diagnostics in referencing documents after a root `package.json` catalog edit (FR-019, D-9) | low | med | decided: `package.json` is not watched; pull refresh (046 FR-007); `.yarnrc.yml` is watched |
 | `lockless_manager`/precedence disagrees with the real manager in transitional repos (D-3) | low | med | lock file decides first; document the rule in the book; message names the file kind used |
 | Walk stops at an unrelated nested package.json that declares its own `catalog` (nearest-wins) | low | low | spec edge case; same nearest-ancestor stance as pnpm; documented |
 | `catalog:` value inside Bun `overrides` unresolved (out of scope) | low | med | explicit out-of-scope item and follow-up issue |
 | Public rename of `PnpmWorkspaceConfig`/cache | low | med | keep names or record under `### Breaking`; decide in review |
 | In-use version attribution for Bun/Yarn entries is heuristic (FR-017) | low | med | show no version rather than a guessed one |
 
-Open items carried from the spec (8 `[NEEDS CLARIFICATION]`): tie-break precedence, Bun double definition, Yarn `catalogs.default`, lock attribution, watched-config strategy, nested-layout root rule for Bun, Yarn rc discovery (nearest vs merged), Yarn protocol prefixes. The first five are probed live in the first implementation task; none blocks the reference-side generalization (US-001, US-006).
+All 8 spec clarifications are resolved (spec section 9). The Bun double-definition probe (D-4) is done and recorded in spec FR-007.
 
 ## 12. Contracts
 
 | Item | Preconditions | Postconditions | Undefined behaviour |
 |------|---------------|----------------|---------------------|
-| `catalog::load(manifest_dir, cache)` | `manifest_dir` is `Some` only for a `file:` manifest | `None` when no ancestor directory (own directory included) holds any definition kind; otherwise the definition of the nearest such directory, kind chosen per FR-002; an unreadable or non-regular candidate file yields a defective definition with `ConfigDefect::Malformed`, never `None`; no probe outside the repository scope | a directory holding several kinds with no lock file and an unspecified precedence (until D-3 is confirmed) |
+| `catalog::load(manifest_dir, cache)` | `manifest_dir` is `Some` only for a `file:` manifest | `None` when no ancestor directory (own directory included) holds any definition kind; otherwise the definition of the nearest such directory, kind chosen per FR-002; an unreadable or non-regular candidate file yields a defective definition with `ConfigDefect::Malformed`, never `None`; no probe outside the repository scope | none for several kinds without a lock file (pnpm > Yarn > Bun, D-3) |
 | `catalog::apply(deps, config)` | `deps` come from one `package.json` parse; `config` is `load`'s result | every dependency whose raw requirement starts with `catalog:` ends with a `CatalogOrigin` and, unless `Resolved`, an unset `version_req` with its range retained; `CatalogOrigin::source` is `Some` iff a definition was found | `npm:<pkg>@catalog:<name>` combination form (unchanged, out of scope) |
 | `package_catalog::read` | content already passed the JSON depth bound; `ast` parsed from the same content | returns entries for each declared site in document order, each with typed `CatalogId`, site, key range, and version range only for string values; a non-object `catalog`/`catalogs` marks that definition malformed; `workspaces` of array type contributes nothing; `null` is absent | duplicate keys beyond last-wins; extremely large objects past the dependency budget (truncated with notice) |
 | `JsonAst::nested_section(path)` | `path` non-empty | `Some` only when every segment resolves to an object (last key wins at each level, as `find_last_prop`); positions identical in shape to `JsonAst::section` | an empty `path` (returns `None`) |

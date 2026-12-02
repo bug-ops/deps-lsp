@@ -6,7 +6,7 @@
 //! entirely, then missing the `get_latest_matching`/`get_latest_matching_from`
 //! fallback paths hover and the background fetch use when the list-based "latest" pick
 //! fails. This file exists specifically so that class of gap cannot recur silently: it
-//! exercises `get_versions_from` AND `get_latest_matching_from` against a mocked
+//! exercises `fetch_versions` AND `get_latest_matching_from` against a mocked
 //! alternate index, not only the happy-path version list.
 //!
 //! Note on the hover-fallback/background-fetch-mirror *conditional branch* specifically:
@@ -47,7 +47,7 @@ fn test_index(raw: &str) -> deps_cargo::config::RegistryIndex {
 }
 
 /// FR-001: `Registry::get_versions`/`get_versions_with`'s source-aware counterpart,
-/// `get_versions_from`, routes an `AlternateRegistry` source to the alternate index — the
+/// `fetch_versions`, routes an `AlternateRegistry` source to the alternate index — the
 /// happy path every design round already covered, kept here as the baseline the other
 /// tests in this file build on.
 #[tokio::test]
@@ -71,7 +71,13 @@ async fn test_get_versions_from_routes_to_alternate_index() {
     };
     let name = PackageName::new("internal-crate");
     let versions = registry
-        .get_versions_from(&name, &source, FreshnessSettings::default())
+        .fetch_versions(deps_core::VersionQuery {
+            name: &name,
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
         .expect("alternate registry fetch must succeed");
 
@@ -85,7 +91,7 @@ async fn test_get_versions_from_routes_to_alternate_index() {
 /// fallback call — also routes an `AlternateRegistry` source to the alternate index, not
 /// silently falling through to crates.io. This is the specific method the design review
 /// found missing from the routing enumeration twice; asserted independently from
-/// `get_versions_from` above so a regression narrowing routing back to only the
+/// `fetch_versions` above so a regression narrowing routing back to only the
 /// happy-path method is caught here.
 #[tokio::test]
 async fn test_get_latest_matching_from_routes_to_alternate_index() {
@@ -215,7 +221,13 @@ async fn test_authenticated_alternate_registry_sends_authorization_header() {
     };
     let name = PackageName::new("internal-crate");
     let versions = registry
-        .get_versions_from(&name, &source, FreshnessSettings::default())
+        .fetch_versions(deps_core::VersionQuery {
+            name: &name,
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
         .expect("authenticated alternate registry fetch must succeed");
 
@@ -280,7 +292,13 @@ async fn test_end_to_end_parse_register_and_fetch() {
         mirrors_public_registry: *mirrors_public_registry,
     };
     let versions = registry
-        .get_versions_from(&dep.name, &source, FreshnessSettings::default())
+        .fetch_versions(deps_core::VersionQuery {
+            name: &dep.name,
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
         .expect("end-to-end alternate registry fetch must succeed");
 
@@ -303,7 +321,13 @@ async fn test_unregistered_alternate_index_never_falls_back_to_crates_io() {
     let name = PackageName::new("internal-crate");
 
     let result = registry
-        .get_versions_from(&name, &source, FreshnessSettings::default())
+        .fetch_versions(deps_core::VersionQuery {
+            name: &name,
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await;
     assert!(
         result.is_err(),

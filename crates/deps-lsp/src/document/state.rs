@@ -396,6 +396,7 @@ impl std::fmt::Debug for OpenReservation<'_> {
 /// Marks a `didOpen` or `didChange` of one URI as being handled, from the moment its version is
 /// recorded until the handler returns (committed or dropped); see
 /// [`ServerState::begin_received_change`].
+#[must_use = "dropping the guard ends the in-flight window at once"]
 pub(crate) struct InFlightChange<'a> {
     state: &'a ServerState,
     uri: Uri,
@@ -2331,23 +2332,27 @@ impl ServerState {
         self.cache.set_persistence(target);
     }
 
-    /// Records a version from `didOpen`/`didChange`; must run before the handler's first await,
-    /// so that any message dispatched afterwards observes it.
+    /// Records a received version without registering a handler as in flight: simulates a
+    /// received change whose handler is no longer in flight.
+    #[cfg(test)]
     pub(crate) fn record_received_version(&self, uri: &Uri, version: ReceivedVersion) {
         self.received_versions.insert(uri.clone(), version);
     }
 
-    /// Records `version` like [`Self::record_received_version`] and registers the calling
-    /// `didOpen`/`didChange` handler as in flight until the returned guard drops, so
-    /// [`Self::settle_pending_change`] can tell a change still being committed from one that was
-    /// dropped (#2281).
+    /// Records a version from `didOpen`/`didChange` and registers the calling handler as in
+    /// flight until the returned guard drops, so [`Self::settle_pending_change`] can tell a
+    /// change still being committed from one that was dropped (#2281).
+    ///
+    /// Must run before the handler's first await, so that any message dispatched afterwards
+    /// observes the version.
+    #[must_use = "dropping the guard ends the in-flight window at once"]
     pub(crate) fn begin_received_change(
         &self,
         uri: &Uri,
         version: ReceivedVersion,
     ) -> InFlightChange<'_> {
         *self.in_flight_changes.entry(uri.clone()).or_insert(0) += 1;
-        self.record_received_version(uri, version);
+        self.received_versions.insert(uri.clone(), version);
         InFlightChange {
             state: self,
             uri: uri.clone(),
@@ -2473,6 +2478,11 @@ impl ServerState {
             }
             DocumentUnavailable::ColdStartDisabled => {
                 tracing::debug!("Cold start disabled, document not loaded for {request}: {uri:?}");
+            }
+            DocumentUnavailable::LoadInFlight => {
+                tracing::debug!(
+                    "Document not tracked yet (open or cold start in flight) for {request}: {uri:?}"
+                );
             }
             DocumentUnavailable::NotLoaded if self.capture_open_epoch(uri).is_some() => {
                 tracing::debug!("Document not tracked yet (open in flight) for {request}: {uri:?}");

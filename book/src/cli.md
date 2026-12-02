@@ -441,6 +441,9 @@ deps-cli update --dry-run --format json Cargo.toml
 # Only OSV-Vulnerable dependencies, via their recommended fix (never plain "latest")
 deps-cli update --security-only Cargo.toml
 
+# Only patch-level updates (also: minor, major) — see "Selecting one semver level"
+deps-cli update --only patch Cargo.toml
+
 # Ignore rules only take effect from an explicit --config — see below
 deps-cli update --config deps.toml Cargo.toml
 ```
@@ -457,8 +460,8 @@ explicit choice.
 
 - **Default mode** targets every dependency `check` would report `outdated`, rewriting its
   declared requirement to the latest matching version (Poetry's
-  [multiple constraints](ecosystems/pypi.md#poetry-multiple-constraints) are reported, never
-  written, and a `go.mod`
+  [multiple constraints](ecosystems/pypi.md#poetry-multiple-constraints) and an npm
+  `peerDependencies` range are reported, never written, and a `go.mod`
   [replacement target](ecosystems/go.md#updating-a-replacement-target) is left alone without a
   report line) — **unless that version was published
   within `freshness.cooldown_secs` of now** (default: 3 days, Dependabot's own default), in
@@ -925,6 +928,43 @@ group is not defined. Every `applied` update outside the group is reported
 after planning, so a dependency outside the group whose OSV latest-version check fails still aborts
 the run (fail-closed). Groups are for splitting the update set into several runs, for instance one
 for `minor-patch` and one for the rest.
+
+### Selecting one semver level (`--only`)
+
+`--only <patch|minor|major>` writes only the updates of that size and leaves the rest of the plan
+in the report:
+
+```bash
+# Safe, small bumps first
+deps-cli update --only patch Cargo.toml
+
+# Minor and patch updates, no major
+deps-cli update --only minor Cargo.toml
+```
+
+| Value | Writes |
+|---|---|
+| `patch` | patch updates only |
+| `minor` | minor and patch updates |
+| `major` | major updates only |
+
+The size of an update is the difference between the version in use and the target. An exact pin
+(`1.2.3`) is classified without a lock file, because the pin is the version in use. A range
+requirement (`^1.2`) is classified only when the lock file has an entry for it; without one, its update
+size cannot be determined, so `--only` leaves it out instead of guessing.
+
+Every update that is not written is reported as `skipped` with one of these reasons, and none of them
+changes the exit code:
+
+| Reason | Meaning |
+|---|---|
+| `outside the version scope selected with --only` | the update is classified, but its size is not selected |
+| `left out by --only: the update type could not be determined` | no in-use version resolved for this requirement |
+| `a peer requirement lists the host versions the package supports` | an npm `peerDependencies` range, which bulk updates never rewrite (also reported without `--only`) |
+
+`--only` conflicts with `--security-only` (clap rejects the combination with an argument error).
+It combines with `--package`, `--group` and `--dry-run`. The editor offers the same split through
+[`code_lens.scoped_updates`](configuration.md).
 
 ### Opening a pull request (`--open-pr`)
 

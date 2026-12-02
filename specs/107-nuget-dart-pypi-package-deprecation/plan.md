@@ -19,7 +19,7 @@ related:
 
 > [!info] References
 > **Spec**: [[spec]]
-> Open `[NEEDS CLARIFICATION]` markers from the spec are carried into section 11; the choices below are stated defaults, not resolutions.
+> All spec clarifications are resolved (2026-12-02, [[spec#9. Open Questions]]); the choices below are confirmed decisions.
 
 ## 1. Architecture
 
@@ -155,7 +155,7 @@ Registry endpoints (no new hosts): NuGet `RegistrationsBaseUrl` index and pages 
 - Input validation: all bodies parsed with `parse_json_checked`; wire enums with explicit `Unknown`; empty/whitespace strings normalized to `None`.
 - Sensitive data / injection: `reason`, `message` go through `sanitize_advisory_text_for_diagnostic` (bidi/invisible stripping, length cap) and replacement through `sanitize_and_truncate_for_diagnostic` already inside `push_deprecation_diagnostic`; hover path uses its existing sanitization (verify, T-level test).
 - Typosquatting: replacement only from `alternatePackage.id` / `replacedBy`; `validate_package_name` gate; edit limited to the guarded name span. PyPI offers no action. Free-text `message`/`reason` is never parsed for names.
-- Alternate feeds: NuGet private feeds' registration pages are trusted only within their `TrustedPrefix`; a private feed may legitimately mark packages deprecated, so the finding is shown, but its replacement rewrite is the feed's claim, equal in trust to the feed's version data. [NEEDS CLARIFICATION: restrict the rename quick fix to public nuget.org via `source_is_public_registry_content`?]
+- Alternate feeds: NuGet private feeds' registration pages are trusted only within their `TrustedPrefix`; a private feed may legitimately mark packages deprecated, so the finding is shown, but the replacement is offered only for public nuget.org feeds (gated by `source_is_public_registry_content`); a private feed yields a `Deprecation` without a replacement (decided 2026-12-02).
 
 ## 7. Testing Strategy
 
@@ -174,7 +174,7 @@ Registry endpoints (no new hosts): NuGet `RegistrationsBaseUrl` index and pages 
 ## 8. Performance Considerations
 
 - Dart/PyPI: two extra serde fields on already-fetched bodies; one `Arc` allocation per response.
-- NuGet: no added request in the default config. With freshness disabled the registration walk now runs (D3), bounded to the recent-version window; `HttpCache` revalidates, so on the per-keystroke completion path this adds one concurrent conditional request that `tokio::join!` already overlaps with the flat-container fetch. Mitigation if measured as a regression: skip the walk on the completion path via the typed `RegistrationNeeds::Skip`. [NEEDS CLARIFICATION: measure completion latency with freshness disabled.]
+- NuGet: no added request in the default config. With freshness disabled the registration walk now runs (D3), bounded to the recent-version window; `HttpCache` revalidates, so on the per-keystroke completion path this adds one concurrent conditional request that `tokio::join!` already overlaps with the flat-container fetch. Completion latency with freshness disabled is measured by the tester; on a regression the walk is skipped on the completion path via the typed `RegistrationNeeds::Skip` (decided 2026-12-02).
 - NuGet window risk: the resolved latest pick may fall outside the walked window for packages with very long histories; result is no finding (conservative).
 
 ## 9. Rollout Plan
@@ -198,14 +198,14 @@ Single PR (no feature flag; additive, default WARNING severity, suppressible). S
 |------|--------|-------------|------------|
 | PEP 792 field names/values differ from assumption | med | med | live verify first; `Unknown` variant degrades safely |
 | NuGet `reasons` value set differs | low | med | `Unknown` variant, fixed text only |
-| Replace quick fix leaves an invalid version requirement | med | high | Open Question; same as Composer today; document in hover/book or rewrite version in a follow-up |
+| Replace quick fix leaves an invalid version requirement | med | high | decided: rewrite the package name only (Composer parity); document in hover/book |
 | Freshness-off completion latency (D3) | low | low | `RegistrationNeeds::Skip` on completion path |
-| Private-feed deprecation claims | low | low | sanitization; optional public-only rename gate (Open Question) |
+| Private-feed deprecation claims | low | low | sanitization; public-only rename gate (decided) |
 | Dart `isDiscontinued` is package-level but pub also has `isUnlisted` | low | low | ignore unlisted; no signal |
 | Version-list truncation hides deprecation for NuGet old versions | low | med | accepted; matches 011 "resolved pick" semantics |
-| PyPI `quarantined` ignored | med | low | explicit follow-up issue, not silently dropped |
+| PyPI `quarantined` ignored | med | low | decided: no finding here; separate follow-up issue (security, P3) |
 
-Carried open questions: see [[spec#9. Open Questions]] (issue number, `archived` semantics, `quarantined`, freshness-off NuGet, version rewrite on replace, PEP 792 reason key, NuGet reason values, deps.dev field names, private-feed rename gate, completion latency).
+Resolved clarifications: see [[spec#9. Open Questions]]. Remaining runtime steps: the live verification of the PEP 792 reason key and NuGet `reasons[]` values before implementation, and the completion-latency measurement by the tester.
 
 ## 12. Contracts
 

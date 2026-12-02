@@ -41,7 +41,29 @@ use crate::types::{
 };
 use crate::workspace_members::{PackageGlob, WorkspaceMembers};
 
-const FILE_LABEL: &str = "pnpm-workspace.yaml";
+/// Which YAML dialect of the shared catalog layout a document is read as.
+///
+/// `pnpm-workspace.yaml` and `.yarnrc.yml` define catalogs with the same `catalog:` /
+/// `catalogs.<name>:` shape, so one event parser serves both (spec 106 D-1). The flavor decides
+/// only what surrounds the catalogs: pnpm also reads `packages:` and `overrides:` and rejects a
+/// default catalog defined twice; Yarn reads catalogs only and treats `catalogs.default` as a
+/// silent synonym of `catalog:` (spec 106 FR-008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YamlCatalogFlavor {
+    /// `pnpm-workspace.yaml`.
+    Pnpm,
+    /// `.yarnrc.yml`.
+    Yarn,
+}
+
+impl YamlCatalogFlavor {
+    const fn file_label(self) -> &'static str {
+        match self {
+            Self::Pnpm => "pnpm-workspace.yaml",
+            Self::Yarn => ".yarnrc.yml",
+        }
+    }
+}
 
 /// Upper bound on anchored scalar text kept for alias resolution; anything longer is never a
 /// version range worth resolving.
@@ -113,6 +135,9 @@ pub(crate) struct WorkspaceDocument {
     pub(crate) package_globs_truncated: bool,
     /// The `overrides:` entries, kept apart so catalog resolution never sees them.
     pub(crate) overrides: Vec<OverrideEntry>,
+    /// Whether the root mapping has a `catalog` or `catalogs` key at all, which is what makes a
+    /// `.yarnrc.yml` a catalog definition (spec 106 FR-001).
+    pub(crate) declares_catalog: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +207,13 @@ struct RawOverride {
     value: RawValue,
 }
 
+/// Whether the root mapping has a `catalog` or `catalogs` key at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogKeys {
+    Absent,
+    Present,
+}
+
 struct Receiver {
     stack: Stack,
     anchors: ScalarAnchorTable<(TScalarStyle, Option<Tag>)>,
@@ -191,6 +223,7 @@ struct Receiver {
     packages: PackagesState,
     malformed: bool,
     top_level_catalog: bool,
+    catalog_keys: CatalogKeys,
     default_key: Option<MarkedScalar>,
 }
 
@@ -208,6 +241,7 @@ impl Receiver {
             packages: PackagesState::Absent,
             malformed: false,
             top_level_catalog: false,
+            catalog_keys: CatalogKeys::Absent,
             default_key: None,
         }
     }
@@ -379,6 +413,9 @@ impl Receiver {
                     "overrides" => PendingKey::Overrides,
                     _ => PendingKey::None,
                 };
+                if matches!(key, PendingKey::Catalog | PendingKey::Catalogs) {
+                    self.catalog_keys = CatalogKeys::Present;
+                }
                 self.stack.observe_key(key);
             }
             FrameRole::CatalogsSection
@@ -702,7 +739,7 @@ fn resolve_value(
     }
 }
 
-fn finalize(receiver: Receiver, content: &str) -> WorkspaceDocument {
+fn finalize(receiver: Receiver, content: &str, flavor: YamlCatalogFlavor) -> WorkspaceDocument {
     let table = LineOffsetTable::new(content);
     let (package_globs, package_globs_truncated) = match receiver.packages {
         PackagesState::Listed { globs, overflowed } => (
@@ -711,7 +748,7 @@ fn finalize(receiver: Receiver, content: &str) -> WorkspaceDocument {
         ),
         PackagesState::Absent | PackagesState::Wrong => (None, false),
     };
-    let overrides = if receiver.overrides_bad {
+    let overrides = if receiver.overrides_bad || flavor == YamlCatalogFlavor::Yarn {
         Vec::new()
     } else {
         receiver
@@ -732,9 +769,12 @@ fn finalize(receiver: Receiver, content: &str) -> WorkspaceDocument {
             package_globs,
             package_globs_truncated,
             overrides,
+            declares_catalog: receiver.catalog_keys == CatalogKeys::Present,
         };
     }
-    let duplicate = receiver.top_level_catalog && receiver.default_key.is_some();
+    let duplicate = flavor == YamlCatalogFlavor::Pnpm
+        && receiver.top_level_catalog
+        && receiver.default_key.is_some();
     let duplicate_default_key = duplicate
         .then(|| {
             receiver
@@ -761,6 +801,7 @@ fn finalize(receiver: Receiver, content: &str) -> WorkspaceDocument {
         package_globs,
         package_globs_truncated,
         overrides,
+        declares_catalog: receiver.catalog_keys == CatalogKeys::Present,
     }
 }
 
@@ -772,12 +813,25 @@ fn finalize(receiver: Receiver, content: &str) -> WorkspaceDocument {
 /// syntactically valid YAML. A syntactically valid document with a wrong-shaped section is
 /// `Ok` with [`ConfigDefect::Malformed`] instead.
 pub(crate) fn parse_workspace_document(content: &str) -> Result<WorkspaceDocument> {
-    deps_core::check_yaml_bounds(content, FILE_LABEL)?;
+    parse_workspace_document_as(content, YamlCatalogFlavor::Pnpm)
+}
+
+/// [`parse_workspace_document`] for an explicit [`YamlCatalogFlavor`].
+///
+/// # Errors
+///
+/// Same as [`parse_workspace_document`].
+pub(crate) fn parse_workspace_document_as(
+    content: &str,
+    flavor: YamlCatalogFlavor,
+) -> Result<WorkspaceDocument> {
+    let label = flavor.file_label();
+    deps_core::check_yaml_bounds(content, label)?;
     let mut receiver = Receiver::new();
     Parser::new_from_str(content)
         .load(&mut receiver, false)
-        .map_err(|e| DepsError::parse_error(FILE_LABEL, &e))?;
-    Ok(finalize(receiver, content))
+        .map_err(|e| DepsError::parse_error(label, &e))?;
+    Ok(finalize(receiver, content, flavor))
 }
 
 /// Parses a `pnpm-workspace.yaml` as a dependency file: every registry-resolvable catalog
@@ -814,20 +868,7 @@ pub fn parse_pnpm_workspace_manifest(
     let document = parse_workspace_document(content)?;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut dependencies = Vec::new();
-    for entry in document.entries {
-        let origin = NpmDependencyOrigin::CatalogEntry {
-            id: entry.id,
-            site: entry.site,
-        };
-        push_dependency(
-            &mut dependencies,
-            &mut budget,
-            entry.name.as_str().into(),
-            entry.name_range,
-            entry.value,
-            origin,
-        );
-    }
+    push_catalog_entries(&mut dependencies, &mut budget, document.entries);
     for entry in document.overrides {
         let Some((target, selector)) = OverrideSelector::parse(&entry.key) else {
             continue;
@@ -873,6 +914,78 @@ pub fn parse_pnpm_workspace_manifest(
             }
         }),
     })
+}
+
+/// Parses a Yarn `.yarnrc.yml` as a dependency file (spec 106 FR-012).
+///
+/// Every registry-resolvable entry of its `catalog:` / `catalogs.<name>:` sections becomes an
+/// [`NpmDependency`] positioned on its own version text. Every other key is ignored; a file
+/// without catalog sections yields no dependency.
+///
+/// # Errors
+///
+/// Returns an error when the YAML exceeds the depth/expansion bounds or is syntactically
+/// invalid, so no entry-level findings replace the previous stable results while the file is
+/// mid-edit.
+///
+/// # Examples
+///
+/// ```no_run
+/// use deps_npm::config::NpmParseContext;
+/// use deps_npm::workspace::parse_yarn_rc_manifest;
+/// use url::Url;
+///
+/// let uri = Url::from_file_path("/repo/.yarnrc.yml").unwrap();
+/// let result =
+///     parse_yarn_rc_manifest("catalog:\n  react: ^18.0.0\n", &uri, &NpmParseContext::default())
+///         .unwrap();
+/// assert_eq!(result.dependencies.len(), 1);
+/// ```
+pub fn parse_yarn_rc_manifest(
+    content: &str,
+    uri: &Url,
+    ctx: &NpmParseContext,
+) -> Result<NpmParseResult> {
+    let document = parse_workspace_document_as(content, YamlCatalogFlavor::Yarn)?;
+    let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    let mut dependencies = Vec::new();
+    push_catalog_entries(&mut dependencies, &mut budget, document.entries);
+
+    let registries = crate::parser::resolve_dependency_sources(&mut dependencies, uri, ctx);
+    crate::native::apply_to_yarnrc_buffer(&mut dependencies, uri, content, ctx);
+    Ok(NpmParseResult {
+        dependencies,
+        uri: uri.clone(),
+        resolved_registries: registries.resolved,
+        blocked_registries: registries.blocked,
+        rejected_registries: registries.rejected,
+        dependency_truncation: budget.truncation(),
+        invalid_declarations: Vec::new(),
+        duplicate_default_catalog: None,
+        workspace_members: None,
+    })
+}
+
+/// Appends one catalog-entry dependency per positioned entry.
+pub(crate) fn push_catalog_entries(
+    dependencies: &mut Vec<NpmDependency>,
+    budget: &mut deps_core::DependencyBudget,
+    entries: Vec<WorkspaceEntry>,
+) {
+    for entry in entries {
+        let origin = NpmDependencyOrigin::CatalogEntry {
+            id: entry.id,
+            site: entry.site,
+        };
+        push_dependency(
+            dependencies,
+            budget,
+            entry.name.as_str().into(),
+            entry.name_range,
+            entry.value,
+            origin,
+        );
+    }
 }
 
 /// Appends one dependency for a positioned workspace-file entry, splitting an `npm:` alias.

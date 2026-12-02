@@ -16,6 +16,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **PEP 735** — Parse `[dependency-groups]` (new standard)
 - **Poetry** — Parse `[tool.poetry.dependencies]` and dependency groups; bare, caret and tilde requirements are matched as ranges and keep their shape when rewritten, and multiple-constraint dependencies are checked but never rewritten by bulk updates
 - **requirements.txt / constraints.txt** — Parse pip's line-oriented requirements file format (comments, continuations, per-requirement options, recognized pip options), reusing the same PEP 508 machinery as the TOML paths; also recognized under a `requirements/` directory (e.g. `requirements/base.txt`), and `-r`/`-c`/`--requirement`/`--constraint` targets are surfaced as clickable `documentLink`s
+- **Deprecated and archived projects** — a PEP 792 `project-status` of `deprecated` or `archived` raises the package deprecation diagnostic
 - **Manifests** — `pyproject.toml` (PEP 621, PEP 735, Poetry), `Pipfile` and `requirements*.txt`
 - **Lock file parsing** — Extract resolved versions from `poetry.lock`, `uv.lock`, `pdm.lock` and `Pipfile.lock`
 - **PEP 508 parsing** — Handle complex dependency specifications with extras and environment markers, normalized consistently across PEP 621, PEP 735, Poetry table/string syntaxes, and requirements.txt lines, and surfaced on `PypiDependency.markers`

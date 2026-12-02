@@ -1,0 +1,7 @@
+---
+source: crates/deps-lsp/src/bun_yarn_catalog_tests.rs
+expression: "format!(\"{found:#?}\")"
+---
+[
+    "`catalog:` requires a catalog definition in an ancestor directory (a pnpm-workspace.yaml, a `catalog`/`catalogs` section of .yarnrc.yml, or a `catalog`/`catalogs` field of a root package.json); none was found",
+]

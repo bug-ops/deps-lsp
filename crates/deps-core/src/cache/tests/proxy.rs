@@ -157,7 +157,7 @@ fn test_proxy_route_table() {
 
 #[test]
 fn test_connect_timeout_is_shorter_than_the_request_timeout() {
-    const { assert!(HTTP_CONNECT_TIMEOUT_SECS < HTTP_TIMEOUT_SECS) };
+    const { assert!(HTTP_CONNECT_TIMEOUT.as_millis() < HTTP_TIMEOUT.as_millis()) };
 }
 
 /// Security MEDIUM: a workspace-declared target whose host equals the proxy's host (any case,

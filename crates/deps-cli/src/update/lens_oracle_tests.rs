@@ -165,7 +165,12 @@ fn agreed_edits(fixture: &Fixture, freshness: FreshnessSettings) -> Vec<Edit> {
     let lens: Vec<Edit> = fixture
         .analysis
         .parse_result
-        .collect_update_all_edits(&fixture.content, fixture.analysis.version_data(), freshness)
+        .collect_update_all_edits(
+            &fixture.content,
+            fixture.analysis.version_data(),
+            freshness,
+            deps_core::edit::UpdateScope::All,
+        )
         .into_iter()
         .map(|edit| {
             let range = edit.range;
@@ -500,7 +505,7 @@ fn unwritten_latest_reasons(fixture: &Fixture) -> Vec<UnplannableReason> {
             UpdateCandidate::Unplannable { reason, .. } => Some(reason),
             UpdateCandidate::Planned(_)
             | UpdateCandidate::Held { .. }
-            | UpdateCandidate::OneOfMultipleConstraints { .. } => None,
+            | UpdateCandidate::ReportOnly { .. } => None,
         })
         .collect()
 }

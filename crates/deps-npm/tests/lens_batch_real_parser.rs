@@ -68,6 +68,7 @@ async fn one_line_package_json_is_guarded_together() {
         },
         &NpmFormatter,
         &counting,
+        deps_core::edit::UpdateScope::All,
     );
 
     let alone: Vec<ManifestEdit> = parsed

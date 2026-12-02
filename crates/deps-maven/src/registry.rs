@@ -380,6 +380,9 @@ pub struct MavenCentralRegistry {
     /// itself clones its contents, not a shared handle) so every `Clone` of this
     /// registry shares one map, matching `cache`'s sharing semantics.
     recent_search_failures: Arc<DashMap<String, tokio::time::Instant>>,
+    /// Replaces [`MAVEN_REPO_BASE`] so a mock server can stand in for Maven Central.
+    #[cfg(test)]
+    central_base: Option<String>,
 }
 
 impl MavenCentralRegistry {
@@ -388,7 +391,57 @@ impl MavenCentralRegistry {
         Self {
             cache,
             recent_search_failures: Arc::new(DashMap::new()),
+            #[cfg(test)]
+            central_base: None,
         }
+    }
+
+    /// Points the Maven Central base at `base` (a mock server) for tests.
+    #[cfg(test)]
+    fn with_central_base_for_test(mut self, base: String) -> Self {
+        self.central_base = Some(base);
+        self
+    }
+
+    /// `url` with the Maven Central base swapped for the test override, if one is set.
+    #[cfg(test)]
+    fn rebase_central(&self, url: String) -> String {
+        match (&self.central_base, url.strip_prefix(MAVEN_REPO_BASE)) {
+            (Some(base), Some(rest)) => format!("{base}{rest}"),
+            _ => url,
+        }
+    }
+
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "mirrors the test build, where the base can be overridden"
+    )]
+    const fn rebase_central(&self, url: String) -> String {
+        url
+    }
+
+    /// Whether `base` is the Maven Central directory whose listing carries publish times; the
+    /// test override is mapped back to the real base so the production predicate decides.
+    #[cfg(test)]
+    fn serves_publish_times(&self, base: &str) -> bool {
+        match self
+            .central_base
+            .as_deref()
+            .and_then(|central| base.strip_prefix(central))
+        {
+            Some(rest) => should_fetch_listing(&format!("{MAVEN_REPO_BASE}{rest}")),
+            None => should_fetch_listing(base),
+        }
+    }
+
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "mirrors the test build, where the base can be overridden"
+    )]
+    fn serves_publish_times(&self, base: &str) -> bool {
+        should_fetch_listing(base)
     }
 
     /// Fetches and parses `maven-metadata.xml`, also returning the directory URL of
@@ -404,7 +457,10 @@ impl MavenCentralRegistry {
         // retry hop plus once more on the final warn — a fixed, single redaction per call is
         // both cheaper and immune to a future retry-count bump silently multiplying the cost.
         let redacted_name = deps_core::net_policy::redact_declaration_key(name);
-        let urls = metadata_urls(name)?;
+        let urls: Vec<String> = metadata_urls(name)?
+            .into_iter()
+            .map(|url| self.rebase_central(url))
+            .collect();
         if urls.is_empty() {
             tracing::debug!(package = %redacted_name, "skipping: invalid groupId:artifactId format");
             return Ok((vec![], None, None));
@@ -488,7 +544,7 @@ impl MavenCentralRegistry {
     ) -> Result<Vec<MavenVersion>> {
         let (mut versions, release, base) = self.get_metadata(name).await?;
         if freshness.is_enabled()
-            && let Some(base) = base.as_deref().filter(|b| should_fetch_listing(b))
+            && let Some(base) = base.as_deref().filter(|b| self.serves_publish_times(b))
         {
             let times = self.fetch_publish_times(base).await;
             attach_publish_times(&mut versions, &times);
@@ -1076,7 +1132,7 @@ fn parse_search_response(data: &[u8], limit: usize) -> Result<Vec<ArtifactInfo>>
 
 impl deps_core::Registry for MavenCentralRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
+    deps_core::impl_registry_versions_method!(fetch_versions);
 
     fn get_latest_matching<'a>(
         &'a self,
@@ -2737,6 +2793,68 @@ mod tests {
         let times = registry.fetch_publish_times(&url).await;
 
         assert!(times.is_empty());
+    }
+
+    // --- fetch_versions: the publish-time listing is fetched only when freshness is on ---
+
+    const WIDGET_METADATA: &str = "<metadata><groupId>org.example</groupId>\
+<artifactId>widget</artifactId><versioning><latest>3.14.0</latest><release>3.14.0</release>\
+<versions><version>3.14.0</version></versions></versioning></metadata>";
+
+    /// Fetches `widget` through `fetch_versions`, asserting the directory listing is requested
+    /// exactly `listing_requests` times.
+    async fn widget_versions_via_fetch(
+        freshness: deps_core::FreshnessSettings,
+        listing_requests: usize,
+    ) -> Vec<Box<dyn deps_core::Version>> {
+        let mut server = mockito::Server::new_async().await;
+        let _metadata = server
+            .mock("GET", "/org/example/widget/maven-metadata.xml")
+            .with_status(200)
+            .with_body(WIDGET_METADATA)
+            .create_async()
+            .await;
+        let listing = server
+            .mock("GET", "/org/example/widget/")
+            .with_status(200)
+            .with_body(REPO1_FIXTURE)
+            .expect(listing_requests)
+            .create_async()
+            .await;
+        let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()))
+            .with_central_base_for_test(server.url());
+        let name = deps_core::PackageName::new("org.example:widget");
+        let versions = deps_core::Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .expect("versions");
+        listing.assert_async().await;
+        versions
+    }
+
+    #[tokio::test]
+    async fn test_fetch_versions_with_freshness_enabled_dates_the_versions() {
+        let versions = widget_versions_via_fetch(freshness(true), 1).await;
+
+        assert_eq!(
+            versions[0].published_at(),
+            PublishTime::parse_rfc3339("2023-11-18T15:03:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_versions_with_freshness_disabled_makes_no_listing_request() {
+        let versions = widget_versions_via_fetch(freshness(false), 0).await;
+
+        assert_eq!(versions[0].published_at(), None);
     }
 
     // --- #767: fallback-loop log redaction ---

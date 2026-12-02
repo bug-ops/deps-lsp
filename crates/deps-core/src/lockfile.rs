@@ -8,11 +8,12 @@
 
 use crate::error::{DepsError, Result};
 use crate::fs_probe;
+use crate::mtime_cache;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 use url::Url;
 
 /// Maximum depth to search for workspace root lock file.
@@ -1436,7 +1437,7 @@ struct CachedLockFile {
     packages: Arc<ResolvedPackages>,
     /// The located file's mtime and each companion's mtime (`None` when it was absent at parse
     /// time), stat'ed before the parse. The entry is fresh while every one still matches.
-    stamps: Vec<FileStamp>,
+    stamps: Vec<CompanionStamp>,
     /// When this entry was last parsed *or* served from a cache hit — the recency key
     /// [`LockFileCache::evict_oldest`] evicts by once the cache is at capacity. Refreshed on
     /// every access (not only on (re)parse), so eviction is genuinely LRU rather than
@@ -1446,33 +1447,31 @@ struct CachedLockFile {
     parsed_at: Instant,
 }
 
-/// A lock-file path and its mtime when last parsed; `None` records absence.
+/// A lock-file path and its [`mtime_cache::FileStamp`] when last parsed; `None` records
+/// absence.
 #[derive(Clone)]
-struct FileStamp {
+struct CompanionStamp {
     path: PathBuf,
-    modified_at: Option<SystemTime>,
+    stamp: Option<mtime_cache::FileStamp>,
 }
 
-/// The file's mtime, or `None` when it is absent or has none.
-async fn current_mtime(path: &Path) -> Option<SystemTime> {
-    tokio::fs::metadata(path).await.ok()?.modified().ok()
+/// The file's stamp, or `None` when it is absent or has no mtime.
+async fn current_stamp(path: &Path) -> Option<mtime_cache::FileStamp> {
+    mtime_cache::FileStamp::of(&tokio::fs::metadata(path).await.ok()?)
 }
 
-impl FileStamp {
+impl CompanionStamp {
     /// The stamp of a companion, absence included.
     async fn of_companion(path: PathBuf) -> Self {
-        let modified_at = current_mtime(&path).await;
-        Self { path, modified_at }
+        let stamp = current_stamp(&path).await;
+        Self { path, stamp }
     }
 
-    /// Whether the file still looks as it did when stamped: a newer mtime, or a companion
-    /// appearing or vanishing, is a change.
+    /// Whether the file still looks as it did when stamped: any change of mtime or length
+    /// (a rewrite, a checkout restoring an older file), or a companion appearing or
+    /// vanishing, is a change.
     async fn is_fresh(&self) -> bool {
-        match (self.modified_at, current_mtime(&self.path).await) {
-            (Some(stamped), Some(now)) => now <= stamped,
-            (None, None) => true,
-            (Some(_), None) | (None, Some(_)) => false,
-        }
+        self.stamp == current_stamp(&self.path).await
     }
 }
 
@@ -1621,21 +1620,22 @@ impl LockFileCache {
         // Companions get the same treatment.
         tracing::debug!("Lock file cache miss: {}", lockfile_path.display());
         let metadata = tokio::fs::metadata(lockfile_path).await?;
-        let mut stamps = vec![FileStamp {
+        metadata.modified()?;
+        let mut stamps = vec![CompanionStamp {
             path: lockfile_path.to_path_buf(),
-            modified_at: Some(metadata.modified()?),
+            stamp: mtime_cache::FileStamp::of(&metadata),
         }];
         // The listing directory is stamped before it is listed: a file created during the
         // listing bumps the directory's mtime past this stamp and invalidates the entry on the
         // next lookup, instead of being absorbed into a stamp taken after the fact.
         let listing_dir = provider.companion_listing_dir(lockfile_path);
         if let Some(dir) = &listing_dir {
-            stamps.push(FileStamp::of_companion(dir.clone()).await);
+            stamps.push(CompanionStamp::of_companion(dir.clone()).await);
         }
         let companions = provider.companion_lockfiles(lockfile_path);
         for companion in &companions {
             if listing_dir.as_ref() != Some(companion) {
-                stamps.push(FileStamp::of_companion(companion.clone()).await);
+                stamps.push(CompanionStamp::of_companion(companion.clone()).await);
             }
         }
 
@@ -1689,6 +1689,7 @@ impl Default for LockFileCache {
 mod tests {
     use super::*;
     use std::assert_matches;
+    use std::time::SystemTime;
 
     /// Builds a URI whose path component is `manifest_path`'s real, absolute path, with the
     /// `file://` prefix `Url::from_file_path` would produce replaced by `prefix` (e.g.
@@ -2109,9 +2110,9 @@ mod tests {
             test_path.clone(),
             CachedLockFile {
                 packages: Arc::default(),
-                stamps: vec![FileStamp {
+                stamps: vec![CompanionStamp {
                     path: test_path.clone(),
-                    modified_at: Some(SystemTime::now()),
+                    stamp: None,
                 }],
                 parsed_at: Instant::now(),
             },
@@ -2626,17 +2627,10 @@ mod tests {
         assert_eq!(second.version("test-package"), Some("2.0.0"));
     }
 
-    /// Documents intentional behavior, not a bug: if a lock file's mtime moves *backward*
-    /// relative to what is cached (clock skew, a restored backup, a `git checkout` touching
-    /// an older tree), `get_or_parse`'s freshness check (`mtime <= cached_modified_at`) treats
-    /// it as still fresh and serves the cached (now content-stale) packages rather than
-    /// re-parsing. This mirrors the removed `is_lockfile_stale` default's own behavior for a
-    /// `last_modified` timestamp set to the future, so the semantics are unchanged by its
-    /// removal — this test exists only so the choice stays covered and visible.
+    /// A lock file whose mtime moves *backward* (a restored backup, a `git checkout` of an
+    /// older tree) has changed: the stamp is compared for equality, not ordering (#2296).
     #[tokio::test]
-    async fn test_get_or_parse_cache_hit_when_mtime_moves_backward() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
+    async fn test_get_or_parse_reparses_when_mtime_moves_backward() {
         let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
@@ -2649,25 +2643,68 @@ mod tests {
         assert_eq!(first.version("test-package"), Some("1.0.0"));
 
         std::fs::write(&lock_path, "2.0.0").unwrap();
-        let past_mtime = SystemTime::now() - std::time::Duration::from_secs(3600);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&lock_path)
-            .unwrap()
-            .set_modified(past_mtime)
-            .unwrap();
+        pin_mtime(
+            &lock_path,
+            SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
 
         let second = cache.get_or_parse(&provider, &lock_path).await.unwrap();
 
-        assert_eq!(
-            provider.parse_count(),
-            1,
-            "a backward-moving mtime must still be treated as a cache hit"
+        assert_eq!(provider.parse_count(), 2);
+        assert_eq!(second.version("test-package"), Some("2.0.0"));
+    }
+
+    /// #2296: a rewrite that keeps the mtime (one coarse timestamp tick) but changes the
+    /// length is still a change.
+    #[tokio::test]
+    async fn test_get_or_parse_reparses_when_length_changes_under_a_pinned_mtime() {
+        let _guard = fs_probe::snapshot_guard_async().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lock_path = temp_dir.path().join("test.lock");
+        std::fs::write(&lock_path, "1.0.0").unwrap();
+        let pinned = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+
+        let provider = CountingLockFileProvider::new();
+        let cache = LockFileCache::new();
+        cache.get_or_parse(&provider, &lock_path).await.unwrap();
+
+        std::fs::write(&lock_path, "2.0.0-rc.1").unwrap();
+        pin_mtime(&lock_path, pinned);
+
+        let second = cache.get_or_parse(&provider, &lock_path).await.unwrap();
+
+        assert_eq!(provider.parse_count(), 2);
+        assert_eq!(second.version("test-package"), Some("2.0.0-rc.1"));
+    }
+
+    fn pin_mtime(path: &Path, mtime: SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_companion_stamp_goes_stale_when_the_file_appears_or_vanishes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("companion.lock");
+
+        let absent = CompanionStamp::of_companion(path.clone()).await;
+        assert!(absent.is_fresh().await);
+        std::fs::write(&path, "1").unwrap();
+        assert!(
+            !absent.is_fresh().await,
+            "an appearing companion is a change"
         );
-        assert_eq!(
-            second.version("test-package"),
-            Some("1.0.0"),
-            "cached (pre-rewrite) content should be served, not the new on-disk content"
+
+        let present = CompanionStamp::of_companion(path.clone()).await;
+        assert!(present.is_fresh().await);
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            !present.is_fresh().await,
+            "a vanishing companion is a change"
         );
     }
 

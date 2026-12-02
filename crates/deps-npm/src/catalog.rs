@@ -1,17 +1,18 @@
-//! pnpm `pnpm-workspace.yaml` catalog resolution (spec 046).
+//! `catalog:` resolution for pnpm, Bun and Yarn (specs 046 and 106).
 //!
-//! pnpm's "catalogs" feature lets a workspace define one or more named version catalogs in
-//! `pnpm-workspace.yaml`, and a member `package.json` reference an entry by name instead of a
-//! literal semver range: `"react": "catalog:"` (the default catalog) or
-//! `"react": "catalog:react17"` (a named one).
+//! The "catalogs" feature lets a workspace define one or more named version catalogs, and a member
+//! `package.json` reference an entry by name instead of a literal semver range: `"react":
+//! "catalog:"` (the default catalog) or `"react": "catalog:react17"` (a named one). The catalogs
+//! live in a `pnpm-workspace.yaml` (pnpm), a `.yarnrc.yml` (Yarn >= 4.10) or the root
+//! `package.json` (Bun); see [`CatalogSource`].
 //!
 //! # The totality invariant
 //!
 //! Once the `catalog:` gate fires for a document (at least one dependency value starts with
 //! `catalog:`), [`apply`] assigns every such dependency a [`CatalogOutcome`] before returning.
-//! Failure to obtain a usable catalog map — a non-`file:` manifest URI, no ancestor
-//! `pnpm-workspace.yaml`, a workspace file that vanished or is not a regular file, malformed
-//! YAML, or a duplicate default catalog — is itself an outcome, never a skip: after [`apply`]
+//! Failure to obtain a usable catalog map — a non-`file:` manifest URI, no ancestor catalog
+//! definition, a definition file that vanished or is not a regular file, malformed
+//! YAML or JSON, or a duplicate default catalog — is itself an outcome, never a skip: after [`apply`]
 //! runs, no dependency has `version_req == Some(s)` with `s.starts_with("catalog:")`. This is
 //! what makes it structurally impossible for the "Update all outdated dependencies" quick-fix
 //! or code lens to rewrite `"react": "catalog:"` into a literal version — both gate on
@@ -42,14 +43,14 @@
 //! regression test.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use deps_core::position::Range;
 use url::Url;
 
-use crate::types::{CatalogId, NpmDependency, NpmDependencyOrigin};
-use crate::workspace::{EntryValue, WorkspaceDocument};
+use crate::types::{CatalogId, CatalogSource, NpmDependency, NpmDependencyOrigin};
+use crate::workspace::{EntryValue, WorkspaceDocument, WorkspaceEntry};
 
 /// Why a `pnpm-workspace.yaml`, once found, cannot resolve any catalog specifier at all.
 #[non_exhaustive]
@@ -87,40 +88,73 @@ struct ConfigEntry {
 /// Where a catalog entry's version text lives, for pointing a `package.json` finding at it
 /// (spec 078 FR-031).
 ///
-/// `file` is the workspace file's `file:` URL as found by the ancestor walk; deps-lsp
+/// `file` is the definition file's `file:` URL as found by the ancestor walk; deps-lsp
 /// canonicalizes it (spec 066) when it converts the finding to an LSP diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogEntryLocation {
-    /// The `pnpm-workspace.yaml` containing the entry.
+    /// The definition file (`pnpm-workspace.yaml`, `.yarnrc.yml` or `package.json`) containing
+    /// the entry.
     pub file: Url,
     /// Range of the entry's version text in `file`.
     pub range: Range,
 }
 
-/// Parsed, catalog-relevant contents of one `pnpm-workspace.yaml`.
+/// Parsed, catalog-relevant contents of one catalog definition file (`pnpm-workspace.yaml`,
+/// `.yarnrc.yml` or a root `package.json`).
 ///
 /// Keyed by typed catalog identity so a catalog literally named `default` cannot collide with
 /// the default catalog. `defect` being set means the file is unusable for *any* catalog
-/// specifier — see [`ConfigDefect`].
-#[derive(Debug, Default)]
+/// specifier — see [`ConfigDefect`]. The name is historic: the type predates Bun and Yarn
+/// support and is kept to avoid public churn.
+#[derive(Debug)]
 pub struct PnpmWorkspaceConfig {
     catalogs: HashMap<CatalogId, HashMap<String, ConfigEntry>>,
     defect: Option<ConfigDefect>,
     file: Option<Url>,
+    source: CatalogSource,
+    declares_catalog: bool,
 }
 
 impl PnpmWorkspaceConfig {
-    fn defective(defect: ConfigDefect) -> Self {
+    fn defective(defect: ConfigDefect, source: CatalogSource) -> Self {
         Self {
             catalogs: HashMap::new(),
             defect: Some(defect),
             file: None,
+            source,
+            declares_catalog: true,
         }
     }
 
-    fn from_document(document: WorkspaceDocument, file: Option<Url>) -> Self {
+    /// A parsed file that declares no catalog at all, so it is not a definition (spec 106 FR-001).
+    fn without_catalogs(source: CatalogSource) -> Self {
+        Self {
+            catalogs: HashMap::new(),
+            defect: None,
+            file: None,
+            source,
+            declares_catalog: false,
+        }
+    }
+
+    /// Whether this file is a catalog definition: a `pnpm-workspace.yaml` by existing, any other
+    /// kind only when it declares `catalog` or `catalogs` (spec 106 FR-001).
+    const fn is_definition(&self) -> bool {
+        match self.source {
+            CatalogSource::PnpmWorkspace => true,
+            CatalogSource::YarnRc | CatalogSource::PackageJson => self.declares_catalog,
+        }
+    }
+
+    fn from_entries(
+        entries: impl IntoIterator<Item = WorkspaceEntry>,
+        defect: Option<ConfigDefect>,
+        file: Option<Url>,
+        source: CatalogSource,
+        declares_catalog: bool,
+    ) -> Self {
         let mut catalogs: HashMap<CatalogId, HashMap<String, ConfigEntry>> = HashMap::new();
-        for entry in document.entries {
+        for entry in entries {
             let (value, range) = match entry.value {
                 EntryValue::Text { text, range } => (CatalogValue::Range(text), range),
                 EntryValue::Empty { .. } | EntryValue::Unusable => (CatalogValue::Malformed, None),
@@ -132,43 +166,103 @@ impl PnpmWorkspaceConfig {
         }
         Self {
             catalogs,
-            defect: document.defect,
+            defect,
             file,
+            source,
+            declares_catalog,
         }
+    }
+
+    fn from_yaml_document(
+        document: WorkspaceDocument,
+        file: Option<Url>,
+        source: CatalogSource,
+    ) -> Self {
+        let declares_catalog = document.declares_catalog;
+        Self::from_entries(
+            document.entries,
+            document.defect,
+            file,
+            source,
+            declares_catalog,
+        )
     }
 }
 
-/// Parses one `pnpm-workspace.yaml`'s catalog-relevant content into a [`PnpmWorkspaceConfig`].
+/// Parses one definition file's catalog-relevant content into a [`PnpmWorkspaceConfig`].
 ///
 /// Infallible by design (see [`deps_core::MtimeFileCache::get_or_parse`]'s `parse` parameter):
 /// every failure mode — depth/expansion guard rejection, unparseable YAML, a non-mapping
 /// `catalog:`/`catalogs:`/`catalogs.<name>` — collapses to a defective
 /// [`PnpmWorkspaceConfig`] with [`ConfigDefect::Malformed`] rather than propagating an error,
-/// so a broken workspace file degrades this dependency's resolution instead of panicking or
-/// blocking the rest of the document's diagnostics (NFR-003).
-fn parse_pnpm_workspace(content: &str, path: &Path) -> PnpmWorkspaceConfig {
-    match crate::workspace::parse_workspace_document(content) {
-        Ok(document) => {
-            PnpmWorkspaceConfig::from_document(document, Url::from_file_path(path).ok())
-        }
-        Err(_) => PnpmWorkspaceConfig::defective(ConfigDefect::Malformed),
+/// so a broken definition file degrades this dependency's resolution instead of panicking or
+/// blocking the rest of the document's diagnostics (NFR-003). The one exception is an
+/// unparseable `package.json`, which is simply not a definition: a manifest being edited must
+/// not turn every reference below it into a catalog defect.
+fn parse_definition(content: &str, path: &Path, source: CatalogSource) -> PnpmWorkspaceConfig {
+    let file = Url::from_file_path(path).ok();
+    match source {
+        CatalogSource::PnpmWorkspace => parse_yaml_definition(
+            content,
+            file,
+            source,
+            crate::workspace::YamlCatalogFlavor::Pnpm,
+        ),
+        CatalogSource::YarnRc => parse_yaml_definition(
+            content,
+            file,
+            source,
+            crate::workspace::YamlCatalogFlavor::Yarn,
+        ),
+        CatalogSource::PackageJson => parse_package_json_definition(content, file),
     }
 }
 
-/// Fuzz-only entry point for the `pnpm-workspace.yaml` catalog parser (issue #727). Gated on
-/// the `fuzzing` Cargo feature (never enabled by this crate's own default set) so this stays
-/// out of the crate's public API surface in a normal build.
+fn parse_yaml_definition(
+    content: &str,
+    file: Option<Url>,
+    source: CatalogSource,
+    flavor: crate::workspace::YamlCatalogFlavor,
+) -> PnpmWorkspaceConfig {
+    match crate::workspace::parse_workspace_document_as(content, flavor) {
+        Ok(document) => PnpmWorkspaceConfig::from_yaml_document(document, file, source),
+        Err(_) => PnpmWorkspaceConfig::defective(ConfigDefect::Malformed, source),
+    }
+}
+
+fn parse_package_json_definition(content: &str, file: Option<Url>) -> PnpmWorkspaceConfig {
+    let source = CatalogSource::PackageJson;
+    let Ok(root) = deps_core::parse_json_checked::<serde_json::Value>(content.as_bytes()) else {
+        return PnpmWorkspaceConfig::without_catalogs(source);
+    };
+    let ast = deps_core::json_ast::JsonAst::parse(content);
+    let table = deps_core::lsp_helpers::LineOffsetTable::new(content);
+    let found = crate::package_catalog::read(&root, ast.as_ref(), content, &table);
+    if !found.declares {
+        return PnpmWorkspaceConfig::without_catalogs(source);
+    }
+    let entries: Vec<WorkspaceEntry> = found.resolvable().cloned().collect();
+    PnpmWorkspaceConfig::from_entries(entries, found.defect, file, source, true)
+}
+
+/// Fuzz-only entry point for the catalog definition parsers (issue #727). Gated on the
+/// `fuzzing` Cargo feature (never enabled by this crate's own default set) so this stays out of
+/// the crate's public API surface in a normal build.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_parse_pnpm_workspace(content: &str) {
-    let _ = parse_pnpm_workspace(content, Path::new("/pnpm-workspace.yaml"));
+    for source in CatalogSource::PRECEDENCE {
+        let _ = parse_definition(content, Path::new("/definition"), source);
+    }
     let _ = crate::native::parse_pnpm(Path::new("/pnpm-workspace.yaml"), content);
 }
 
-/// Per-path memoization of `pnpm-workspace.yaml` parses, invalidated by mtime.
+/// Per-path memoization of catalog definition parses, invalidated by mtime.
 ///
-/// The pnpm catalog analogue of [`crate::config::NpmConfigCache`], reusing the same
-/// [`deps_core::MtimeFileCache`] primitive (spec NFR-001).
+/// The catalog analogue of [`crate::config::NpmConfigCache`], reusing the same
+/// [`deps_core::MtimeFileCache`] primitive (spec NFR-001). One cache serves every
+/// [`CatalogSource`]: a path has exactly one kind, fixed by its file name. The name is historic
+/// (see [`PnpmWorkspaceConfig`]).
 #[derive(Debug)]
 pub struct PnpmWorkspaceCache(deps_core::MtimeFileCache<PnpmWorkspaceConfig>);
 
@@ -184,16 +278,16 @@ impl PnpmWorkspaceCache {
     pub fn new() -> Self {
         Self(deps_core::MtimeFileCache::new(
             deps_core::DEFAULT_MAX_CACHED_FILES,
-            "pnpm workspace",
+            "catalog definition",
         ))
     }
 
-    /// Returns `path`'s parsed contents, from cache if `path`'s mtime is unchanged, else
-    /// re-reading and re-parsing. `None` if `path` does not exist, is not a regular file
-    /// (including a directory sharing the name), or cannot be read.
-    fn get_or_parse(&self, path: &Path) -> Option<Arc<PnpmWorkspaceConfig>> {
+    /// Returns `path`'s parsed contents as a `source` definition, from cache if `path`'s mtime
+    /// is unchanged, else re-reading and re-parsing. `None` if `path` does not exist, is not a
+    /// regular file (including a directory sharing the name), or cannot be read.
+    fn get_or_parse(&self, path: &Path, source: CatalogSource) -> Option<Arc<PnpmWorkspaceConfig>> {
         self.0
-            .get_or_parse(path, |content| parse_pnpm_workspace(content, path))
+            .get_or_parse(path, |content| parse_definition(content, path, source))
     }
 }
 
@@ -330,9 +424,12 @@ pub struct CatalogOrigin {
     pub id: CatalogId,
     /// What resolving `specifier` against the workspace's catalog map produced.
     pub outcome: CatalogOutcome,
-    /// Where the resolved entry's version text sits in `pnpm-workspace.yaml`, when the
+    /// Where the resolved entry's version text sits in its definition file, when the
     /// entry exists and its position is known (spec 078 FR-031).
     pub entry: Option<CatalogEntryLocation>,
+    /// The kind of definition file the reference resolved against; `None` when no definition
+    /// was found at all ([`CatalogOutcome::NoWorkspaceFile`]).
+    pub source: Option<CatalogSource>,
 }
 
 impl std::fmt::Debug for CatalogOrigin {
@@ -349,6 +446,7 @@ impl std::fmt::Debug for CatalogOrigin {
             .field("id", &self.id)
             .field("outcome", &self.outcome)
             .field("entry", &self.entry)
+            .field("source", &self.source)
             .finish()
     }
 }
@@ -412,7 +510,8 @@ impl CatalogOrigin {
     #[must_use]
     pub fn workspace_entry_note(&self) -> String {
         let name = sanitize_then(str::to_string)(&bounded(self.id.name()));
-        format!("(set in pnpm-workspace.yaml, catalog {name})")
+        let file = self.definition_label();
+        format!("(set in {file}, catalog {name})")
     }
 
     /// Markdown-safe rendering of this outcome for the hover `**Catalog**` line.
@@ -469,6 +568,12 @@ impl CatalogOrigin {
         }
     }
 
+    /// The file kind a message names: the definition the reference resolved against.
+    pub(crate) fn definition_label(&self) -> &'static str {
+        self.source
+            .map_or("the catalog definition", CatalogSource::file_label)
+    }
+
     /// Shared message shape for every non-`Resolved`/`NonSemverEntry` outcome — `code` wraps
     /// the (length-bounded) specifier, `text` wraps a (length-bounded) dependency or catalog
     /// name. Two callers, two escaping strategies (see [`Self::diagnostic_message`] vs
@@ -481,6 +586,7 @@ impl CatalogOrigin {
     ) -> Option<String> {
         let specifier = code(&bounded(&self.specifier));
         let dependency_name = text(&bounded(dependency_name));
+        let file = self.definition_label();
         let catalog_phrase = match &self.id {
             CatalogId::Default => "the default catalog".to_string(),
             CatalogId::Named(name) => format!("catalog '{}'", text(&bounded(name.as_str()))),
@@ -489,30 +595,32 @@ impl CatalogOrigin {
         match &self.outcome {
             CatalogOutcome::Resolved(_) | CatalogOutcome::NonSemverEntry { .. } => None,
             CatalogOutcome::MalformedEntry => Some(format!(
-                "the entry for '{dependency_name}' in {catalog_phrase} of pnpm-workspace.yaml is not a version string"
+                "the entry for '{dependency_name}' in {catalog_phrase} of {file} is not a version string"
             )),
             CatalogOutcome::MissingEntry => Some(format!(
-                "{specifier} has no entry for '{dependency_name}' in {catalog_phrase} of pnpm-workspace.yaml"
+                "{specifier} has no entry for '{dependency_name}' in {catalog_phrase} of {file}"
             )),
             CatalogOutcome::RequirementTooLong => Some(format!(
-                "the entry for '{dependency_name}' in {catalog_phrase} of pnpm-workspace.yaml \
+                "the entry for '{dependency_name}' in {catalog_phrase} of {file} \
                  exceeds the {}-byte limit for a version range and was not parsed",
                 deps_core::lsp_helpers::MAX_REQUIREMENT_LEN
             )),
             CatalogOutcome::UnknownCatalog => {
                 let name = text(&bounded(self.id.name()));
                 Some(format!(
-                    "{specifier} refers to catalog '{name}', which is not defined in pnpm-workspace.yaml"
+                    "{specifier} refers to catalog '{name}', which is not defined in {file}"
                 ))
             }
             CatalogOutcome::NoWorkspaceFile => Some(format!(
-                "{specifier} requires a pnpm-workspace.yaml in an ancestor directory; none was found"
+                "{specifier} requires a catalog definition in an ancestor directory (a \
+                 pnpm-workspace.yaml, a `catalog`/`catalogs` section of .yarnrc.yml, or a \
+                 `catalog`/`catalogs` field of a root package.json); none was found"
             )),
             CatalogOutcome::MalformedWorkspaceFile => Some(format!(
-                "pnpm-workspace.yaml could not be parsed; {specifier} cannot be resolved"
+                "{file} could not be parsed; {specifier} cannot be resolved"
             )),
             CatalogOutcome::DuplicateDefaultCatalog => Some(format!(
-                "pnpm-workspace.yaml defines the default catalog twice (top-level `catalog:` and \
+                "{file} defines the default catalog twice (top-level `catalog:` and \
                  `catalogs.default:`); pnpm rejects this, so {specifier} cannot be resolved"
             )),
         }
@@ -520,7 +628,7 @@ impl CatalogOrigin {
 }
 
 /// Resolves one dependency's already-parsed catalog `id` against `config`, returning the
-/// outcome and, when the entry exists and was located, its position in the workspace file.
+/// outcome and, when the entry exists and was located, its position in the definition file.
 fn resolve(
     config: Option<&PnpmWorkspaceConfig>,
     id: &CatalogId,
@@ -569,32 +677,70 @@ fn resolve(
     (outcome, location)
 }
 
-/// Walks up from `manifest_dir` looking for the nearest-ancestor `pnpm-workspace.yaml` — the
-/// first match wins and the walk stops there, matching pnpm's own `find-workspace-dir`
-/// algorithm and its documented single-root-per-tree design (spec §6/§9).
-fn find_workspace_file(manifest_dir: &Path) -> Option<PathBuf> {
-    for dir in deps_core::fs_probe::config_ancestors(manifest_dir) {
-        // `exists()`, not `is_file()`: a directory named `pnpm-workspace.yaml` still counts as
-        // "found" — the file-type check belongs to `PnpmWorkspaceCache::get_or_parse`, so a
-        // different ancestor's file is never silently substituted.
-        let candidate = dir.join("pnpm-workspace.yaml");
-        if deps_core::fs_probe::exists(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+/// Probes one directory for catalog definitions of every [`CatalogSource`], in the fixed
+/// [`CatalogSource::PRECEDENCE`] order.
+///
+/// A `pnpm-workspace.yaml` is a definition by existing (pnpm's own `find-workspace-dir` rule);
+/// a `.yarnrc.yml` or `package.json` only when it declares `catalog` or `catalogs`. `exists()`,
+/// not `is_file()`: a directory sharing a definition's name still counts as found for pnpm — the
+/// file-type check belongs to `PnpmWorkspaceCache::get_or_parse`, so a different ancestor's file
+/// is never silently substituted.
+fn definitions_in(dir: &Path, cache: &PnpmWorkspaceCache) -> Vec<Arc<PnpmWorkspaceConfig>> {
+    CatalogSource::PRECEDENCE
+        .into_iter()
+        .filter_map(|source| {
+            let path = dir.join(source.file_label());
+            if !deps_core::fs_probe::exists(&path) {
+                return None;
+            }
+            match (cache.get_or_parse(&path, source), source) {
+                (Some(definition), _) => definition.is_definition().then_some(definition),
+                (None, CatalogSource::PnpmWorkspace) => Some(Arc::new(
+                    PnpmWorkspaceConfig::defective(ConfigDefect::Malformed, source),
+                )),
+                (None, CatalogSource::YarnRc | CatalogSource::PackageJson) => None,
+            }
+        })
+        .collect()
 }
 
-/// The fallible half of catalog resolution: locates and parses the nearest-ancestor
-/// `pnpm-workspace.yaml`, if any.
+/// Picks the definition of the package manager that owns `dir` (spec 106 FR-002): the first
+/// candidate whose lock file sits in `dir`, else the first by precedence (pnpm, Yarn, Bun).
+fn choose_definition(
+    dir: &Path,
+    candidates: Vec<Arc<PnpmWorkspaceConfig>>,
+) -> Option<Arc<PnpmWorkspaceConfig>> {
+    let owned = candidates.iter().position(|definition| {
+        definition
+            .source
+            .lockfiles()
+            .iter()
+            .any(|lockfile| deps_core::fs_probe::exists(&dir.join(lockfile)))
+    });
+    candidates.into_iter().nth(owned.unwrap_or(0))
+}
+
+/// Walks up from `manifest_dir` (its own directory included) to the nearest directory holding a
+/// catalog definition of any kind; the first such directory wins and the walk stops there
+/// (spec 106 FR-001), matching the single-root-per-tree design of every supported manager.
+fn find_definition(
+    manifest_dir: &Path,
+    cache: &PnpmWorkspaceCache,
+) -> Option<Arc<PnpmWorkspaceConfig>> {
+    deps_core::fs_probe::config_ancestors(manifest_dir)
+        .find_map(|dir| choose_definition(dir, definitions_in(dir, cache)))
+}
+
+/// The fallible half of catalog resolution: locates and parses the nearest catalog definition.
 ///
+/// A definition is a `pnpm-workspace.yaml`, a `.yarnrc.yml` with catalog sections, or a
+/// `package.json` declaring `catalog`/`catalogs`; the walk starts at `manifest_dir` itself.
 /// `None` means there is nothing to resolve against — no `manifest_dir` at all (e.g. a
-/// non-`file:` manifest URI), or no ancestor `pnpm-workspace.yaml` found. A workspace file that
-/// was found but is unreadable (vanished between discovery and read, or is not a regular file)
-/// instead comes back as a defective [`PnpmWorkspaceConfig`] carrying
-/// [`ConfigDefect::Malformed`], not `None` — [`apply`] treats both `None` and a defective
-/// config as an unresolved outcome, but keeping them distinct here matches
-/// [`deps_core::MtimeFileCache::get_or_parse`]'s own contract.
+/// non-`file:` manifest URI), or no ancestor definition found. A definition file that was found
+/// but is unreadable (vanished between discovery and read, or is not a regular file) instead
+/// comes back as a defective [`PnpmWorkspaceConfig`] carrying [`ConfigDefect::Malformed`], not
+/// `None` — [`apply`] treats both `None` and a defective config as an unresolved outcome, but
+/// keeping them distinct here matches [`deps_core::MtimeFileCache::get_or_parse`]'s own contract.
 ///
 /// # Examples
 ///
@@ -611,13 +757,7 @@ pub fn load(
     manifest_dir: Option<&Path>,
     cache: &PnpmWorkspaceCache,
 ) -> Option<Arc<PnpmWorkspaceConfig>> {
-    let dir = manifest_dir?;
-    let path = find_workspace_file(dir)?;
-    Some(
-        cache
-            .get_or_parse(&path)
-            .unwrap_or_else(|| Arc::new(PnpmWorkspaceConfig::defective(ConfigDefect::Malformed))),
-    )
+    find_definition(manifest_dir?, cache)
 }
 
 /// The total half of catalog resolution.
@@ -658,6 +798,7 @@ pub fn apply(deps: &mut [NpmDependency], config: Option<&PnpmWorkspaceConfig>) {
         *catalog_ref = Some(CatalogOrigin {
             specifier: specifier_text,
             id,
+            source: config.map(|definition| definition.source),
             outcome,
             entry,
         });
@@ -811,6 +952,7 @@ mod tests {
             id: CatalogId::from_name(deps_core::conformance::CREDENTIAL_PROBE_KEY),
             outcome: CatalogOutcome::MissingEntry,
             entry: None,
+            source: None,
         },
     );
 
@@ -1414,6 +1556,7 @@ mod tests {
             id: catalog.map_or(CatalogId::Default, CatalogId::from_name),
             outcome,
             entry: None,
+            source: Some(CatalogSource::PnpmWorkspace),
         }
     }
 
@@ -1587,8 +1730,9 @@ mod tests {
         let message = o.diagnostic_message("react").unwrap();
         assert_eq!(
             message,
-            "`catalog:react 17 ` requires a pnpm-workspace.yaml in an ancestor directory; \
-             none was found"
+            "`catalog:react 17 ` requires a catalog definition in an ancestor directory (a \
+             pnpm-workspace.yaml, a `catalog`/`catalogs` section of .yarnrc.yml, or a \
+             `catalog`/`catalogs` field of a root package.json); none was found"
         );
     }
 
@@ -1677,16 +1821,15 @@ mod tests {
         );
     }
 
-    // --- find_workspace_file ancestor walk (#757) ---
+    // --- definition ancestor walk (#757, spec 106) ---
 
-    /// #757: `find_workspace_file`'s ancestor walk now runs on
-    /// `deps_core::fs_probe::config_ancestors` instead of a hand-written loop — verified by
-    /// counting `stat` calls via `deps_core::fs_probe`, mirroring `deps-gradle`'s
-    /// `test_load_gradle_properties_stats_exactly_once_per_ancestor`. No `pnpm-workspace.yaml`
-    /// exists anywhere in the synthetic chain, so `exists()` misses on every ancestor and the
-    /// walk never short-circuits early on a hit.
+    /// #757: the ancestor walk runs on `deps_core::fs_probe::config_ancestors` instead of a
+    /// hand-written loop — verified by counting `stat` calls via `deps_core::fs_probe`, mirroring
+    /// `deps-gradle`'s `test_load_gradle_properties_stats_exactly_once_per_ancestor`. No
+    /// definition file exists anywhere in the synthetic chain, so every probe misses and the walk
+    /// never short-circuits early on a hit: exactly one `stat` per definition kind per ancestor.
     #[test]
-    fn test_find_workspace_file_stats_exactly_once_per_ancestor() {
+    fn test_find_definition_stats_once_per_kind_per_ancestor() {
         use deps_core::fs_probe::MAX_CONFIG_ANCESTOR_DEPTH;
 
         let root = tempfile::tempdir().unwrap();
@@ -1698,14 +1841,14 @@ mod tests {
 
         let _guard = deps_core::fs_probe::snapshot_guard();
         let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let found = find_workspace_file(&current);
+        let found = load(Some(&current), &PnpmWorkspaceCache::new());
         let (stats_after, _) = deps_core::fs_probe::snapshot();
 
         assert!(found.is_none());
         assert_eq!(
             stats_after - stats_before,
-            MAX_CONFIG_ANCESTOR_DEPTH,
-            "expected exactly one stat per ancestor for all MAX_CONFIG_ANCESTOR_DEPTH levels"
+            MAX_CONFIG_ANCESTOR_DEPTH * CatalogSource::PRECEDENCE.len(),
+            "expected exactly one stat per definition kind for all MAX_CONFIG_ANCESTOR_DEPTH levels"
         );
     }
 }

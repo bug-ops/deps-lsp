@@ -119,9 +119,14 @@ impl NpmEcosystem {
 
 impl deps_core::ecosystem::private::Sealed for NpmEcosystem {}
 
-const WATCHED_CONFIGS: [WatchedConfig; 3] = [
+const WATCHED_CONFIGS: [WatchedConfig; 4] = [
     WatchedConfig::new(
         "pnpm-workspace.yaml",
+        WatchedConfigEffect::RewritesRequirements,
+        ConfigReach::Subtree,
+    ),
+    WatchedConfig::new(
+        NpmManifestKind::YARN_RC_FILENAME,
         WatchedConfigEffect::RewritesRequirements,
         ConfigReach::Subtree,
     ),
@@ -149,7 +154,11 @@ impl EcosystemBase for NpmEcosystem {
     }
 
     fn manifest_filenames(&self) -> &[&'static str] {
-        &["package.json", NpmManifestKind::PNPM_WORKSPACE_FILENAME]
+        &[
+            "package.json",
+            NpmManifestKind::PNPM_WORKSPACE_FILENAME,
+            NpmManifestKind::YARN_RC_FILENAME,
+        ]
     }
 
     fn lockfile_filenames(&self) -> &[&'static str] {
@@ -224,6 +233,9 @@ impl TypedEcosystem for NpmEcosystem {
                 }
                 NpmManifestKind::PnpmWorkspace => {
                     crate::workspace::parse_pnpm_workspace_manifest(content, uri, &self.context)?
+                }
+                NpmManifestKind::YarnRc => {
+                    crate::workspace::parse_yarn_rc_manifest(content, uri, &self.context)?
                 }
             };
             // Registers every `.npmrc`-resolved alternate index (FR-002–004) into the shared
@@ -368,9 +380,9 @@ fn catalog_diagnostics(dependencies: &[NpmDependency], severity: Severity) -> Ve
         .collect()
 }
 
-/// Marks every finding anchored on a `catalog:` reference whose entry was located in
-/// `pnpm-workspace.yaml` with a `(set in pnpm-workspace.yaml, catalog <id>)` message suffix and
-/// a related location pointing at that entry (spec 078 FR-031). The finding itself stays on the
+/// Marks every finding anchored on a `catalog:` reference whose entry was located in its
+/// definition file with a `(set in <file>, catalog <id>)` message suffix and a related location
+/// pointing at that entry (spec 078 FR-031, spec 106 FR-016). The finding itself stays on the
 /// reference; no rewrite is offered there.
 fn annotate_catalog_references(dependencies: &[NpmDependency], diagnostics: &mut [Diagnostic]) {
     for npm_dep in dependencies {
@@ -395,7 +407,7 @@ fn annotate_catalog_references(dependencies: &[NpmDependency], diagnostics: &mut
             related.push(deps_core::diagnostic::RelatedInformation::new(
                 location.file.clone(),
                 location.range,
-                "catalog entry in pnpm-workspace.yaml",
+                format!("catalog entry in {}", origin.definition_label()),
             ));
             annotated.related_information = Some(related);
             *diagnostic = annotated;
@@ -530,7 +542,7 @@ mod tests {
         ty: NpmEcosystem;
         id: "npm";
         display_name: "npm (JavaScript)";
-        manifest_filenames: &["package.json", "pnpm-workspace.yaml"];
+        manifest_filenames: &["package.json", "pnpm-workspace.yaml", ".yarnrc.yml"];
         lockfile_filenames: &["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"];
         non_registry_fixture: "package.json" => r#"{"dependencies": {"acme-internal-secret": "git+ssh://git@github.com/acme/internal-secret.git"}}"#;
     }
@@ -591,6 +603,7 @@ mod tests {
                     "pnpm-workspace.yaml",
                     WatchedConfigEffect::RewritesRequirements
                 ),
+                (".yarnrc.yml", WatchedConfigEffect::RewritesRequirements),
                 (".npmrc", WatchedConfigEffect::ChangesRouting),
                 ("bunfig.toml", WatchedConfigEffect::RewritesRequirements),
             ]

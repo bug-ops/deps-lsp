@@ -112,9 +112,6 @@ impl IndexContext<'_> {
         content: &str,
         line_table: &LineOffsetTable,
     ) {
-        if self.invalid_declarations.borrow().len() >= deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
-            return;
-        }
         self.record_invalid(
             span_to_range(content, line_table, key.span),
             &key.name,
@@ -122,19 +119,22 @@ impl IndexContext<'_> {
         );
     }
 
+    /// Records a notice under the invalid-declaration cap, so notices never displace dependencies.
     fn record_invalid(
         &self,
         range: deps_core::position::Range,
         key: &str,
         reason: InvalidDeclarationReason,
     ) {
-        self.invalid_declarations
-            .borrow_mut()
-            .push(InvalidDeclarationOccurrence {
-                range,
-                key: key.to_owned(),
-                reason,
-            });
+        let mut invalid = self.invalid_declarations.borrow_mut();
+        if invalid.len() >= deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
+            return;
+        }
+        invalid.push(InvalidDeclarationOccurrence {
+            range,
+            key: key.to_owned(),
+            reason,
+        });
     }
 
     /// Resolves `dep`'s source through `self.config`, **only** when `dep.source` is still the
@@ -489,7 +489,9 @@ impl PypiParser {
         let mut dependencies = Vec::new();
 
         for value in array.values {
-            if !budget.allow() {
+            // Over-cap entries are skipped unparsed; below the cap an entry takes a slot only
+            // once it parses as a valid dependency (#2283, #2310).
+            if budget.reject_if_exhausted() {
                 continue;
             }
             let Some(dep_str) = value.as_str() else {
@@ -509,6 +511,9 @@ impl PypiParser {
                 line_table,
             ) {
                 Ok(mut dep) => {
+                    if !budget.allow() {
+                        continue;
+                    }
                     dep.section = array.section.clone();
                     ctx.resolve(&mut dep);
                     dependencies.push(dep);
@@ -629,7 +634,7 @@ impl PypiParser {
             };
 
             for declaration in declarations {
-                if !budget.allow() {
+                if budget.reject_if_exhausted() {
                     continue;
                 }
                 let position = span_start(content, line_table, name_key.span);
@@ -642,6 +647,9 @@ impl PypiParser {
                     ctx,
                 ) {
                     Ok(mut dep) => {
+                        if !budget.allow() {
+                            continue;
+                        }
                         dep.section = section.clone();
                         if rewrite_restriction.is_some() {
                             dep.version_range =

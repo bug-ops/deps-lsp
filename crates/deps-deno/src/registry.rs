@@ -10,9 +10,9 @@
 use crate::specifier::{Scheme, is_dot_prefixed, split_scheme, split_scoped};
 use crate::types::{DenoMetadata, JsrPackage, JsrVersion};
 use deps_core::{
-    DependencySource, DepsError, EgressTier, FetchDeadline, FreshnessSettings, HttpCache, Metadata,
-    PackageName, PublishTimeDemand, Registry, RegistryEndpoint, Result, Version, VersionReq,
-    lsp_helpers::warn_rejected_value, not_found_or as core_not_found_or,
+    DependencySource, DepsError, EgressTier, HttpCache, Metadata, PackageName, Registry,
+    RegistryEndpoint, Result, Version, VersionReq, lsp_helpers::warn_rejected_value,
+    not_found_or as core_not_found_or,
 };
 use deps_npm::NpmRegistry;
 use serde::Deserialize;
@@ -561,6 +561,10 @@ impl DenoRegistry {
 }
 
 impl Registry for DenoRegistry {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the base `get_versions` impl itself, forwarding to the inner registry's base method"
+    )]
     fn get_versions<'a>(
         &'a self,
         name: &'a PackageName,
@@ -583,67 +587,38 @@ impl Registry for DenoRegistry {
         })
     }
 
-    fn get_versions_with<'a>(
-        &'a self,
-        name: &'a PackageName,
-        freshness: FreshnessSettings,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
-        Box::pin(async move {
-            match route(name)? {
-                DenoRoute::Npm { bare } => {
-                    Registry::get_versions_with(&self.npm, &bare, freshness).await
-                }
-                // JSR's `meta.json` already carries `createdAt` in the same response
-                // `get_versions` fetches (D10) — no separate freshness request needed.
-                DenoRoute::Jsr { .. } => self.get_versions(name).await,
-            }
-        })
-    }
-
-    /// Source-aware `npm:` dispatch (#1227): forwards `source` to [`NpmRegistry`]'s own
-    /// `get_versions_from`, which routes an `AlternateRegistry` to its registered alternate
-    /// client (via [`Self::register_alternate_npm`]) instead of the public npm registry —
-    /// without this override, the trait default drops `source` entirely and every `npm:`
-    /// dependency (including an `AlternateRegistry`-classified one) would fetch through the
+    /// Source-aware `npm:` dispatch (#1227): forwards the whole query to [`NpmRegistry`], which
+    /// routes an `AlternateRegistry` to its registered alternate client (via
+    /// [`Self::register_alternate_npm`]) instead of the public npm registry, and whose
+    /// publish-time wait honors `deadline` (#2227) and `demand` (no `deno.json` dependency
+    /// raises one today). Dropping `source` would fetch every `npm:` dependency through the
     /// public-registry path with the private package name, the exact #248-class leak
-    /// `SourcePolicy::resolves_alternate_registry` opting in is supposed to prevent, not
-    /// enable. `jsr:` has no alternate-registry concept, so it keeps the source-blind path.
-    fn get_versions_from<'a>(
+    /// `SourcePolicy::resolves_alternate_registry` opting in is supposed to prevent. `jsr:` has
+    /// no alternate-registry concept and its `meta.json` already carries `createdAt` (D10), so
+    /// it keeps the source-blind path with nothing optional to cut short.
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a PackageName,
-        source: &'a deps_core::DependencySource,
-        freshness: FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
         Box::pin(async move {
-            match route(name)? {
+            match route(query.name)? {
                 DenoRoute::Npm { bare } => {
-                    Registry::get_versions_from(&self.npm, &bare, source, freshness).await
-                }
-                DenoRoute::Jsr { .. } => self.get_versions_with(name, freshness).await,
-            }
-        })
-    }
-
-    /// Forwards `npm:` names to [`NpmRegistry`] so its publish-time wait honors `deadline`
-    /// (#2227). `demand` is passed through too, though no `deno.json` dependency raises one.
-    /// `jsr:` has nothing optional to cut short and keeps `get_versions_from`.
-    fn get_versions_within<'a>(
-        &'a self,
-        name: &'a PackageName,
-        source: &'a deps_core::DependencySource,
-        freshness: FreshnessSettings,
-        demand: PublishTimeDemand,
-        deadline: FetchDeadline,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
-        Box::pin(async move {
-            match route(name)? {
-                DenoRoute::Npm { bare } => {
-                    Registry::get_versions_within(
-                        &self.npm, &bare, source, freshness, demand, deadline,
+                    Registry::fetch_versions(
+                        &self.npm,
+                        deps_core::VersionQuery {
+                            name: &bare,
+                            ..query
+                        },
                     )
                     .await
                 }
-                DenoRoute::Jsr { .. } => self.get_versions_from(name, source, freshness).await,
+                DenoRoute::Jsr { scope, pkg } => {
+                    let versions = self.jsr.get_versions(scope, pkg).await?;
+                    Ok(versions
+                        .into_iter()
+                        .map(|v| Box::new(v) as Box<dyn Version>)
+                        .collect())
+                }
             }
         })
     }
@@ -681,7 +656,7 @@ impl Registry for DenoRegistry {
         })
     }
 
-    /// `get_versions_from`'s `get_latest_matching`-shaped counterpart (#1227) — same
+    /// `fetch_versions`'s `get_latest_matching`-shaped counterpart (#1227) — same
     /// source-aware `npm:` dispatch, needed because `deps-core`'s hover wildcard-requirement
     /// fallback and `deps-engine`'s background fetch both call this method, not
     /// `get_latest_matching`, once a dependency's source has been resolved.
@@ -774,6 +749,7 @@ impl Registry for DenoRegistry {
 mod tests {
     use super::*;
 
+    use deps_core::FreshnessSettings;
     use deps_core::lsp_helpers::MAX_REQUIREMENT_LEN;
     use deps_core::test_util::capture_tracing_output_async;
     use std::assert_matches;
@@ -1015,7 +991,18 @@ mod tests {
         let npm = unreachable_npm(Arc::clone(&cache));
         let registry = DenoRegistry::with_npm(cache, npm);
 
-        let Err(err) = Registry::get_versions(&registry, &PackageName::new("npm:")).await else {
+        let Err(err) = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        else {
             panic!("expected an error for an empty npm: name");
         };
         assert_matches!(
@@ -1033,10 +1020,15 @@ mod tests {
         let npm = unreachable_npm(Arc::clone(&cache));
         let registry = DenoRegistry::with_npm(cache, npm);
 
-        let Err(err) = Registry::get_versions_with(
+        let Err(err) = Registry::fetch_versions(
             &registry,
-            &PackageName::new("npm:"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         else {
@@ -1144,7 +1136,17 @@ mod tests {
         let npm = unreachable_npm(Arc::clone(&cache));
         let registry = DenoRegistry::with_npm(cache, npm);
 
-        let Err(err) = Registry::get_versions(&registry, &PackageName::new("npm:@a/..")).await
+        let Err(err) = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:@a/.."),
+                source: &deps_core::DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
         else {
             panic!("expected an error for a dot-segment npm: package name");
         };
@@ -1173,10 +1175,15 @@ mod tests {
         let npm = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), server.url());
         let registry = DenoRegistry::with_npm(cache, npm);
 
-        let versions = Registry::get_versions_with(
+        let versions = Registry::fetch_versions(
             &registry,
-            &PackageName::new("npm:pkg"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:pkg"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -1186,6 +1193,62 @@ mod tests {
             Some(deps_core::MissingPublishTime::LookupCut)
         );
         full_mock.assert_async().await;
+    }
+
+    /// Q3 (#2278): `DenoRegistry::fetch_versions` passes `demand` to `NpmRegistry`, which may only
+    /// add publish times; the version list itself is the same for either demand.
+    #[tokio::test]
+    async fn test_fetch_versions_native_window_demand_returns_the_same_versions() {
+        let mut server = mockito::Server::new_async().await;
+        let _abbreviated = server
+            .mock("GET", "/pkg")
+            .match_header("accept", "application/vnd.npm.install-v1+json")
+            .with_status(200)
+            .with_body(r#"{"versions": {"1.0.0": {}, "1.1.0": {}}}"#)
+            .create_async()
+            .await;
+        let _full = server
+            .mock("GET", "/pkg")
+            .match_header("accept", "application/json")
+            .with_status(200)
+            .with_body(
+                r#"{"versions": {"1.0.0": {}, "1.1.0": {}},
+                "time": {"1.0.0": "2024-01-01T00:00:00Z", "1.1.0": "2024-02-01T00:00:00Z"}}"#,
+            )
+            .create_async()
+            .await;
+
+        let cache = Arc::new(HttpCache::new());
+        let npm = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), server.url());
+        let registry = DenoRegistry::with_npm(cache, npm);
+        let name = PackageName::new("npm:pkg");
+        let fetch = |demand| {
+            Registry::fetch_versions(
+                &registry,
+                deps_core::VersionQuery {
+                    name: &name,
+                    source: &deps_core::DependencySource::Registry,
+                    freshness: FreshnessSettings::Disabled,
+                    demand,
+                    deadline: None,
+                },
+            )
+        };
+
+        let not_required = fetch(deps_core::PublishTimeDemand::NotRequired)
+            .await
+            .unwrap();
+        let native_window = fetch(deps_core::PublishTimeDemand::NativeWindow)
+            .await
+            .unwrap();
+
+        let strings = |list: &[Box<dyn Version>]| {
+            list.iter()
+                .map(|v| v.version_string().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strings(&native_window), strings(&not_required));
+        assert_eq!(strings(&native_window), ["1.1.0", "1.0.0"]);
     }
 
     #[tokio::test]
@@ -1205,9 +1268,18 @@ mod tests {
             .create_async()
             .await;
 
-        let versions = Registry::get_versions(&registry, &PackageName::new("jsr:@std/fs"))
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &PackageName::new("jsr:@std/fs"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].version_string(), "1.0.0");
@@ -1524,7 +1596,17 @@ mod tests {
             .create_async()
             .await;
 
-        let Err(err) = Registry::get_versions(&registry, &PackageName::new("jsr:@std/..")).await
+        let Err(err) = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &PackageName::new("jsr:@std/.."),
+                source: &deps_core::DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
         else {
             panic!("expected an error for a dot-prefixed jsr: package segment");
         };
@@ -1536,10 +1618,15 @@ mod tests {
             }
         );
 
-        let Err(err) = Registry::get_versions_with(
+        let Err(err) = Registry::fetch_versions(
             &registry,
-            &PackageName::new("jsr:@std/.."),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("jsr:@std/.."),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         else {
@@ -1727,10 +1814,15 @@ mod tests {
 
         // Simulates package.json's standalone npm ecosystem instance.
         let npm_side = shared_npm.clone();
-        let from_npm = Registry::get_versions_with(
+        let from_npm = Registry::fetch_versions(
             &npm_side,
-            &PackageName::new("widget"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -1739,10 +1831,15 @@ mod tests {
         // Simulates deno.json's `npm:widget` dependency, sharing the SAME NpmRegistry
         // instance via `with_npm` — the full-packument fetch above must not repeat.
         let deno_registry = DenoRegistry::with_npm(Arc::clone(&http_cache), shared_npm);
-        let from_deno = Registry::get_versions_with(
+        let from_deno = Registry::fetch_versions(
             &deno_registry,
-            &PackageName::new("npm:widget"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -1769,7 +1866,7 @@ mod tests {
             .unwrap()
     }
 
-    /// #1227: proves `DenoRegistry::get_versions_from` forwards an `AlternateRegistry`
+    /// #1227: proves `DenoRegistry::fetch_versions` forwards an `AlternateRegistry`
     /// `npm:` source all the way to `NpmRegistry`'s own alternate-client dispatch, rather
     /// than the trait default silently dropping `source` and hitting the public registry
     /// with a private package name — mirrors `deps_npm`'s
@@ -1805,11 +1902,15 @@ mod tests {
             index: index.as_str().to_string(),
             mirrors_public_registry: false,
         };
-        let versions = Registry::get_versions_from(
+        let versions = Registry::fetch_versions(
             &deno_registry,
-            &PackageName::new("npm:@myorg/internal-lib"),
-            &source,
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:@myorg/internal-lib"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -1819,7 +1920,7 @@ mod tests {
         public_mock.assert_async().await;
     }
 
-    /// `get_versions_from`'s counterpart for `DenoRegistry::get_latest_matching_from`
+    /// `fetch_versions`'s counterpart for `DenoRegistry::get_latest_matching_from`
     /// (#1227) — same alternate-vs-public routing proof, for the method `deps-core`'s
     /// hover wildcard-requirement fallback and `deps-engine`'s background fetch actually
     /// call once a dependency's source has been resolved.
@@ -1878,9 +1979,18 @@ mod tests {
         // `test_deno_registry_with_npm_shares_freshness_cache_across_instances` above.
         let cache = Arc::new(HttpCache::new());
         let registry = DenoRegistry::new(cache);
-        let versions = Registry::get_versions(&registry, &PackageName::new("npm:react"))
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &PackageName::new("npm:react"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(!versions.is_empty());
     }
 
@@ -2052,7 +2162,7 @@ mod endpoint_tests {
     use super::DenoRegistry;
 
     /// The gate keys its breaker on `endpoint_for`, so a name must get the endpoint of the
-    /// registry `get_versions_from` dispatches it to: `jsr:` to JSR, `npm:` to whatever npm's
+    /// registry `fetch_versions` dispatches it to: `jsr:` to JSR, `npm:` to whatever npm's
     /// own route gives the bare name, and an unroutable name to none.
     #[test]
     fn endpoint_for_follows_the_scheme_dispatch() {

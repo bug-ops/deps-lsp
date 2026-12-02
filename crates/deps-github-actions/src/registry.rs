@@ -261,7 +261,7 @@ impl GithubActionsRegistry {
 
     /// Subscribes to tag-index refresh events.
     ///
-    /// Every successful tags fetch (lifecycle fetches, completion's `get_versions_from`, any
+    /// Every successful tags fetch (lifecycle fetches, completion's `fetch_versions`, any
     /// other caller of [`Self::get_versions`]) sends the repository's [`PackageName`] on the
     /// returned channel if, and only if, that fetch first populated the repository's
     /// [`TagIndex`] or observably changed it ([`TagIndex::observably_differs`]); a refetch
@@ -617,12 +617,12 @@ impl deps_core::Registry for GithubActionsRegistry {
         self.github.endpoint()
     }
 
-    fn get_versions_with<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a deps_core::PackageName,
-        freshness: deps_core::FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
         Box::pin(async move {
+            let (name, freshness) = (query.name, query.freshness);
             let versions = if freshness.is_enabled() {
                 self.get_versions_with(name.as_str(), freshness).await?
             } else {
@@ -951,7 +951,7 @@ mod tests {
         );
     }
 
-    /// Completion fetches through `Registry::get_versions_from`, not the lifecycle path.
+    /// Completion fetches through `Registry::fetch_versions`, not the lifecycle path.
     #[tokio::test]
     async fn test_get_versions_from_completion_path_emits_tag_refresh() {
         use deps_core::parser::DependencySource;
@@ -969,11 +969,15 @@ mod tests {
         let mut refreshes = registry.subscribe_tag_refreshes();
         let name = PackageName::new("actions/checkout");
 
-        Registry::get_versions_from(
+        Registry::fetch_versions(
             &registry,
-            &name,
-            &DependencySource::Registry,
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &name,
+                source: &DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -1721,9 +1725,18 @@ mod tests {
         let name = PackageName::new("owner/repo");
         let freshness = FreshnessSettings::Disabled;
 
-        let versions = Registry::get_versions_with(&registry, &name, freshness)
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(versions.len(), 1);
         assert!(versions.iter().all(|v| v.published_at().is_none()));
@@ -1759,9 +1772,18 @@ mod tests {
         let name = PackageName::new("owner/repo");
         let freshness = FreshnessSettings::default();
 
-        let versions = Registry::get_versions_with(&registry, &name, freshness)
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(versions.len(), 1);
         assert!(versions.iter().all(|v| v.published_at().is_some()));
@@ -1797,9 +1819,18 @@ mod tests {
         let name = PackageName::new("owner/repo");
         let freshness = FreshnessSettings::default();
 
-        let versions = Registry::get_versions_with(&registry, &name, freshness)
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(versions.len(), 1);
         assert!(versions.iter().all(|v| v.published_at().is_none()));
@@ -1833,9 +1864,18 @@ mod tests {
         let name = PackageName::new("owner/repo");
         let freshness = FreshnessSettings::default();
 
-        let versions = Registry::get_versions_with(&registry, &name, freshness)
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(versions.len(), 1);
         assert!(versions.iter().all(|v| v.published_at().is_none()));

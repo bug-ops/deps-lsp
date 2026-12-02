@@ -1,39 +1,50 @@
-//! A registry that does not override `get_versions_from_with_demand` does not claim to honor
-//! the demand, and forwards to `get_versions_from` unchanged (architect condition on the
-//! `honors_publish_time_demand` / `get_versions_from_with_demand` pairing).
+//! A registry that does not override `fetch_versions` does not claim to honor the publish-time
+//! demand, and its `fetch_versions` forwards to the base `get_versions` unchanged.
 
 #![cfg(feature = "test-util")]
 
 use deps_core::test_util::{MockRegistry, MockVersion};
-use deps_core::{DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry};
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 
 #[test]
 fn the_default_registry_does_not_honor_publish_time_demand() {
     assert!(!MockRegistry::new().honors_publish_time_demand());
 }
 
+fn strings(list: &[Box<dyn deps_core::Version>]) -> Vec<String> {
+    list.iter()
+        .map(|v| v.version_string().to_string())
+        .collect()
+}
+
 #[tokio::test]
-async fn the_default_with_demand_fetch_equals_the_plain_fetch() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "pins the default `fetch_versions` against the base method it forwards to"
+)]
+async fn the_default_fetch_equals_the_base_fetch_for_every_demand() {
     let registry = MockRegistry::new().with_versions(vec![MockVersion::new("1.0.0")]);
     let name = PackageName::new("serde");
     let source = DependencySource::Registry;
-    let plain = registry
-        .get_versions_from(&name, &source, FreshnessSettings::Disabled)
+    let base = Registry::get_versions(&registry, &name)
         .await
         .expect("versions");
     for demand in [
         PublishTimeDemand::NotRequired,
         PublishTimeDemand::NativeWindow,
     ] {
-        let demanded = registry
-            .get_versions_from_with_demand(&name, &source, FreshnessSettings::Disabled, demand)
+        let fetched = registry
+            .fetch_versions(VersionQuery {
+                name: &name,
+                source: &source,
+                freshness: FreshnessSettings::Disabled,
+                demand,
+                deadline: None,
+            })
             .await
             .expect("versions");
-        let strings = |list: &[Box<dyn deps_core::Version>]| {
-            list.iter()
-                .map(|v| v.version_string().to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(strings(&demanded), strings(&plain), "{demand:?}");
+        assert_eq!(strings(&fetched), strings(&base), "{demand:?}");
     }
 }

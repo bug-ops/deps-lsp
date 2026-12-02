@@ -3265,7 +3265,7 @@ mod tests {
         }
 
         /// The dependency *is* found at `position`, but its source (`CustomRegistry`, an
-        /// unresolved host) fails closed inside `GitlabCiRegistry::get_versions_from` before any
+        /// unresolved host) fails closed inside `GitlabCiRegistry::fetch_versions` before any
         /// network call — deterministic, and pins that `generate_completions` still threads the
         /// found dependency's own `name`/`source` into `complete_versions_generic_from` rather
         /// than, say, skipping the lookup or using a different dependency's source.
@@ -3519,6 +3519,7 @@ mod tests {
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
                 &|_: &str| None,
+                deps_core::edit::UpdateScope::All,
             );
             let planned: Vec<(u32, &str)> = edits
                 .iter()
@@ -3599,6 +3600,7 @@ mod tests {
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
                 &|_: &str| None,
+                deps_core::edit::UpdateScope::All,
             );
             let mut edit_lines: Vec<u32> = edits.iter().map(|e| e.range.start.line).collect();
             edit_lines.sort_unstable();
@@ -3718,6 +3720,7 @@ mod tests {
                     deps_core::FreshnessSettings::Disabled,
                     &self.eco.formatter,
                     &|_: &str| None,
+                    deps_core::edit::UpdateScope::All,
                 )
             }
 
@@ -3859,6 +3862,7 @@ mod tests {
                     freshness,
                     &fixture.eco.formatter,
                     &reparse,
+                    deps_core::edit::UpdateScope::All,
                 )
             };
 

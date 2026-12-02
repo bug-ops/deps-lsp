@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "dart", feature = "go", feature = "pypi"))]
 use deps_core::edit::{
-    EcosystemReparse, ManifestEdit, ManifestReparse, UpdateCandidate, collect_update_candidates,
-    held_fallback_update,
+    EcosystemReparse, HeldFallbackRequest, ManifestEdit, ManifestReparse, UpdateCandidate,
+    collect_update_candidates, held_fallback_updates,
 };
 #[cfg(any(feature = "dart", feature = "go", feature = "pypi"))]
 use deps_core::lsp_helpers::{
@@ -101,6 +101,7 @@ where
         freshness,
         formatter,
         &counting,
+        deps_core::edit::UpdateScope::All,
     )
     .into_iter()
     .map(|edit| ManifestEdit {
@@ -124,15 +125,16 @@ where
                 matches!(candidate, UpdateCandidate::Planned(planned)
                     if planned.name_range == dep.name_range())
             })?;
-            held_fallback_update(
+            let request = HeldFallbackRequest::new(
                 Some(candidate),
                 &eligible,
                 &BoundDependency::new(formatter, dep),
-                &reparse,
-                content,
                 &available,
-            )
-            .map(|planned| planned.edit)
+            )?;
+            held_fallback_updates(formatter, &[request], &reparse, content)
+                .pop()
+                .flatten()
+                .map(|planned| planned.edit)
         })
         .collect();
     Outcome {

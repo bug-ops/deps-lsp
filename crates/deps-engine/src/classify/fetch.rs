@@ -46,7 +46,7 @@ pub type DepSources = Vec<(PackageKey, deps_core::parser::DependencySource)>;
 /// occurrence(s) resolve to.
 ///
 /// For the background registry fetch to route through
-/// `Registry::get_versions_from`/`get_latest_matching_from` (spec FR-001).
+/// `Registry::fetch_versions`/`get_latest_matching_from` (spec FR-001).
 ///
 /// Two gates, applied in order:
 ///
@@ -753,7 +753,7 @@ enum PackageStatus {
 /// `FetchResult` once every package in the stream has finished.
 ///
 /// `yanked` is independent of `status` (not one of its variants) because it is sourced
-/// from the full version list fetched by the *initial* `get_versions_from` round trip
+/// from the full version list fetched by the *initial* `fetch_versions` round trip
 /// (see the `check_yanked` block in [`fetch_and_classify_package`]), which can succeed even
 /// when the subsequent `get_latest_matching_from` fallback pick fails — so a package can be
 /// both [`PackageStatus::Failed`] and carry a yanked in-use-version finding at once.
@@ -833,7 +833,7 @@ async fn fetch_and_classify_package(
 ) -> PackageOutcome {
     let name = key.declared();
     // Single round trip: the full version list is fetched once and "latest" is a pure
-    // in-memory pick over it, no second registry call. `get_versions_from` (source-aware,
+    // in-memory pick over it, no second registry call. `fetch_versions` (source-aware,
     // spec FR-001) over `get_versions`: populates `published_at` where supported (#339) and
     // routes a resolved `AlternateRegistry` source to its own index — zero extra cost
     // either way for registries with no override.
@@ -842,7 +842,13 @@ async fn fetch_and_classify_package(
     let deadline = FetchDeadline::starting_now(fetch_timeout);
     let result = tokio::time::timeout(
         timeout,
-        registry.get_versions_within(name, &source, freshness, demand, deadline),
+        registry.fetch_versions(deps_core::VersionQuery {
+            name,
+            source: &source,
+            freshness,
+            demand,
+            deadline: Some(deadline),
+        }),
     )
     .await;
 
@@ -1826,7 +1832,7 @@ mod tests {
         );
     }
 
-    /// Answers `get_versions_within` one millisecond before the deadline's cutoff and records
+    /// Answers `fetch_versions` one millisecond before the deadline's cutoff and records
     /// the deadline it was handed.
     #[derive(Default)]
     struct DeadlineRegistry {
@@ -1841,14 +1847,13 @@ mod tests {
             Box::pin(async move { Ok(vec![]) })
         }
 
-        fn get_versions_within<'a>(
+        fn fetch_versions<'a>(
             &'a self,
-            _name: &'a deps_core::PackageName,
-            _source: &'a deps_core::parser::DependencySource,
-            _freshness: deps_core::freshness::FreshnessSettings,
-            _demand: deps_core::PublishTimeDemand,
-            deadline: FetchDeadline,
+            query: deps_core::VersionQuery<'a>,
         ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn Version>>>> {
+            let deadline = query
+                .deadline
+                .expect("the fetch loop always passes a deadline");
             self.seen.lock().unwrap().push(deadline);
             Box::pin(async move {
                 tokio::time::sleep_until(
@@ -2533,20 +2538,20 @@ mod tests {
             ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn Version>>>>
             {
                 // Deliberately returns no `published_at` — if the fetch loop ever calls
-                // this instead of `get_versions_with`, the assertion below catches it.
+                // this instead of `fetch_versions`, the assertion below catches it.
                 Box::pin(async move {
                     Ok(vec![Box::new(MockVersion::new("1.0.0")) as Box<dyn Version>])
                 })
             }
 
-            fn get_versions_with<'a>(
+            fn fetch_versions<'a>(
                 &'a self,
-                _name: &'a deps_core::PackageName,
-                freshness: FreshnessSettings,
+                query: deps_core::VersionQuery<'a>,
             ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn Version>>>>
             {
                 let version = MockVersion::new("1.0.0");
-                let version = match freshness
+                let version = match query
+                    .freshness
                     .is_enabled()
                     .then(|| PublishTime::from_unix_secs(5_000))
                 {
@@ -2610,7 +2615,7 @@ mod tests {
         assert_eq!(
             widget.published_at,
             Some(PublishTime::from_unix_secs(5_000)),
-            "published_at must come from get_versions_with, not the freshness-blind \
+            "published_at must come from fetch_versions, not the freshness-blind \
              get_versions (#339)"
         );
     }

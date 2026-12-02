@@ -778,7 +778,8 @@ fn resolve_fix_target(
             | VulnFixSkip::OversizedRequirement
             | VulnFixSkip::MultipleConstraints
             | VulnFixSkip::VersionSelector
-            | VulnFixSkip::ReplacementPin,
+            | VulnFixSkip::ReplacementPin
+            | VulnFixSkip::PeerRange,
         ) => return FixTargetResolution::Skip,
     };
 

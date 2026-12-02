@@ -97,8 +97,12 @@ async fn lens_and_code_actions_leave_directive_operands_alone() {
         let manifest = parse(&content);
         let versions = VersionData::new(&cached, &resolved);
 
-        let edits =
-            manifest.collect_update_all_edits(&content, versions, FreshnessSettings::Disabled);
+        let edits = manifest.collect_update_all_edits(
+            &content,
+            versions,
+            FreshnessSettings::Disabled,
+            deps_core::edit::UpdateScope::All,
+        );
         let [edit] = edits.as_slice() else {
             panic!("{content:?}: {edits:?}");
         };
