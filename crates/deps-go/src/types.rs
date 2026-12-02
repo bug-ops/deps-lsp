@@ -203,10 +203,9 @@ impl deps_core::registry::Version for GoVersion {
     }
 
     fn is_prerelease(&self) -> bool {
-        // +incompatible is never a pre-release indicator, unlike a plain '-' suffix.
-        self.is_pseudo
-            || (self.version.as_str().contains('-')
-                && !self.version.as_str().contains("+incompatible"))
+        // `+incompatible` is build metadata, never a pre-release marker; only a `-` before it is.
+        let v = self.version.as_str();
+        self.is_pseudo || v.strip_suffix("+incompatible").unwrap_or(v).contains('-')
     }
 
     fn features(&self) -> Vec<String> {
@@ -303,6 +302,24 @@ mod tests {
 
         assert!(version.is_prerelease());
         assert!(!version.is_stable());
+    }
+
+    #[test]
+    fn test_incompatible_prerelease_is_prerelease() {
+        let is_pre = |v: &str| {
+            GoVersion {
+                version: v.into(),
+                published_at: None,
+                is_pseudo: false,
+                retracted: false,
+                missing_publish_time: None,
+            }
+            .is_prerelease()
+        };
+        assert!(is_pre("v2.5.0-rc.1+incompatible"));
+        assert!(is_pre("v2.5.0-rc.1"));
+        assert!(!is_pre("v2.5.0+incompatible"));
+        assert!(!is_pre("v2.5.0"));
     }
 
     #[test]

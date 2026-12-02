@@ -13,6 +13,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 ## Features
 
 - **JSON parsing** — Parse `package.json` with position tracking for `dependencies`, `devDependencies`, and `peerDependencies`
+- **Bun and Yarn catalogs** — `catalog:` references resolve against Bun's `catalog`/`catalogs` (top level or under `workspaces`, where `workspaces.*` replaces the top level as in Bun) in the root `package.json`, and Yarn's `catalog`/`catalogs` in `.yarnrc.yml`; the definition entries get the same findings and update actions (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/npm.html#bun-and-yarn-catalogs))
 - **pnpm catalog entries** — Opening `pnpm-workspace.yaml` gives each `catalog:`/`catalogs.<name>:` entry the same hints, diagnostics, hover, completion and update code actions as a `package.json` dependency, with `catalog:` references in `package.json` pointing back at the entry (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/npm.html#editing-pnpm-workspaceyaml-catalog-entries))
 - **Lock file parsing** — Extract resolved versions from `package-lock.json` (v2/v3) or, aggregated across every pnpm workspace importer, `pnpm-lock.yaml`, or `yarn.lock` (Yarn v1 and Berry), or `bun.lock` (Bun 1.2+); precedence is `package-lock.json`, then `pnpm-lock.yaml`, then `yarn.lock`, then `bun.lock`
 - **npm registry** — Client for npm registry API with metadata caching

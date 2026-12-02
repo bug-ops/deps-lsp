@@ -195,16 +195,28 @@ pub fn parse_package_json_with_context(
         );
     }
 
-    let manifest_dir = manifest_directory(uri);
-    let registries = resolve_dependency_sources(&mut dependencies, uri, ctx);
-
-    // Fast path: a non-pnpm manifest pays one string check per dependency and no filesystem
-    // calls. `apply` always runs once this fires, even if `load` returns `None`.
-    if dependencies.iter().any(|dep| {
+    // Fast path: a manifest with no `catalog:` reference pays one string check per dependency and
+    // no filesystem calls. `apply` always runs once this fires, even if `load` returns `None`.
+    // Decided before the catalog entries below join `dependencies`: only references resolve.
+    let has_catalog_references = dependencies.iter().any(|dep| {
         dep.version_req
             .as_ref()
             .is_some_and(|req| req.as_str().starts_with("catalog:"))
-    }) {
+    });
+
+    // Bun catalogs: a root `package.json` declaring `catalog`/`catalogs` (top-level or under
+    // `workspaces`) has its entries checked as dependencies at their definition site (spec 106).
+    let package_catalogs = crate::package_catalog::read(&root, ast.as_ref(), content, &line_table);
+    crate::workspace::push_catalog_entries(
+        &mut dependencies,
+        &mut budget,
+        package_catalogs.entries,
+    );
+
+    let manifest_dir = manifest_directory(uri);
+    let registries = resolve_dependency_sources(&mut dependencies, uri, ctx);
+
+    if has_catalog_references {
         let workspace_config = crate::catalog::load(manifest_dir.as_deref(), &ctx.workspace_cache);
         crate::catalog::apply(&mut dependencies, workspace_config.as_deref());
     }
@@ -2092,6 +2104,7 @@ mod tests {
             deps_core::FreshnessSettings::Disabled,
             &crate::formatter::NpmFormatter,
             &|_: &str| None,
+            deps_core::edit::UpdateScope::All,
         );
 
         assert!(

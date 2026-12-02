@@ -385,7 +385,13 @@ impl DiagnosticMessages for NuGetFormatter {
     }
 }
 
-impl DiagnosticPolicy for NuGetFormatter {}
+impl DiagnosticPolicy for NuGetFormatter {
+    /// `alternatePackage.id` is a structured package-name field, never extracted from the
+    /// free-text deprecation message, so it is safe to offer as a rename target.
+    fn supports_package_rename(&self) -> bool {
+        true
+    }
+}
 
 impl SourcePolicy for NuGetFormatter {
     /// FR-011 (issue #523): a NuGet dependency resolved against a private `NuGet.Config`
@@ -425,6 +431,11 @@ mod tests {
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::RequirementGate;
+
+    #[test]
+    fn supports_package_rename_for_structured_alternate_package() {
+        assert!(NuGetFormatter.supports_package_rename());
+    }
 
     const REQUIREMENTS: &[&str] = &[
         "1.0",
@@ -773,6 +784,7 @@ mod tests {
             version_range: None,
             source: DependencySource::Registry,
             feed_route: None,
+            rewrite_restriction: None,
         };
         assert_eq!(dep.source(), DependencySource::Registry);
 
@@ -1128,6 +1140,7 @@ mod tests {
             version_range: Some(version_range),
             source: DependencySource::Registry,
             feed_route: None,
+            rewrite_restriction: None,
         };
 
         let advisory = Arc::new(
@@ -1250,6 +1263,7 @@ mod tests {
             version_range: None,
             source: DependencySource::Registry,
             feed_route,
+            rewrite_restriction: None,
         };
         let f = NuGetFormatter;
         for (route, expected) in [

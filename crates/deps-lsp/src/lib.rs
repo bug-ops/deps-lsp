@@ -33,6 +33,8 @@ pub mod progress;
 pub mod server;
 
 #[cfg(all(test, feature = "npm"))]
+mod bun_yarn_catalog_tests;
+#[cfg(all(test, feature = "npm"))]
 mod pnpm_catalog_tests;
 #[cfg(test)]
 mod test_utils;

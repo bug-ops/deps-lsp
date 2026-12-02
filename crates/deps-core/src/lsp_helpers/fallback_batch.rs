@@ -626,6 +626,7 @@ mod tests {
             },
             &Formatter,
             &counting,
+            crate::edit::UpdateScope::All,
         );
 
         assert_eq!(calls.get(), 2);

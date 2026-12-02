@@ -120,11 +120,15 @@ impl CargoEcosystem {
             ) => source,
             CompletionSource::Resolved(_) => return Completions::default(),
         };
-        let versions_result: Result<Vec<Box<dyn Version>>> = Registry::get_versions_from(
+        let versions_result: Result<Vec<Box<dyn Version>>> = Registry::fetch_versions(
             self.registry.as_ref(),
-            package_name,
-            &source,
-            deps_core::FreshnessSettings::Disabled,
+            deps_core::VersionQuery {
+                name: package_name,
+                source: &source,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await;
 

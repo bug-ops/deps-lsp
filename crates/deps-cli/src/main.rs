@@ -1158,6 +1158,9 @@ async fn plan_and_apply_update<'a>(
     if let Some(group) = &group {
         update::group::demote_outside_group(&mut plan.items, group, formatter);
     }
+    if let Some(only) = args.only {
+        update::scope::demote_outside_scope(&mut plan.items, only.scope());
+    }
     let publish = decide_publish(
         repo,
         ecosystem_id,

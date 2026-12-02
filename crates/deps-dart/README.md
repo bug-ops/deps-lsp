@@ -15,6 +15,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **YAML parsing** — Parse `pubspec.yaml` with position tracking for `dependencies`, `dev_dependencies`, and `dependency_overrides`
 - **Lock file parsing** — Extract resolved versions from `pubspec.lock`
 - **pub.dev registry** — Client for the pub.dev API with version lookups and package metadata
+- **Discontinued packages** — `isDiscontinued` raises the package deprecation diagnostic (`This package is discontinued`), with a `Replace with` quick fix when `replacedBy` is set
 - **Dependency sources** — Support for hosted, git, path, and SDK sources
 - **Caret semantics** — Dart-specific `^X.Y.Z` version constraint matching; a `+N` build revision (`1.2.3+4`) is significant, so a `+N` pin compares as a concrete version
 - **Git sub-path** — Handle `path:` inside git repositories

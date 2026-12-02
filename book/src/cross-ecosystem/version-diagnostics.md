@@ -107,8 +107,8 @@ range.
 The two yanked diagnostics above (see [Yanked Versions &
 Vulnerabilities](yanked-and-vulnerabilities.md)) answer "is *this version* installable"; this
 one answers a different, package-level question — "is the project itself still maintained" —
-regardless of which version is declared or resolved. When the registry reports the package's
-latest version as deprecated/abandoned, `deps-lsp` shows a diagnostic (configurable via
+regardless of which version is declared or resolved. When the registry reports the package as
+deprecated/abandoned (for NuGet, its latest version), `deps-lsp` shows a diagnostic (configurable via
 `diagnostics.deprecated_severity`, default WARNING):
 
 ```
@@ -140,9 +140,11 @@ a range requirement satisfiable only by a genuinely yanked version still fires e
 package's separately-tracked in-use/latest version is merely deprecated and its own diagnostic
 was suppressed.
 
-**Composer-only "Replace with X" code action.** When Packagist's `abandoned` field names a
-successor package, a `QUICKFIX` titled `Replace with <package>` rewrites the dependency's name
-in place. Not offered for npm: its only successor signal is free-text prose inside the
+**"Replace with X" code action (Composer, NuGet, Dart).** When the registry names a successor
+package in a structured field (Packagist's `abandoned`, NuGet's `alternatePackage.id`, pub.dev's
+`replacedBy`), a `QUICKFIX` titled `Replace with <package>` rewrites the dependency's name
+in place. NuGet offers it only for packages from nuget.org: a private feed's successor is not a
+trusted rename target. Not offered for PyPI, whose `project-status` names no successor, and not for npm: its only successor signal is free-text prose inside the
 `deprecated` message, and regex-extracting a package name from registry-controlled text to
 rewrite a manifest is a typosquatting vector — npm still gets the diagnostic and hover (the
 message is shown verbatim, which is the useful part), just not an automated rename.
@@ -151,7 +153,10 @@ message is shown verbatim, which is the useful part), just not an automated rena
 | --------- | ------------- | ------ |
 | npm | Yes | `deprecated` free-text message (no structured replacement — see above) |
 | Composer | Yes, with replace action | `abandoned` (bare `true`, or a string naming a successor package) |
-| Cargo, Go, PyPI, Bundler, Dart, Maven, Gradle, Swift, NuGet, Deno | Not yet | No registry-native package-level deprecation signal wired up yet (tracked as fast-follows; Dart's `isDiscontinued`/`replacedBy` and PyPI's PEP 792 `project-status` already exist on the wire and are the best next targets) |
+| NuGet | Yes, with replace action | Registration `catalogEntry.deprecation`: `reasons` (`Legacy` reads "legacy package", `CriticalBugs` "critical bugs"), the feed's `message`, and `alternatePackage.id` as the replacement |
+| Dart | Yes, with replace action | pub.dev `isDiscontinued: true` (worded "This package is discontinued"); `replacedBy` is the replacement |
+| PyPI | Yes | PEP 792 `project-status` of `deprecated` (with its `reason`) or `archived` (reads "project archived"); `active`, `quarantined` and unknown statuses give no finding. No replacement is offered |
+| Cargo, Go, Bundler, Maven, Gradle, Swift, Deno | Not yet | No registry-native package-level deprecation signal wired up yet |
 
 ## Dependency-Count Ceiling Diagnostic (issue #796)
 

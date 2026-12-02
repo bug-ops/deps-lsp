@@ -43,7 +43,7 @@ use std::time::SystemTime;
 
 use deps_core::ecosystem::ClaimBound;
 use deps_core::gradle_layout::{GradleSettingsFile, is_version_catalog_file};
-use deps_core::{DEFAULT_MAX_CACHED_FILES, MtimeFileCache, fs_probe};
+use deps_core::{DEFAULT_MAX_CACHED_FILES, FileStamp, MtimeFileCache, fs_probe};
 
 /// Most catalog declarations one settings file contributes, bounding both the memory kept per
 /// cached settings file and the work an adversarial settings file can cause.
@@ -188,7 +188,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 #[derive(Debug)]
 struct ForwardDeclarations {
     dir_mtime: Option<SystemTime>,
-    settings: Vec<(PathBuf, Option<SystemTime>)>,
+    settings: Vec<(PathBuf, Option<FileStamp>)>,
     declared: HashSet<PathBuf>,
 }
 
@@ -199,7 +199,7 @@ impl ForwardDeclarations {
             && self
                 .settings
                 .iter()
-                .all(|(path, mtime)| modified(path) == *mtime)
+                .all(|(path, stamp)| FileStamp::of_path(path) == *stamp)
     }
 }
 
@@ -395,7 +395,7 @@ impl SettingsCatalogCache {
         for child in children {
             let child = child.path();
             for settings in settings_files(&child) {
-                let mtime = modified(&settings);
+                let stamp = FileStamp::of_path(&settings);
                 let declared = match self.files.get_if_fresh(&settings) {
                     Some(declared) => Some(declared),
                     None if self.parses_used.load(Ordering::Relaxed) >= MAX_RUN_PARSES => {
@@ -408,7 +408,7 @@ impl SettingsCatalogCache {
                         crate::parser::settings::declared_catalog_files(content)
                     }),
                 };
-                listing.settings.push((settings, mtime));
+                listing.settings.push((settings, stamp));
                 if let Some(declared) = declared {
                     listing.declared.extend(declared.resolved(&child));
                 }
@@ -458,6 +458,36 @@ mod tests {
         }
         let leaf = root.join(PathBuf::from_iter((1..levels).map(|n| format!("n{n}"))));
         leaf.join("x.toml")
+    }
+
+    /// #2296: a rewrite within one timestamp tick keeps the mtime but changes the length.
+    #[test]
+    fn a_settings_rewrite_under_a_pinned_mtime_invalidates_the_forward_listing() {
+        let _guard = fs_probe::snapshot_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().canonicalize().unwrap();
+        let child = ancestor.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let settings = child.join("settings.gradle.kts");
+        std::fs::write(&settings, "rootProject.name = \"a\"\n").unwrap();
+        let pinned = std::fs::metadata(&settings).unwrap().modified().unwrap();
+        let cache = SettingsCatalogCache::new();
+        let listing = cache.forward_declarations(&ancestor);
+        assert!(listing.is_current(&ancestor));
+
+        std::fs::write(
+            &settings,
+            "versionCatalogs { create(\"d\") { from(files(\"x.toml\")) } }\n",
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&settings)
+            .unwrap()
+            .set_modified(pinned)
+            .unwrap();
+
+        assert!(!listing.is_current(&ancestor));
     }
 
     #[test]

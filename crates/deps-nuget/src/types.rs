@@ -24,6 +24,10 @@ pub struct NuGetDependency {
     /// How the `NuGet.Config` feed configuration routed this dependency; `None` when it stayed
     /// on plain public nuget.org.
     pub(crate) feed_route: Option<NuGetFeedRoute>,
+    /// `Some` when the item's `Version` is conditional or declared more than once: this
+    /// dependency is one of several candidates for the same package, so a bulk update must
+    /// not collapse them into one version. Per-position actions may still rewrite it.
+    pub(crate) rewrite_restriction: Option<deps_core::RewriteRestriction>,
 }
 
 /// How a `NuGet.Config` routes a dependency away from the public nuget.org feed.
@@ -68,14 +72,37 @@ impl NuGetDependency {
     }
 }
 
-deps_core::impl_dependency!(NuGetDependency {
-    name: name,
-    name_range: name_range,
-    version: version_requirement,
-    version_range: version_range,
-    source: source,
-    kind: deps_core::normal_kind,
-});
+// Implemented by hand rather than via `deps_core::impl_dependency!`: `rewrite_restriction()`
+// is not expressible through the macro's fixed field set.
+impl deps_core::Dependency for NuGetDependency {
+    fn name(&self) -> &deps_core::PackageName {
+        &self.name
+    }
+
+    fn name_range(&self) -> Range {
+        self.name_range
+    }
+
+    fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
+        self.version_requirement.as_ref()
+    }
+
+    fn version_range(&self) -> Option<Range> {
+        self.version_range
+    }
+
+    fn source(&self) -> deps_core::parser::DependencySource {
+        self.source.clone()
+    }
+
+    fn kind(&self) -> Option<deps_core::DependencyKind> {
+        deps_core::normal_kind(self)
+    }
+
+    fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+        self.rewrite_restriction
+    }
+}
 
 /// A single version of a package, as returned by the NuGet flat-container endpoint.
 ///
@@ -98,6 +125,12 @@ pub struct NuGetVersion {
     /// Publish timestamp, populated only when `Registry::get_versions_with` is called with
     /// freshness enabled and the version was covered by the registration-hive walk.
     pub published_at: Option<deps_core::PublishTime>,
+    /// This version's registration `catalogEntry.deprecation`, populated whenever the feed
+    /// exposes a registration hive and the version was covered by the walk.
+    ///
+    /// `replacement` is set only from the structured `alternatePackage.id` and only for the
+    /// public nuget.org feed.
+    pub deprecation: Option<deps_core::Deprecation>,
 }
 
 impl deps_core::Version for NuGetVersion {
@@ -111,6 +144,10 @@ impl deps_core::Version for NuGetVersion {
 
     fn published_at(&self) -> Option<deps_core::PublishTime> {
         self.published_at
+    }
+
+    fn deprecation(&self) -> Option<&deps_core::Deprecation> {
+        self.deprecation.as_ref()
     }
 }
 
@@ -203,6 +240,7 @@ impl deps_core::lsp_helpers::ProbeDependency for NuGetDependency {
             version_range: None,
             source,
             feed_route: None,
+            rewrite_restriction: None,
         }
     }
 
@@ -231,6 +269,7 @@ mod tests {
             version_range: Some(Range::new(Position::new(2, 30), Position::new(2, 36))),
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
+            rewrite_restriction: None,
         }
     }
 
@@ -259,6 +298,7 @@ mod tests {
             version_range: None,
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
+            rewrite_restriction: None,
         };
         assert!(dep.version_requirement().is_none());
         assert!(dep.version_range().is_none());
@@ -271,6 +311,7 @@ mod tests {
         let ver = NuGetVersion {
             version: "13.0.3".into(),
             published_at: None,
+            deprecation: None,
         };
         assert_eq!(ver.version_string(), "13.0.3");
         assert!(!ver.removal_status().blocks_resolution());
@@ -285,6 +326,7 @@ mod tests {
         let ver = NuGetVersion {
             version: "13.0.0-rtm".into(),
             published_at: None,
+            deprecation: None,
         };
         assert!(ver.is_prerelease());
         assert!(!ver.is_stable());
@@ -297,6 +339,7 @@ mod tests {
         let ver = NuGetVersion {
             version: "1.0.0".into(),
             published_at: None,
+            deprecation: None,
         };
         assert!(!ver.removal_status().blocks_resolution());
     }

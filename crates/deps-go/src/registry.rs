@@ -38,7 +38,7 @@ use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
     ChainNotFound, CooldownWindow, DepsError, EcosystemId, EgressTier, ErrorOrigin, FetchDeadline,
     FreshnessSettings, HttpCache, InvalidPackageName, MissingPublishTime, PublishTime,
-    PublishTimeDemand, RegistryEndpoint, Result, is_dot_segment,
+    RegistryEndpoint, Result, is_dot_segment,
     lsp_helpers::warn_rejected_value,
     not_found_or as core_not_found_or,
     registry::{KeyShape, register_capped},
@@ -812,7 +812,7 @@ impl GoRegistry {
     /// Only the canonical public proxy is asked, and only while `freshness` is enabled. Walking newest
     /// first, it reads each `/@v/{version}.info` (cached responses first) until the first
     /// version older than the cooldown window, a failed lookup, 16 requests, or 800 ms from the
-    /// start of the call (`Registry::get_versions_within` stops at the caller's
+    /// start of the call (`Registry::fetch_versions` stops at the caller's
     /// [`FetchDeadline::lookup_cutoff`] instead). Stable versions a failure or limit left undated report
     /// [`MissingPublishTime::LookupCut`]; `.info` never changes, so later calls get further
     /// through the cache.
@@ -1138,7 +1138,11 @@ fn parse_version_list(data: &[u8]) -> Result<Vec<GoVersion>> {
 /// Parses a version string into a semver::Version for sorting.
 /// Uses precomputed is_pseudo flag to avoid regex during sort.
 fn parse_sort_key(version: &str, is_pseudo: bool) -> Option<semver::Version> {
-    use crate::version::base_version_from_pseudo;
+    use crate::version::{base_version_from_pseudo, strict_semver};
+
+    if !is_pseudo && let Some(canonical) = strict_semver(version) {
+        return Some(canonical);
+    }
 
     let clean = version.trim_start_matches('v').replace("+incompatible", "");
     let cmp_str = if is_pseudo {
@@ -1173,7 +1177,6 @@ fn parse_version_info(module_path: &str, data: &[u8]) -> Result<GoVersion> {
 
 impl deps_core::Registry for GoRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
 
     fn get_latest_matching<'a>(
         &'a self,
@@ -1201,29 +1204,16 @@ impl deps_core::Registry for GoRegistry {
     /// mirror-degradation arm, and it must not be written — falling back would send a private
     /// module path to the public proxy, the exact class of leak FR-008/FR-009 close). Every other source keeps today's
     /// public-registry path unchanged.
-    fn get_versions_from<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: deps_core::FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn deps_core::Version>>>>
     {
-        let cutoff = Instant::now() + UNDEADLINED_LOOKUP_BUDGET;
-        Box::pin(self.get_versions_routed(name, source, freshness, cutoff))
-    }
-
-    /// Go reports no publish-time demand of its own, so `demand` is ignored; publish-date
-    /// requests stop at `deadline`'s lookup cutoff.
-    fn get_versions_within<'a>(
-        &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: deps_core::FreshnessSettings,
-        _demand: PublishTimeDemand,
-        deadline: FetchDeadline,
-    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<Vec<Box<dyn deps_core::Version>>>>
-    {
-        Box::pin(self.get_versions_routed(name, source, freshness, deadline.lookup_cutoff()))
+        let cutoff = query.deadline.map_or_else(
+            || Instant::now() + UNDEADLINED_LOOKUP_BUDGET,
+            FetchDeadline::lookup_cutoff,
+        );
+        Box::pin(self.get_versions_routed(query.name, query.source, query.freshness, cutoff))
     }
 
     fn endpoint_for(
@@ -1238,7 +1228,7 @@ impl deps_core::Registry for GoRegistry {
         }
     }
 
-    /// `get_versions_from`'s `get_latest_matching`-shaped counterpart — same dispatch, same
+    /// `fetch_versions`'s `get_latest_matching`-shaped counterpart — same dispatch, same
     /// "never fall back to `proxy.golang.org` for an unregistered `AlternateRegistry`"
     /// invariant. Derived from `GoRegistry::get_versions_chained` +
     /// [`deps_core::Registry::select_latest_matching`] (mirrors `deps-pypi`'s identical
@@ -1362,6 +1352,31 @@ mod tests {
         assert_eq!(versions[1].version, "v1.0.0");
         assert!(!versions[1].is_pseudo);
         assert!(versions[2].is_pseudo);
+    }
+
+    #[test]
+    fn test_parse_version_list_orders_prereleases_below_their_release() {
+        for suffix in ["", "+incompatible"] {
+            let data = format!(
+                "v2.5.0-rc.0{suffix}\nv2.5.0-rc.2{suffix}\nv2.5.0{suffix}\nv2.5.0-rc.1{suffix}\n"
+            );
+
+            let order: Vec<_> = parse_version_list(data.as_bytes())
+                .unwrap()
+                .into_iter()
+                .map(|v| v.version.to_string())
+                .collect();
+
+            assert_eq!(
+                order,
+                [
+                    format!("v2.5.0{suffix}"),
+                    format!("v2.5.0-rc.2{suffix}"),
+                    format!("v2.5.0-rc.1{suffix}"),
+                    format!("v2.5.0-rc.0{suffix}"),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -2009,7 +2024,7 @@ mod tests {
         assert!(root.alternate_client("nonexistent").is_none());
     }
 
-    /// The gate keys its breaker on `endpoint_for`, so it must follow `get_versions_from`'s
+    /// The gate keys its breaker on `endpoint_for`, so it must follow `fetch_versions`'s
     /// route: the public proxy, the proxy hops of a registered chain in order, skipping the
     /// `direct`/`off` sentinels that make no request, and nothing for an unregistered chain or
     /// one made only of sentinels.
@@ -2107,7 +2122,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
     }
 
-    /// US-001: a registered single-hop chain routes `get_versions_from` there instead of
+    /// US-001: a registered single-hop chain routes `fetch_versions` there instead of
     /// `proxy.golang.org`.
     #[tokio::test]
     async fn test_get_versions_from_routes_to_registered_alternate() {
@@ -2137,11 +2152,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let versions = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
         assert_eq!(versions.len(), 1);
@@ -2175,11 +2192,13 @@ mod tests {
             index: "go-proxy:trusted".to_string(),
             mirrors_public_registry: false,
         };
-        root.get_versions_from(
-            &deps_core::PackageName::new("example.com/m"),
-            &source,
-            FreshnessSettings::default(),
-        )
+        root.fetch_versions(deps_core::VersionQuery {
+            name: &deps_core::PackageName::new("example.com/m"),
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
         .map(|versions| versions.len())
     }
@@ -2315,11 +2334,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let versions = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
         assert_eq!(versions.len(), 1);
@@ -2360,11 +2381,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let error = root
-            .get_versions_from(
-                &name,
-                &source("go-proxy:test"),
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &name,
+                source: &source("go-proxy:test"),
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .err()
             .expect("an error");
@@ -2372,7 +2395,13 @@ mod tests {
         assert_eq!(error.origin(), ErrorOrigin::Endpoint);
 
         let error = root
-            .get_versions_from(&name, &source("missing"), FreshnessSettings::default())
+            .fetch_versions(deps_core::VersionQuery {
+                name: &name,
+                source: &source("missing"),
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .err()
             .expect("an error");
@@ -2414,11 +2443,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let versions = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
         assert_eq!(versions.len(), 1);
@@ -2460,11 +2491,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let result = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
         assert_matches!(result.err(), Some(DepsError::ChainResolutionHalted));
         hop1_mock.assert_async().await;
@@ -2505,11 +2538,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let versions = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
         assert_eq!(versions.len(), 1);
@@ -2543,11 +2578,13 @@ mod tests {
             index: "go-proxy:blocked".to_string(),
             mirrors_public_registry: false,
         };
-        root.get_versions_from(
-            &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-            &source,
-            FreshnessSettings::default(),
-        )
+        root.fetch_versions(deps_core::VersionQuery {
+            name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
     }
 
@@ -2644,11 +2681,13 @@ mod tests {
             index: "go-proxy:test".to_string(),
             mirrors_public_registry: false,
         };
-        root.get_versions_from(
-            &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-            &source,
-            FreshnessSettings::default(),
-        )
+        root.fetch_versions(deps_core::VersionQuery {
+            name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+            source: &source,
+            freshness: FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        })
         .await
         .map(|versions| {
             versions
@@ -2782,11 +2821,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let versions = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
         assert_eq!(versions.len(), 1);
@@ -2824,11 +2865,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let result = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
         assert_matches!(result.err(), Some(DepsError::PackageNotFound { .. }));
     }
@@ -2877,11 +2920,13 @@ mod tests {
         }
 
         let result = root
-            .get_versions_from(
-                &deps_core::PackageName::new("git.mycorp.example/internal/auth"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("git.mycorp.example/internal/auth"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
         assert_matches!(result.err(), Some(DepsError::PackageNotFound { .. }));
         public_mock.assert_async().await;
@@ -2917,11 +2962,13 @@ mod tests {
                 mirrors_public_registry: false,
             };
             let err = root
-                .get_versions_from(
-                    &deps_core::PackageName::new("git.corp.example/internal/auth"),
-                    &source,
-                    FreshnessSettings::default(),
-                )
+                .fetch_versions(deps_core::VersionQuery {
+                    name: &deps_core::PackageName::new("git.corp.example/internal/auth"),
+                    source: &source,
+                    freshness: FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                })
                 .await
                 .err()
                 .expect("bypassed lookup must miss");
@@ -2959,11 +3006,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let err = root
-            .get_versions_from(
-                &deps_core::PackageName::new("example.com/missing"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("example.com/missing"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .err()
             .expect("miss");
@@ -2990,11 +3039,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let result = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
         assert_matches!(result.err(), Some(DepsError::PackageNotFound { .. }));
     }
@@ -3013,11 +3064,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let result = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/gin-gonic/gin"),
-                &source,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/gin-gonic/gin"),
+                source: &source,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
         assert_matches!(
             result.err(),
@@ -3070,7 +3123,7 @@ mod tests {
     }
 
     /// A plain `DependencySource::Registry` source keeps the existing public-registry path
-    /// unchanged (NFR-005): `get_versions_from` routes it through the public root
+    /// unchanged (NFR-005): `fetch_versions` routes it through the public root
     /// → `GoRegistry::get_versions_dated`, which requests only `/@v/list` when it fails (the `/@latest` fast
     /// path belongs to `get_latest_matching`, not this call path — no mock for it here).
     ///
@@ -3093,11 +3146,13 @@ mod tests {
         let cache = Arc::new(HttpCache::new());
         let root = GoRegistry::with_public_base_for_test(cache, server.url());
         let result = root
-            .get_versions_from(
-                &deps_core::PackageName::new("github.com/nonexistent/module12345"),
-                &DependencySource::Registry,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("github.com/nonexistent/module12345"),
+                source: &DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await;
 
         list_mock.assert_async().await;
@@ -3389,11 +3444,13 @@ mod tests {
         let older = mock_info(&mut server, "v1.0.0", OLD, 1).await;
 
         let versions = public_registry(&server)
-            .get_versions_from(
-                &deps_core::PackageName::new(MODULE),
-                &DependencySource::Registry,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new(MODULE),
+                source: &DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .unwrap();
 
@@ -3720,13 +3777,13 @@ mod tests {
         let info = mock_any_info(&mut server, 0).await;
 
         let versions = public_registry(&server)
-            .get_versions_within(
-                &deps_core::PackageName::new(MODULE),
-                &DependencySource::Registry,
-                FreshnessSettings::default(),
-                PublishTimeDemand::NotRequired,
-                deadline,
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &deps_core::PackageName::new(MODULE),
+                source: &DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: Some(deadline),
+            })
             .await
             .unwrap();
 

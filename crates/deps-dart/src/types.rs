@@ -58,6 +58,11 @@ pub struct DartVersion {
     /// RFC 3339 — degrades gracefully, per
     /// [US-003](https://github.com/bug-ops/deps-lsp/issues/145).
     pub published_at: Option<deps_core::PublishTime>,
+    /// Package-level discontinuation, shared by every version of the package.
+    ///
+    /// `Some` iff pub.dev reports `isDiscontinued: true`; the successor comes only from the
+    /// structured `replacedBy` field.
+    pub deprecation: Option<std::sync::Arc<deps_core::Deprecation>>,
 }
 
 /// Package metadata as returned by the pub.dev API.
@@ -319,6 +324,7 @@ mod tests {
             version: "1.0.0".into(),
             retracted: false,
             published_at: Some(deps_core::PublishTime::from_unix_secs(1_704_067_200)),
+            deprecation: None,
         };
         assert_eq!(ver.version_string(), "1.0.0");
         assert!(!ver.removal_status().blocks_resolution());
@@ -332,6 +338,7 @@ mod tests {
             version: "0.9.0".into(),
             retracted: true,
             published_at: None,
+            deprecation: None,
         };
         assert!(ver.removal_status().blocks_resolution());
     }
@@ -344,11 +351,13 @@ mod tests {
             version: "1.0.0".into(),
             retracted: false,
             published_at: None,
+            deprecation: None,
         };
         let prerelease = DartVersion {
             version: "2.10.0-nullsafety.1".into(),
             retracted: false,
             published_at: None,
+            deprecation: None,
         };
 
         assert!(!stable.is_prerelease());

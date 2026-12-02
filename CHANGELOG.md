@@ -8,9 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-core**: `UpdateCandidate` gains `OneOfMultipleConstraints` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
+- **deps-core**: `Registry::{get_versions_with, get_versions_from, get_versions_from_with_demand, get_versions_within}` and the `impl_registry_versions_method!(get_versions_with)` arm are replaced by `fetch_versions(VersionQuery)`; `clippy.toml` bans direct `Registry::get_versions` calls (#2333)
+- **deps-core**: `xml_text::FieldText::{append, append_reference, is_poisoned}` are replaced by the `ElementText` builder (#2333)
+- **deps-nuget, deps-pypi, deps-dart**: `NuGetVersion`, `PypiVersion` and `DartVersion` gain a `deprecation` field (#2333)
+- **deps-core, deps-lsp, deps-cli**: `UpdateCandidate::ReportOnly` carries a `ReportOnlyReason`, `RewriteRestriction::PeerRange` and `VulnFixSkip::PeerRange` are added, `collect_update_all_edits` and `collect_bulk_updates` take an `UpdateScope`, and `held_fallback_update` is removed (#2333)
+- **deps-cli**: `SkipReason` gains `PeerRange`, `OutsideScope` and `UnclassifiedUpdate`, `PlannedUpdateItem::new` takes an `IgnoreRuleOverride`, and `--security-only` no longer rewrites a vulnerable `peerDependencies` range (it is reported); `Dependency::rewrite_restriction()` defaults to `PeerRange` for peer dependencies (#2333)
+- **deps-npm**: `NpmManifestKind::YarnRc`, new `CatalogSite` variants, `CatalogSource` and `CatalogOrigin::source` are added; catalog diagnostics name all three definition sites (#2333)
+- **deps-nuget**: an item with conditional or repeated `<Version>` candidates yields one dependency per candidate, each scanned for vulnerabilities; empty or undecodable candidates stay one unresolved entry (#2333)
+- **deps-go**: `+incompatible` pre-release tags are treated as pre-releases (#2333)
+- **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
+- **deps-npm**: Bun (`workspaces.catalog(s)`, top-level `catalog(s)`) and Yarn (`.yarnrc.yml`) catalogs are read like pnpm catalogs (#2333)
+- **deps-nuget, deps-dart, deps-pypi**: package-level deprecation diagnostics (NuGet deprecation, Dart discontinued, PyPI deprecated/archived) (#2333)
+- **deps-cli, deps-lsp**: `deps-cli update --only <patch|minor|major>` and the opt-in `code_lens.scoped_updates` scoped bulk updates (#2333)
+- **deps-core**: `VersionQuery`, shared `policy_config::{MAX_COOLDOWN, FETCH_TIMEOUT_CEILING}` constants and a public `FileStamp` (#2333)
+- **deps-engine**: cross-ecosystem conformance test that invalid declarations do not consume the dependency budget (#2333)
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
@@ -38,8 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-cli**: `check` reports a walk error once per canonical location (#2297)
 - **deps-core**: the git ref candidate list ranks pre-release tags like the version order (#2297)
 - **deps-cargo, deps-gradle, deps-pypi**: invalid declarations no longer consume the dependency budget (#2297)
+- **deps-nuget**: dependencies from a conditional or repeated `<Version>` set are scanned and diagnosed per candidate but reported, not written, by the code lens, update-all and `deps-cli update` (#2333)
+- **deps-nuget**: several `<Version>` children no longer concatenate into a version that hides a vulnerable one (#2333)
+- **deps-pypi**: `pyproject.toml` invalid declarations no longer consume the dependency budget (#2333)
+- **deps-gradle**: `parse_pom` keeps every text fragment of a license name or parent coordinate, and the settings-catalog listing is invalidated by size as well as mtime (#2333)
+- **deps-core**: the lock-file cache compares the file stamp (mtime and length) by equality, so a rewritten file with an older mtime is no longer served stale (#2333)
+- **deps-go**: `+incompatible` pre-releases are hidden from stable pins and Go versions sort pre-release-aware (#2333)
+- **deps-npm**: bulk update only reports `peerDependencies` instead of rewriting them (#2333)
+- **deps-lsp**: completion right after `didOpen` returns an empty incomplete list without a misleading warning (#2333)
 
 ### Changed
+- **deps-core, deps-cli**: fetch timeouts and the cooldown clamp share `Duration` constants (#2333)
+- **deps-lsp, deps-cli**: update planner readability and type-safety refactors (#2333)
 - **workspace**: bumped `jsonschema` to 0.63, refreshed `Cargo.lock` and pinned GitHub Actions (#2274)
 - **deps-core**: the HTTP connect timeout is 15 s, so an unreachable registry yields an unverified result (#2292)
 - **workspace**: the `msrv` CI job checks all targets and the `assert!(matches!(..))` guard covers doc examples (#2292)

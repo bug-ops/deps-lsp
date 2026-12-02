@@ -35,6 +35,12 @@ Such a version is checked like any other, including its OSV advisories. Updates 
 that `go` requires: a newer v2-or-later release is written as `v3.2.2+incompatible`, while a v0 or
 v1 target is written without it.
 
+`+incompatible` is build metadata, not a pre-release marker. A `-` before it still makes the version a
+pre-release: `v3.0.0-rc.1+incompatible` is a pre-release and stays hidden from stable pins and stable
+"latest" picks, while `v3.2.1+incompatible` is a stable release. Pre-releases order below their release
+(`v3.0.0-rc.1` < `v3.0.0-rc.2` < `v3.0.0`, with or without `+incompatible`), so the newest stable version
+and the update target are chosen correctly.
+
 ## `replace` and `exclude`: Which Version Is Checked
 
 `go.mod` findings describe the version your build selects, which is not always the one a

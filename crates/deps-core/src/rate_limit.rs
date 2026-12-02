@@ -174,7 +174,7 @@ impl QuotaHeaders {
 /// Forge windows last an hour. A reading from a misbehaving host that claims a reset far in the
 /// future would otherwise win every comparison by its larger `reset_epoch` and pin the meter
 /// (and with it every probe) for good.
-const MAX_RESET_HORIZON_SECS: u64 = 2 * 3600;
+const MAX_RESET_HORIZON: std::time::Duration = std::time::Duration::from_hours(2);
 
 /// One observed rate-limit reading of a forge host.
 ///
@@ -273,7 +273,7 @@ impl QuotaMeter {
     }
 
     fn observe_at(&self, new: QuotaReading, now_epoch: u64) {
-        if new.reset_epoch > now_epoch.saturating_add(MAX_RESET_HORIZON_SECS) {
+        if new.reset_epoch > now_epoch.saturating_add(MAX_RESET_HORIZON.as_secs()) {
             tracing::debug!("ignoring a rate-limit reading whose window ends implausibly far away");
             return;
         }
@@ -545,10 +545,10 @@ mod tests {
     #[test]
     fn meter_ignores_readings_with_an_implausible_reset() {
         let m = meter();
-        m.observe_at(reading(0, NOW + MAX_RESET_HORIZON_SECS + 1), NOW);
+        m.observe_at(reading(0, NOW + MAX_RESET_HORIZON.as_secs() + 1), NOW);
         m.observe_at(reading(0, u64::MAX), NOW);
         assert!(m.reading.lock().unwrap().is_none());
-        m.observe_at(reading(7, NOW + MAX_RESET_HORIZON_SECS), NOW);
+        m.observe_at(reading(7, NOW + MAX_RESET_HORIZON.as_secs()), NOW);
         assert_eq!(m.current_at(NOW).unwrap().remaining, 7);
     }
 

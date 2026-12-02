@@ -1157,6 +1157,19 @@ pub enum FetchLimitError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FetchTimeout(std::num::NonZeroU64);
 
+/// The longest a background scan waits on one registry or feed fetch, however long the
+/// configured [`FetchTimeout`] is.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::policy_config::{FETCH_TIMEOUT_CEILING, FetchTimeout};
+///
+/// let configured = FetchTimeout::MAX.as_duration();
+/// assert_eq!(configured.min(FETCH_TIMEOUT_CEILING), FETCH_TIMEOUT_CEILING);
+/// ```
+pub const FETCH_TIMEOUT_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl FetchTimeout {
     /// The shortest accepted timeout, 1 second.
     pub const MIN: Self = Self(std::num::NonZeroU64::MIN);
@@ -1567,8 +1580,19 @@ impl SupplyChainConfig {
 /// Minimum cooldown window (seconds) — 0 disables the cooldown callout
 /// while keeping age display.
 const MIN_COOLDOWN_SECS: u64 = 0;
-/// Maximum cooldown window (seconds) — 30 days.
-const MAX_COOLDOWN_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum cooldown window — 30 days.
+///
+/// The single bound for a `freshness.cooldown_secs` config value and a `--cooldown` override.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::policy_config::MAX_COOLDOWN;
+///
+/// assert_eq!(MAX_COOLDOWN.as_secs(), 30 * 24 * 60 * 60);
+/// ```
+pub const MAX_COOLDOWN: std::time::Duration = std::time::Duration::from_hours(30 * 24);
+const MAX_COOLDOWN_SECS: u64 = MAX_COOLDOWN.as_secs();
 
 /// Custom deserializer for `cooldown_secs` that validates bounds.
 fn deserialize_cooldown_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>

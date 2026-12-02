@@ -31,6 +31,7 @@
 //! adversarial) parent chain can't turn one hover request into an unbounded fetch chain.
 
 use deps_core::xml_bounds::exhausted_with;
+use deps_core::xml_text::ElementText;
 use deps_core::{HttpCache, MAX_POM_LICENSE_NAME_RAW_CHARS, is_safe_maven_coordinate_segment};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -249,6 +250,26 @@ where
     (Vec::new(), u64::from(MAX_POM_FETCHES))
 }
 
+/// The POM elements whose text [`parse_pom`] reads.
+#[derive(Clone, Copy)]
+enum PomField {
+    LicenseName,
+    ParentGroupId,
+    ParentArtifactId,
+    ParentVersion,
+}
+
+impl PomField {
+    fn closes_on(self, tag: &str) -> bool {
+        tag == match self {
+            Self::LicenseName => "name",
+            Self::ParentGroupId => "groupId",
+            Self::ParentArtifactId => "artifactId",
+            Self::ParentVersion => "version",
+        }
+    }
+}
+
 /// One parsed Maven POM XML document's license-relevant content: its own declared
 /// licenses, and — when present — the `<parent>` coordinate/version
 /// [`fetch_license_from`] follows next if [`Self::licenses`] is empty (issue #692).
@@ -282,15 +303,11 @@ fn parse_pom(data: &[u8]) -> PomInfo {
     let mut licenses = Vec::new();
     let mut in_licenses = false;
     let mut in_license = false;
-    let mut in_name = false;
-
     // Scoped to `<parent>...</parent>` (via `in_parent`) so the project's own top-level
     // `<groupId>`/`<artifactId>`/`<version>` elements — which every POM also has,
     // outside `<parent>` — are never mistaken for the parent coordinate.
     let mut in_parent = false;
-    let mut in_parent_group_id = false;
-    let mut in_parent_artifact_id = false;
-    let mut in_parent_version = false;
+    let mut open: Option<(PomField, ElementText)> = None;
     let mut parent_group_id = String::new();
     let mut parent_artifact_id = String::new();
     let mut parent_version = String::new();
@@ -307,48 +324,66 @@ fn parse_pom(data: &[u8]) -> PomInfo {
         ) {
             break;
         }
+        let pos = reader.buffer_position();
         match reader.read_event() {
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
                 "licenses" => in_licenses = true,
                 "license" if in_licenses => in_license = true,
-                "name" if in_license => in_name = true,
+                "name" if in_license => open = Some((PomField::LicenseName, ElementText::open())),
                 "parent" => in_parent = true,
-                "groupId" if in_parent => in_parent_group_id = true,
-                "artifactId" if in_parent => in_parent_artifact_id = true,
-                "version" if in_parent => in_parent_version = true,
+                "groupId" if in_parent => {
+                    open = Some((PomField::ParentGroupId, ElementText::open()));
+                }
+                "artifactId" if in_parent => {
+                    open = Some((PomField::ParentArtifactId, ElementText::open()));
+                }
+                "version" if in_parent => {
+                    open = Some((PomField::ParentVersion, ElementText::open()));
+                }
                 _ => {}
             },
-            Ok(Event::Text(ref e)) if in_name => {
-                let raw = e.trim();
-                if raw.len() <= MAX_POM_LICENSE_NAME_RAW_CHARS {
-                    let raw = raw.to_string();
-                    let text = quick_xml::escape::unescape(&raw)
-                        .map(|c| c.into_owned())
-                        .unwrap_or(raw);
-                    if !text.is_empty() {
-                        licenses.push(text);
+            Ok(Event::Text(ref e)) => {
+                if let Some((_, text)) = open.as_mut() {
+                    let raw = e.trim();
+                    text.push_fragment(content, raw, raw);
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if let Some((_, text)) = open.as_mut() {
+                    let raw = e.trim();
+                    text.push_fragment(content, raw, raw);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if let Some((_, text)) = open.as_mut() {
+                    let end = reader.buffer_position();
+                    text.push_reference(e.as_ref(), pos as usize, end as usize);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                match e.local_name().as_ref() {
+                    "licenses" => in_licenses = false,
+                    "license" => in_license = false,
+                    "parent" => in_parent = false,
+                    _ => {}
+                }
+                if let Some((field, text)) =
+                    open.take_if(|(field, _)| field.closes_on(e.local_name().as_ref()))
+                    && let Some(Ok(text)) = text.close()
+                {
+                    let (start, end) = text.span();
+                    match field {
+                        PomField::LicenseName => {
+                            if end.saturating_sub(start) <= MAX_POM_LICENSE_NAME_RAW_CHARS {
+                                licenses.push(text.into_value());
+                            }
+                        }
+                        PomField::ParentGroupId => parent_group_id = text.into_value(),
+                        PomField::ParentArtifactId => parent_artifact_id = text.into_value(),
+                        PomField::ParentVersion => parent_version = text.into_value(),
                     }
                 }
             }
-            Ok(Event::Text(ref e)) if in_parent_group_id => {
-                parent_group_id = e.trim().to_string();
-            }
-            Ok(Event::Text(ref e)) if in_parent_artifact_id => {
-                parent_artifact_id = e.trim().to_string();
-            }
-            Ok(Event::Text(ref e)) if in_parent_version => {
-                parent_version = e.trim().to_string();
-            }
-            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
-                "licenses" => in_licenses = false,
-                "license" => in_license = false,
-                "name" => in_name = false,
-                "parent" => in_parent = false,
-                "groupId" => in_parent_group_id = false,
-                "artifactId" => in_parent_artifact_id = false,
-                "version" => in_parent_version = false,
-                _ => {}
-            },
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
@@ -810,6 +845,60 @@ mod tests {
     }
 
     // --- Issue #692: parent POM traversal ---
+
+    fn parent_pom(group: &str, artifact: &str, version: &str) -> String {
+        format!(
+            "<project><parent><groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version></parent></project>"
+        )
+    }
+
+    /// #2295: a reference splits an element's text into several events.
+    #[test]
+    fn parse_pom_decodes_references_in_each_parent_field() {
+        let info = parse_pom(parent_pom("com&#46;g", "a&amp;b", "1.0&#46;1").as_bytes());
+        assert_eq!(
+            info.parent,
+            Some(("com.g:a&b".to_string(), "1.0.1".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_pom_decodes_references_in_license_name() {
+        let pom = "<project><licenses><license><name>Apache&#45;2.0</name></license></licenses></project>";
+        assert_eq!(parse_pom(pom.as_bytes()).licenses, ["Apache-2.0"]);
+    }
+
+    #[test]
+    fn parse_pom_reads_cdata_license_name() {
+        let pom = "<project><licenses><license><name><![CDATA[MIT]]></name></license></licenses></project>";
+        assert_eq!(parse_pom(pom.as_bytes()).licenses, ["MIT"]);
+    }
+
+    #[test]
+    fn parse_pom_drops_license_with_undecodable_reference() {
+        let pom = "<project><licenses><license><name>Apache&nope;2.0</name></license><license><name>MIT</name></license></licenses></project>";
+        assert_eq!(parse_pom(pom.as_bytes()).licenses, ["MIT"]);
+    }
+
+    #[test]
+    fn parse_pom_drops_parent_with_undecodable_reference() {
+        for pom in [
+            parent_pom("g&nope;", "a", "1"),
+            parent_pom("g", "a&nope;", "1"),
+            parent_pom("g", "a", "1&nope;0"),
+        ] {
+            assert_eq!(parse_pom(pom.as_bytes()).parent, None, "{pom}");
+        }
+    }
+
+    #[test]
+    fn parse_pom_applies_name_cap_to_the_closed_value() {
+        let long = "a".repeat(MAX_POM_LICENSE_NAME_RAW_CHARS);
+        let pom = format!(
+            "<project><licenses><license><name>{long}&#46;x</name></license></licenses></project>"
+        );
+        assert!(parse_pom(pom.as_bytes()).licenses.is_empty());
+    }
 
     #[test]
     fn parse_pom_extracts_parent_coordinate() {

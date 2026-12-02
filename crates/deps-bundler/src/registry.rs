@@ -312,7 +312,6 @@ impl deps_core::Metadata for GemInfo {
 
 impl deps_core::Registry for RubyGemsRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
 
     fn endpoint_for(
         &self,

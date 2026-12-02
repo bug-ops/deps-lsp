@@ -28,7 +28,7 @@ related:
 > **Type / priority**: enhancement, P2
 > **Branch**: suggested `feat/<issue>-bun-yarn-catalogs`
 > **Issue**: #2307
-> **Phase**: specify and plan. Open `[NEEDS CLARIFICATION]` items: 8 (section 9).
+> **Phase**: specify and plan. Open `[NEEDS CLARIFICATION]` items: 0 (all 8 resolved 2026-12-02, section 9).
 
 > [!abstract]
 > deps-lsp resolves `catalog:` specifiers only against `pnpm-workspace.yaml` ([[046-pnpm-catalogs/spec|spec 046]],
@@ -196,7 +196,7 @@ WHEN a `package.json` containing a `catalog:` / `catalog:<name>` specifier is pa
 
 ### FR-002
 
-WHEN more than one kind of catalog definition exists in the directory chosen by FR-001 THE SYSTEM SHALL select the kind that matches the package manager inferred from the lock file of that directory (`pnpm-lock.yaml` -> pnpm, `yarn.lock` -> Yarn, `bun.lock` / `bun.lockb` -> Bun), and WHEN no lock file decides it THE SYSTEM SHALL apply the fixed precedence of the plan's decision D-3. [NEEDS CLARIFICATION: tie-break precedence when a directory has several definition kinds and no lock file; plan D-3 proposes pnpm > Yarn > Bun, the order of the existing `lockless_manager` probe extended.]
+WHEN more than one kind of catalog definition exists in the directory chosen by FR-001 THE SYSTEM SHALL select the kind that matches the package manager inferred from the lock file of that directory (`pnpm-lock.yaml` -> pnpm, `yarn.lock` -> Yarn, `bun.lock` / `bun.lockb` -> Bun), and WHEN no lock file decides it THE SYSTEM SHALL apply the fixed precedence of the plan's decision D-3. The lock file in the chosen directory decides; the fixed precedence without a deciding lock file is pnpm > Yarn > Bun (the existing `lockless_manager` probe order extended). *Resolved 2026-12-02.*
 
 **Priority**: must
 
@@ -228,13 +228,13 @@ WHEN a `catalog:` specifier appears in any dependency section Bun documents (dep
 
 ### FR-007
 
-WHEN Bun defines the default catalog both at the top level (`catalog`) and under `workspaces` (`workspaces.catalog`), or the same named catalog in both places, THE SYSTEM SHALL apply the behavior of plan D-4. [NEEDS CLARIFICATION: how Bun merges or rejects a catalog defined at both `package.json` top level and `workspaces`; the docs show both locations but do not state precedence. 078 chose "do not merge, report a defect" for pnpm's duplicate default; Bun's runtime behavior must be probed live before choosing merge, top-level-wins, or defect.]
+WHEN Bun defines the default catalog both at the top level (`catalog`) and under `workspaces` (`workspaces.catalog`), or the same named catalog in both places, THE SYSTEM SHALL apply the behavior of plan D-4. Probed live with bun 1.4.5 (2026-12-02, developer-c, `bun install`, 4 fixtures plus a control): WHEN the root `package.json` `workspaces` is an object that declares `catalog` and/or `catalogs`, ONLY the `workspaces.*` fields define catalogs and ALL top-level `catalog`/`catalogs` are ignored wholesale (whole-object, not per entry and not per name); WHEN `workspaces` is an array or an object with no `catalog`/`catalogs` field, the top-level fields define the catalogs. Shadowed top-level entries stay located and checked as dependencies (FR-015) but are not used for resolution, and no defect is reported. *Resolved 2026-12-02.*
 
 **Priority**: must
 
 ### FR-008
 
-WHEN the Yarn rc file defines `catalogs.default` alongside `catalog:` THE SYSTEM SHALL apply the behavior of plan D-5. [NEEDS CLARIFICATION: whether Yarn >= 4.10 accepts a `catalogs.default` key at all, and whether defining the default twice is an error as in pnpm; probe `yarn install` live.]
+WHEN the Yarn rc file defines `catalogs.default` alongside `catalog:` THE SYSTEM SHALL apply the behavior of plan D-5. Yarn `catalogs.default` is accepted silently as a synonym of `catalog:`; no duplicate-default defect is reported. *Resolved 2026-12-02.*
 
 **Priority**: should
 
@@ -290,7 +290,7 @@ WHEN a `package.json` that defines a catalog is also the member that references 
 
 ### FR-017
 
-THE SYSTEM SHALL resolve the in-use version of a catalog entry in a Bun package.json or a Yarn `.yarnrc.yml` through the existing lock file provider for the directory (Bun `bun.lock`, Yarn `yarn.lock`), selecting the locked version that satisfies the entry's own range, and WHERE the provider cannot attribute a locked version to a catalog entry THE SYSTEM SHALL show no in-use version rather than guess. [NEEDS CLARIFICATION: whether `bun.lock` (which records a `catalogs` key per the parser comment in `lockfile/bun.rs`) and `yarn.lock` allow exact attribution of a locked version to a catalog entry, or only the range-satisfies heuristic 078 D-4 uses for pnpm.]
+THE SYSTEM SHALL resolve the in-use version of a catalog entry in a Bun package.json or a Yarn `.yarnrc.yml` through the existing lock file provider for the directory (Bun `bun.lock`, Yarn `yarn.lock`), selecting the locked version that satisfies the entry's own range, and WHERE the provider cannot attribute a locked version to a catalog entry THE SYSTEM SHALL show no in-use version rather than guess. The in-use version is derived only through the range-satisfies heuristic of 078 D-4; there is no exact lock-file attribution, and no version is shown when no locked version satisfies the entry's range. *Resolved 2026-12-02.*
 
 **Priority**: should
 
@@ -304,7 +304,7 @@ WHEN a document is named `.yarnrc.yml` THE SYSTEM SHALL route it to the npm ecos
 
 ### FR-019
 
-WHEN a `.yarnrc.yml` is both an open dependency file and a watched config (it already carries release-age settings) THE SYSTEM SHALL do both, as for `pnpm-workspace.yaml` (078 FR-003), and WHEN a root `package.json` or `.yarnrc.yml` that defines a catalog is saved with a changed entry THE SYSTEM SHALL refresh the diagnostics of referencing open `package.json` documents (078 FR-023 parity, save-only, disk is the source). [NEEDS CLARIFICATION: whether registering `package.json` as a watched config (`ConfigReach::Subtree`, `RewritesRequirements`) re-parses every package.json on every package.json save; if so, restrict the refresh to documents whose last parse resolved a `catalog:` reference.]
+WHEN a `.yarnrc.yml` is both an open dependency file and a watched config (it already carries release-age settings) THE SYSTEM SHALL do both, as for `pnpm-workspace.yaml` (078 FR-003), and WHEN a root `package.json` or `.yarnrc.yml` that defines a catalog is saved with a changed entry THE SYSTEM SHALL refresh the diagnostics of referencing open `package.json` documents (078 FR-023 parity, save-only, disk is the source). `package.json` is not registered as a watched config: referencing documents refresh on pull (046 FR-007). `.yarnrc.yml` is registered as a watched config (`RewritesRequirements`), like `pnpm-workspace.yaml`. *Resolved 2026-12-02.*
 
 **Priority**: should
 
@@ -432,14 +432,19 @@ Messages for a Bun or Yarn project SHALL name the file kind involved; no message
 
 ## 9. Open Questions
 
-- [NEEDS CLARIFICATION: FR-002 tie-break precedence when one directory has several definition kinds and no lock file (plan D-3).]
-- [NEEDS CLARIFICATION: FR-007 behavior when Bun has the same catalog at top level and under `workspaces` (merge, top-level wins, or defect); probe Bun 1.4.5 live.]
-- [NEEDS CLARIFICATION: FR-008 whether Yarn >= 4.10 accepts `catalogs.default` and rejects a doubly-defined default.]
-- [NEEDS CLARIFICATION: FR-017 how exactly `bun.lock` and `yarn.lock` attribute locked versions to catalog entries.]
-- [NEEDS CLARIFICATION: FR-019 package.json as a watched config versus a restricted refresh path.]
-- [NEEDS CLARIFICATION: which Bun root defines the catalog for a member in a nested layout: the nearest ancestor `package.json` that has any catalog field (this spec's FR-001 choice), or the nearest ancestor with a `workspaces` field.]
-- [NEEDS CLARIFICATION: Yarn `.yarnrc.yml` discovery: does Yarn read only the project-root file, or also merge parent-directory `.yarnrc.yml` files? FR-001 assumes the nearest ancestor holding catalog sections, matching how `.npmrc` and `native.rs` already walk.]
-- [NEEDS CLARIFICATION: whether Yarn catalog values may carry a protocol prefix other than `npm:` that the existing non-registry classifier mishandles.]
+> [!success] All clarifications resolved (2026-12-02)
+> Each default proposed by the architect was approved by the user. No `[NEEDS CLARIFICATION]` item remains.
+
+| # | Topic | Decision | Applied in |
+|---|-------|----------|------------|
+| 1 | Tie-break with several definition kinds and no deciding lock file | Lock file decides; otherwise pnpm > Yarn > Bun | FR-002, plan D-3 |
+| 2 | Bun catalog at top level and under `workspaces` | Probed live (bun 1.4.5): `workspaces.*` catalog fields, when present, replace all top-level `catalog`/`catalogs` wholesale; shadowed entries stay located (FR-015), no defect | FR-007, plan D-4 |
+| 3 | Yarn `catalogs.default` | Silent synonym of `catalog:`; no duplicate-default defect | FR-008, plan D-5 |
+| 4 | In-use version attribution (`bun.lock`, `yarn.lock`) | Range-satisfies heuristic only (078 D-4); no exact attribution; no version when none satisfies | FR-017 |
+| 5 | Watched config versus restricted refresh | `package.json` not watched (pull refresh, 046 FR-007); `.yarnrc.yml` watched (`RewritesRequirements`) | FR-019, plan D-9 |
+| 6 | Nested Bun layout root | Nearest ancestor `package.json` that declares any catalog field | FR-001 |
+| 7 | Yarn rc discovery | Nearest ancestor `.yarnrc.yml` holding catalog sections; parent rc files are not merged | FR-001 |
+| 8 | Yarn protocol prefixes | No special handling; the existing non-registry classifier applies unchanged; a mishandled prefix found later becomes a follow-up issue | FR-001..FR-017 |
 
 ## 10. See Also
 

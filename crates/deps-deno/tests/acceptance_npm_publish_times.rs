@@ -41,13 +41,15 @@ async fn npm_specifier_returns_the_versions_before_the_deadline() {
 
     let versions = tokio::time::timeout(
         timeout.as_duration(),
-        Registry::get_versions_within(
+        Registry::fetch_versions(
             &registry,
-            &name,
-            &DependencySource::Registry,
-            FreshnessSettings::default(),
-            PublishTimeDemand::NotRequired,
-            FetchDeadline::starting_now(timeout),
+            deps_core::VersionQuery {
+                name: &name,
+                source: &DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: PublishTimeDemand::NotRequired,
+                deadline: Some(FetchDeadline::starting_now(timeout)),
+            },
         ),
     )
     .await

@@ -14,6 +14,7 @@ use deps_core::lsp_helpers::{
 };
 use deps_core::native_cooldown::native_cooldowns_by_name;
 use deps_core::osv::{LatestStatusMap, VulnerabilityMap};
+use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
 use deps_core::{
     Ecosystem, EcosystemId, GossipFindings, LicenseSource, NormalizedName, PublishTime, VersionData,
 };
@@ -29,16 +30,8 @@ use deps_engine::classify::resolved::{forget_local_locked_misses, load_resolved_
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::report::{CheckContext, CheckError};
-
-/// Ceiling on the OSV scan timeout, independent of the configured `fetch_timeout` —
-/// mirrors `deps-lsp`'s `document::osv_scan::OSV_SCAN_TIMEOUT_CEILING_SECS` and
-/// `report.rs`'s own (now-removed) copy of the same constant: the shared `reqwest` client
-/// behind [`deps_core::HttpCache`] already imposes its own client-wide 30s timeout, so a
-/// longer per-phase timeout would never actually bind.
-const OSV_SCAN_TIMEOUT_CEILING_SECS: u64 = 30;
 
 /// Which of [`analyze_manifest`]'s independent, network-touching phases (beyond the mandatory
 /// registry version fetch) actually run.
@@ -535,13 +528,12 @@ pub async fn analyze_manifest(
             );
             let mut vulns = skipped;
             if !targets.is_empty() {
-                let timeout = Duration::from_secs(
-                    ctx.policy
-                        .cache
-                        .fetch_timeout
-                        .as_secs()
-                        .min(OSV_SCAN_TIMEOUT_CEILING_SECS),
-                );
+                let timeout = ctx
+                    .policy
+                    .cache
+                    .fetch_timeout
+                    .as_duration()
+                    .min(FETCH_TIMEOUT_CEILING);
                 let scanned = ctx.osv.scan(ecosystem_id, &targets, timeout).await;
                 vulns.extend(scanned);
             }
@@ -608,13 +600,12 @@ pub async fn analyze_manifest(
             candidate_tags,
         );
         if !targets.is_empty() {
-            let timeout = Duration::from_secs(
-                ctx.policy
-                    .cache
-                    .fetch_timeout
-                    .as_secs()
-                    .min(OSV_SCAN_TIMEOUT_CEILING_SECS),
-            );
+            let timeout = ctx
+                .policy
+                .cache
+                .fetch_timeout
+                .as_duration()
+                .min(FETCH_TIMEOUT_CEILING);
             let checked = ctx
                 .osv
                 .check_candidates(ecosystem_id, &targets, timeout)
@@ -640,13 +631,12 @@ pub async fn analyze_manifest(
         let (targets, mut fallback_status) =
             build_latest_check_targets(parse_result.as_ref(), view, vuln_keys, candidate_tags);
         if !targets.is_empty() {
-            let timeout = Duration::from_secs(
-                ctx.policy
-                    .cache
-                    .fetch_timeout
-                    .as_secs()
-                    .min(OSV_SCAN_TIMEOUT_CEILING_SECS),
-            );
+            let timeout = ctx
+                .policy
+                .cache
+                .fetch_timeout
+                .as_duration()
+                .min(FETCH_TIMEOUT_CEILING);
             let checked = ctx
                 .osv
                 .check_candidates(ecosystem_id, &targets, timeout)

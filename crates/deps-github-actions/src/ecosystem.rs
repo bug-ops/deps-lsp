@@ -2401,6 +2401,7 @@ mod tests {
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
                 &|_: &str| None,
+                deps_core::edit::UpdateScope::All,
             );
 
             assert_eq!(
@@ -2472,6 +2473,7 @@ mod tests {
                     freshness,
                     &eco.formatter,
                     reparse,
+                    deps_core::edit::UpdateScope::All,
                 )
             };
 
@@ -2550,6 +2552,7 @@ mod tests {
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
                 &|_: &str| None,
+                deps_core::edit::UpdateScope::All,
             );
             let mut edit_lines: Vec<u32> = edits.iter().map(|e| e.range.start.line).collect();
             edit_lines.sort_unstable();
@@ -2744,7 +2747,7 @@ mod tests {
                 .filter_map(|candidate| match candidate {
                     deps_core::edit::UpdateCandidate::Planned(planned) => Some(planned),
                     deps_core::edit::UpdateCandidate::Held { .. }
-                    | deps_core::edit::UpdateCandidate::OneOfMultipleConstraints { .. }
+                    | deps_core::edit::UpdateCandidate::ReportOnly { .. }
                     | deps_core::edit::UpdateCandidate::Unplannable { .. } => None,
                 })
                 .collect::<Vec<_>>();
@@ -3275,7 +3278,7 @@ mod tests {
             .filter_map(|candidate| match candidate {
                 deps_core::edit::UpdateCandidate::Planned(planned) => Some(planned),
                 deps_core::edit::UpdateCandidate::Held { .. }
-                | deps_core::edit::UpdateCandidate::OneOfMultipleConstraints { .. }
+                | deps_core::edit::UpdateCandidate::ReportOnly { .. }
                 | deps_core::edit::UpdateCandidate::Unplannable { .. } => None,
             })
             .collect::<Vec<_>>();
@@ -3451,6 +3454,7 @@ mod tests {
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,
                 &|_: &str| None,
+                deps_core::edit::UpdateScope::All,
             );
             assert!(edits.is_empty(), "{edits:?}");
         }

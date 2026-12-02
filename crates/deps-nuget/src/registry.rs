@@ -16,9 +16,8 @@ use deps_core::parser::DependencySource;
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::registry::{KeyShape, register_capped_with_occupied};
 use deps_core::{
-    ChainNotFound, CredentialHeader, DepsError, EcosystemId, EgressTier, FreshnessSettings,
-    HOVER_RECENT_VERSIONS, HttpCache, PublishTime, RegistryEndpoint, RequestAuth, Result,
-    SafePathSegment,
+    ChainNotFound, CredentialHeader, DepsError, EcosystemId, EgressTier, HOVER_RECENT_VERSIONS,
+    HttpCache, PublishTime, RegistryEndpoint, RequestAuth, Result, SafePathSegment,
 };
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -394,7 +393,7 @@ impl ServiceIndex {
     /// already validated at *parse* time. There is no manifest `Range` to attach a diagnostic
     /// to here: by the time this rejection fires, parsing has long finished and the async
     /// registry call is independent of any single dependency line. A rejection here still
-    /// degrades safely (the fetch fails, `Registry::get_versions_from` propagates the error,
+    /// degrades safely (the fetch fails, `Registry::fetch_versions` propagates the error,
     /// no data crosses the blocked host), just without an editor-visible trace — closing that
     /// gap would need a different mechanism (e.g. a document-wide notice keyed by URI, not a
     /// per-dependency `Range`) and is out of #925's scope.
@@ -536,6 +535,109 @@ struct CatalogEntry {
     /// [`accumulate_catalog_entries`] for how both signals are combined (D1, #451).
     #[serde(default)]
     listed: Option<bool>,
+    /// A malformed object reads as absent, so one bad entry never aborts the walk.
+    #[serde(default, deserialize_with = "lenient_deprecation")]
+    deprecation: Option<CatalogDeprecation>,
+}
+
+/// The `catalogEntry.deprecation` object of a registration entry.
+#[derive(Debug, Deserialize)]
+struct CatalogDeprecation {
+    #[serde(default)]
+    reasons: Vec<NuGetDeprecationReason>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default, rename = "alternatePackage")]
+    alternate_package: Option<AlternatePackage>,
+}
+
+/// `alternatePackage`: only the id is used; the version range is ignored.
+#[derive(Debug, Deserialize)]
+struct AlternatePackage {
+    #[serde(default)]
+    id: String,
+}
+
+/// The wire `reasons[]` values; anything unrecognised reads as `Unknown`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+enum NuGetDeprecationReason {
+    Legacy,
+    CriticalBugs,
+    Other,
+    #[serde(other)]
+    Unknown,
+}
+
+impl NuGetDeprecationReason {
+    const fn text(self) -> Option<&'static str> {
+        match self {
+            Self::Legacy => Some("legacy package"),
+            Self::CriticalBugs => Some("critical bugs"),
+            Self::Other | Self::Unknown => None,
+        }
+    }
+}
+
+fn lenient_deprecation<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<CatalogDeprecation>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Valid(CatalogDeprecation),
+        Malformed(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Lenient>::deserialize(deserializer)? {
+        Some(Lenient::Valid(found)) => Some(found),
+        Some(Lenient::Malformed(_)) | None => None,
+    })
+}
+
+impl CatalogDeprecation {
+    /// Reason texts in declared order, then the feed's message, joined deterministically.
+    fn to_deprecation(&self) -> deps_core::Deprecation {
+        let mut labels: Vec<&str> = Vec::new();
+        for text in self.reasons.iter().filter_map(|reason| reason.text()) {
+            if !labels.contains(&text) {
+                labels.push(text);
+            }
+        }
+        let message = self
+            .message
+            .as_deref()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        let reason = match (labels.is_empty(), message) {
+            (true, None) => None,
+            (true, Some(message)) => Some(message),
+            (false, None) => Some(labels.join(", ")),
+            (false, Some(message)) => Some(format!("{}: {message}", labels.join(", "))),
+        };
+        let replacement = self
+            .alternate_package
+            .as_ref()
+            .map(|package| package.id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        deps_core::Deprecation {
+            reason,
+            replacement,
+        }
+    }
+}
+
+/// Whether a version lookup needs the registration-hive walk at all.
+///
+/// Replaces a bare freshness `bool` gate: deprecation detection must not depend on the
+/// unrelated cooldown setting, while callers that need neither can skip the extra request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistrationNeeds {
+    /// Fetch the flat container only.
+    Skip,
+    /// Also walk the registration hive when the feed exposes it.
+    Walk,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1000,14 +1102,23 @@ impl NuGetRegistry {
         name: &str,
         freshness: deps_core::FreshnessSettings,
     ) -> Result<Vec<NuGetVersion>> {
+        self.get_versions_needing(name, freshness, RegistrationNeeds::Walk)
+            .await
+    }
+
+    async fn get_versions_needing(
+        &self,
+        name: &str,
+        freshness: deps_core::FreshnessSettings,
+        needs: RegistrationNeeds,
+    ) -> Result<Vec<NuGetVersion>> {
         let name_segment = safe_name(name)?;
         let index = self.service_index().await?;
         let flat_url = flat_container_url(index.package_base_address.base(), name_segment);
         let flat_prefix = index.package_base_address.prefix();
-        let registration_base = if freshness.is_enabled() {
-            index.registrations_base_url.as_ref()
-        } else {
-            None
+        let registration_base = match needs {
+            RegistrationNeeds::Walk => index.registrations_base_url.as_ref(),
+            RegistrationNeeds::Skip => None,
         };
 
         // Issue #561/#562, FR-012: both tiers route through `Self::fetch` (§3.9) — for a
@@ -1027,7 +1138,11 @@ impl NuGetRegistry {
                     let enrichment = self
                         .registration_enrichment_from_index(&registration_body, base.prefix())
                         .await;
-                    attach_publish_times(&mut versions, &enrichment.published);
+                    if freshness.is_enabled() {
+                        attach_publish_times(&mut versions, &enrichment.published);
+                    }
+                    let keep_replacement = matches!(self.tier, NuGetRegistryTier::Public);
+                    attach_deprecations(&mut versions, enrichment.deprecations, keep_replacement);
                 }
                 Err(e) => {
                     tracing::debug!(
@@ -1168,7 +1283,13 @@ impl NuGetRegistry {
     /// request fails.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name), version = ?req), level = "debug")]
     pub async fn get_latest_matching(&self, name: &str, req: &str) -> Result<Option<NuGetVersion>> {
-        let versions = self.get_versions(name).await?;
+        let versions = self
+            .get_versions_needing(
+                name,
+                deps_core::FreshnessSettings::Disabled,
+                RegistrationNeeds::Skip,
+            )
+            .await?;
         Ok(pick_latest_matching(versions, req))
     }
 
@@ -1223,6 +1344,23 @@ fn attach_publish_times(versions: &mut [NuGetVersion], times: &HashMap<String, P
     }
 }
 
+/// Attaches each version's deprecation, dropping the replacement unless the feed is the
+/// public registry (a private feed's `alternatePackage` is not a trusted rename target).
+fn attach_deprecations(
+    versions: &mut [NuGetVersion],
+    mut deprecations: HashMap<String, deps_core::Deprecation>,
+    keep_replacement: bool,
+) {
+    for v in versions {
+        v.deprecation = deprecations.remove(v.version.as_str()).map(|mut found| {
+            if !keep_replacement {
+                found.replacement = None;
+            }
+            found
+        });
+    }
+}
+
 /// Per-package result of walking a slice of the registration hive: publish timestamps
 /// keyed by version string, and the subset of examined versions the registry reports as
 /// unlisted. See [`NuGetRegistry::registration_enrichment_from_index`].
@@ -1230,6 +1368,7 @@ fn attach_publish_times(versions: &mut [NuGetVersion], times: &HashMap<String, P
 struct RegistrationEnrichment {
     published: HashMap<String, PublishTime>,
     unlisted: HashSet<String>,
+    deprecations: HashMap<String, deps_core::Deprecation>,
 }
 
 /// Extracts publish times and unlisted markers from a page's catalog entries into
@@ -1257,6 +1396,12 @@ fn accumulate_catalog_entries(
         let unlisted = ce.listed == Some(false) || (ce.listed.is_none() && is_sentinel);
         if unlisted {
             enrichment.unlisted.insert(ce.version.clone());
+        }
+
+        if let Some(found) = ce.deprecation.as_ref() {
+            enrichment
+                .deprecations
+                .insert(ce.version.clone(), found.to_deprecation());
         }
 
         *collected += 1;
@@ -1293,6 +1438,7 @@ pub(crate) fn parse_flat_container(data: &[u8]) -> Result<Vec<NuGetVersion>> {
         .map(|version| NuGetVersion {
             version: version.into(),
             published_at: None,
+            deprecation: None,
         })
         .collect())
 }
@@ -1333,6 +1479,7 @@ fn pick_latest_matching(versions: Vec<NuGetVersion>, req: &str) -> Option<NuGetV
         crate::version::resolve_float(&strings, req).map(|v| NuGetVersion {
             version: v.into(),
             published_at: None,
+            deprecation: None,
         })
     } else {
         let req_is_prerelease_bearing = req.contains('-');
@@ -1445,7 +1592,6 @@ fn parse_search_response(data: &[u8], limit: usize) -> Result<Vec<PackageInfo>> 
 
 impl deps_core::Registry for NuGetRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
 
     fn get_latest_matching<'a>(
         &'a self,
@@ -1471,14 +1617,13 @@ impl deps_core::Registry for NuGetRegistry {
     /// back would send a private package name to the public registry — the dependency
     /// confusion leak this feature closes). Every other source keeps today's public-registry
     /// path unchanged.
-    fn get_versions_from<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
+        let name = query.name;
         Box::pin(async move {
-            match self.route(source) {
+            match self.route(query.source) {
                 NuGetRoute::Chain(client) => {
                     let versions = client.get_versions_chained(name.as_str()).await?;
                     Ok(versions
@@ -1487,7 +1632,13 @@ impl deps_core::Registry for NuGetRegistry {
                         .collect())
                 }
                 NuGetRoute::Public => {
-                    deps_core::Registry::get_versions_with(self, name, freshness).await
+                    let versions = self
+                        .get_versions_with(name.as_str(), query.freshness)
+                        .await?;
+                    Ok(versions
+                        .into_iter()
+                        .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
+                        .collect())
                 }
                 NuGetRoute::Unregistered => {
                     Err(deps_core::registry::alternate_not_registered(name))
@@ -1508,7 +1659,7 @@ impl deps_core::Registry for NuGetRegistry {
         }
     }
 
-    /// `get_versions_from`'s `get_latest_matching`-shaped counterpart — same dispatch, same
+    /// `fetch_versions`'s `get_latest_matching`-shaped counterpart — same dispatch, same
     /// "never fall back to api.nuget.org for an unregistered `AlternateRegistry`" invariant.
     /// The winning hop (first hop with a non-empty version list, chosen once by
     /// `Self::get_versions_chained`) is where `req` is matched — a hop with no match is
@@ -2095,6 +2246,7 @@ mod tests {
         NuGetVersion {
             version: s.into(),
             published_at: None,
+            deprecation: None,
         }
     }
 
@@ -2674,6 +2826,227 @@ mod tests {
     }
 
     // --- unlisted_versions: end-to-end (mockito) ---
+
+    /// Walks a registration body whose single entry carries `deprecation_json`.
+    async fn deprecation_from_entry(deprecation_json: &str) -> Option<deps_core::Deprecation> {
+        let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+        let body = format!(
+            r#"{{"items": [{{"@id": "https://api.nuget.org/v3/reg/p/page.json", "items": [
+                {{"catalogEntry": {{"version": "1.0.0"{deprecation_json}}}}}]}}]}}"#
+        );
+        let prefix = TrustedPrefix::parse("https://api.nuget.org/v3/reg/").unwrap();
+        registry
+            .registration_enrichment_from_index(body.as_bytes(), &prefix)
+            .await
+            .deprecations
+            .remove("1.0.0")
+    }
+
+    fn found(reason: Option<&str>, replacement: Option<&str>) -> Option<deps_core::Deprecation> {
+        Some(deps_core::Deprecation {
+            reason: reason.map(str::to_owned),
+            replacement: replacement.map(str::to_owned),
+        })
+    }
+
+    /// #2308: the structured `alternatePackage.id` is the replacement; the message joins the
+    /// reason labels in declared order.
+    #[tokio::test]
+    async fn test_catalog_deprecation_maps_reasons_message_and_alternate() {
+        let json = r#", "deprecation": {"reasons": ["Legacy", "CriticalBugs"],
+            "message": " Use the new SDK ",
+            "alternatePackage": {"id": "Azure.Messaging.ServiceBus", "range": "*"}}"#;
+        assert_eq!(
+            deprecation_from_entry(json).await,
+            found(
+                Some("legacy package, critical bugs: Use the new SDK"),
+                Some("Azure.Messaging.ServiceBus")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_catalog_deprecation_reason_variants() {
+        for (json, expected) in [
+            (
+                r#", "deprecation": {"reasons": ["Legacy"]}"#,
+                found(Some("legacy package"), None),
+            ),
+            (
+                r#", "deprecation": {"reasons": ["CriticalBugs"]}"#,
+                found(Some("critical bugs"), None),
+            ),
+            (
+                r#", "deprecation": {"reasons": ["Other"]}"#,
+                found(None, None),
+            ),
+            (
+                r#", "deprecation": {"reasons": ["Brand-New"]}"#,
+                found(None, None),
+            ),
+            (r#", "deprecation": {}"#, found(None, None)),
+            (
+                r#", "deprecation": {"reasons": ["Other"], "message": "gone"}"#,
+                found(Some("gone"), None),
+            ),
+            (
+                r#", "deprecation": {"alternatePackage": {"id": "  "}}"#,
+                found(None, None),
+            ),
+            (
+                r#", "deprecation": {"alternatePackage": {"range": "*"}}"#,
+                found(None, None),
+            ),
+        ] {
+            assert_eq!(deprecation_from_entry(json).await, expected, "{json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_without_or_with_malformed_deprecation_has_no_finding() {
+        for json in [
+            "",
+            r#", "deprecation": null"#,
+            r#", "deprecation": "legacy""#,
+            r#", "deprecation": {"reasons": "Legacy"}"#,
+        ] {
+            assert_eq!(deprecation_from_entry(json).await, None, "{json}");
+        }
+    }
+
+    #[test]
+    fn test_attach_deprecations_drops_replacement_off_public_feed() {
+        let with_alternate = || {
+            HashMap::from([(
+                "1.0.0".to_owned(),
+                deps_core::Deprecation {
+                    reason: None,
+                    replacement: Some("Other.Package".to_owned()),
+                },
+            )])
+        };
+        let mut versions = vec![v("1.0.0"), v("0.9.0")];
+        attach_deprecations(&mut versions, with_alternate(), true);
+        assert_eq!(versions[0].deprecation, found(None, Some("Other.Package")));
+        assert_eq!(versions[1].deprecation, None);
+
+        attach_deprecations(&mut versions, with_alternate(), false);
+        assert_eq!(versions[0].deprecation, found(None, None));
+    }
+
+    async fn mock_feed_with_deprecation(
+        server: &mut mockito::ServerGuard,
+        registration_status: usize,
+        registration_hits: usize,
+    ) -> Vec<mockito::Mock> {
+        let base = server.url();
+        let service = server
+            .mock("GET", "/index.json")
+            .with_status(200)
+            .with_body(service_index_body_with_registrations(
+                &format!("{base}/flatcontainer"),
+                &format!("{base}/query"),
+                &format!("{base}/registrations"),
+            ))
+            .create_async()
+            .await;
+        let flat = server
+            .mock("GET", "/flatcontainer/widget/index.json")
+            .with_status(200)
+            .with_body(r#"{"versions": ["1.0.0", "2.0.0"]}"#)
+            .create_async()
+            .await;
+        let body = format!(
+            r#"{{"items": [{{"@id": "{base}/registrations/widget/page/0.json", "items": [
+                {{"catalogEntry": {{"version": "1.0.0", "published": "2020-01-01T00:00:00Z"}}}},
+                {{"catalogEntry": {{"version": "2.0.0", "published": "2021-01-01T00:00:00Z",
+                  "deprecation": {{"reasons": ["Legacy"],
+                    "alternatePackage": {{"id": "Widget.Next"}}}}}}}}]}}]}}"#
+        );
+        let registration = server
+            .mock("GET", "/registrations/widget/index.json")
+            .with_status(registration_status)
+            .expect(registration_hits)
+            .with_body(body)
+            .create_async()
+            .await;
+        vec![service, flat, registration]
+    }
+
+    /// #2308 D3: detection does not depend on the freshness setting.
+    #[tokio::test]
+    async fn test_get_versions_reports_deprecation_with_freshness_disabled() {
+        let mut server = mockito::Server::new_async().await;
+        let _mocks = mock_feed_with_deprecation(&mut server, 200, 1).await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{}/index.json", server.url()),
+        );
+
+        let versions = registry
+            .get_versions_with("widget", freshness(false))
+            .await
+            .unwrap();
+
+        let by_version = |wanted: &str| versions.iter().find(|v| v.version.as_str() == wanted);
+        assert_eq!(
+            by_version("2.0.0").unwrap().deprecation,
+            found(Some("legacy package"), Some("Widget.Next"))
+        );
+        assert_eq!(by_version("1.0.0").unwrap().deprecation, None);
+        assert!(versions.iter().all(|v| v.published_at.is_none()));
+    }
+
+    #[tokio::test]
+    async fn test_get_versions_attaches_publish_times_and_deprecation_with_freshness() {
+        let mut server = mockito::Server::new_async().await;
+        let _mocks = mock_feed_with_deprecation(&mut server, 200, 1).await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{}/index.json", server.url()),
+        );
+
+        let versions = registry
+            .get_versions_with("widget", freshness(true))
+            .await
+            .unwrap();
+
+        assert!(versions.iter().all(|v| v.published_at.is_some()));
+        assert!(versions.iter().any(|v| v.deprecation.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_registration_failure_degrades_to_plain_version_list() {
+        let mut server = mockito::Server::new_async().await;
+        let _mocks = mock_feed_with_deprecation(&mut server, 500, 1).await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{}/index.json", server.url()),
+        );
+
+        let versions = registry
+            .get_versions_with("widget", freshness(false))
+            .await
+            .unwrap();
+
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().all(|v| v.deprecation.is_none()));
+    }
+
+    #[tokio::test]
+    async fn test_get_latest_matching_skips_the_registration_walk() {
+        let mut server = mockito::Server::new_async().await;
+        let mocks = mock_feed_with_deprecation(&mut server, 200, 0).await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{}/index.json", server.url()),
+        );
+
+        let latest = registry.get_latest_matching("widget", "*").await.unwrap();
+
+        assert_eq!(latest.unwrap().version.as_str(), "2.0.0");
+        mocks[2].assert_async().await;
+    }
 
     #[tokio::test]
     async fn test_unlisted_versions_reports_explicit_and_legacy_unlisted() {
@@ -3415,11 +3788,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let error = root
-            .get_versions_from(
-                &PackageName::new("pkg"),
-                &unregistered,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &PackageName::new("pkg"),
+                source: &unregistered,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .err()
             .expect("an error");
@@ -3704,7 +4079,7 @@ mod tests {
         }
     }
 
-    /// The gate keys its breaker on `endpoint_for`, so it must follow `get_versions_from`'s
+    /// The gate keys its breaker on `endpoint_for`, so it must follow `fetch_versions`'s
     /// route: the public service index on the baseline egress, the chain of declared service
     /// indexes (guarded egress, order included) for a registered feed, and nothing for an
     /// unregistered one. The same URL reached as the public root and as a declared feed is two

@@ -212,6 +212,7 @@ fn cut_lookup_is_never_planned() {
         FreshnessSettings::Disabled,
         &Formatter,
         &|_: &str| None,
+        crate::edit::UpdateScope::All,
     );
     assert!(edits.is_empty(), "{edits:?}");
 }

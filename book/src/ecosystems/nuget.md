@@ -50,6 +50,54 @@ package management, the run is refused as `other-floating-requirements`. If the 
 `lockfile-pin-not-kept` and restores it. Other lock-file-only pins stay
 untouched (see the CLI chapter).
 
+## Nested and Conditional `<Version>` Elements
+
+MSBuild lets a project set an item's version in the `Version` attribute, in `<Version>` child
+elements, or in both. This applies to `<PackageReference>` and to `<PackageVersion>` in
+`Directory.Packages.props`. `deps-nuget` handles the cases as follows:
+
+- **No conditional child:** the last `<Version>` child decides, as in MSBuild. Without children, the
+  attribute is the version.
+- **A conditional child and two or more candidates** (the attribute and the children together): no
+  single version is knowable, so every candidate becomes its own dependency, in document order, each
+  anchored on its own range. Each candidate is checked for vulnerabilities, and a vulnerable one gets
+  a finding on its range.
+- **Empty, undecodable or `$(Property)` candidates** collapse into one extra entry that has no
+  requirement. It is reported as "not checked": nothing is known about it, so it is neither judged
+  outdated nor scanned.
+
+```xml
+<PackageReference Include="Newtonsoft.Json">
+  <Version Condition="'$(UseOld)' == 'true'">12.0.1</Version>
+  <Version Condition="'$(UseOld)' != 'true'">13.0.3</Version>
+</PackageReference>
+```
+
+Here `12.0.1` and `13.0.3` are both checked. Because each candidate is a dependency of its own,
+hover and the outdated diagnostic can appear once per candidate.
+
+**Updates.** Every candidate is checked for vulnerabilities, and each outdated one is flagged on its own
+line. Items with several candidates are never rewritten in bulk: the code lens, "Update all outdated" and
+`deps-cli update` leave them alone, because picking one version would collapse the conditions. `deps-cli
+update` lists them in the plan as `one of several per-environment constraints; rewriting it would
+collapse the split`. To change one, use the per-position quick fix on that candidate. A single conditional child with no
+other candidate is read as the version.
+
+## Deprecated Packages
+
+nuget.org lets an author mark a package version deprecated. When the latest version of a package carries
+that mark, `deps-lsp` shows the [package deprecation diagnostic](../cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
+(severity from `diagnostics.deprecated_severity`) and a `### Deprecated` hover section. The reason
+text combines the registry's `reasons` (`Legacy` reads "legacy package", `CriticalBugs` reads "critical
+bugs"; `Other` and unknown values add no text) with the author's message.
+
+When the author names an alternate package, a `Replace with <package>` quick fix renames the dependency.
+It is offered for nuget.org packages only: a private feed's deprecation is still reported, but its alternate package is
+never offered as a rename target. The data comes from the registration hive, so a feed
+without `RegistrationsBaseUrl`, or a failed registration request, gives no finding while the version
+list stays intact. Detection does not depend on `freshness.enabled`; with freshness disabled, hover therefore walks the
+registration hive twice (once for deprecation, once for unlisted versions).
+
 ## Private/Custom Feeds
 
 A NuGet dependency whose applicable feed is overridden via a repository's

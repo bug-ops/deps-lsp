@@ -254,7 +254,7 @@ deps-cli update --config ./ci/deps-strict.toml --offline Cargo.toml
 deps-cli update --lockfile regenerate Cargo.toml
 ```
 
-Flags: `--package <NAME>` (repeatable), `--security-only`, `--dry-run`, `--format
+Flags: `--package <NAME>` (repeatable), `--security-only`, `--only patch|minor|major` (writes one semver level; not with `--security-only`), `--dry-run`, `--format
 table|json`, `--config <PATH>`, `--offline`, `--cache-persistence memory|disk`, `--lockfile skip|regenerate` (default `skip`), and
 `--cooldown <DURATION>` (under `--security-only` it does not change the fix target, but with `--lockfile regenerate` it rejects a lock-file-only move to a version inside the window), `--open-pr
 github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.

@@ -19,7 +19,7 @@ use crate::server::Backend;
 
 const WORKSPACE_FILE: &str = "pnpm-workspace.yaml";
 
-async fn open(backend: &Backend, path: &Path, language_id: &str, text: &str) -> Uri {
+pub(crate) async fn open(backend: &Backend, path: &Path, language_id: &str, text: &str) -> Uri {
     std::fs::write(path, text).unwrap();
     let uri = Uri::from_file_path(path).unwrap();
     backend
@@ -35,7 +35,7 @@ async fn open(backend: &Backend, path: &Path, language_id: &str, text: &str) -> 
     uri
 }
 
-async fn hover_text(backend: &Backend, uri: &Uri, position: Position) -> Option<String> {
+pub(crate) async fn hover_text(backend: &Backend, uri: &Uri, position: Position) -> Option<String> {
     let hover = backend
         .hover(HoverParams {
             text_document_position_params: TextDocumentPositionParams {
@@ -202,7 +202,7 @@ async fn saving_the_workspace_file_refreshes_referencing_package_json_and_itself
 // --- Documents installed straight into the server state, with registry data seeded, so the
 // diagnostics, hints and code actions below depend on no network. ---
 
-mod seeded {
+pub(crate) mod seeded {
     use std::collections::HashMap;
 
     use deps_core::{EcosystemId, NormalizedName, PackageVersions};
@@ -224,7 +224,12 @@ mod seeded {
             .collect()
     }
 
-    async fn install(backend: &Backend, path: &Path, text: &str, versions: &[(&str, &str)]) -> Uri {
+    pub(crate) async fn install(
+        backend: &Backend,
+        path: &Path,
+        text: &str,
+        versions: &[(&str, &str)],
+    ) -> Uri {
         std::fs::write(path, text).unwrap();
         let url = url::Url::from_file_path(path).unwrap();
         let uri = Uri::from_file_path(path).unwrap();
@@ -245,7 +250,7 @@ mod seeded {
         uri
     }
 
-    fn offline_backend() -> (
+    pub(crate) fn offline_backend() -> (
         tower_lsp_server::LspService<Backend>,
         tower_lsp_server::ClientSocket,
     ) {
@@ -258,7 +263,7 @@ mod seeded {
         (service, socket)
     }
 
-    async fn messages(backend: &Backend, uri: &Uri) -> Vec<String> {
+    pub(crate) async fn messages(backend: &Backend, uri: &Uri) -> Vec<String> {
         let result = backend
             .diagnostic(DocumentDiagnosticParams {
                 text_document: TextDocumentIdentifier { uri: uri.clone() },
@@ -281,7 +286,7 @@ mod seeded {
             .collect()
     }
 
-    fn apply(text: &str, edit: &TextEdit) -> String {
+    pub(crate) fn apply(text: &str, edit: &TextEdit) -> String {
         let offset = |position: Position| {
             let line_start: usize = text
                 .split_inclusive('\n')
@@ -298,7 +303,7 @@ mod seeded {
         )
     }
 
-    async fn update_edits(backend: &Backend, uri: &Uri, range: Range) -> Vec<TextEdit> {
+    pub(crate) async fn update_edits(backend: &Backend, uri: &Uri, range: Range) -> Vec<TextEdit> {
         let actions = backend
             .code_action(CodeActionParams {
                 text_document: TextDocumentIdentifier { uri: uri.clone() },

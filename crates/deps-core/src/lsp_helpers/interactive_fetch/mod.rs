@@ -1,7 +1,7 @@
 //! Fail-fast gate for the interactive (hover, code action) registry await.
 //!
 //! [`REGISTRY_FETCH_BUDGET`](super::REGISTRY_FETCH_BUDGET) bounds one interactive
-//! `get_versions_from` await, but a bound alone has no memory: against a registry that never
+//! `fetch_versions` await, but a bound alone has no memory: against a registry that never
 //! answers, every request re-pays the whole budget and four of them occupy every
 //! `buffer_unordered(4)` LSP dispatch slot (#1830). [`InteractiveFetchGate`] adds the memory and
 //! the concurrency cap:
@@ -147,7 +147,7 @@ pub enum AuxiliaryLookup {
     /// `~latest`. Its pace counts for the endpoint breaker like a version list's.
     ///
     /// The fetch must go through the same route as the package's version list (GitLab's
-    /// `resolve_component_pin` uses the same route function as `get_versions_from`): that is
+    /// `resolve_component_pin` uses the same route function as `fetch_versions`): that is
     /// what makes honoring the version list's failure sound.
     PinResolution,
     /// A `get_latest_matching_from` call a hover makes when the list-based pick found nothing.
@@ -619,12 +619,13 @@ pub async fn await_interactive_versions<R: Registry + ?Sized>(
 ) -> InteractiveFetch<SharedVersions> {
     let fetch = async {
         registry
-            .get_versions_from_with_demand(
-                request.package(),
-                &request.source,
+            .fetch_versions(crate::VersionQuery {
+                name: request.package(),
+                source: &request.source,
                 freshness,
-                request.demand,
-            )
+                demand: request.demand,
+                deadline: None,
+            })
             .await
             .map(SharedVersions::from)
     };

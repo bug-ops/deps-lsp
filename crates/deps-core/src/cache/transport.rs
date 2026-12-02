@@ -19,18 +19,17 @@ use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 
-/// HTTP request timeout in seconds.
-pub(super) const HTTP_TIMEOUT_SECS: u64 = 30;
+/// HTTP request timeout.
+pub(super) const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Connect-phase timeout, so a blackholed address fails in 15 s rather than the full request
 /// timeout. It must outlast the interactive registry budget so an unanswered connect always
 /// surfaces as the budget expiring (unverified), never as a racing transport error.
-pub(super) const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub(super) const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(feature = "lsp-responses")]
 const _: () = assert!(
-    crate::lsp_helpers::REGISTRY_FETCH_BUDGET.as_millis()
-        < std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS).as_millis()
+    crate::lsp_helpers::REGISTRY_FETCH_BUDGET.as_millis() < HTTP_CONNECT_TIMEOUT.as_millis()
 );
 
 /// The system proxy configuration a transport's exemption set is computed from.
@@ -101,8 +100,8 @@ pub(super) fn base_client_builder(route: &ProxyRoute) -> reqwest::ClientBuilder 
     route
         .apply(Client::builder())
         .user_agent(format!("deps-lsp/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-        .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
         // A registry URL can embed a credential (`?_authToken=`, a path token); the default
         // `Referer` would hand it to a cross-origin redirect target.
         .referer(false)

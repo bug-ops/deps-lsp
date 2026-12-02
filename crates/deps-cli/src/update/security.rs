@@ -4,7 +4,6 @@
 
 use deps_core::PackageKey;
 use deps_core::policy_config::FetchTimeout;
-use std::time::Duration;
 
 use deps_core::Ecosystem;
 use deps_core::edit::{
@@ -20,11 +19,6 @@ use crate::update::ignore::IgnoreRules;
 use crate::update::{
     CurrentVersion, HeldEdit, Outcome, PlannedUpdateItem, UnfixableReason, UpdatePlan, is_requested,
 };
-
-/// Ceiling on the phase-B `check_candidates` timeout, mirroring `analyze.rs`'s own OSV scan
-/// timeout ceiling — the shared `reqwest` client already imposes its own client-wide 30s
-/// timeout, so a longer configured value would never actually bind.
-const OSV_CHECK_TIMEOUT_CEILING_SECS: u64 = 30;
 
 /// Plans the `--security-only` update set.
 ///
@@ -180,8 +174,9 @@ pub async fn plan_security_updates(
         }
     }
     if !live_check_candidates.is_empty() {
-        let timeout =
-            Duration::from_secs(fetch_timeout.as_secs().min(OSV_CHECK_TIMEOUT_CEILING_SECS));
+        let timeout = fetch_timeout
+            .as_duration()
+            .min(deps_core::policy_config::FETCH_TIMEOUT_CEILING);
         let statuses = osv
             .check_candidates(ecosystem_id, &live_check_candidates, timeout)
             .await;
@@ -551,6 +546,14 @@ fn classify_vulnerable_dependency(
             fix.advisory_ids,
             ignore_rule_overridden,
         ),
+        Err(VulnFixSkip::PeerRange) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::PeerRange,
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
         // #1779: a commit pin whose fix version has no release tag in a complete tag list is
         // never a lockfile-only update — the requirement does not already admit the fix.
         Err(VulnFixSkip::NoReleaseTagForFix) => unfixable_item(
@@ -589,7 +592,7 @@ fn declined_fix_item(
     reason: crate::update::SkipReason,
     version_native: &str,
     advisory_ids: Vec<OsvId>,
-    ignore_rule_overridden: bool,
+    ignore_rule_overridden: crate::update::IgnoreRuleOverride,
 ) -> PlannedUpdateItem {
     PlannedUpdateItem::new(
         dep.name().as_str().to_string(),
@@ -694,8 +697,12 @@ fn security_current(
 fn ignore_override(
     ignore_rules: &IgnoreRules,
     normalized_name: &deps_core::NormalizedName,
-) -> bool {
-    ignore_rules.matches_name(normalized_name)
+) -> crate::update::IgnoreRuleOverride {
+    if ignore_rules.matches_name(normalized_name) {
+        crate::update::IgnoreRuleOverride::Overridden
+    } else {
+        crate::update::IgnoreRuleOverride::NotOverridden
+    }
 }
 
 fn skipped_not_requested(
@@ -710,7 +717,7 @@ fn skipped_not_requested(
             target: None,
         },
         Vec::new(),
-        false,
+        crate::update::IgnoreRuleOverride::NotOverridden,
         None,
         None,
     )
@@ -721,7 +728,7 @@ fn version_selector_item(
     dep: &dyn deps_core::Dependency,
     current: CurrentVersion,
     advisory_ids: &[OsvId],
-    ignore_rule_overridden: bool,
+    ignore_rule_overridden: crate::update::IgnoreRuleOverride,
 ) -> PlannedUpdateItem {
     PlannedUpdateItem::new(
         dep.name().as_str().to_string(),
@@ -743,7 +750,7 @@ fn unfixable_item(
     current: CurrentVersion,
     reason: UnfixableReason,
     advisory_ids: &[OsvId],
-    ignore_rule_overridden: bool,
+    ignore_rule_overridden: crate::update::IgnoreRuleOverride,
 ) -> PlannedUpdateItem {
     PlannedUpdateItem::new(
         dep.name().as_str().to_string(),
@@ -763,7 +770,7 @@ fn requires_lockfile_update_item(
     target: deps_core::ConcreteVersion,
     ecosystem: deps_core::EcosystemId,
     advisory_ids: &[OsvId],
-    ignore_rule_overridden: bool,
+    ignore_rule_overridden: crate::update::IgnoreRuleOverride,
 ) -> PlannedUpdateItem {
     PlannedUpdateItem::new(
         dep.name().as_str().to_string(),
@@ -2551,7 +2558,7 @@ mod tests {
                 CurrentVersion::Unknown,
                 outcome,
                 Vec::new(),
-                false,
+                crate::update::IgnoreRuleOverride::NotOverridden,
                 None,
                 None,
             );

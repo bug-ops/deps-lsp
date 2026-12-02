@@ -18,6 +18,7 @@ pub mod ecosystem;
 pub mod formatter;
 pub mod lockfile;
 mod native;
+mod package_catalog;
 pub mod parser;
 pub mod registry;
 /// Domain types for npm dependencies (parsed `package.json` entries, registry versions).
@@ -50,8 +51,8 @@ pub use lockfile::fuzz_parse_pnpm_lock_yaml;
 pub use parser::{NpmParseResult, parse_package_json, parse_package_json_with_context};
 pub use registry::{DEFAULT_REGISTRY_BASES, NpmRegistry, package_url};
 pub use types::{
-    CatalogId, CatalogName, CatalogSite, NpmDependency, NpmDependencyOrigin, NpmDependencySection,
-    NpmManifestKind, NpmPackage, NpmVersion, OverrideSelector, OverrideValue,
+    CatalogId, CatalogName, CatalogSite, CatalogSource, NpmDependency, NpmDependencyOrigin,
+    NpmDependencySection, NpmManifestKind, NpmPackage, NpmVersion, OverrideSelector, OverrideValue,
 };
-pub use workspace::parse_pnpm_workspace_manifest;
+pub use workspace::{parse_pnpm_workspace_manifest, parse_yarn_rc_manifest};
 pub use workspace_members::{PackageGlob, WorkspaceGlob, WorkspaceMembers};

@@ -3345,13 +3345,11 @@ mod tests {
             Box::pin(std::future::ready(Ok(enriched_versions(None))))
         }
 
-        fn get_versions_from<'a>(
+        fn fetch_versions<'a>(
             &'a self,
-            _name: &'a crate::PackageName,
-            _source: &'a crate::DependencySource,
-            freshness: crate::FreshnessSettings,
+            query: crate::VersionQuery<'a>,
         ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn Version>>>> {
-            let published_at = freshness.is_enabled().then(PublishTime::now);
+            let published_at = query.freshness.is_enabled().then(PublishTime::now);
             Box::pin(std::future::ready(Ok(enriched_versions(published_at))))
         }
 

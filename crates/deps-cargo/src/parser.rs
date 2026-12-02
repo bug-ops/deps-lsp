@@ -69,7 +69,7 @@ pub struct CargoParseResult {
     ///
     /// `crate::ecosystem::CargoEcosystem::parse` registers each of these into the
     /// shared `CargoRegistry` router immediately after parsing, so a later
-    /// `Registry::get_versions_from` call for the matching
+    /// `Registry::fetch_versions` call for the matching
     /// `DependencySource::AlternateRegistry` source can find its (possibly authenticated)
     /// client. Empty when [`Self::dependencies`] contains no `CustomRegistry` source *and*
     /// no `[source.crates-io] replace-with` chain resolves to a sparse mirror — 1a's

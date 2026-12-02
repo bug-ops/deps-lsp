@@ -5,10 +5,10 @@ use crate::catalog::CatalogOrigin;
 
 /// Which kind of file an npm-ecosystem document is, decided from its file name.
 ///
-/// One npm `Ecosystem` serves both formats (spec 078 D-1): `parse_manifest` dispatches on this
-/// enum so a `pnpm-workspace.yaml` is never handed to the JSON parser and a `package.json`
-/// is never handed to the YAML parser. Exhaustive so a third format forces every dispatch
-/// site to be revisited.
+/// One npm `Ecosystem` serves every format (spec 078 D-1, spec 106 D-1): `parse_manifest`
+/// dispatches on this enum so a `pnpm-workspace.yaml` or `.yarnrc.yml` is never handed to the
+/// JSON parser and a `package.json` is never handed to a YAML parser. Exhaustive so a further
+/// format forces every dispatch site to be revisited.
 ///
 /// # Examples
 ///
@@ -17,8 +17,10 @@ use crate::catalog::CatalogOrigin;
 /// use url::Url;
 ///
 /// let yaml = Url::parse("file:///repo/pnpm-workspace.yaml").unwrap();
+/// let rc = Url::parse("file:///repo/.yarnrc.yml").unwrap();
 /// let json = Url::parse("file:///repo/package.json").unwrap();
 /// assert_eq!(NpmManifestKind::from_uri(&yaml), NpmManifestKind::PnpmWorkspace);
+/// assert_eq!(NpmManifestKind::from_uri(&rc), NpmManifestKind::YarnRc);
 /// assert_eq!(NpmManifestKind::from_uri(&json), NpmManifestKind::PackageJson);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,22 +29,75 @@ pub enum NpmManifestKind {
     PackageJson,
     /// A `pnpm-workspace.yaml` whose `catalog:`/`catalogs:` entries are dependencies.
     PnpmWorkspace,
+    /// A Yarn `.yarnrc.yml` whose `catalog:`/`catalogs:` entries are dependencies.
+    YarnRc,
 }
 
 impl NpmManifestKind {
     /// File name of a pnpm workspace file.
     pub const PNPM_WORKSPACE_FILENAME: &'static str = "pnpm-workspace.yaml";
+    /// File name of a Yarn (Berry) configuration file.
+    pub const YARN_RC_FILENAME: &'static str = ".yarnrc.yml";
 
-    /// Classifies `uri` by its final path segment; anything but a pnpm workspace file is
-    /// treated as a `package.json`, mirroring how the registry only routes known manifest
-    /// file names to this ecosystem.
+    /// Classifies `uri` by its final path segment; anything but a pnpm workspace file or a Yarn
+    /// rc file is treated as a `package.json`, mirroring how the registry only routes known
+    /// manifest file names to this ecosystem.
     #[must_use]
     pub fn from_uri(uri: &Url) -> Self {
         let basename = uri.path().rsplit('/').next().unwrap_or_default();
-        if basename == Self::PNPM_WORKSPACE_FILENAME {
-            Self::PnpmWorkspace
-        } else {
-            Self::PackageJson
+        match basename {
+            Self::PNPM_WORKSPACE_FILENAME => Self::PnpmWorkspace,
+            Self::YARN_RC_FILENAME => Self::YarnRc,
+            _ => Self::PackageJson,
+        }
+    }
+}
+
+/// Which file kind holds a catalog definition (spec 106 FR-003).
+///
+/// Exhaustive so every dispatch on the definition kind is a `match` that a further package
+/// manager must revisit.
+///
+/// # Examples
+///
+/// ```
+/// use deps_npm::types::CatalogSource;
+///
+/// assert_eq!(CatalogSource::PnpmWorkspace.file_label(), "pnpm-workspace.yaml");
+/// assert_eq!(CatalogSource::YarnRc.file_label(), ".yarnrc.yml");
+/// assert_eq!(CatalogSource::PackageJson.file_label(), "package.json");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CatalogSource {
+    /// `pnpm-workspace.yaml`.
+    PnpmWorkspace,
+    /// A `.yarnrc.yml` with `catalog:` / `catalogs:` sections.
+    YarnRc,
+    /// A root `package.json` with `catalog` / `catalogs` (Bun), top-level or under `workspaces`.
+    PackageJson,
+}
+
+impl CatalogSource {
+    /// Fixed precedence when several definitions share a directory and no lock file decides
+    /// (spec 106 FR-002): pnpm, then Yarn, then Bun.
+    pub(crate) const PRECEDENCE: [Self; 3] = [Self::PnpmWorkspace, Self::YarnRc, Self::PackageJson];
+
+    /// The file name of this definition kind, as shown in messages.
+    #[must_use]
+    pub const fn file_label(self) -> &'static str {
+        match self {
+            Self::PnpmWorkspace => NpmManifestKind::PNPM_WORKSPACE_FILENAME,
+            Self::YarnRc => NpmManifestKind::YARN_RC_FILENAME,
+            Self::PackageJson => "package.json",
+        }
+    }
+
+    /// Lock files whose presence in a directory shows which package manager owns it.
+    pub(crate) const fn lockfiles(self) -> &'static [&'static str] {
+        match self {
+            Self::PnpmWorkspace => &["pnpm-lock.yaml"],
+            Self::YarnRc => &["yarn.lock"],
+            Self::PackageJson => &["bun.lock", "bun.lockb"],
         }
     }
 }
@@ -117,10 +172,11 @@ impl CatalogId {
     }
 }
 
-/// Where in `pnpm-workspace.yaml` a catalog is defined.
+/// Where in its definition file a catalog is declared.
 ///
-/// Distinguishes the two spellings of the default catalog so an edit or a diagnostic can
-/// say which one it is attached to.
+/// Distinguishes the spellings of a catalog so an edit or a diagnostic can say which one it is
+/// attached to. The first three variants are the YAML layout shared by `pnpm-workspace.yaml`
+/// and `.yarnrc.yml`; the last four are the JSON locations of a Bun `package.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogSite {
     /// A top-level `catalog:` mapping (always the default catalog).
@@ -129,6 +185,29 @@ pub enum CatalogSite {
     CatalogsDefault,
     /// A `catalogs.<name>:` mapping for a non-default name.
     CatalogsNamed,
+    /// A top-level `"catalog"` object of a `package.json` (Bun, default catalog).
+    PackageJsonCatalog,
+    /// A top-level `"catalogs"."<name>"` object of a `package.json` (Bun).
+    PackageJsonCatalogs,
+    /// A `"workspaces"."catalog"` object of a `package.json` (Bun, default catalog).
+    WorkspacesCatalog,
+    /// A `"workspaces"."catalogs"."<name>"` object of a `package.json` (Bun).
+    WorkspacesCatalogs,
+}
+
+impl CatalogSite {
+    /// Whether this is a top-level `package.json` Bun site, which Bun ignores wholesale once
+    /// `workspaces` declares catalogs (spec 106 FR-007, probed with bun 1.4.5).
+    pub(crate) const fn is_top_level_package_json(self) -> bool {
+        match self {
+            Self::PackageJsonCatalog | Self::PackageJsonCatalogs => true,
+            Self::TopLevelCatalog
+            | Self::CatalogsDefault
+            | Self::CatalogsNamed
+            | Self::WorkspacesCatalog
+            | Self::WorkspacesCatalogs => false,
+        }
+    }
 }
 
 /// Where an [`NpmDependency`] was declared.

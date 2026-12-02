@@ -4025,7 +4025,7 @@ mod tests {
         );
     }
 
-    /// #1204: the primary `get_versions_from` fetch must not block hover forever — once
+    /// #1204: the primary `fetch_versions` fetch must not block hover forever — once
     /// `REGISTRY_FETCH_BUDGET` elapses the timeout's `Err(_)` arm must degrade to the same
     /// basic card a genuine fetch error renders, not hang or panic. `start_paused` lets the
     /// budget elapse without a real wall-clock wait.

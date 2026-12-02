@@ -152,7 +152,7 @@ fn plan_of(content: &str, bumps: &[Bump]) -> UpdatePlan {
                     target: ConcreteVersion::from(bump.target),
                 },
                 vec![],
-                false,
+                crate::update::IgnoreRuleOverride::NotOverridden,
                 None,
                 bump.cooldown_fallback.then(|| {
                     CooldownFallbackNote::AppliedInsteadOf(
@@ -472,7 +472,7 @@ fn test_update_exit_code_only_failed_lockfile_raises_to_execution_error() {
                 target: None,
             },
             vec![],
-            false,
+            crate::update::IgnoreRuleOverride::NotOverridden,
             None,
             None,
         )],

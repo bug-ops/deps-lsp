@@ -16,6 +16,7 @@ use crate::handlers::code_lens::{UpdateAllInput, UpdateAllPolicy, update_all_edi
 use crate::handlers::{
     code_actions, code_lens, completion, diagnostics, document_link, hover, inlay_hints,
 };
+use deps_core::edit::UpdateScope;
 use deps_core::gradle_layout::GradleSettingsFile;
 use deps_core::lsp_helpers::exemption::{
     ExemptionFile, OperatorExemptions, UserConfigLookup, WorkspaceRoots,
@@ -2172,9 +2173,10 @@ impl LanguageServer for Backend {
             && let Some(args) = params.arguments.first()
             && let Ok(update_args) = serde_json::from_value::<UpdateAllOutdatedArgs>(args.clone())
         {
-            self.execute_update_all_outdated(crate::lsp_types_interop::canonicalize_uri(
-                &update_args.uri,
-            ))
+            self.execute_update_all_outdated(
+                crate::lsp_types_interop::canonicalize_uri(&update_args.uri),
+                update_args.scope,
+            )
             .await;
         }
 
@@ -2221,7 +2223,7 @@ impl Backend {
     /// arguments, so a lens computed at T and clicked at T+n reflects the state at click
     /// time. Applying them goes through [`Self::apply_batch_edit`], which refuses a plan the
     /// document has moved past.
-    async fn execute_update_all_outdated(&self, uri: Uri) {
+    async fn execute_update_all_outdated(&self, uri: Uri, scope: UpdateScope) {
         let policy = UpdateAllPolicy::from_config(&*self.config.read().await);
         let Some(input) = UpdateAllInput::read(&self.state, &uri, policy).map(Arc::new) else {
             self.warn_bulk_refused(BulkCommand::UpdateAllOutdated, BulkRefusal::NotReady)
@@ -2230,7 +2232,7 @@ impl Backend {
         };
 
         let version = input.version();
-        let Some(edits) = update_all_edits(input).await else {
+        let Some(edits) = update_all_edits(input, scope).await else {
             self.warn_bulk_refused(BulkCommand::UpdateAllOutdated, BulkRefusal::NotReady)
                 .await;
             return;
@@ -2461,12 +2463,15 @@ enum BulkRefusal {
     DocumentChanged,
 }
 
-/// Arguments for `deps-lsp.updateAllOutdated` — the URI only. Ranges are recomputed at
+/// Arguments for `deps-lsp.updateAllOutdated` — the URI and the optional scope. Ranges are recomputed at
 /// execution time (see `Backend::execute_update_all_outdated`), never baked into the
 /// command arguments.
 #[derive(serde::Deserialize)]
 struct UpdateAllOutdatedArgs {
     uri: Uri,
+    /// Absent means every update, so a command issued before scoped lenses existed still works.
+    #[serde(default)]
+    scope: UpdateScope,
 }
 
 /// Arguments for `deps-lsp.pinAllToSha` (issue #633) — the URI only, same shape and
@@ -4714,6 +4719,30 @@ let package = Package(
         let json = serde_json::json!({ "uri": "file:///test/Cargo.toml" });
         let args: UpdateAllOutdatedArgs = serde_json::from_value(json).unwrap();
         assert_eq!(args.uri.as_str(), "file:///test/Cargo.toml");
+        assert_eq!(
+            args.scope,
+            UpdateScope::All,
+            "an absent scope means every update"
+        );
+    }
+
+    #[test]
+    fn test_update_all_outdated_args_carry_the_scope_of_a_scoped_lens() {
+        let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
+        for scope in [
+            UpdateScope::Patch,
+            UpdateScope::MinorAndPatch,
+            UpdateScope::Major,
+        ] {
+            let lens = deps_core::lsp_helpers::update_scope_lens(scope, 1, &uri, "cmd")
+                .expect("a lens for one update");
+            let argument = lens
+                .command
+                .and_then(|command| command.arguments?.pop())
+                .expect("the lens carries an argument");
+            let args: UpdateAllOutdatedArgs = serde_json::from_value(argument).unwrap();
+            assert_eq!(args.scope, scope);
+        }
     }
 
     #[test]
@@ -6530,6 +6559,7 @@ let package = Package(
                         &content,
                         deps_core::VersionData::new(&cached, &empty_resolved),
                         deps_core::FreshnessSettings::Disabled,
+                        deps_core::edit::UpdateScope::All,
                     )
                     .len(),
                 1,

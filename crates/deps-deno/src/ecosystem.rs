@@ -478,11 +478,15 @@ mod tests {
             "expected AlternateRegistry classification, got {source:?}"
         );
 
-        let versions = Registry::get_versions_from(
+        let versions = Registry::fetch_versions(
             ecosystem.registry.as_ref(),
-            &dep.name,
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &dep.name,
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();

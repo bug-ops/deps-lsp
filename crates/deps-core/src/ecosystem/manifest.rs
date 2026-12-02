@@ -138,6 +138,7 @@ pub trait ParsedManifest: ParseResult + crate::sealed::ParsedManifest {
         content: &str,
         versions: VersionData<'_>,
         freshness: crate::freshness::FreshnessSettings,
+        scope: crate::edit::UpdateScope,
     ) -> Vec<TextEdit>;
 
     /// The update candidates of the document, see [`crate::edit::collect_update_candidates`].
@@ -359,6 +360,7 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
         content: &str,
         versions: VersionData<'_>,
         freshness: crate::freshness::FreshnessSettings,
+        scope: crate::edit::UpdateScope,
     ) -> Vec<TextEdit> {
         let ecosystem = Arc::clone(&self.ecosystem) as Arc<dyn super::Ecosystem>;
         let reparse = crate::edit::EcosystemReparse {
@@ -372,6 +374,7 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
             freshness,
             self.ecosystem.own_formatter(),
             &reparse,
+            scope,
         )
     }
 
@@ -983,7 +986,12 @@ mod tests {
         );
         #[cfg(feature = "lsp-responses")]
         {
-            manifest.collect_update_all_edits("", versions(), crate::FreshnessSettings::Disabled);
+            manifest.collect_update_all_edits(
+                "",
+                versions(),
+                crate::FreshnessSettings::Disabled,
+                crate::edit::UpdateScope::All,
+            );
             assert_eq!(
                 public_content_calls(&ecosystem),
                 MAX_DEPENDENCIES_PER_DOCUMENT

@@ -275,8 +275,8 @@ pub use edit::{
     EcosystemReparse, EditSpan, FixTargetContext, HeldFallbackRequest, ManifestEdit,
     ManifestReparse, PlannedUpdate, UnplannableReason, UpdateCandidate, UpdateKind, VulnFixSkip,
     apply_edits, classify_update, collect_update_candidates, dedup_overlapping_edits,
-    held_fallback_update, held_fallback_updates, plan_verified_fix, plan_vulnerability_fix,
-    resolve_recommended_fix, resolve_verified_fix, writable_fallback_edit,
+    held_fallback_updates, plan_verified_fix, plan_vulnerability_fix, resolve_recommended_fix,
+    resolve_verified_fix, writable_fallback_edit,
 };
 pub use endpoint_contact::{EndpointObserver, observe_endpoint};
 pub use error::{
@@ -320,7 +320,7 @@ pub use lsp_helpers::{
     single_file_edit, to_ls_uri,
 };
 pub use matched_spans::MatchedSpans;
-pub use mtime_cache::{DEFAULT_MAX_CACHED_FILES, MAX_CACHED_FILE_BYTES, MtimeFileCache};
+pub use mtime_cache::{DEFAULT_MAX_CACHED_FILES, FileStamp, MAX_CACHED_FILE_BYTES, MtimeFileCache};
 pub use package::{
     ConcreteVersion, InvalidPackageName, NormalizedName, PackageKey, PackageName, VersionReq,
 };
@@ -336,8 +336,8 @@ pub use position::{Position, Range};
 pub use registry::{
     ChainNotFound, Deprecation, FetchDeadline, Metadata, MetadataAny, MissingPublishTime,
     PreparedSelection, PublishTimeDemand, Registry, RegistryAny, ReleaseAge, RemovalStatus,
-    Version, VersionAny, classify_default_registry_url, existence_wildcard_req, find_latest_stable,
-    has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
+    Version, VersionAny, VersionQuery, classify_default_registry_url, existence_wildcard_req,
+    find_latest_stable, has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
     is_existence_wildcard_str, not_found_or, select_latest_for_existence,
 };
 pub use registry_endpoint::{CachedEndpoint, EgressTier, EndpointFingerprint, RegistryEndpoint};

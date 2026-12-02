@@ -63,7 +63,7 @@ fn unregistered_alternate() -> DependencySource {
 }
 
 /// Samples per ecosystem. Every sample reaches the registry the ecosystem ships, through the
-/// route `get_versions_from` would take for it.
+/// route `fetch_versions` would take for it.
 fn samples(id: EcosystemId) -> Vec<Sample> {
     match id {
         EcosystemId::Cargo => vec![resolved("serde")],

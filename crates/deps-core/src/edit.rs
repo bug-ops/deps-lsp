@@ -274,6 +274,38 @@ pub struct PlannedUpdate {
     pub edit: ManifestEdit,
 }
 
+impl PlannedUpdate {
+    /// The size of this update, [`UpdateKind::Unknown`] unless the in-use version resolved.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::edit::{ManifestEdit, PlannedCurrent, PlannedUpdate, UpdateKind};
+    /// use deps_core::position::Range;
+    /// use deps_core::test_util::StubFormatter;
+    /// use deps_core::{PackageKey, PackageName};
+    ///
+    /// let key = PackageKey::new(&PackageName::new("serde"), &StubFormatter::DEFAULT);
+    /// let planned = PlannedUpdate {
+    ///     key,
+    ///     name_range: Range::default(),
+    ///     current: PlannedCurrent::Resolved("1.0.0".into()),
+    ///     target: "1.1.0".into(),
+    ///     edit: ManifestEdit { range: Range::default(), new_text: "1.1.0".into() },
+    /// };
+    /// assert_eq!(planned.update_kind(), UpdateKind::Minor);
+    /// ```
+    #[must_use]
+    pub fn update_kind(&self) -> UpdateKind {
+        match &self.current {
+            PlannedCurrent::Resolved(version) => {
+                classify_update(version.as_str(), self.target.as_str())
+            }
+            PlannedCurrent::Declared(_) | PlannedCurrent::Unresolved => UpdateKind::Unknown,
+        }
+    }
+}
+
 /// A type with a `[start, end)` span, generalizing over [`ManifestEdit`] (this crate) and
 /// `ls_types::TextEdit` (the `lsp-responses`-gated impl in [`crate::lsp_helpers`]).
 ///
@@ -491,6 +523,58 @@ pub enum UpdateKind {
     Unknown,
 }
 
+/// Which semver levels a bulk update may write.
+///
+/// A bulk writer filters its planned edits through [`Self::admits`], so a scoped edit set is
+/// always a subset of the [`Self::All`] one. Exhaustive by design: adding a scope must break
+/// every `match` on it.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::edit::{UpdateKind, UpdateScope};
+///
+/// assert!(UpdateScope::All.admits(UpdateKind::Unknown));
+/// assert!(UpdateScope::Patch.admits(UpdateKind::Patch));
+/// assert!(!UpdateScope::Patch.admits(UpdateKind::Minor));
+/// assert!(!UpdateScope::Major.admits(UpdateKind::Unknown));
+/// ```
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateScope {
+    /// Every update, including ones whose kind could not be determined.
+    #[default]
+    All,
+    /// Patch updates only.
+    Patch,
+    /// Minor and patch updates.
+    MinorAndPatch,
+    /// Major updates only.
+    Major,
+}
+
+impl UpdateScope {
+    /// Whether an update of `kind` is within this scope.
+    ///
+    /// [`UpdateKind::Unknown`] is admitted only by [`Self::All`]: a narrowed scope cannot vouch
+    /// for an update whose size is not known.
+    #[must_use]
+    pub const fn admits(self, kind: UpdateKind) -> bool {
+        match (self, kind) {
+            (Self::All, _)
+            | (Self::Patch, UpdateKind::Patch)
+            | (Self::MinorAndPatch, UpdateKind::Minor | UpdateKind::Patch)
+            | (Self::Major, UpdateKind::Major) => true,
+            (
+                Self::Patch | Self::MinorAndPatch | Self::Major,
+                UpdateKind::Major | UpdateKind::Minor | UpdateKind::Patch | UpdateKind::Unknown,
+            ) => false,
+        }
+    }
+}
+
 /// Classifies the version bump from `from` to `to`.
 ///
 /// Returns [`UpdateKind::Unknown`] unless **both** strings have an unambiguous leading
@@ -629,7 +713,7 @@ pub enum UnplannableReason {
     LatestUnverified,
     /// The dependency's [`Dependency::rewrite_restriction`] is set: one of several constraints
     /// of one package, so no single rewrite is safe. Reported by `deps-cli update` for an
-    /// [`UpdateCandidate::OneOfMultipleConstraints`] row; a flagged, unverified or unsafe
+    /// [`UpdateCandidate::ReportOnly`] row with [`ReportOnlyReason::MultipleConstraints`]; a flagged, unverified or unsafe
     /// `latest` is reported under its own reason instead.
     MultipleConstraints,
 }
@@ -641,6 +725,44 @@ pub enum CooldownHold {
     Freshness,
     /// The package manager's own publish-age window.
     Native,
+}
+
+/// Why a dependency with a newer `latest` is reported but never written by a bulk update.
+///
+/// Exhaustive by design: adding a variant must break every `match` on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportOnlyReason {
+    /// One of several constraints of one package ([`RewriteRestriction::OneOfMultipleConstraints`]).
+    MultipleConstraints,
+    /// A peer requirement ([`RewriteRestriction::PeerRange`]): the host versions a library
+    /// supports, not a version it installs.
+    PeerRange,
+}
+
+impl ReportOnlyReason {
+    /// The reason a [`RewriteRestriction`] is reported instead of written, `None` when the
+    /// restriction leaves the dependency out of bulk updates altogether.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::RewriteRestriction;
+    /// use deps_core::edit::ReportOnlyReason;
+    ///
+    /// assert_eq!(
+    ///     ReportOnlyReason::of(RewriteRestriction::PeerRange),
+    ///     Some(ReportOnlyReason::PeerRange)
+    /// );
+    /// assert_eq!(ReportOnlyReason::of(RewriteRestriction::VersionSelector), None);
+    /// ```
+    #[must_use]
+    pub const fn of(restriction: RewriteRestriction) -> Option<Self> {
+        match restriction {
+            RewriteRestriction::OneOfMultipleConstraints => Some(Self::MultipleConstraints),
+            RewriteRestriction::PeerRange => Some(Self::PeerRange),
+            RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin => None,
+        }
+    }
 }
 
 /// One [`crate::lsp_helpers::RequirementStatus::Outdated`] dependency's planning outcome.
@@ -662,12 +784,13 @@ pub enum UpdateCandidate {
         /// Which window holds it.
         hold: CooldownHold,
     },
-    /// The dependency is one of several constraints of one package
-    /// ([`RewriteRestriction::OneOfMultipleConstraints`]) and its safe, verified `latest` is
-    /// newer than its own constraint: reported with its current and target, never written. A
+    /// The dependency is restricted ([`ReportOnlyReason`]) and its safe, verified `latest` is
+    /// newer than its own requirement: reported with its current and target, never written. A
     /// flagged, unverified or unsafe `latest` is [`Self::Unplannable`] instead, and a `latest`
     /// held by a release-age window is still reported here, as the restriction outranks it.
-    OneOfMultipleConstraints {
+    ReportOnly {
+        /// Why the row is not written.
+        reason: ReportOnlyReason,
         /// The dependency's declared and normalized names.
         key: PackageKey,
         /// The dependency name's span in the manifest source.
@@ -713,8 +836,8 @@ pub enum UpdateCandidate {
 /// own classification logic reports for it — this is one of the four central edit-planning
 /// gates that predicate consults.
 ///
-/// A dependency that is [`RewriteRestriction::OneOfMultipleConstraints`] is reported as
-/// [`UpdateCandidate::OneOfMultipleConstraints`] and never planned (an unsafe, flagged or
+/// A dependency with a [`ReportOnlyReason`] ([`RewriteRestriction::OneOfMultipleConstraints`],
+/// [`RewriteRestriction::PeerRange`]) is reported as [`UpdateCandidate::ReportOnly`] and never planned (an unsafe, flagged or
 /// unverified `latest` is [`UpdateCandidate::Unplannable`] with its own reason); a
 /// [`RewriteRestriction::VersionSelector`] or [`RewriteRestriction::ReplacementPin`] one is not
 /// a candidate at all.
@@ -747,6 +870,9 @@ where
 ///
 /// All substitutes are guarded together, so `reparse` does not run once per held dependency
 /// (#2214) or per repetition of one name (#2232).
+///
+/// Only updates within `scope` are kept, judged by [`PlannedUpdate::update_kind`] of the edit
+/// that would be written, so the result is a subset of the [`UpdateScope::All`] one.
 #[cfg(feature = "lsp-responses")]
 pub(crate) fn collect_bulk_updates<P, F>(
     parse_result: &P,
@@ -755,6 +881,7 @@ pub(crate) fn collect_bulk_updates<P, F>(
     freshness: crate::freshness::FreshnessSettings,
     formatter: &F,
     reparse: &dyn ManifestReparse,
+    scope: UpdateScope,
 ) -> Vec<PlannedUpdate>
 where
     P: TypedParseResult,
@@ -786,7 +913,7 @@ where
         .filter_map(|dep| match planner.plan_dependency(dep, versions)? {
             UpdateCandidate::Planned(planned) => Some(Slot::Latest(planned)),
             UpdateCandidate::Held { .. }
-            | UpdateCandidate::OneOfMultipleConstraints { .. }
+            | UpdateCandidate::ReportOnly { .. }
             | UpdateCandidate::Unplannable { .. } => (occurrences.get(&identity(dep)) == Some(&1))
                 .then(|| planner.plan_substitute(dep, versions))
                 .flatten()
@@ -797,13 +924,14 @@ where
         })
         .collect();
 
-    let mut guarded = held_fallback_updates(&substitutes, reparse, content).into_iter();
+    let mut guarded = held_fallback_updates(formatter, &substitutes, reparse, content).into_iter();
     let planned = slots
         .into_iter()
         .filter_map(|slot| match slot {
             Slot::Latest(planned) => Some(planned),
             Slot::Substitute => guarded.next().flatten(),
         })
+        .filter(|planned| scope.admits(planned.update_kind()))
         .collect();
     dedup_overlapping_edits(planned, "collect_update_all_edits")
 }
@@ -889,13 +1017,11 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             })
         };
 
-        let one_of_multiple = match dep.rewrite_restriction() {
-            Some(RewriteRestriction::OneOfMultipleConstraints) => true,
-            // Nothing a bulk update may move, so not a candidate at all.
-            Some(RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin) => {
-                return None;
-            }
-            None => false,
+        // A restriction with no report-only reason is nothing a bulk update may move: not a
+        // candidate at all.
+        let report_only = match dep.rewrite_restriction() {
+            Some(restriction) => Some(ReportOnlyReason::of(restriction)?),
+            None => None,
         };
 
         if !is_safe_version_string(latest.as_str()) {
@@ -932,13 +1058,14 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         }
 
         // The restriction outranks every release-age window: the row is never written either way.
-        if one_of_multiple {
+        if let Some(reason) = report_only {
             // The declared constraint is what tells the rows of one package apart.
             let current = match planned_current(dep, &key, &versions, version_req, formatter) {
                 PlannedCurrent::Unresolved => PlannedCurrent::Declared(version_req.clone()),
                 known @ (PlannedCurrent::Resolved(_) | PlannedCurrent::Declared(_)) => known,
             };
-            return Some(UpdateCandidate::OneOfMultipleConstraints {
+            return Some(UpdateCandidate::ReportOnly {
+                reason,
                 current,
                 target: latest.clone(),
                 name_range,
@@ -1031,7 +1158,7 @@ fn planned_for<'a>(
         UpdateCandidate::Planned(planned) if planned.target == eligible.version => Some(planned),
         UpdateCandidate::Planned(_)
         | UpdateCandidate::Held { .. }
-        | UpdateCandidate::OneOfMultipleConstraints { .. }
+        | UpdateCandidate::ReportOnly { .. }
         | UpdateCandidate::Unplannable { .. } => None,
     }
 }
@@ -1061,7 +1188,6 @@ fn planned_for<'a>(
 /// ```
 pub struct HeldFallbackRequest<'a> {
     dep: &'a dyn Dependency,
-    formatter: &'a dyn EcosystemFormatter,
     planned: PlannedUpdate,
     floor_safe: Option<ManifestEdit>,
     available: &'a [ConcreteVersion],
@@ -1070,9 +1196,9 @@ pub struct HeldFallbackRequest<'a> {
 impl<'a> HeldFallbackRequest<'a> {
     /// The request guarding `fallback`, the candidate planned against the substitute view.
     ///
-    /// `None` exactly when [`held_fallback_update`] would return `None` without reparsing:
-    /// `fallback` is not [`UpdateCandidate::Planned`] for exactly `eligible`. `available` is
-    /// every version the registry lists for the package.
+    /// `None` when `fallback` is not [`UpdateCandidate::Planned`] for exactly `eligible`: there
+    /// is then nothing to guard. `available` is every version the registry lists for the
+    /// package.
     #[must_use]
     pub fn new<'b: 'a>(
         fallback: Option<&UpdateCandidate>,
@@ -1084,7 +1210,6 @@ impl<'a> HeldFallbackRequest<'a> {
         let floor_safe = floor_safe_candidate(bound, &planned.edit, &planned.target);
         Some(Self {
             dep: bound.dependency(),
-            formatter: bound.formatter(),
             planned,
             floor_safe,
             available,
@@ -1094,7 +1219,6 @@ impl<'a> HeldFallbackRequest<'a> {
     fn request(&self) -> FallbackRequest<'_> {
         FallbackRequest {
             dep: self.dep,
-            formatter: self.formatter,
             candidate: self.floor_safe.clone(),
             target: &self.planned.target,
             available: self.available,
@@ -1105,32 +1229,35 @@ impl<'a> HeldFallbackRequest<'a> {
 
 /// The writes of many held dependencies' substitutes against one document, in order.
 ///
-/// Element `i` equals [`held_fallback_update`] for `requests[i]` alone, but the substitutes
+/// Element `i` is the write of `requests[i]` alone, but the substitutes
 /// share one verification and the exact-pin retries another: at most two runs of `reparse`,
 /// plus the splits that isolate an edit spoiling its group, and none for an empty `requests`.
 /// A returned edit reparses to a requirement admitting the target and excluding every newer
 /// entry of the request's `available`.
 ///
-/// Every request must come from the dependencies of the document `content` was parsed into.
+/// Every request must come from the dependencies of the document `content` was parsed into,
+/// and `formatter` must be that document's own formatter.
 ///
 /// # Examples
 ///
 /// ```
 /// use deps_core::edit::held_fallback_updates;
+/// use deps_core::test_util::StubFormatter;
 ///
 /// // No held dependency, so no reparse and no write.
-/// let writes = held_fallback_updates(&[], &|_: &str| None, "");
+/// let writes = held_fallback_updates(&StubFormatter::DEFAULT, &[], &|_: &str| None, "");
 /// assert!(writes.is_empty());
 /// ```
 #[must_use]
 pub fn held_fallback_updates(
+    formatter: &dyn EcosystemFormatter,
     requests: &[HeldFallbackRequest<'_>],
     reparse: &dyn ManifestReparse,
     content: &str,
 ) -> Vec<Option<PlannedUpdate>> {
     let guard_requests: Vec<FallbackRequest<'_>> =
         requests.iter().map(HeldFallbackRequest::request).collect();
-    writable_fallback_edits(reparse, content, &guard_requests)
+    writable_fallback_edits(formatter, reparse, content, &guard_requests)
         .into_iter()
         .zip(requests)
         .map(|(edit, request)| {
@@ -1140,51 +1267,6 @@ pub fn held_fallback_updates(
             })
         })
         .collect()
-}
-
-/// The write of a held or flagged `latest`'s substitute, or `None` when it must not be written.
-///
-/// `fallback` is the candidate planned against the substitute view and `eligible` the version
-/// the dependency's own windows leave eligible. A write requires `fallback` to be
-/// [`UpdateCandidate::Planned`] for exactly `eligible`, and its edit to pass the fallback
-/// guard; the returned edit is that guarded one. [`held_fallback_updates`] is the batch form.
-///
-/// # Examples
-///
-/// ```
-/// use deps_core::PublishTime;
-/// use deps_core::edit::held_fallback_update;
-/// use deps_core::lsp_helpers::{BoundDependency, CooldownFallback};
-/// use deps_core::test_util::{StubDependency, StubFormatter};
-///
-/// let formatter = StubFormatter::DEFAULT;
-/// let dep = StubDependency::new("serde");
-/// let eligible = CooldownFallback::new("1.1.0".into(), PublishTime::from_unix_secs(1_000));
-///
-/// // Nothing was planned for the substitute, so nothing is written.
-/// let write = held_fallback_update(
-///     None,
-///     &eligible,
-///     &BoundDependency::new(&formatter, &dep),
-///     &|_: &str| None,
-///     "",
-///     &[],
-/// );
-/// assert!(write.is_none());
-/// ```
-#[must_use]
-pub fn held_fallback_update(
-    fallback: Option<&UpdateCandidate>,
-    eligible: &CooldownFallback,
-    bound: &dyn FormattedDependency<'_>,
-    reparse: &dyn ManifestReparse,
-    content: &str,
-    available: &[ConcreteVersion],
-) -> Option<PlannedUpdate> {
-    let request = HeldFallbackRequest::new(fallback, eligible, bound, available)?;
-    held_fallback_updates(&[request], reparse, content)
-        .pop()
-        .flatten()
 }
 
 /// `candidate` re-rendered so its requirement keeps the floor at the fallback `target`
@@ -1255,13 +1337,12 @@ pub fn writable_fallback_edit(
 ) -> Option<ManifestEdit> {
     let request = FallbackRequest {
         dep: bound.dependency(),
-        formatter: bound.formatter(),
         candidate: floor_safe_candidate(bound, candidate, target),
         target,
         available,
         package_key,
     };
-    writable_fallback_edits(reparse, content, &[request])
+    writable_fallback_edits(bound.formatter(), reparse, content, &[request])
         .pop()
         .flatten()
 }
@@ -1269,7 +1350,6 @@ pub fn writable_fallback_edit(
 /// One edit awaiting the fallback guard, its first rendering already floor-safe.
 struct FallbackRequest<'a> {
     dep: &'a dyn Dependency,
-    formatter: &'a dyn EcosystemFormatter,
     candidate: Option<ManifestEdit>,
     target: &'a ConcreteVersion,
     available: &'a [ConcreteVersion],
@@ -1278,18 +1358,15 @@ struct FallbackRequest<'a> {
 
 /// The one implementation of the fallback guard: [`writable_fallback_edit`],
 /// [`held_fallback_updates`] and the bulk planner all end here. `requests` come from one
-/// document, so they share the formatter of the first.
+/// document, which `formatter` renders.
 ///
 /// The first renderings share a verification, as do the exact-pin retries.
 fn writable_fallback_edits(
+    formatter: &dyn EcosystemFormatter,
     reparse: &dyn ManifestReparse,
     content: &str,
     requests: &[FallbackRequest<'_>],
 ) -> Vec<Option<ManifestEdit>> {
-    let Some(formatter) = requests.first().map(|request| request.formatter) else {
-        return Vec::new();
-    };
-
     let candidates: Vec<Option<ManifestEdit>> = requests
         .iter()
         .map(|request| request.candidate.clone())
@@ -1504,6 +1581,11 @@ pub enum VulnFixSkip {
     /// The declared version is a [`RewriteRestriction::ReplacementPin`], which a bulk writer
     /// never moves.
     ReplacementPin,
+    /// The declaration is a [`RewriteRestriction::PeerRange`]: a bulk writer reports it instead
+    /// of narrowing the host versions the library supports. [`plan_verified_fix`] and
+    /// [`plan_vulnerability_fix`] never return this: a per-position code action may still
+    /// apply the fix.
+    PeerRange,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -2395,7 +2477,7 @@ mod tests {
             .filter_map(|candidate| match candidate {
                 UpdateCandidate::Planned(planned) => Some(planned),
                 UpdateCandidate::Held { .. }
-                | UpdateCandidate::OneOfMultipleConstraints { .. }
+                | UpdateCandidate::ReportOnly { .. }
                 | UpdateCandidate::Unplannable { .. } => None,
             })
             .collect()
@@ -2444,6 +2526,7 @@ mod tests {
                     },
                     &StrictSemverFormatter,
                     &reparse,
+                    crate::edit::UpdateScope::All,
                 )
             };
             let first = || dep("serde", "0.9.0", range(0, 9, 0, 14));
@@ -2507,6 +2590,93 @@ mod tests {
                 planned[1].current,
                 PlannedCurrent::Resolved(ConcreteVersion::from("1.0.219"))
             );
+        }
+
+        #[test]
+        fn held_fallback_updates_without_requests_never_reparses() {
+            let calls = std::cell::Cell::new(0_usize);
+            let reparse = |_: &str| {
+                calls.set(calls.get() + 1);
+                None
+            };
+            let writes =
+                held_fallback_updates(&crate::test_util::StubFormatter::DEFAULT, &[], &reparse, "");
+            assert!(writes.is_empty());
+            assert_eq!(calls.get(), 0);
+        }
+
+        #[test]
+        fn update_scope_admits_truth_table() {
+            use UpdateKind::{Major, Minor, Patch, Unknown};
+            use UpdateScope::{All, MinorAndPatch};
+
+            let admitted =
+                |scope: UpdateScope| [Major, Minor, Patch, Unknown].map(|k| scope.admits(k));
+            assert_eq!(admitted(All), [true, true, true, true]);
+            assert_eq!(admitted(UpdateScope::Patch), [false, false, true, false]);
+            assert_eq!(admitted(MinorAndPatch), [false, true, true, false]);
+            assert_eq!(admitted(UpdateScope::Major), [true, false, false, false]);
+        }
+
+        /// Each scope keeps exactly the updates of its size and never one the unscoped set lacks.
+        #[cfg(feature = "lsp-responses")]
+        #[test]
+        fn collect_bulk_updates_keeps_only_updates_within_the_scope() {
+            let content = "a = \"1.0.2\"\nb = \"1.0.219\"\nc = \"1.2.0\"\nd = \"1.0.5\"\n";
+            let pr = parse_result(vec![
+                dep("a", "1.0.2", range(0, 5, 0, 10)),
+                dep("b", "1.0.219", range(1, 5, 1, 12)),
+                dep("c", "1.2.0", range(2, 5, 2, 10)),
+                dep("d", "1.0.5", range(3, 5, 3, 10)),
+            ]);
+            let latest = [
+                ("a", "1.0.7"),
+                ("b", "2.0.0"),
+                ("c", "1.4.0"),
+                ("d", "1.0.9"),
+            ];
+            let cached: HashMap<_, _> = latest
+                .into_iter()
+                .map(|(name, latest)| {
+                    (
+                        NormalizedName::for_test(name),
+                        PackageVersions::latest_only(latest),
+                    )
+                })
+                .collect();
+            let locked = [("a", "1.0.2"), ("b", "1.0.219"), ("c", "1.2.0")];
+            let resolved: HashMap<_, _> = locked
+                .into_iter()
+                .map(|(name, locked)| {
+                    (
+                        NormalizedName::for_test(name),
+                        ConcreteVersion::from(locked),
+                    )
+                })
+                .collect();
+            let versions = VersionData::new(&cached, &resolved).with_ecosystem(EcosystemId::Cargo);
+            let written = |scope| -> Vec<u32> {
+                let mut lines: Vec<u32> = collect_bulk_updates(
+                    &pr,
+                    content,
+                    versions,
+                    crate::FreshnessSettings::Disabled,
+                    &MOCK_FORMATTER,
+                    &|_: &str| None,
+                    scope,
+                )
+                .iter()
+                .map(|planned| planned.edit.range.start.line)
+                .collect();
+                lines.sort_unstable();
+                lines
+            };
+
+            // `d` has no lock entry: a range requirement with no lock cannot be classified.
+            assert_eq!(written(UpdateScope::All), [0, 1, 2, 3]);
+            assert_eq!(written(UpdateScope::Patch), [0]);
+            assert_eq!(written(UpdateScope::MinorAndPatch), [0, 2]);
+            assert_eq!(written(UpdateScope::Major), [1]);
         }
 
         #[test]

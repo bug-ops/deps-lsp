@@ -570,7 +570,6 @@ fn parse_search_response(data: &[u8]) -> Result<Vec<ComposerPackage>> {
 
 impl deps_core::Registry for PackagistRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
 
     fn endpoint_for(
         &self,

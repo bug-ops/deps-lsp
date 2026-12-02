@@ -131,11 +131,15 @@ async fn test_mirrored_dependency_fetch_hits_mirror_not_crates_io() {
     }
 
     let dep = &result.dependencies[0];
-    let versions = deps_core::Registry::get_versions_from(
+    let versions = deps_core::Registry::fetch_versions(
         &registry,
-        &dep.name,
-        &dep.source,
-        deps_core::freshness::FreshnessSettings::default(),
+        deps_core::VersionQuery {
+            name: &dep.name,
+            source: &dep.source,
+            freshness: deps_core::freshness::FreshnessSettings::default(),
+            demand: deps_core::PublishTimeDemand::NotRequired,
+            deadline: None,
+        },
     )
     .await
     .expect("mirror fetch must succeed");

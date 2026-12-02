@@ -122,6 +122,7 @@ where
         FreshnessSettings::Disabled,
         formatter,
         &|_: &str| None,
+        deps_core::edit::UpdateScope::All,
     );
     let hints = generate_inlay_hints(
         parse,

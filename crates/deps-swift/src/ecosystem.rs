@@ -794,11 +794,15 @@ mod tests {
             deps_core::parser::DependencySource::AlternateRegistry { .. }
         );
 
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             registry.as_ref(),
-            dependency.name(),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: dependency.name(),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -1457,8 +1461,13 @@ mod tests {
             if deps_core::test_util::should_skip_on_empty_result(
                 direct.is_empty(),
                 "test_generate_completions_version_context_dispatches_to_registry",
-                eco.registry()
-                    .get_versions(&deps_core::PackageName::new("apple/swift-nio")),
+                eco.registry().fetch_versions(deps_core::VersionQuery {
+                    name: &deps_core::PackageName::new("apple/swift-nio"),
+                    source: &deps_core::DependencySource::Registry,
+                    freshness: deps_core::FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                }),
             )
             .await
             {

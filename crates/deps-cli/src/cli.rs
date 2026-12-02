@@ -6,10 +6,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use deps_core::policy_config::CachePersistence;
 use std::path::PathBuf;
 
-/// Upper bound on a `--cooldown` value, mirroring
-/// [`deps_core::policy_config::FreshnessConfig`]'s own 30-day clamp on `cooldown_secs`, so a
-/// CLI-supplied override can never exceed what a `deps.toml`-supplied one could.
-const MAX_COOLDOWN_SECS: u64 = 30 * 24 * 60 * 60;
+/// Upper bound on a `--cooldown` value, [`deps_core::policy_config::MAX_COOLDOWN`] — the
+/// clamp on `cooldown_secs` — so a CLI-supplied override can never exceed what a
+/// `deps.toml`-supplied one could.
+const MAX_COOLDOWN_SECS: u64 = deps_core::policy_config::MAX_COOLDOWN.as_secs();
 
 /// `deps-cli`: dependency-health checks for CI, pre-commit hooks, and shell workflows.
 ///
@@ -238,6 +238,38 @@ pub enum UpdateOutputFormat {
     Json,
 }
 
+/// The semver levels `deps-cli update --only` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateOnly {
+    /// Patch updates only.
+    Patch,
+    /// Minor and patch updates.
+    Minor,
+    /// Major updates only.
+    Major,
+}
+
+impl UpdateOnly {
+    /// The planner scope this flag value selects.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_cli::cli::UpdateOnly;
+    /// use deps_core::edit::UpdateScope;
+    ///
+    /// assert_eq!(UpdateOnly::Minor.scope(), UpdateScope::MinorAndPatch);
+    /// ```
+    #[must_use]
+    pub const fn scope(self) -> deps_core::edit::UpdateScope {
+        match self {
+            Self::Patch => deps_core::edit::UpdateScope::Patch,
+            Self::Minor => deps_core::edit::UpdateScope::MinorAndPatch,
+            Self::Major => deps_core::edit::UpdateScope::Major,
+        }
+    }
+}
+
 /// Arguments for `deps-cli update` (spec 068, #1329).
 ///
 /// `--config`/`--offline`/`--cooldown` clap attributes are **duplicated** from
@@ -267,6 +299,12 @@ pub struct UpdateArgs {
     /// be classified `applied` even though its yanked status was never actually checked.
     #[arg(long)]
     pub security_only: bool,
+
+    /// Writes only updates of this size: `patch`, `minor` (minor and patch) or `major`. An
+    /// update whose size cannot be determined, because no in-use version resolved for its
+    /// requirement, is left out and reported.
+    #[arg(long, value_enum, conflicts_with = "security_only")]
+    pub only: Option<UpdateOnly>,
 
     /// Plans and reports without writing the manifest.
     #[arg(long)]
@@ -578,6 +616,42 @@ mod tests {
         };
         assert!(args.security_only);
         assert!(args.dry_run);
+    }
+
+    #[test]
+    fn test_update_only_selects_a_scope() {
+        use deps_core::edit::UpdateScope;
+
+        for (flag, scope) in [
+            ("patch", UpdateScope::Patch),
+            ("minor", UpdateScope::MinorAndPatch),
+            ("major", UpdateScope::Major),
+        ] {
+            let cli = Cli::parse_from(["deps-cli", "update", "--only", flag, "Cargo.toml"]);
+            let Command::Update(args) = cli.command else {
+                unreachable!()
+            };
+            assert_eq!(args.only.map(UpdateOnly::scope), Some(scope), "{flag}");
+        }
+        let cli = Cli::parse_from(["deps-cli", "update", "Cargo.toml"]);
+        let Command::Update(args) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(args.only, None);
+    }
+
+    #[test]
+    fn test_update_only_conflicts_with_security_only() {
+        let error = Cli::try_parse_from([
+            "deps-cli",
+            "update",
+            "--only",
+            "patch",
+            "--security-only",
+            "Cargo.toml",
+        ])
+        .expect_err("--only and --security-only are exclusive");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::config::DepsConfig;
 use crate::document::{
     PlannedRevision, PrefetchVisibility, ServerState, SignalsSnapshot, load_document,
 };
+use deps_core::edit::UpdateScope;
 use deps_core::lsp_helpers::SuppressionSet;
 use deps_core::policy_config::OsvChecks;
 use deps_core::{EcosystemId, FreshnessSettings, NetworkMode, ParsedManifest, VersionData};
@@ -19,6 +20,13 @@ use tower_lsp_server::ls_types::{CodeLens, CodeLensParams, TextEdit, Uri};
 
 /// The `workspace/executeCommand` id bound to the lens produced here.
 pub const COMMAND_ID: &str = "deps-lsp.updateAllOutdated";
+
+/// The scopes of the extra lenses `code_lens.scoped_updates` adds, in display order.
+const SCOPED_LENS_SCOPES: [UpdateScope; 3] = [
+    UpdateScope::Patch,
+    UpdateScope::MinorAndPatch,
+    UpdateScope::Major,
+];
 
 /// The configuration both the "Update N outdated" lens and its command plan with, so the
 /// command applies exactly the edits the lens counted.
@@ -108,12 +116,16 @@ impl UpdateAllInput {
 /// async workers because re-parsing a candidate edit is CPU work.
 ///
 /// `None` when planning failed.
-pub(crate) async fn update_all_edits(input: Arc<UpdateAllInput>) -> Option<Vec<TextEdit>> {
+pub(crate) async fn update_all_edits(
+    input: Arc<UpdateAllInput>,
+    scope: UpdateScope,
+) -> Option<Vec<TextEdit>> {
     tokio::task::spawn_blocking(move || {
         input.manifest.collect_update_all_edits(
             &input.content,
             input.versions(),
             input.policy.freshness,
+            scope,
         )
     })
     .await
@@ -153,11 +165,12 @@ pub async fn handle_code_lens(
         return vec![];
     }
 
-    let (severities, policy) = {
+    let (severities, policy, scoped_updates) = {
         let config = config.read().await;
         (
             config.policy.diagnostics.to_severities(),
             UpdateAllPolicy::from_config(&config),
+            config.code_lens.scoped_updates,
         )
     };
 
@@ -176,9 +189,17 @@ pub async fn handle_code_lens(
         tracing::warn!("URI is not representable as a url::Url: {:?}", uri);
         return vec![];
     };
-    let outdated = update_all_edits(Arc::clone(&input))
+    let outdated = update_all_edits(Arc::clone(&input), UpdateScope::All)
         .await
         .map(|edits| edits.len());
+    let mut scoped = Vec::new();
+    if scoped_updates {
+        for scope in SCOPED_LENS_SCOPES {
+            if let Some(edits) = update_all_edits(Arc::clone(&input), scope).await {
+                scoped.push((scope, edits.len()));
+            }
+        }
+    }
     // M4 (#640): the bulk pin-to-SHA lens lives here, not in an ecosystem override, so no
     // override can silently drop it. Same on/off toggle as the pin diagnostic (#633): a
     // lens is permanently rendered, so disabling the flag must suppress it too.
@@ -192,13 +213,14 @@ pub async fn handle_code_lens(
         )
     });
 
-    assemble_lenses(outdated, pin_all, &domain_uri)
+    assemble_lenses(outdated, &scoped, pin_all, &domain_uri)
 }
 
 /// The lenses of one document. A failed update plan (`outdated` is `None`) drops only the
 /// update-all lens, never the independent pin-to-SHA one.
 fn assemble_lenses(
     outdated: Option<usize>,
+    scoped: &[(UpdateScope, usize)],
     pin_all: Option<(usize, deps_core::lsp_helpers::PinNoun)>,
     uri: &url::Url,
 ) -> Vec<CodeLens> {
@@ -207,7 +229,14 @@ fn assemble_lenses(
     let pin_all = pin_all.and_then(|(count, noun)| {
         deps_core::lsp_helpers::build_pin_all_to_sha_lens(count, noun, uri)
     });
-    update_all.into_iter().chain(pin_all).collect()
+    let scoped = scoped.iter().filter_map(|&(scope, count)| {
+        deps_core::lsp_helpers::update_scope_lens(scope, count, uri, COMMAND_ID)
+    });
+    update_all
+        .into_iter()
+        .chain(scoped)
+        .chain(pin_all)
+        .collect()
 }
 
 #[cfg(test)]
@@ -275,7 +304,7 @@ mod tests {
             plural: "actions",
         };
         let titles = |outdated, pin_all| {
-            assemble_lenses(outdated, pin_all, &uri)
+            assemble_lenses(outdated, &[], pin_all, &uri)
                 .into_iter()
                 .filter_map(|lens| lens.command.map(|command| command.title))
                 .collect::<Vec<_>>()
@@ -293,6 +322,28 @@ mod tests {
             ]
         );
         assert!(titles(None, None).is_empty());
+    }
+
+    #[test]
+    fn scoped_lenses_follow_the_update_all_lens_and_skip_empty_scopes() {
+        let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let scoped = [
+            (UpdateScope::Patch, 2),
+            (UpdateScope::MinorAndPatch, 0),
+            (UpdateScope::Major, 1),
+        ];
+        let titles: Vec<_> = assemble_lenses(Some(3), &scoped, None, &uri)
+            .into_iter()
+            .filter_map(|lens| lens.command.map(|command| command.title))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Update 3 outdated dependencies",
+                "Update 2 outdated dependencies (patch only)",
+                "Update 1 outdated dependency (major only)",
+            ]
+        );
     }
 
     #[cfg(feature = "cargo")]
@@ -391,7 +442,7 @@ mod tests {
             let (client, config) = create_test_client_and_config();
             let policy = UpdateAllPolicy::from_config(&*config.read().await);
             let input = UpdateAllInput::read(&state, &uri, policy).expect("ready document");
-            let edits = update_all_edits(Arc::new(input))
+            let edits = update_all_edits(Arc::new(input), UpdateScope::All)
                 .await
                 .expect("planning succeeds");
             let lenses = handle_code_lens(state, params(uri), true, client, config).await;
@@ -674,6 +725,7 @@ mod tests {
                 content,
                 deps_core::VersionData::new(&cached, &resolved),
                 deps_core::FreshnessSettings::Disabled,
+                deps_core::edit::UpdateScope::All,
             );
             assert_eq!(edits.len(), 1, "expected exactly one edit for this fixture");
 
@@ -713,6 +765,7 @@ mod tests {
                 content,
                 deps_core::VersionData::new(&cached, &resolved),
                 deps_core::FreshnessSettings::Disabled,
+                deps_core::edit::UpdateScope::All,
             );
             assert!(
                 edits.is_empty(),

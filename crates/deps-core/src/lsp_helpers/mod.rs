@@ -74,7 +74,7 @@ pub use code_actions::generate_code_actions;
 #[cfg(feature = "lsp-responses")]
 pub use code_lenses::{
     PIN_ALL_TO_SHA_COMMAND_ID, PinNoun, build_pin_all_to_sha_lens, collect_update_all_edits,
-    update_all_lens,
+    update_all_lens, update_scope_lens,
 };
 pub use diagnostics::{
     BoundedVersionReq, DEPRECATED_DIAGNOSTIC_CODE, DiagnosticSeverities,
@@ -2105,7 +2105,7 @@ pub fn gossip_cooldown_for(
 pub const COMPLETION_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Wall-clock budget hover and code-action generation give the primary
-/// `Registry::get_versions_from` fetch for the dependency under the cursor.
+/// `Registry::fetch_versions` fetch for the dependency under the cursor.
 ///
 /// Unlike completion, code lens, inlay hints, and the background fetch task, hover
 /// and code actions previously awaited this call with no deadline at all — an
@@ -2113,7 +2113,7 @@ pub const COMPLETION_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 /// sequentially (e.g. `deps-maven`'s Gradle Plugin Portal fallback) could multiply
 /// `HttpCache`'s own per-request timeout into tens of seconds of blocked, user-facing
 /// latency on a single hover or lightbulb request (issue #1204). This is the *only*
-/// deadline needed to fix that: it wraps the whole `get_versions_from` future,
+/// deadline needed to fix that: it wraps the whole `fetch_versions` future,
 /// cancelling it — candidate-URL loop included — at the ecosystem-registry level, so
 /// no per-ecosystem inner budget is required on top of it. On elapse, hover falls back
 /// to its existing `.ok()`-based basic-card degradation (the same path a genuine fetch

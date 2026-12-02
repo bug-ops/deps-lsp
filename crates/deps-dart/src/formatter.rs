@@ -176,9 +176,24 @@ impl RequirementResolution for DartFormatter {
     // tooling outside Dart, e.g. `envsubst`), so no override is needed here.
 }
 
-impl DiagnosticMessages for DartFormatter {}
+impl DiagnosticMessages for DartFormatter {
+    /// pub.dev's native term for a package its maintainers retired is "discontinued".
+    fn deprecated_message(&self) -> &'static str {
+        "This package is discontinued"
+    }
 
-impl DiagnosticPolicy for DartFormatter {}
+    fn deprecated_label(&self) -> &'static str {
+        "*(discontinued)*"
+    }
+}
+
+impl DiagnosticPolicy for DartFormatter {
+    /// pub.dev's `replacedBy` is a structured package-name field, never extracted from free
+    /// text, so it is safe to offer as a rename target.
+    fn supports_package_rename(&self) -> bool {
+        true
+    }
+}
 
 impl SourcePolicy for DartFormatter {}
 
@@ -190,6 +205,16 @@ mod tests {
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::RequirementGate;
+
+    #[test]
+    fn discontinued_wording_and_rename_support() {
+        assert_eq!(
+            DartFormatter.deprecated_message(),
+            "This package is discontinued"
+        );
+        assert_eq!(DartFormatter.deprecated_label(), "*(discontinued)*");
+        assert!(DartFormatter.supports_package_rename());
+    }
 
     const REQUIREMENTS: &[&str] = &[
         "^1.2.3",

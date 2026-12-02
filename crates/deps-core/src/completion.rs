@@ -1679,7 +1679,7 @@ pub async fn complete_package_names_generic(
 }
 
 /// Generic version completion logic used by all ecosystems, resolved through
-/// [`crate::Registry::get_versions_from`].
+/// [`crate::Registry::fetch_versions`].
 ///
 /// Filters versions by prefix (stripping ecosystem-specific operators),
 /// hides yanked/deprecated versions, returns up to 5 completion items.
@@ -1693,7 +1693,7 @@ pub async fn complete_package_names_generic(
 ///
 /// Returns an empty vec, without touching `registry`, when
 /// [`formatter.can_resolve_source(source)`](crate::lsp_helpers::SourcePolicy::can_resolve_source)
-/// is `false`. [`crate::Registry::get_versions_from`]'s default/documented contract does not
+/// is `false`. [`crate::Registry::fetch_versions`]'s default/documented contract does not
 /// itself fail closed for a source an ecosystem's registry does not specifically route (see
 /// that method's docs) — several concrete `Registry` implementations forward an unrecognized
 /// source (e.g. `Git`, `Path`, an unresolved `CustomRegistry`) to their default public-registry
@@ -1809,7 +1809,13 @@ pub async fn complete_versions_generic_replacing(
     let versions = match crate::observe_endpoint(
         ecosystem,
         registry.endpoint_for(package_name, source),
-        registry.get_versions_from(package_name, source, freshness),
+        registry.fetch_versions(crate::VersionQuery {
+            name: package_name,
+            source,
+            freshness,
+            demand: crate::PublishTimeDemand::NotRequired,
+            deadline: None,
+        }),
     )
     .await
     {
@@ -5444,11 +5450,11 @@ mod tests {
         assert!(items.is_empty());
     }
 
-    /// A registry stub whose `get_versions_from` override returns a distinct version list
+    /// A registry stub whose `fetch_versions` override returns a distinct version list
     /// per [`crate::parser::DependencySource`] — proves
     /// [`complete_versions_generic_from`] genuinely threads `source` through to
-    /// `Registry::get_versions_from` rather than silently dropping it to the
-    /// source-unaware `get_versions_with` default (the class of bug M10 flagged: a stub
+    /// `Registry::fetch_versions` rather than silently dropping it to the
+    /// source-unaware `get_versions` base (the class of bug M10 flagged: a stub
     /// that ignores `source`, like [`MockRegistry`] above, would never catch this).
     struct RoutingMockRegistry;
 
@@ -5467,15 +5473,13 @@ mod tests {
             })
         }
 
-        fn get_versions_from<'a>(
+        fn fetch_versions<'a>(
             &'a self,
-            _name: &'a crate::PackageName,
-            source: &'a crate::parser::DependencySource,
-            _freshness: FreshnessSettings,
+            query: crate::VersionQuery<'a>,
         ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn crate::Version>>>>
         {
             let version = if matches!(
-                source,
+                query.source,
                 crate::parser::DependencySource::AlternateRegistry { .. }
             ) {
                 "2.0.0"
@@ -5523,7 +5527,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_complete_versions_generic_from_routes_source_to_get_versions_from() {
+    async fn test_complete_versions_generic_from_routes_source_to_fetch_versions() {
         use crate::lsp_helpers::test_support_lsp::MOCK_WIDENED_RESOLVE_FORMATTER;
 
         let registry = RoutingMockRegistry;
@@ -5534,7 +5538,7 @@ mod tests {
 
         // `AlternateRegistry` is not resolvable under the default `SourcePolicy`, so this
         // uses a formatter that widens `can_resolve_source` to accept it — otherwise the
-        // #1136 gate would return an empty vec before ever reaching `get_versions_from`.
+        // #1136 gate would return an empty vec before ever reaching `fetch_versions`.
         let items = complete_versions_generic_from(
             EcosystemId::Cargo,
             &registry,

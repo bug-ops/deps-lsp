@@ -60,12 +60,15 @@ async fn declared_packument_is_dated(trust: RegistryTrust) -> bool {
     assert_eq!(index.trust(), trust);
     let registry = NpmRegistry::with_base(Arc::new(HttpCache::with_policy(policy)), &index);
 
-    let versions = Registry::get_versions_from_with_demand(
+    let versions = Registry::fetch_versions(
         &registry,
-        &PackageName::new("widget"),
-        &DependencySource::Registry,
-        FreshnessSettings::Disabled,
-        PublishTimeDemand::NativeWindow,
+        deps_core::VersionQuery {
+            name: &PackageName::new("widget"),
+            source: &DependencySource::Registry,
+            freshness: FreshnessSettings::Disabled,
+            demand: PublishTimeDemand::NativeWindow,
+            deadline: None,
+        },
     )
     .await
     .unwrap();

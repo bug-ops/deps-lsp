@@ -281,7 +281,8 @@ async fn held_latest_is_never_planned_and_is_reported_as_within_native_cooldown(
             .collect_update_all_edits(
                 MANIFEST,
                 data(&cached, &l, T0),
-                deps_core::FreshnessSettings::Disabled
+                deps_core::FreshnessSettings::Disabled,
+                deps_core::edit::UpdateScope::All
             )
             .is_empty()
     );
@@ -311,7 +312,8 @@ async fn single_instant_flips_diagnostic_hover_candidates_and_lens_together() {
             .collect_update_all_edits(
                 MANIFEST,
                 data(&cached, &l, before),
-                deps_core::FreshnessSettings::Disabled
+                deps_core::FreshnessSettings::Disabled,
+                deps_core::edit::UpdateScope::All
             )
             .is_empty()
     );
@@ -328,7 +330,8 @@ async fn single_instant_flips_diagnostic_hover_candidates_and_lens_together() {
             .collect_update_all_edits(
                 MANIFEST,
                 data(&cached, &l, after),
-                deps_core::FreshnessSettings::Disabled
+                deps_core::FreshnessSettings::Disabled,
+                deps_core::edit::UpdateScope::All
             )
             .len(),
         1

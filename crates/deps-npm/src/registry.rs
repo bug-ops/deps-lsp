@@ -13,7 +13,7 @@ use deps_core::net_policy::{RegistryTrust, TrustedPrefix};
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
-    BodyLimit, DepsError, EcosystemId, EgressTier, FetchDeadline, HOVER_RECENT_VERSIONS, HttpCache,
+    BodyLimit, DepsError, EcosystemId, EgressTier, HOVER_RECENT_VERSIONS, HttpCache,
     MissingPublishTime, PublishTime, PublishTimeDemand, RegistryEndpoint, RequestHeader, Result,
     SafePathSegment, SegmentedPathName, SingleFlight, not_found_or as core_not_found_or,
     parser::DependencySource,
@@ -86,9 +86,9 @@ const FULL_PACKUMENT_MAX_BYTES: BodyLimit = BodyLimit::new(96 * 1024 * 1024);
 /// result is there for the next one.
 const PUBLISH_TIMES_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30);
 
-/// How long a caller without a [`FetchDeadline`] of its own waits for that download.
+/// How long a caller without a [`deps_core::FetchDeadline`] of its own waits for that download.
 ///
-/// Callers with one wait until [`FetchDeadline::return_by`] instead, so a slow download never
+/// Callers with one wait until [`deps_core::FetchDeadline::return_by`] instead, so a slow download never
 /// costs them the version list.
 const PUBLISH_TIMES_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -106,7 +106,7 @@ const PER_REGISTRY_DOWNLOADS: usize = 6;
 enum PublishTimeWait {
     /// [`PUBLISH_TIMES_FETCH_TIMEOUT`] from when the wait starts.
     Default,
-    /// Until the given instant, taken from the caller's [`FetchDeadline`].
+    /// Until the given instant, taken from the caller's [`deps_core::FetchDeadline`].
     Until(tokio::time::Instant),
 }
 
@@ -1284,7 +1284,6 @@ impl NpmRegistry {
 // Implement Registry trait for NpmRegistry
 impl deps_core::Registry for NpmRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(get_versions_with);
 
     /// Dispatches by `source` (spec FR-010): an `AlternateRegistry` whose index has a
     /// registered client routes there; one with **no** registered client is
@@ -1293,45 +1292,26 @@ impl deps_core::Registry for NpmRegistry {
     /// not be written — falling back would send a private package name to the public
     /// registry, the exact #248-class leak the rest of this spec closes). Every other source
     /// keeps today's public-registry path unchanged.
-    fn get_versions_from<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: deps_core::FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
-        self.get_versions_from_with_demand(name, source, freshness, PublishTimeDemand::NotRequired)
+        // With a deadline the download runs elsewhere and nothing is awaited after the wait,
+        // so it may be long; publish times not there by `return_by` are marked as not checked.
+        let wait = query.deadline.map_or(PublishTimeWait::Default, |deadline| {
+            PublishTimeWait::Until(deadline.return_by())
+        });
+        self.routed_versions(
+            query.name,
+            query.source,
+            query.freshness,
+            query.demand,
+            wait,
+        )
     }
 
     fn honors_publish_time_demand(&self) -> bool {
         true
-    }
-
-    /// Same routing as `get_versions_from`, asking the routed registry for publish
-    /// times when `demand` is `PublishTimeDemand::NativeWindow`.
-    fn get_versions_from_with_demand<'a>(
-        &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: deps_core::FreshnessSettings,
-        demand: PublishTimeDemand,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
-        self.routed_versions(name, source, freshness, demand, PublishTimeWait::Default)
-    }
-
-    /// As `get_versions_from_with_demand`, waiting for publish times no longer than
-    /// [`FetchDeadline::return_by`]; times not there by then are marked as not checked and
-    /// the version list is returned without them.
-    fn get_versions_within<'a>(
-        &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: deps_core::FreshnessSettings,
-        demand: PublishTimeDemand,
-        deadline: FetchDeadline,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Result<Vec<Box<dyn deps_core::Version>>>> {
-        // The download runs elsewhere and nothing is awaited after the wait, so it may be long.
-        let wait = PublishTimeWait::Until(deadline.return_by());
-        self.routed_versions(name, source, freshness, demand, wait)
     }
 
     fn endpoint_for(
@@ -1364,7 +1344,7 @@ impl deps_core::Registry for NpmRegistry {
         })
     }
 
-    /// `get_versions_from`'s `get_latest_matching`-shaped counterpart — same three-arm
+    /// `fetch_versions`'s `get_latest_matching`-shaped counterpart — same three-arm
     /// dispatch, same N-S1 "must never fall back to the public registry" invariant for an
     /// unregistered `AlternateRegistry` index.
     fn get_latest_matching_from<'a>(
@@ -2947,10 +2927,15 @@ mod tests {
             .await;
         // No mock registered for `Accept: application/json` — a request there fails the test.
 
-        let versions = Registry::get_versions_with(
+        let versions = Registry::fetch_versions(
             &registry,
-            &PackageName::new("widget"),
-            FreshnessSettings::Disabled,
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3007,10 +2992,15 @@ mod tests {
             .create_async()
             .await;
 
-        let versions = Registry::get_versions_with(
+        let versions = Registry::fetch_versions(
             &registry,
-            &PackageName::new("widget"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3055,10 +3045,15 @@ mod tests {
             .create_async()
             .await;
 
-        let versions = Registry::get_versions_with(
+        let versions = Registry::fetch_versions(
             &registry,
-            &PackageName::new("widget"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3109,9 +3104,18 @@ mod tests {
             .create_async()
             .await;
 
-        Registry::get_versions_with(&registry, &PackageName::new("widget"), freshness)
-            .await
-            .unwrap()
+        Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap()
     }
 
     fn latest_is_held_as_unknown(latest: &dyn deps_core::Version) -> bool {
@@ -3314,12 +3318,32 @@ mod tests {
             .create_async()
             .await;
         let name = PackageName::new("widget");
-        Registry::get_versions(&registry, &name).await.unwrap();
+        Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::Disabled,
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
         cache.set_offline(deps_core::NetworkMode::Offline);
 
-        let versions = Registry::get_versions_with(&registry, &name, FreshnessSettings::default())
-            .await
-            .unwrap();
+        let versions = Registry::fetch_versions(
+            &registry,
+            deps_core::VersionQuery {
+                name: &name,
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             versions[0].missing_publish_time(),
@@ -3336,9 +3360,9 @@ mod tests {
         full_mock.assert_async().await;
     }
 
-    // --- get_versions_within: how long a caller with a deadline waits for the download ---
+    // --- fetch_versions: how long a caller with a deadline waits for the download ---
 
-    /// `get_versions_within` under a `timeout_secs` deadline while the shared download lands
+    /// `fetch_versions` under a `timeout_secs` deadline while the shared download lands
     /// after `landing`. The version list comes from the offline cache and the download is a
     /// stand-in flight, so paused time is exact.
     async fn versions_with_download_landing_after(
@@ -3388,13 +3412,15 @@ mod tests {
         let name = PackageName::new("widget");
         let versions = tokio::time::timeout(
             timeout.as_duration(),
-            Registry::get_versions_within(
+            Registry::fetch_versions(
                 &registry,
-                &name,
-                &DependencySource::Registry,
-                FreshnessSettings::default(),
-                PublishTimeDemand::NotRequired,
-                FetchDeadline::starting_now(timeout),
+                deps_core::VersionQuery {
+                    name: &name,
+                    source: &DependencySource::Registry,
+                    freshness: FreshnessSettings::default(),
+                    demand: PublishTimeDemand::NotRequired,
+                    deadline: Some(deps_core::FetchDeadline::starting_now(timeout)),
+                },
             ),
         )
         .await
@@ -3625,10 +3651,15 @@ mod tests {
 
         use deps_core::{FreshnessSettings, PackageName, Registry};
 
-        let first = Registry::get_versions_with(
+        let first = Registry::fetch_versions(
             &registry,
-            &PackageName::new("widget"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3636,10 +3667,15 @@ mod tests {
 
         // A clone, standing in for a second ecosystem instance (e.g. DenoRegistry::npm),
         // must reuse the cached publish-time map rather than refetching.
-        let second = Registry::get_versions_with(
+        let second = Registry::fetch_versions(
             &shared,
-            &PackageName::new("widget"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("widget"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3657,10 +3693,15 @@ mod tests {
         use deps_core::{FreshnessSettings, PackageName, Registry};
 
         let registry = NpmRegistry::new(Arc::new(HttpCache::new()));
-        let versions = Registry::get_versions_with(
+        let versions = Registry::fetch_versions(
             &registry,
-            &PackageName::new("express"),
-            FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("express"),
+                source: &deps_core::DependencySource::Registry,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3741,11 +3782,15 @@ mod tests {
             index: index.as_str().to_string(),
             mirrors_public_registry: false,
         };
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             &registry,
-            &PackageName::new("@myorg/internal-lib"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("@myorg/internal-lib"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3797,11 +3842,15 @@ mod tests {
             index: index.as_str().to_string(),
             mirrors_public_registry: false,
         };
-        deps_core::Registry::get_versions_from(
+        deps_core::Registry::fetch_versions(
             &registry,
-            &PackageName::new("@myorg/internal-lib"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("@myorg/internal-lib"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3961,14 +4010,18 @@ mod tests {
         let index = index_of(&server.url());
         registry.register_alternate(index.clone());
 
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             &registry,
-            &deps_core::PackageName::new("widget"),
-            &DependencySource::AlternateRegistry {
-                index: index.as_str().to_string(),
-                mirrors_public_registry: false,
+            deps_core::VersionQuery {
+                name: &deps_core::PackageName::new("widget"),
+                source: &DependencySource::AlternateRegistry {
+                    index: index.as_str().to_string(),
+                    mirrors_public_registry: false,
+                },
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
             },
-            deps_core::FreshnessSettings::default(),
         )
         .await
         .unwrap();
@@ -3998,7 +4051,7 @@ mod tests {
 
     /// N-S1: an `AlternateRegistry` source whose index was never registered must return
     /// `PackageNotFound`, never a fall back to the public registry — asserted independently
-    /// for both `get_versions_from` and `get_latest_matching_from`, since Cargo's own
+    /// for both `fetch_versions` and `get_latest_matching_from`, since Cargo's own
     /// precedent notes this exact arm enumeration "has been wrong twice during design review".
     #[tokio::test]
     async fn test_get_versions_from_unregistered_alternate_never_falls_back_to_public() {
@@ -4020,11 +4073,15 @@ mod tests {
             mirrors_public_registry: false,
         };
 
-        let result = deps_core::Registry::get_versions_from(
+        let result = deps_core::Registry::fetch_versions(
             &registry,
-            &PackageName::new("@myorg/internal-lib"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("@myorg/internal-lib"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await;
         match result {
@@ -4095,11 +4152,15 @@ mod tests {
 
         let cache = Arc::new(HttpCache::new());
         let registry = NpmRegistry::with_public_base_for_test(cache, public_server.url());
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             &registry,
-            &PackageName::new("express"),
-            &DependencySource::Registry,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("express"),
+                source: &DependencySource::Registry,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -4141,7 +4202,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
     }
 
-    /// The gate keys its breaker on `endpoint_for`, so it must follow `get_versions_from`'s
+    /// The gate keys its breaker on `endpoint_for`, so it must follow `fetch_versions`'s
     /// route: the public registry, one endpoint per `.npmrc` scope registry (two registries of
     /// one host and different paths are different endpoints), and nothing for an unregistered
     /// index.

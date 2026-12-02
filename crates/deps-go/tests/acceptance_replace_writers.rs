@@ -71,8 +71,12 @@ async fn lens_skips_the_target_and_code_actions_rewrite_only_its_right_hand_vers
     for content in manifests() {
         let manifest = parse(&content);
         let versions = VersionData::new(&cached, &resolved);
-        let edits =
-            manifest.collect_update_all_edits(&content, versions, FreshnessSettings::Disabled);
+        let edits = manifest.collect_update_all_edits(
+            &content,
+            versions,
+            FreshnessSettings::Disabled,
+            deps_core::edit::UpdateScope::All,
+        );
         assert!(edits.is_empty(), "{content:?}: {edits:?}");
 
         let line = GO_MOD.lines().nth(REPLACE_LINE as usize).expect("line");

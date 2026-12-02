@@ -24,6 +24,7 @@ use deps_core::Ecosystem;
 use deps_core::NormalizedName;
 use deps_core::PackageKey;
 use deps_core::PackageName;
+use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
 use deps_core::policy_config::{FetchConcurrency, FetchTimeout};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -93,12 +94,6 @@ impl Tier3Target {
     }
 }
 
-/// Ceiling on the per-dependency tier-3 license fetch timeout, independent of the caller's
-/// configured `fetch_timeout`: the shared `reqwest` client behind `deps-lsp`'s
-/// `HttpCache` already imposes its own client-wide 30s timeout, so a per-call timeout longer
-/// than that would never actually bind.
-const TIER3_LICENSE_PREFETCH_TIMEOUT_CEILING_SECS: u64 = 30;
-
 /// Floor on the per-dependency tier-3 license fetch timeout, independent of the caller's
 /// configured `fetch_timeout` (issue #692 critic M2). `fetch_timeout` is
 /// user-configurable down to a minimum of 1s, but `deps_gradle::license::fetch_license_from`
@@ -110,7 +105,7 @@ const TIER3_LICENSE_PREFETCH_TIMEOUT_CEILING_SECS: u64 = 30;
 /// unreachable Maven Central still waits out this floor per Gradle dependency (bounded by
 /// `concurrency`, see [`fetch_tier3_licenses`]) rather than silently under-reporting Guava's
 /// parent-chained license.
-const TIER3_LICENSE_PREFETCH_TIMEOUT_FLOOR_SECS: u64 = 10;
+const TIER3_LICENSE_PREFETCH_TIMEOUT_FLOOR: Duration = Duration::from_secs(10);
 
 /// Result of [`prefetch_tier3_licenses`]/[`fetch_tier3_licenses`].
 ///
@@ -344,9 +339,8 @@ pub async fn prefetch_tier3_licenses(
 /// already-owned target list — mirroring [`crate::classify::osv::build_scan_targets`] (sync,
 /// guard-scoped) versus `OsvClient::scan` (async, called after the guard drops).
 ///
-/// `fetch_timeout` is clamped to `TIER3_LICENSE_PREFETCH_TIMEOUT_FLOOR_SECS..=
-/// TIER3_LICENSE_PREFETCH_TIMEOUT_CEILING_SECS` (private constants; see their doc comments in
-/// this module's source) independently of the caller's own timeout semantics.
+/// `fetch_timeout` is clamped to `TIER3_LICENSE_PREFETCH_TIMEOUT_FLOOR..=FETCH_TIMEOUT_CEILING`
+/// (the floor is a private constant, see its doc comment in this module's source) independently of the caller's own timeout semantics.
 ///
 /// `concurrency` (a [`FetchConcurrency`], never `0`, which would hang `buffer_unordered`,
 /// issue #833) bounds how many per-dependency
@@ -405,10 +399,9 @@ pub async fn fetch_tier3_licenses(
         return TierThreeLicenseFetch::default();
     }
 
-    let timeout_duration = Duration::from_secs(fetch_timeout.as_secs().clamp(
-        TIER3_LICENSE_PREFETCH_TIMEOUT_FLOOR_SECS,
-        TIER3_LICENSE_PREFETCH_TIMEOUT_CEILING_SECS,
-    ));
+    let timeout_duration = fetch_timeout
+        .as_duration()
+        .clamp(TIER3_LICENSE_PREFETCH_TIMEOUT_FLOOR, FETCH_TIMEOUT_CEILING);
 
     // Each future owns its own `(name, found, timed_out)` result independently (code-review
     // finding #4) — no shared `Arc<AtomicUsize>`/`Ordering` needed just to count timeouts

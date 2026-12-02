@@ -17,9 +17,9 @@ use deps_core::parser::DependencySource;
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
-    ChainNotFound, DepsError, EcosystemId, EgressTier, FreshnessSettings, HttpCache,
-    RegistryEndpoint, RequestHeader, Result, lsp_helpers::warn_rejected_value,
-    not_found_or as core_not_found_or, registry::register_capped,
+    ChainNotFound, DepsError, EcosystemId, EgressTier, HttpCache, RegistryEndpoint, RequestHeader,
+    Result, lsp_helpers::warn_rejected_value, not_found_or as core_not_found_or,
+    registry::register_capped,
 };
 use pep440_rs::Version;
 use serde::Deserialize;
@@ -735,23 +735,6 @@ impl deps_core::Registry for PypiRegistry {
         })
     }
 
-    fn get_versions_with<'a>(
-        &'a self,
-        name: &'a deps_core::PackageName,
-        freshness: FreshnessSettings,
-    ) -> deps_core::ecosystem::BoxFuture<
-        'a,
-        deps_core::error::Result<Vec<Box<dyn deps_core::Version>>>,
-    > {
-        Box::pin(async move {
-            let versions = Self::get_versions_with(self, name.as_str(), freshness).await?;
-            Ok(versions
-                .into_iter()
-                .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
-                .collect())
-        })
-    }
-
     fn get_latest_matching<'a>(
         &'a self,
         name: &'a deps_core::PackageName,
@@ -778,17 +761,16 @@ impl deps_core::Registry for PypiRegistry {
     /// arm is dead here and must not be written — falling back would send a private package
     /// name to the public index, the exact #248-class leak this feature closes). Every other
     /// source keeps today's public-registry path unchanged.
-    fn get_versions_from<'a>(
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a deps_core::PackageName,
-        source: &'a DependencySource,
-        freshness: FreshnessSettings,
+        query: deps_core::VersionQuery<'a>,
     ) -> deps_core::ecosystem::BoxFuture<
         'a,
         deps_core::error::Result<Vec<Box<dyn deps_core::Version>>>,
     > {
+        let name = query.name;
         Box::pin(async move {
-            match self.route(source) {
+            match self.route(query.source) {
                 PypiRoute::Chain(client) => {
                     let versions = client.get_versions_chained(name.as_str()).await?;
                     Ok(versions
@@ -797,7 +779,12 @@ impl deps_core::Registry for PypiRegistry {
                         .collect())
                 }
                 PypiRoute::Public => {
-                    deps_core::Registry::get_versions_with(self, name, freshness).await
+                    let versions =
+                        Self::get_versions_with(self, name.as_str(), query.freshness).await?;
+                    Ok(versions
+                        .into_iter()
+                        .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
+                        .collect())
                 }
                 PypiRoute::Unregistered => Err(deps_core::registry::alternate_not_registered(name)),
             }
@@ -816,7 +803,7 @@ impl deps_core::Registry for PypiRegistry {
         }
     }
 
-    /// `get_versions_from`'s `get_latest_matching`-shaped counterpart — same dispatch, same
+    /// `fetch_versions`'s `get_latest_matching`-shaped counterpart — same dispatch, same
     /// "never fall back to `pypi.org` for an unregistered `AlternateRegistry`" invariant.
     ///
     /// Derived from `Self::get_versions_chained` +
@@ -932,6 +919,80 @@ struct PypiInfo {
 struct SimpleApiResponse {
     versions: Vec<String>,
     files: Vec<SimpleFile>,
+    #[serde(
+        default,
+        rename = "project-status",
+        deserialize_with = "lenient_project_status"
+    )]
+    project_status: Option<ProjectStatus>,
+}
+
+/// PEP 792 `project-status`: the project's lifecycle state and an optional reason.
+#[derive(Debug, Deserialize)]
+struct ProjectStatus {
+    #[serde(default)]
+    status: PypiProjectStatus,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// The `project-status.status` values of PEP 792; any other value reads as `Unknown`.
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum PypiProjectStatus {
+    Active,
+    Archived,
+    Quarantined,
+    Deprecated,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A malformed `project-status` reads as absent instead of failing the version list
+/// (a missing signal is never a deprecation).
+fn lenient_project_status<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ProjectStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Valid(ProjectStatus),
+        Malformed(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::deserialize(deserializer)? {
+        Lenient::Valid(status) => Some(status),
+        Lenient::Malformed(_) => None,
+    })
+}
+
+/// The project-level deprecation a `project-status` implies, built once for every version.
+///
+/// Only `deprecated` and `archived` are findings; `quarantined` is a security signal handled
+/// elsewhere and an unknown status is never treated as deprecated. PEP 792 names no
+/// structured successor, so there is never a replacement.
+fn project_deprecation(status: Option<ProjectStatus>) -> Option<Arc<deps_core::Deprecation>> {
+    let ProjectStatus { status, reason } = status?;
+    let reason = reason
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let reason = match status {
+        PypiProjectStatus::Deprecated => reason,
+        PypiProjectStatus::Archived => Some(match reason {
+            Some(text) => format!("project archived: {text}"),
+            None => "project archived".to_owned(),
+        }),
+        PypiProjectStatus::Active | PypiProjectStatus::Quarantined | PypiProjectStatus::Unknown => {
+            return None;
+        }
+    };
+    Some(Arc::new(deps_core::Deprecation {
+        reason,
+        replacement: None,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1122,6 +1183,7 @@ fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<Pypi
     let normalized_name = crate::name::normalize(package_name);
     let metadata_map =
         build_version_metadata(&response.files, &response.versions, &normalized_name);
+    let deprecation = project_deprecation(response.project_status);
 
     let mut versions_with_parsed: Vec<(PypiVersion, Version)> = response
         .versions
@@ -1136,6 +1198,7 @@ fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<Pypi
                     version: version_str.into(),
                     yanked,
                     published_at,
+                    deprecation: deprecation.clone(),
                 },
                 parsed,
             ))
@@ -1225,6 +1288,95 @@ mod tests {
         // "---" normalizes to "" (all separators) — must not build a dead
         // link with an empty path segment.
         assert_eq!(package_url("---"), "");
+    }
+
+    /// The deprecation every version of a project carries for a `project-status` fragment.
+    fn project_status_deprecation(status_fragment: &str) -> Vec<Option<deps_core::Deprecation>> {
+        use deps_core::Version as _;
+        let json = format!(
+            r#"{{"name": "p", {status_fragment} "versions": ["1.0.0", "1.1.0"],
+                "files": [{{"filename": "p-1.0.0.tar.gz"}}, {{"filename": "p-1.1.0.tar.gz"}}]}}"#
+        );
+        parse_simple_api_response("p", json.as_bytes())
+            .unwrap()
+            .iter()
+            .map(|version| version.deprecation().cloned())
+            .collect()
+    }
+
+    fn reasoned(reason: Option<&str>) -> Vec<Option<deps_core::Deprecation>> {
+        let found = deps_core::Deprecation {
+            reason: reason.map(str::to_owned),
+            replacement: None,
+        };
+        vec![Some(found); 2]
+    }
+
+    /// #2308: a deprecated project marks every version, without a replacement.
+    #[test]
+    fn test_deprecated_project_status_marks_every_version() {
+        assert_eq!(
+            project_status_deprecation(
+                r#""project-status": {"status": "deprecated", "reason": "Use X"},"#
+            ),
+            reasoned(Some("Use X"))
+        );
+        assert_eq!(
+            project_status_deprecation(r#""project-status": {"status": "deprecated"},"#),
+            reasoned(None)
+        );
+        assert_eq!(
+            project_status_deprecation(
+                r#""project-status": {"status": "deprecated", "reason": "  "},"#
+            ),
+            reasoned(None)
+        );
+    }
+
+    #[test]
+    fn test_archived_project_status_reads_as_project_archived() {
+        assert_eq!(
+            project_status_deprecation(r#""project-status": {"status": "archived"},"#),
+            reasoned(Some("project archived"))
+        );
+        assert_eq!(
+            project_status_deprecation(
+                r#""project-status": {"status": "archived", "reason": "moved"},"#
+            ),
+            reasoned(Some("project archived: moved"))
+        );
+    }
+
+    #[test]
+    fn test_other_project_statuses_and_missing_status_are_not_findings() {
+        for fragment in [
+            r#""project-status": {"status": "active"},"#,
+            r#""project-status": {"status": "quarantined", "reason": "malware"},"#,
+            r#""project-status": {"status": "something-new"},"#,
+            r#""project-status": {"status": 5},"#,
+            r#""project-status": {},"#,
+            r#""project-status": "deprecated","#,
+            r#""project-status": null,"#,
+            "",
+        ] {
+            assert_eq!(
+                project_status_deprecation(fragment),
+                vec![None, None],
+                "{fragment}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deprecated_versions_share_one_allocation() {
+        let json = r#"{"name": "p", "project-status": {"status": "deprecated"},
+            "versions": ["1.0.0", "1.1.0"], "files": []}"#;
+        let versions = parse_simple_api_response("p", json.as_bytes()).unwrap();
+        let (first, second) = (
+            versions[0].deprecation.as_ref().unwrap(),
+            versions[1].deprecation.as_ref().unwrap(),
+        );
+        assert!(Arc::ptr_eq(first, second));
     }
 
     #[test]
@@ -1852,6 +2004,7 @@ mod tests {
                     version: (*version).into(),
                     yanked: false,
                     published_at: None,
+                    deprecation: None,
                 }) as Box<dyn deps_core::Version>
             })
             .collect()
@@ -1996,11 +2149,13 @@ mod tests {
                     version: "2.0.0".into(),
                     yanked: true,
                     published_at: None,
+                    deprecation: None,
                 }),
                 Box::new(PypiVersion {
                     version: "1.0.0".into(),
                     yanked: false,
                     published_at: None,
+                    deprecation: None,
                 }),
             ];
             req: "*";
@@ -2028,11 +2183,13 @@ mod tests {
                 version: "2.0.0rc1".into(),
                 yanked: false,
                 published_at: None,
+                deprecation: None,
             }),
             Box::new(PypiVersion {
                 version: "1.0.0".into(),
                 yanked: false,
                 published_at: None,
+                deprecation: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -2053,11 +2210,13 @@ mod tests {
                 version: "2.0.0".into(),
                 yanked: true,
                 published_at: None,
+                deprecation: None,
             }),
             Box::new(PypiVersion {
                 version: "1.0.0".into(),
                 yanked: true,
                 published_at: None,
+                deprecation: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -2078,11 +2237,13 @@ mod tests {
                 version: "2.0.0rc1".into(),
                 yanked: false,
                 published_at: None,
+                deprecation: None,
             }),
             Box::new(PypiVersion {
                 version: "1.0.0rc1".into(),
                 yanked: false,
                 published_at: None,
+                deprecation: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -2308,11 +2469,15 @@ mod tests {
             index: chain.key.clone(),
             mirrors_public_registry: false,
         };
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             root.as_ref(),
-            &PackageName::new("pkg"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("pkg"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -2403,11 +2568,13 @@ mod tests {
             mirrors_public_registry: false,
         };
         let error = root
-            .get_versions_from(
-                &PackageName::new("pkg"),
-                &unregistered,
-                FreshnessSettings::default(),
-            )
+            .fetch_versions(deps_core::VersionQuery {
+                name: &PackageName::new("pkg"),
+                source: &unregistered,
+                freshness: FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            })
             .await
             .err()
             .expect("an error");
@@ -2602,7 +2769,7 @@ mod tests {
         assert!(root.alternate_client("empty").is_none());
     }
 
-    /// The gate keys its breaker on `endpoint_for`, so it must follow `get_versions_from`'s
+    /// The gate keys its breaker on `endpoint_for`, so it must follow `fetch_versions`'s
     /// route: the public index, the whole hop chain (order and per-hop egress included) for a
     /// registered alternate, and nothing for an unregistered one.
     #[test]
@@ -2787,7 +2954,7 @@ mod tests {
     /// FR-005(b)/N1: `register_alternate` with `implicit_public_fallback: true` appends a
     /// freshly-constructed `Public`-tier leaf (same URL/transport as `pypi.org`) as the
     /// chain's final hop — verified structurally rather than by dispatching a live
-    /// `get_versions_from` call, since walking off the end of this chain would otherwise
+    /// `fetch_versions` call, since walking off the end of this chain would otherwise
     /// contact the real `pypi.org` from a unit test.
     #[test]
     fn test_register_alternate_implicit_public_fallback_hop_shape() {
@@ -2856,11 +3023,15 @@ mod tests {
             index: chain.key.clone(),
             mirrors_public_registry: false,
         };
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             root.as_ref(),
-            &PackageName::new("mypkg"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("mypkg"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -2912,11 +3083,15 @@ mod tests {
             index: chain.key.clone(),
             mirrors_public_registry: false,
         };
-        let versions = deps_core::Registry::get_versions_from(
+        let versions = deps_core::Registry::fetch_versions(
             root.as_ref(),
-            &PackageName::new("mypkg"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("mypkg"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await
         .unwrap();
@@ -3102,11 +3277,15 @@ mod tests {
             index: "pypi-chain:never-registered".to_string(),
             mirrors_public_registry: false,
         };
-        let result = deps_core::Registry::get_versions_from(
+        let result = deps_core::Registry::fetch_versions(
             &registry,
-            &PackageName::new("pkg"),
-            &source,
-            deps_core::FreshnessSettings::default(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("pkg"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
         )
         .await;
         assert_matches!(result.err(), Some(DepsError::PackageNotFound { .. }));

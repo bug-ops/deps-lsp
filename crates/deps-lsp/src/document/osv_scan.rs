@@ -7,17 +7,11 @@ use super::state::{LicenseRefresh, ResolvedGeneration, ServerState};
 use deps_core::ConcreteVersion;
 use deps_core::Ecosystem;
 use deps_core::EcosystemId;
-use deps_core::policy_config::{FetchConcurrency, FetchTimeout};
+use deps_core::policy_config::{FETCH_TIMEOUT_CEILING, FetchConcurrency, FetchTimeout};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tower_lsp_server::ls_types::Uri;
-
-/// Ceiling on the OSV scan timeout, independent of the configured
-/// `fetch_timeout`: the shared `reqwest` client behind `HttpCache`
-/// already imposes its own client-wide 30s timeout (`cache/`), so a
-/// per-phase timeout longer than that would never actually bind.
-const OSV_SCAN_TIMEOUT_CEILING_SECS: u64 = 30;
 
 /// Logs the per-document scan summary unconditionally (critique C1) —
 /// including when every dependency was filtered out before ever reaching
@@ -180,8 +174,7 @@ pub(crate) async fn run_osv_scan_phase_a(
     let scan_plan = OsvScanPlan::new(&targets, &vulnerabilities);
 
     if !targets.is_empty() {
-        let timeout_duration =
-            Duration::from_secs(fetch_timeout.as_secs().min(OSV_SCAN_TIMEOUT_CEILING_SECS));
+        let timeout_duration = fetch_timeout.as_duration().min(FETCH_TIMEOUT_CEILING);
         let scanned = state
             .osv
             .scan(ecosystem_id, &targets, timeout_duration)
@@ -530,8 +523,7 @@ pub(crate) async fn run_osv_phase_b_and_commit(
         .map(|(key, _)| key.clone())
         .collect();
 
-    let phase_b_deadline = Instant::now()
-        + Duration::from_secs(fetch_timeout.as_secs().min(OSV_SCAN_TIMEOUT_CEILING_SECS));
+    let phase_b_deadline = Instant::now() + fetch_timeout.as_duration().min(FETCH_TIMEOUT_CEILING);
 
     // B.1 (issue #1517): latest-check targets for every registry dependency with a
     // registry-cached latest, plus explicit structural skips — never only phase A's
@@ -1066,7 +1058,13 @@ mod tests {
                 "run_license_prefetch_live_swift_populates_document_licenses",
                 ecosystem
                     .registry()
-                    .get_versions(&PackageName::new("apple/swift-nio")),
+                    .fetch_versions(deps_core::VersionQuery {
+                        name: &PackageName::new("apple/swift-nio"),
+                        source: &deps_core::DependencySource::Registry,
+                        freshness: deps_core::FreshnessSettings::default(),
+                        demand: deps_core::PublishTimeDemand::NotRequired,
+                        deadline: None,
+                    }),
             )
             .await
             {

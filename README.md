@@ -63,7 +63,7 @@ extensions to install and keep in sync.
 | Language | Ecosystem | Manifest file |
 | ---------- | ----------- | --------------- |
 | Rust | Cargo | `Cargo.toml` |
-| JavaScript | npm | `package.json`, `pnpm-workspace.yaml` (catalog entries, `overrides:`) |
+| JavaScript | npm | `package.json` (including Bun catalogs), `pnpm-workspace.yaml` (catalog entries, `overrides:`), `.yarnrc.yml` (Yarn catalogs) |
 | JavaScript/TypeScript | Deno (JSR/npm) | `deno.json`, `deno.jsonc` |
 | Python | PyPI | `pyproject.toml`, `Pipfile`, `requirements.txt`, `constraints.txt` |
 | Go | Go Modules | `go.mod` |

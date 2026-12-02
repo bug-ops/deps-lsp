@@ -287,7 +287,7 @@ fn applied_plan(range: Range, new_text: &str) -> UpdatePlan {
                 target: deps_core::ConcreteVersion::from(new_text),
             },
             Vec::new(),
-            false,
+            deps_cli::update::IgnoreRuleOverride::NotOverridden,
             None,
             None,
         )],
