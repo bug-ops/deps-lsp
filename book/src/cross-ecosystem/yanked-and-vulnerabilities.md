@@ -129,8 +129,8 @@ would independently find a yanked verdict, but `generate_diagnostics_from_cache`
 check once the in-use-version check has already emitted a diagnostic for the same
 dependency, so only one yanked diagnostic is ever shown per dependency.
 
-- **npm is disabled entirely; Composer is restricted to exact-pin requirements.** Both source
-  their yanked flag from a package-wide signal — npm's from `deprecated` (live-verified: the
+- **npm is disabled entirely; Composer reports no yanked signal.** Both would source their
+  yanked flag from a package-wide signal — npm's from `deprecated` (live-verified: the
   `request` package has 126/126 versions marked deprecated), Composer's from `abandoned` — not
   a true per-version yank, which is why this is a distinct diagnostic from [Package
   Deprecation Diagnostics](version-diagnostics.md#package-deprecation-diagnostics-issue-205) below
@@ -138,9 +138,8 @@ dependency, so only one yanked diagnostic is ever shown per dependency.
   package-wide signal — including a bare exact pin — would too often just duplicate the
   package-level deprecation diagnostic, so this check is unconditionally off for npm (resolves
   #436); this also covers Deno's `npm:` specifiers, which delegate to npm's own registry data
-  (resolves #448). For Composer, evaluating a range requirement against it would flag every
-  dependency on an abandoned package, so a bare exact pin (`"1.2.3"`, not `"^1.2.3"`) is
-  unaffected by that ambiguity and the check still applies there. Deno's `jsr:` specifiers are
+  (resolves #448). Composer opts out at the registry level (`reports_yanked` is `false`), so
+  no yanked diagnostic of either kind is produced for it. Deno's `jsr:` specifiers are
   unrestricted (any requirement shape): JSR's `meta.json` `yanked` flag is a true per-version
   signal with no package-level deprecation payload to conflate with, unlike npm/Composer above
   (resolves #454).
@@ -152,7 +151,7 @@ dependency, so only one yanked diagnostic is ever shown per dependency.
 | Cargo | Yes | sparse index `yanked` field |
 | npm | No | `deprecated` exists but the check is unconditionally off (see restriction above) |
 | PyPI | Yes | PEP 592 `yanked` |
-| Composer | Yes, exact pins only | `abandoned` (see restriction above) |
+| Composer | No | `abandoned` is package-level, so `ComposerRegistry::reports_yanked` is hardcoded `false` and no yanked flag is ever recorded |
 | Dart | Yes | pub.dev `retracted` |
 | Bundler | No | RubyGems' `versions.json` never includes a `yanked` field on any entry (live-verified against the API directly) — indistinguishable from a version that never existed, same limitation the `Unsatisfiable Version Requirement` check documents |
 | Go | No | `GoVersion.retracted` is hardcoded `false` at both construction sites in `deps-go`'s registry client — the field exists but is never populated from real data (tracked separately) |
@@ -163,10 +162,14 @@ dependency, so only one yanked diagnostic is ever shown per dependency.
 | Deno | `jsr:` yes, any requirement shape; `npm:` no | JSR `meta.json` per-version `yanked` for `jsr:` specifiers; npm `deprecated` (unconditionally off, see restriction above) for `npm:` specifiers |
 | GitHub Actions | No | GitHub's tags API exposes no yank/deprecation signal for actions — `GithubActionsRegistry::reports_yanked` is hardcoded `false`, same architectural gap as Swift |
 
-5 of 13 ecosystems can produce this diagnostic today; npm is disabled by design rather than
-lacking a real signal (see restriction above), and that also covers Deno's `npm:` specifiers;
-the remaining 7 have no real yanked signal to source it from (four are architecturally
-impossible — no such registry concept exists — and Go's is a fixable but separate gap).
+5 of the 15 supported ecosystems can produce this diagnostic today: Cargo, PyPI, Dart, Swift
+(registry releases only) and Deno (`jsr:` specifiers only). npm is disabled by design rather
+than lacking a real signal (see restriction above), and that also covers Deno's `npm:`
+specifiers. The remaining 9 (Bundler, Go, Maven, Gradle, NuGet, Composer, GitHub Actions,
+GitLab CI/CD and pre-commit) have no usable yanked signal to source it from: for most no such
+registry concept exists, Composer's `abandoned` flag is package-wide, and Go's is a fixable but
+separate gap. pre-commit shares GitHub Actions' tag-based registry and GitLab CI/CD has an
+equivalent gap, so both report no yanked signal.
 
 ## Latest-Version Safety Check (issue #1517)
 

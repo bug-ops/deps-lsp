@@ -6,10 +6,9 @@
 #[path = "common/isolated.rs"]
 mod isolated;
 
-#[path = "common/blocking_pool.rs"]
-mod blocking_pool;
-
 mod log_capture;
+
+use deps_core::test_util as blocking_pool;
 
 use std::assert_matches;
 use std::sync::Arc;

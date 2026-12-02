@@ -238,6 +238,7 @@ pub mod test_util;
 pub mod typed_boundary;
 pub mod version_matcher;
 pub mod xml_bounds;
+pub mod xml_text;
 pub mod yaml_anchor;
 pub mod yaml_walk;
 

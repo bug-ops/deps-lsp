@@ -763,6 +763,41 @@ mod tests {
         );
     }
 
+    /// #2288: `alpha.3-1` is a revision of `alpha.3`, so it is listed below `alpha.4`, not first.
+    #[test]
+    fn test_tags_to_versions_orders_revision_prerelease_between_base_and_next() {
+        let sha = "a".repeat(40);
+        let entries = [
+            "v4.0.0-alpha.4",
+            "v4.0.0-alpha.3",
+            "v4.0.0-alpha.8",
+            "v4.0.0-alpha.3-1",
+            "v4.0.0-alpha.6",
+            "v4.0.0-alpha.5",
+            "v4.0.0-alpha.7",
+        ]
+        .map(|name| format!(r#"{{"name": "{name}", "commit": {{"sha": "{sha}"}}}}"#))
+        .join(",");
+        let tags: Vec<GithubTag> =
+            deps_core::github::parse_tags_page(format!("[{entries}]").as_bytes()).unwrap();
+        let versions = tags_to_versions(tags);
+        assert_eq!(
+            versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "v4.0.0-alpha.8",
+                "v4.0.0-alpha.7",
+                "v4.0.0-alpha.6",
+                "v4.0.0-alpha.5",
+                "v4.0.0-alpha.4",
+                "v4.0.0-alpha.3-1",
+                "v4.0.0-alpha.3",
+            ]
+        );
+    }
+
     #[test]
     fn test_parse_tags_all_non_semver_skipped() {
         let sha = "a".repeat(40);

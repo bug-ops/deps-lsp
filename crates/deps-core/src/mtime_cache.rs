@@ -39,11 +39,31 @@ pub const DEFAULT_MAX_CACHED_FILES: usize = 256;
 /// `pnpm-workspace.yaml`), which are typically a few KB.
 pub const MAX_CACHED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// One cached file's mtime plus its parsed value. The mtime lives here, not on `T`, so `T`
+/// Version stamp of a file as seen by one `stat`: modification time plus length.
+///
+/// The length makes invalidation robust on filesystems with coarse timestamp granularity
+/// (e.g. Windows), where two writes in one tick share an mtime but usually differ in size.
+/// Known limitation: a rewrite of the same length within the same mtime tick is still not detected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            mtime: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}
+
+/// One cached file's stamp plus its parsed value. The stamp lives here, not on `T`, so `T`
 /// stays exactly the caller's existing parsed-value type with no cache-specific field to
 /// strip at every call site.
 struct CacheEntry<T> {
-    mtime: SystemTime,
+    stamp: FileStamp,
     value: Arc<T>,
     /// Tick of the last use; atomic so a hit can refresh it under a shared map guard.
     last_used: AtomicU64,
@@ -153,17 +173,17 @@ impl<T> MtimeFileCache<T> {
         }
     }
 
-    fn fresh_entry(&self, path: &Path, mtime: SystemTime) -> Option<Arc<T>> {
+    fn fresh_entry(&self, path: &Path, stamp: FileStamp) -> Option<Arc<T>> {
         let existing = self.files.get(path)?;
-        if existing.mtime != mtime {
+        if existing.stamp != stamp {
             return None;
         }
         existing.last_used.store(self.tick(), Ordering::Relaxed);
         Some(Arc::clone(&existing.value))
     }
 
-    /// Returns the cached value if and only if an entry for `path` exists and its mtime matches
-    /// the file's, at the cost of one `stat`; never reads or parses the file.
+    /// Returns the cached value if and only if an entry for `path` exists and its mtime and
+    /// length match the file's, at the cost of one `stat`; never reads or parses the file.
     ///
     /// Shares its freshness check with [`Self::get_or_parse`], and a hit counts as a use for
     /// eviction. For a caller that must bound how much it parses while still serving what is
@@ -185,11 +205,11 @@ impl<T> MtimeFileCache<T> {
     /// ```
     #[must_use]
     pub fn get_if_fresh(&self, path: &Path) -> Option<Arc<T>> {
-        let mtime = fs_probe::metadata(path).ok()?.modified().ok()?;
-        self.fresh_entry(path, mtime)
+        let stamp = FileStamp::of(&fs_probe::metadata(path).ok()?)?;
+        self.fresh_entry(path, stamp)
     }
 
-    /// Returns `path`'s parsed contents, from cache if `path`'s mtime is unchanged, else
+    /// Returns `path`'s parsed contents, from cache if `path`'s mtime and length are unchanged, else
     /// re-reading and re-parsing with `parse`. `None` if `path` does not exist, is not a
     /// regular file, exceeds [`MAX_CACHED_FILE_BYTES`], or cannot be read.
     ///
@@ -216,7 +236,7 @@ impl<T> MtimeFileCache<T> {
     ///
     /// Always performs one `stat` (the mtime check) — that cost is unavoidable and paid on
     /// every call, cache hit or not — but reads and parses the file's *content* only on a
-    /// miss. Compares mtime with `!=`, not `>`: a `git checkout` that restores an older file
+    /// miss. Compares the stamp with `!=`, not `>`: a `git checkout` that restores an older file
     /// moves the mtime backwards, and `>` would then keep serving the stale cached entry.
     ///
     /// # Examples
@@ -244,9 +264,10 @@ impl<T> MtimeFileCache<T> {
             self.warn_oversized_once(path, metadata.modified().ok(), Some(metadata.len()));
             return None;
         }
-        let mtime = metadata.modified().ok()?;
+        let stamp = FileStamp::of(&metadata)?;
+        let mtime = stamp.mtime;
 
-        if let Some(value) = self.fresh_entry(path, mtime) {
+        if let Some(value) = self.fresh_entry(path, stamp) {
             return Some(value);
         }
 
@@ -270,7 +291,7 @@ impl<T> MtimeFileCache<T> {
         self.files.insert(
             path.to_path_buf(),
             CacheEntry {
-                mtime,
+                stamp,
                 value: Arc::clone(&value),
                 last_used: AtomicU64::new(self.tick()),
             },
@@ -410,6 +431,35 @@ mod tests {
             !Arc::ptr_eq(&first, &second),
             "a backwards mtime move must still invalidate the cache entry"
         );
+    }
+
+    /// Two writes inside one timestamp tick share an mtime; a differing length must still
+    /// invalidate (#2293).
+    #[test]
+    fn same_mtime_different_length_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let pin = SystemTime::now() - std::time::Duration::from_secs(60);
+        let write_pinned = |content: &str| {
+            std::fs::write(&path, content).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(pin)
+                .unwrap();
+        };
+
+        let _guard = fs_probe::snapshot_guard();
+        let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
+        write_pinned("");
+        let first = cache.get_or_parse(&path, parse_upper).unwrap();
+        write_pinned("declared");
+
+        assert!(cache.get_if_fresh(&path).is_none());
+        let second = cache.get_or_parse(&path, parse_upper).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.0, "DECLARED");
     }
 
     #[test]

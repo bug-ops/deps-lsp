@@ -41,11 +41,14 @@
 //! for a test whose production call swallows the underlying error to an empty/missing
 //! result rather than surfacing a `Result` directly.
 
+mod blocking_pool;
 mod requirement_matching;
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub mod scaling;
 mod stalled_registry;
 mod stub_formatter;
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub use blocking_pool::{hold_blocking_pool, run_with_one_blocking_thread};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub use requirement_matching::{assert_candidate_set_consistent, assert_matchers_equivalent};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]

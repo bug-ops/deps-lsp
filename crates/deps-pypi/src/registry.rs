@@ -10,6 +10,7 @@
 //! All HTTP requests are cached aggressively using ETag/Last-Modified headers.
 
 use crate::config::{PypiIndexUrl, ResolvedChain};
+use crate::requirement::parse_requirement;
 use crate::types::{PypiPackage, PypiVersion};
 use dashmap::DashMap;
 use deps_core::parser::DependencySource;
@@ -20,7 +21,7 @@ use deps_core::{
     RegistryEndpoint, RequestHeader, Result, lsp_helpers::warn_rejected_value,
     not_found_or as core_not_found_or, registry::register_capped,
 };
-use pep440_rs::{Version, VersionSpecifiers};
+use pep440_rs::Version;
 use serde::Deserialize;
 use std::future::Future;
 use std::str::FromStr;
@@ -531,7 +532,8 @@ impl PypiRegistry {
         parse_simple_api_response(name, &data)
     }
 
-    /// Finds the latest version matching the given PEP 440 version specifier.
+    /// Finds the latest version matching the given requirement, read as PEP 440 specifiers or
+    /// the Poetry shapes (`^`, `~`, bare versions, `||` unions) that `parse_requirement` accepts.
     ///
     /// Only returns non-yanked, non-prerelease versions by default.
     ///
@@ -540,7 +542,7 @@ impl PypiRegistry {
     /// Returns an error if:
     /// - HTTP request fails
     /// - Package does not exist
-    /// - Version specifier is invalid
+    /// - Version requirement is invalid
     ///
     /// # Examples
     ///
@@ -565,18 +567,15 @@ impl PypiRegistry {
     ) -> Result<Option<PypiVersion>> {
         let versions = self.get_versions(name).await?;
 
-        // PEP 440 uses empty string for "any version"
-        let normalized_req = if req_str == "*" { "" } else { req_str };
-
-        let specs = VersionSpecifiers::from_str(normalized_req).map_err(|e| {
+        let requirement = parse_requirement(req_str).ok_or_else(|| {
             DepsError::InvalidVersionReq(
-                deps_core::redact::sanitize_invisible(&format!("{req_str}: {e}")).into_owned(),
+                deps_core::redact::sanitize_invisible(req_str).into_owned(),
             )
         })?;
 
         Ok(versions.into_iter().find(|v| {
             if let Ok(version) = Version::from_str(v.version.as_str()) {
-                specs.contains(&version) && !v.yanked && !v.is_prerelease()
+                requirement.contains(&version) && !v.yanked && !v.is_prerelease()
             } else {
                 false
             }
@@ -898,9 +897,7 @@ impl deps_core::Registry for PypiRegistry {
         if deps_core::is_existence_wildcard(req) {
             return deps_core::select_latest_for_existence(versions, |v| v.as_ref());
         }
-        // The wildcard gate above already consumed `""`/`"*"`, so `req_str` here is always a
-        // concrete PEP 440 specifier — no "any version" normalization needed.
-        let specs = VersionSpecifiers::from_str(req.as_str()).ok()?;
+        let requirement = parse_requirement(req.as_str())?;
 
         versions.iter().position(|v| {
             // Parsed directly via `pep440_rs` rather than the trait's default
@@ -908,7 +905,7 @@ impl deps_core::Registry for PypiRegistry {
             // does not recognize PyPI's unhyphenated prerelease spellings like
             // "1.0.0rc1" and would silently treat them as stable.
             Version::from_str(v.version_string().as_str()).is_ok_and(|ver| {
-                specs.contains(&ver)
+                requirement.contains(&ver)
                     && !v.removal_status().blocks_resolution()
                     && !ver.any_prerelease()
             })
@@ -1179,6 +1176,7 @@ mod tests {
     use super::*;
 
     use deps_core::test_util::{capture_tracing_output, capture_tracing_output_async};
+    use pep440_rs::VersionSpecifiers;
     use std::assert_matches;
 
     #[test]
@@ -1808,12 +1806,10 @@ mod tests {
         );
     }
 
-    /// #1505 P2: `pep440_rs`'s `VersionSpecifiersParseError` `Display` is multi-line by
-    /// design (it echoes the offending text plus a caret line), so a manifest-declared
-    /// version requirement containing a raw newline used to survive into
-    /// `DepsError::InvalidVersionReq`'s message unsanitized, forging extra lines wherever the
-    /// error is later logged or shown. The message is now swept via `sanitize_invisible` at
-    /// construction.
+    /// #1505 P2: a manifest-declared version requirement containing a raw newline or ESC must
+    /// not survive into `DepsError::InvalidVersionReq`'s message unsanitized, forging extra
+    /// lines wherever the error is later logged or shown. The requirement text is swept via
+    /// `sanitize_invisible` at construction.
     #[tokio::test]
     async fn test_get_latest_matching_bad_req_error_message_is_sanitized() {
         let mut server = mockito::Server::new_async().await;
@@ -1846,6 +1842,76 @@ mod tests {
             "the raw, un-escaped payload (with its literal CR/ESC bytes) must not survive \
              intact: {message:?}"
         );
+    }
+
+    fn stable_versions(versions: &[&str]) -> Vec<Box<dyn deps_core::Version>> {
+        versions
+            .iter()
+            .map(|version| {
+                Box::new(PypiVersion {
+                    version: (*version).into(),
+                    yanked: false,
+                    published_at: None,
+                }) as Box<dyn deps_core::Version>
+            })
+            .collect()
+    }
+
+    /// #2280: Poetry-shaped requirements are read like `parse_requirement` reads them, not as
+    /// plain PEP 440, so the selector admits the newest version the requirement allows.
+    #[test]
+    fn test_select_latest_matching_reads_poetry_requirements() {
+        use deps_core::{Registry, VersionReq};
+
+        let registry = PypiRegistry::new(Arc::new(HttpCache::new()));
+        let versions = stable_versions(&["3.0.0", "2.32.0", "2.19.1", "1.9.0"]);
+        for (req, expected) in [
+            ("^2.19", Some(1)),
+            ("~2.19", Some(2)),
+            ("^1.2 || ^3.0", Some(0)),
+            ("^1.2 || ^2.19", Some(1)),
+            ("^4.0", None),
+        ] {
+            assert_eq!(
+                registry.select_latest_matching(
+                    &versions,
+                    &VersionReq::new(req),
+                    &deps_core::SelectionContext::none()
+                ),
+                expected,
+                "requirement {req:?}"
+            );
+        }
+    }
+
+    /// #2280: `get_latest_matching` accepts a Poetry caret and a `||` union instead of
+    /// returning `InvalidVersionReq`.
+    #[tokio::test]
+    async fn test_get_latest_matching_reads_poetry_requirements() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/simple/requests/")
+            .with_status(200)
+            .with_body(r#"{"versions": ["1.9.0", "2.19.1", "2.32.0", "3.0.0"], "files": []}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let cache = Arc::new(HttpCache::new());
+        let registry =
+            PypiRegistry::with_public_base_for_test(cache, format!("{}/simple", server.url()));
+
+        for (req, expected) in [("^2.19", "2.32.0"), ("^1.2 || ^3.0", "3.0.0")] {
+            let latest = registry
+                .get_latest_matching("requests", req)
+                .await
+                .unwrap_or_else(|e| panic!("{req:?} must parse: {e}"));
+            assert_eq!(
+                latest.as_ref().map(|v| v.version.as_str()),
+                Some(expected),
+                "requirement {req:?}"
+            );
+        }
     }
 
     #[tokio::test]
