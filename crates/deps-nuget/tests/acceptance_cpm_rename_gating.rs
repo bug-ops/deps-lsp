@@ -16,7 +16,8 @@ use deps_core::ecosystem::{Ecosystem, EcosystemBase};
 use deps_core::lsp_helpers::{CMD_DOT_FOOTER, DependencyOutcomes, PackageVersions, VersionData};
 use deps_core::tower_lsp_server::ls_types::Position;
 use deps_core::{
-    ConfigReach, Deprecation, FreshnessSettings, HttpCache, NormalizedName, WatchedConfigEffect,
+    ConfigReach, Deprecation, FreshnessSettings, HttpCache, NetworkMode, NormalizedName,
+    WatchedConfigEffect,
 };
 use deps_nuget::NuGetEcosystem;
 use url::Url;
@@ -52,6 +53,12 @@ fn write(path: &Path, content: &str) {
     std::fs::write(path, content).expect("write");
 }
 
+fn offline_ecosystem() -> Arc<NuGetEcosystem> {
+    let cache = Arc::new(HttpCache::new());
+    cache.set_offline(NetworkMode::Offline);
+    Arc::new(NuGetEcosystem::new(cache))
+}
+
 async fn actions_and_hover(
     ecosystem: &Arc<NuGetEcosystem>,
     uri: &Url,
@@ -67,7 +74,9 @@ async fn actions_and_hover(
     )]);
     let resolved = HashMap::new();
     let outcomes = deprecation_outcomes();
-    let versions = VersionData::new(&cached, &resolved).with_outcomes(&outcomes);
+    let versions = VersionData::new(&cached, &resolved)
+        .with_network(NetworkMode::Offline)
+        .with_outcomes(&outcomes);
     let pos = position_of(content, "5.2.0");
 
     let actions = parsed
@@ -107,7 +116,7 @@ fn assert_direct_offered(titles: &[String], label: &str) {
 #[tokio::test]
 async fn directory_packages_props_gates_rename_unless_explicitly_false() {
     let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let ecosystem = Arc::new(NuGetEcosystem::new(Arc::new(HttpCache::new())));
+    let ecosystem = offline_ecosystem();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
     let props_uri = Url::from_file_path(root.join("Directory.Packages.props")).expect("uri");
@@ -128,9 +137,9 @@ async fn directory_packages_props_gates_rename_unless_explicitly_false() {
 #[tokio::test]
 async fn csproj_inherits_ancestor_cpm_and_honors_local_override() {
     let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let ecosystem = Arc::new(NuGetEcosystem::new(Arc::new(HttpCache::new())));
+    let ecosystem = offline_ecosystem();
 
-    // Ancestor Directory.Packages.props with omitted property -> Central.
+    // Ancestor Directory.Packages.props with explicit true -> Central.
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
     write(
@@ -169,7 +178,7 @@ async fn csproj_inherits_ancestor_cpm_and_honors_local_override() {
 #[tokio::test]
 async fn non_file_uri_checks_only_local_property_without_probing_disk() {
     let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let ecosystem = Arc::new(NuGetEcosystem::new(Arc::new(HttpCache::new())));
+    let ecosystem = offline_ecosystem();
     let uri = Url::parse("untitled:App.csproj").expect("untitled uri");
 
     let plain = format!(
@@ -187,7 +196,7 @@ async fn non_file_uri_checks_only_local_property_without_probing_disk() {
 
 #[test]
 fn nuget_ecosystem_watches_directory_packages_props() {
-    let ecosystem = Arc::new(NuGetEcosystem::new(Arc::new(HttpCache::new())));
+    let ecosystem = offline_ecosystem();
     let watched = ecosystem.watched_configs();
     let entry = watched
         .iter()
