@@ -246,7 +246,7 @@ async fn bun_workspaces_glob_array_is_bounded_and_still_counts_within_bound() {
     )
     .await;
     assert!(
-        hover.contains("**Used by** 1 workspace package"),
-        "expected bounded glob walk to succeed and count packages/a:\n{hover}"
+        hover.contains("**Used by** at least 1 workspace package"),
+        "expected bounded truncated glob walk to succeed and count packages/a:\n{hover}"
     );
 }
