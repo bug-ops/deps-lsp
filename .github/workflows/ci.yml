@@ -790,7 +790,12 @@ jobs:
           echo "Excluded (no package of that name at the baseline): ${exclude:-none}"
           echo "exclude=${exclude}" >> "$GITHUB_OUTPUT"
 
+      # `.cargo/config.toml` sets `global-min-publish-age`, which rejects a just-published
+      # dependency inside the ephemeral un-locked `cargo-semver-checks` placeholder crate when
+      # every older compatible version was yanked upstream.
       - name: Check semver against the baseline revision
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239  # v2.9
         with:
           feature-group: all-features
