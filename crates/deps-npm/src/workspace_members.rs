@@ -12,6 +12,9 @@ use globset::{Glob, GlobBuilder};
 /// Characters that make a path component a pattern instead of a literal directory name.
 const GLOB_META: &[char] = &['*', '?', '[', ']', '{', '}', '!'];
 
+/// Upper bound on `packages:` / `"workspaces"` glob entries read from one file.
+pub(crate) const MAX_PACKAGE_GLOBS: usize = 1000;
+
 /// A validated, normalized `packages:` pattern naming workspace member directories.
 ///
 /// The pattern is relative to the workspace root and has no `./` prefix, no trailing `/`, no
@@ -173,6 +176,40 @@ impl WorkspaceMembers {
         }
     }
 
+    /// Extracts workspace member globs from a parsed `package.json` `workspaces` field.
+    ///
+    /// Supports `"workspaces": ["packages/*"]` and `"workspaces": {"packages": ["packages/*"]}`.
+    /// When `"workspaces"` (or `"workspaces.packages"`) is absent or not an array, returns empty
+    /// globs (never `**` — only the root `package.json` is scanned unless globs are listed).
+    /// Iterates at most [`MAX_PACKAGE_GLOBS`] entries before calling [`PackageGlob::parse`],
+    /// marking the result truncated if the array held more.
+    #[must_use]
+    pub(crate) fn from_package_json(root_dir: PathBuf, root: &serde_json::Value) -> Self {
+        let array = match root.get("workspaces") {
+            Some(serde_json::Value::Array(arr)) => Some(arr),
+            Some(serde_json::Value::Object(obj)) => {
+                obj.get("packages").and_then(serde_json::Value::as_array)
+            }
+            _ => None,
+        };
+        let Some(entries) = array else {
+            return Self::new(root_dir, Vec::new());
+        };
+        let truncated = entries.len() > MAX_PACKAGE_GLOBS;
+        let globs = entries
+            .iter()
+            .take(MAX_PACKAGE_GLOBS)
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(PackageGlob::parse)
+            .collect();
+        let members = Self::new(root_dir, globs);
+        if truncated {
+            members.with_truncated_globs()
+        } else {
+            members
+        }
+    }
+
     /// Marks the glob list as cut short, so counts derived from it are lower bounds.
     #[must_use]
     pub const fn with_truncated_globs(mut self) -> Self {
@@ -280,5 +317,42 @@ mod tests {
         let defaults = PackageGlob::defaults();
         assert_eq!(defaults.len(), 1);
         assert_matches!(&defaults[0], PackageGlob::Include(g) if g.is_recursive());
+    }
+
+    #[test]
+    fn test_from_package_json_supports_array_and_object_shapes() {
+        let arr: serde_json::Value =
+            serde_json::json!({"workspaces": ["packages/*", "../escape", 42]});
+        let members = WorkspaceMembers::from_package_json("/repo".into(), &arr);
+        assert_eq!(members.globs().len(), 1);
+        assert!(!members.globs_truncated());
+
+        let obj: serde_json::Value =
+            serde_json::json!({"workspaces": {"packages": ["apps/*", "libs/*"], "catalog": {}}});
+        let members = WorkspaceMembers::from_package_json("/repo".into(), &obj);
+        assert_eq!(members.globs().len(), 2);
+        assert!(!members.globs_truncated());
+
+        let omitted: serde_json::Value = serde_json::json!({"catalog": {"a": "1.0.0"}});
+        let members = WorkspaceMembers::from_package_json("/repo".into(), &omitted);
+        assert!(members.globs().is_empty());
+        assert!(!members.globs_truncated());
+
+        let no_packages: serde_json::Value =
+            serde_json::json!({"workspaces": {"catalog": {"a": "1.0.0"}}});
+        let members = WorkspaceMembers::from_package_json("/repo".into(), &no_packages);
+        assert!(members.globs().is_empty());
+        assert!(!members.globs_truncated());
+    }
+
+    #[test]
+    fn test_from_package_json_bounds_glob_array_at_max_package_globs() {
+        let entries: Vec<serde_json::Value> = (0..(MAX_PACKAGE_GLOBS + 50))
+            .map(|i| serde_json::Value::String(format!("pkg-{i}/*")))
+            .collect();
+        let json = serde_json::json!({"workspaces": {"packages": entries}});
+        let members = WorkspaceMembers::from_package_json("/repo".into(), &json);
+        assert_eq!(members.globs().len(), MAX_PACKAGE_GLOBS);
+        assert!(members.globs_truncated());
     }
 }

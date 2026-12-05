@@ -57,14 +57,6 @@ async fn catalog_entry_wording_is_the_same_for_pnpm_bun_and_yarn() {
         let hover = hover_text(backend, &uri, position_of(text, entry_hover, 0))
             .await
             .unwrap_or_else(|| panic!("{file}: no hover on the catalog entry"));
-        // The "Not referenced by any workspace package" usage line is pnpm-only (spec 106 puts
-        // the Bun/Yarn usage index out of scope), so only the shared part is compared.
-        let hover = hover
-            .split("Not referenced")
-            .next()
-            .unwrap()
-            .trim_end()
-            .to_owned();
         per_source.push((file, diagnostics, hover));
     }
 
@@ -215,13 +207,105 @@ async fn missing_definition_message_names_every_definition_site() {
 async fn opened_yarn_rc_answers_hover_through_the_real_open_path() {
     let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().unwrap();
-    let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+    let (service, _socket) = offline_backend();
     let backend = service.inner();
 
     let uri = open(backend, &dir.path().join(".yarnrc.yml"), "yaml", YARN_FILE).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !backend
+            .state()
+            .with_document(&uri, |doc| {
+                matches!(
+                    doc.loading_state(),
+                    deps_core::LoadingState::Loaded | deps_core::LoadingState::Failed
+                )
+            })
+            .unwrap_or(false)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("opened document load must settle before dropping snapshot_guard");
 
     let hover = hover_text(backend, &uri, position_of(YARN_FILE, "left-pad", 0))
         .await
         .expect("hover must fire on a Yarn catalog entry");
     assert!(hover.contains("left-pad"), "{hover}");
+}
+
+#[tokio::test]
+async fn bun_and_yarn_catalog_hover_shows_usage_counts() {
+    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+    let (service, _socket) = offline_backend();
+    let backend = service.inner();
+
+    // Bun workspaces.catalog usage count
+    let bun_dir = tempfile::tempdir().unwrap();
+    let bun_root = bun_dir.path().canonicalize().unwrap();
+    let bun_pkg = r#"{"workspaces":{"packages":["packages/*"],"catalog":{"left-pad":"1.0.0"}}}"#;
+    std::fs::create_dir_all(bun_root.join("packages/a")).unwrap();
+    std::fs::write(bun_root.join("packages/a/package.json"), MEMBER).unwrap();
+    let bun_uri = installed(backend, &bun_root, "package.json", bun_pkg).await;
+    let bun_hover = hover_text(backend, &bun_uri, position_of(bun_pkg, "left-pad", 0))
+        .await
+        .expect("bun hover");
+    assert!(
+        bun_hover.contains("**Used by** 1 workspace package"),
+        "{bun_hover}"
+    );
+
+    // Yarn .yarnrc.yml usage count via sibling package.json
+    let yarn_dir = tempfile::tempdir().unwrap();
+    let yarn_root = yarn_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(yarn_root.join("packages/a")).unwrap();
+    std::fs::write(
+        yarn_root.join("package.json"),
+        r#"{"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(yarn_root.join("packages/a/package.json"), MEMBER).unwrap();
+    let yarn_uri = installed(backend, &yarn_root, ".yarnrc.yml", YARN_FILE).await;
+    let yarn_hover = hover_text(backend, &yarn_uri, position_of(YARN_FILE, "left-pad", 0))
+        .await
+        .expect("yarn hover");
+    assert!(
+        yarn_hover.contains("**Used by** 1 workspace package"),
+        "{yarn_hover}"
+    );
+}
+
+#[tokio::test]
+async fn bun_shadowed_top_level_catalog_omits_usage_line() {
+    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+    let (service, _socket) = offline_backend();
+    let backend = service.inner();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    let text = r#"{"workspaces":{"packages":["packages/*"],"catalog":{"lodash":"4.17.0"}},"catalog":{"left-pad":"1.0.0"}}"#;
+    std::fs::create_dir_all(root.join("packages/a")).unwrap();
+    std::fs::write(
+        root.join("packages/a/package.json"),
+        r#"{"dependencies":{"lodash":"catalog:","left-pad":"catalog:"}}"#,
+    )
+    .unwrap();
+    let uri = installed(backend, &root, "package.json", text).await;
+
+    let active_hover = hover_text(backend, &uri, position_of(text, "lodash", 0))
+        .await
+        .expect("active hover");
+    assert!(
+        active_hover.contains("**Used by** 1 workspace package"),
+        "{active_hover}"
+    );
+
+    let shadowed_hover = hover_text(backend, &uri, position_of(text, "left-pad", 0))
+        .await
+        .expect("shadowed hover");
+    assert!(
+        !shadowed_hover.contains("Used by") && !shadowed_hover.contains("Not referenced"),
+        "{shadowed_hover}"
+    );
 }

@@ -39,7 +39,7 @@ use crate::parser::NpmParseResult;
 use crate::types::{
     CatalogId, CatalogSite, NpmDependency, NpmDependencyOrigin, OverrideSelector, OverrideValue,
 };
-use crate::workspace_members::{PackageGlob, WorkspaceMembers};
+use crate::workspace_members::{MAX_PACKAGE_GLOBS, PackageGlob, WorkspaceMembers};
 
 /// Which YAML dialect of the shared catalog layout a document is read as.
 ///
@@ -114,9 +114,6 @@ pub(crate) struct OverrideEntry {
     pub(crate) key_range: Option<Range>,
     pub(crate) value: EntryValue,
 }
-
-/// Upper bound on `packages:` entries read from one file.
-const MAX_PACKAGE_GLOBS: usize = 1000;
 
 /// Everything catalog-relevant in one `pnpm-workspace.yaml`.
 #[derive(Debug, Default)]
@@ -913,6 +910,8 @@ pub fn parse_pnpm_workspace_manifest(
                 members
             }
         }),
+        #[cfg(feature = "lsp-responses")]
+        top_level_catalog_shadowed: false,
     })
 }
 
@@ -963,6 +962,8 @@ pub fn parse_yarn_rc_manifest(
         invalid_declarations: Vec::new(),
         duplicate_default_catalog: None,
         workspace_members: None,
+        #[cfg(feature = "lsp-responses")]
+        top_level_catalog_shadowed: false,
     })
 }
 

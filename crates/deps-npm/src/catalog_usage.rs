@@ -24,8 +24,8 @@ use tokio::sync::watch;
 
 use crate::catalog::CatalogSpecifier;
 use crate::ecosystem::DEPENDENCY_KEYS;
-use crate::types::CatalogId;
-use crate::workspace_members::{PackageGlob, WorkspaceGlob, WorkspaceMembers};
+use crate::types::{CatalogId, CatalogSource};
+use crate::workspace_members::{PackageGlob, WorkspaceMembers};
 
 /// Deepest directory level a recursive (`**`) member pattern is followed.
 pub const MAX_MEMBER_WALK_DEPTH: usize = 8;
@@ -205,44 +205,47 @@ struct WalkRoot {
 /// One walk root per distinct literal prefix, nested prefixes folded into their ancestor, with
 /// the depth needed to reach every include glob under it.
 fn walk_roots(globs: &[PackageGlob], recursive_depth: usize) -> Vec<WalkRoot> {
-    let includes: Vec<&WorkspaceGlob> = globs
-        .iter()
-        .filter_map(|glob| match glob {
-            PackageGlob::Include(g) => Some(g),
-            PackageGlob::Exclude(_) => None,
-        })
-        .collect();
-    let mut prefixes: Vec<PathBuf> = includes.iter().map(|g| g.literal_prefix()).collect();
-    prefixes.sort();
-    prefixes.dedup();
-    let top_level: Vec<PathBuf> = prefixes
-        .iter()
-        .filter(|prefix| {
-            !prefixes
-                .iter()
-                .any(|other| other != *prefix && prefix.starts_with(other))
-        })
-        .cloned()
-        .collect();
-    top_level
+    use std::collections::BTreeMap;
+
+    let mut entries = Vec::new();
+    let mut prefix_set = HashSet::new();
+    for glob in globs {
+        let PackageGlob::Include(g) = glob else {
+            continue;
+        };
+        let prefix = g.literal_prefix();
+        prefix_set.insert(prefix.clone());
+        entries.push((prefix, g.is_recursive(), g.levels_below_prefix()));
+    }
+
+    let mut top_depths: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for (prefix, is_recursive, levels_below) in &entries {
+        // Walk ancestors from root-most downward; the first ancestor present in `prefix_set`
+        // is the unique top-level prefix covering `prefix`.
+        let top = prefix
+            .ancestors()
+            .filter(|ancestor| prefix_set.contains(*ancestor))
+            .last()
+            .unwrap_or(prefix.as_path());
+        let contrib = if *is_recursive {
+            recursive_depth
+        } else {
+            let offset = prefix.components().count() - top.components().count();
+            offset + levels_below
+        };
+        if let Some(depth) = top_depths.get_mut(top) {
+            *depth = (*depth).max(contrib);
+        } else {
+            top_depths.insert(top.to_path_buf(), contrib);
+        }
+    }
+
+    let cap = recursive_depth.max(1);
+    top_depths
         .into_iter()
-        .map(|prefix| {
-            let max_depth = includes
-                .iter()
-                .filter(|g| g.literal_prefix().starts_with(&prefix))
-                .map(|g| {
-                    if g.is_recursive() {
-                        recursive_depth
-                    } else {
-                        let offset =
-                            g.literal_prefix().components().count() - prefix.components().count();
-                        offset + g.levels_below_prefix()
-                    }
-                })
-                .max()
-                .unwrap_or(1)
-                .min(recursive_depth.max(1));
-            WalkRoot { prefix, max_depth }
+        .map(|(prefix, depth)| WalkRoot {
+            prefix,
+            max_depth: depth.min(cap),
         })
         .collect()
 }
@@ -279,15 +282,7 @@ impl Tally {
     /// Counts each catalog entry `path`'s manifest references once, however many dependency
     /// sections name it. An unreadable or malformed manifest contributes nothing.
     fn add_manifest(&mut self, path: &Path) {
-        // `symlink_metadata` first: opening a FIFO would block the walk.
-        if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-            return;
-        }
-        let Ok(Some(text)) = read_to_string_capped_no_follow(path, MAX_MEMBER_MANIFEST_BYTES)
-        else {
-            return;
-        };
-        let Ok(root) = deps_core::parse_json_checked::<serde_json::Value>(text.as_bytes()) else {
+        let Some(root) = read_package_json_value(path) else {
             return;
         };
         let mut referenced: HashSet<(CatalogId, PackageName)> = HashSet::new();
@@ -309,36 +304,93 @@ impl Tally {
 
 type SharedIndex = Option<Arc<CatalogUsageIndex>>;
 
+/// How workspace member globs are obtained for a catalog definition file.
+#[derive(Debug, Clone)]
+pub(crate) enum WorkspaceUsageSpec {
+    /// Member globs were already parsed from the catalog definition itself
+    /// (`pnpm-workspace.yaml` or a catalog-declaring `package.json`).
+    Direct {
+        source: CatalogSource,
+        members: WorkspaceMembers,
+    },
+    /// `.yarnrc.yml` does not declare workspace members; they live in the sibling
+    /// `package.json` under `root`, stamped and parsed on the blocking pool.
+    SiblingPackageJson { root: PathBuf },
+}
+
+impl WorkspaceUsageSpec {
+    fn cache_key(&self) -> (PathBuf, CatalogSource) {
+        match self {
+            Self::Direct { source, members } => (members.root().to_path_buf(), *source),
+            Self::SiblingPackageJson { root } => (root.clone(), CatalogSource::YarnRc),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsageFingerprint {
+    Direct(WorkspaceMembers),
+    SiblingPackageJson {
+        package_json_stamp: Option<deps_core::FileStamp>,
+    },
+}
+
 struct Slot {
     started: Instant,
-    members: WorkspaceMembers,
+    fingerprint: UsageFingerprint,
     index: watch::Receiver<SharedIndex>,
 }
 
-/// Short-lived per-root cache of [`CatalogUsageIndex`] that never blocks a handler on the
-/// walk: the walk runs on the blocking pool and callers wait only up to a budget.
+/// Short-lived per-(root, source) cache of [`CatalogUsageIndex`] that never blocks a handler on
+/// the walk: the walk runs on the blocking pool and callers wait only up to a budget.
 #[derive(Default)]
 pub(crate) struct CatalogUsageCache {
-    slots: DashMap<PathBuf, Slot>,
+    slots: DashMap<(PathBuf, CatalogSource), Slot>,
 }
 
 impl CatalogUsageCache {
-    /// The index for `members`, waiting at most `budget` for a walk still in flight; `None`
-    /// when the walk has not finished in time (the walk keeps running and warms the cache).
+    /// The index for `spec`, waiting at most `budget` for any stat or walk in flight; `None`
+    /// when work has not finished in time (the walk keeps running and warms the cache).
     pub(crate) async fn usage(
         &self,
-        members: &WorkspaceMembers,
+        spec: &WorkspaceUsageSpec,
         budget: Duration,
     ) -> Option<Arc<CatalogUsageIndex>> {
-        let mut receiver = self.claim(members);
-        let ready = tokio::time::timeout(budget, receiver.wait_for(Option::is_some))
+        let started = Instant::now();
+        let (fingerprint, remaining_budget) = match spec {
+            WorkspaceUsageSpec::Direct { members, .. } => {
+                (UsageFingerprint::Direct(members.clone()), budget)
+            }
+            WorkspaceUsageSpec::SiblingPackageJson { root } => {
+                let pkg_path = root.join("package.json");
+                let stamp = tokio::time::timeout(
+                    budget,
+                    tokio::task::spawn_blocking(move || deps_core::FileStamp::of_path(&pkg_path)),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                (
+                    UsageFingerprint::SiblingPackageJson {
+                        package_json_stamp: stamp,
+                    },
+                    budget.saturating_sub(started.elapsed()),
+                )
+            }
+        };
+        let mut receiver = self.claim(spec, fingerprint);
+        let ready = tokio::time::timeout(remaining_budget, receiver.wait_for(Option::is_some))
             .await
             .ok()?
             .ok()?;
         (*ready).clone()
     }
 
-    fn claim(&self, members: &WorkspaceMembers) -> watch::Receiver<SharedIndex> {
+    fn claim(
+        &self,
+        spec: &WorkspaceUsageSpec,
+        fingerprint: UsageFingerprint,
+    ) -> watch::Receiver<SharedIndex> {
         if self.slots.len() >= MAX_CACHED_ROOTS {
             self.slots
                 .retain(|_, slot| slot.started.elapsed() < INDEX_TTL);
@@ -348,23 +400,20 @@ impl CatalogUsageCache {
         }
         let mut spawn_for = None;
         let receiver = {
-            let mut slot = self
-                .slots
-                .entry(members.root().to_path_buf())
-                .or_insert_with(|| {
-                    let (sender, index) = watch::channel(None);
-                    spawn_for = Some(sender);
-                    Slot {
-                        started: Instant::now(),
-                        members: members.clone(),
-                        index,
-                    }
-                });
+            let mut slot = self.slots.entry(spec.cache_key()).or_insert_with(|| {
+                let (sender, index) = watch::channel(None);
+                spawn_for = Some(sender);
+                Slot {
+                    started: Instant::now(),
+                    fingerprint: fingerprint.clone(),
+                    index,
+                }
+            });
             if spawn_for.is_none()
-                && (slot.started.elapsed() >= INDEX_TTL || slot.members != *members)
+                && (slot.started.elapsed() >= INDEX_TTL || slot.fingerprint != fingerprint)
             {
-                // Same workspace shape: keep serving the previous index while the refresh runs.
-                let stale = if slot.members == *members {
+                // Unchanged shape/stamp: keep serving the previous index while the refresh runs.
+                let stale = if slot.fingerprint == fingerprint {
                     slot.index.borrow().clone()
                 } else {
                     None
@@ -373,20 +422,46 @@ impl CatalogUsageCache {
                 spawn_for = Some(sender);
                 *slot = Slot {
                     started: Instant::now(),
-                    members: members.clone(),
+                    fingerprint,
                     index,
                 };
             }
             slot.index.clone()
         };
         if let Some(sender) = spawn_for {
-            let members = members.clone();
+            let spec = spec.clone();
             tokio::task::spawn_blocking(move || {
-                sender.send_replace(Some(Arc::new(CatalogUsageIndex::build(&members))));
+                sender.send_replace(Some(Arc::new(build_for_spec(spec))));
             });
         }
         receiver
     }
+}
+
+fn build_for_spec(spec: WorkspaceUsageSpec) -> CatalogUsageIndex {
+    match spec {
+        WorkspaceUsageSpec::Direct { members, .. } => CatalogUsageIndex::build(&members),
+        WorkspaceUsageSpec::SiblingPackageJson { root } => {
+            let members = read_sibling_package_json(&root);
+            CatalogUsageIndex::build(&members)
+        }
+    }
+}
+
+fn read_package_json_value(path: &Path) -> Option<serde_json::Value> {
+    // `symlink_metadata` first: opening a FIFO would block the walk.
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let text = read_to_string_capped_no_follow(path, MAX_MEMBER_MANIFEST_BYTES).ok()??;
+    deps_core::parse_json_checked::<serde_json::Value>(text.as_bytes()).ok()
+}
+
+fn read_sibling_package_json(root: &Path) -> WorkspaceMembers {
+    let Some(parsed) = read_package_json_value(&root.join("package.json")) else {
+        return WorkspaceMembers::new(root.to_path_buf(), Vec::new());
+    };
+    WorkspaceMembers::from_package_json(root.to_path_buf(), &parsed)
 }
 
 #[cfg(test)]
@@ -589,8 +664,16 @@ mod tests {
         assert_eq!(count(&index, &CatalogId::Default, "react"), 1);
     }
 
+    fn direct_spec(root: &Path, globs: &[&str]) -> WorkspaceUsageSpec {
+        WorkspaceUsageSpec::Direct {
+            source: CatalogSource::PnpmWorkspace,
+            members: members(root, globs),
+        }
+    }
+
     #[tokio::test]
     async fn test_cache_serves_index_and_recomputes_on_changed_globs() {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
         write(dir.path(), "apps/b/package.json", &pkg(REACT));
@@ -598,13 +681,13 @@ mod tests {
         let budget = Duration::from_secs(10);
 
         let first = cache
-            .usage(&members(dir.path(), &["packages/*"]), budget)
+            .usage(&direct_spec(dir.path(), &["packages/*"]), budget)
             .await
             .unwrap();
         assert_eq!(count(&first, &CatalogId::Default, "react"), 1);
 
         let second = cache
-            .usage(&members(dir.path(), &["packages/*", "apps/*"]), budget)
+            .usage(&direct_spec(dir.path(), &["packages/*", "apps/*"]), budget)
             .await
             .unwrap();
         assert_eq!(count(&second, &CatalogId::Default, "react"), 2);
@@ -612,10 +695,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_reuses_fresh_index_without_rewalking() {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
         let cache = CatalogUsageCache::default();
-        let selected = members(dir.path(), &["packages/*"]);
+        let selected = direct_spec(dir.path(), &["packages/*"]);
         let first = cache
             .usage(&selected, Duration::from_secs(10))
             .await
@@ -721,15 +805,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
         let cache = CatalogUsageCache::default();
-        let selected = members(dir.path(), &["packages/*"]);
+        let selected = direct_spec(dir.path(), &["packages/*"]);
         let first = cache
             .usage(&selected, Duration::from_secs(10))
             .await
             .unwrap();
 
         write(dir.path(), "packages/b/package.json", &pkg(REACT));
-        cache.slots.get_mut(dir.path()).unwrap().started =
-            Instant::now().checked_sub(INDEX_TTL * 2).unwrap();
+        cache
+            .slots
+            .get_mut(&(dir.path().to_path_buf(), CatalogSource::PnpmWorkspace))
+            .unwrap()
+            .started = Instant::now().checked_sub(INDEX_TTL * 2).unwrap();
 
         let pool_held = deps_core::test_util::hold_blocking_pool();
 
@@ -752,6 +839,102 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count(&refreshed, &CatalogId::Default, "react"), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sibling_package_json_invalidates_immediately_on_edit_and_delete() {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "packages/a/package.json", &pkg(REACT));
+        write(&root, "apps/b/package.json", &pkg(REACT));
+        write(&root, "package.json", r#"{"workspaces":["packages/*"]}"#);
+
+        let cache = CatalogUsageCache::default();
+        let spec = WorkspaceUsageSpec::SiblingPackageJson { root: root.clone() };
+        let budget = Duration::from_secs(10);
+
+        let first = cache.usage(&spec, budget).await.unwrap();
+        assert_eq!(count(&first, &CatalogId::Default, "react"), 1);
+
+        // Edit sibling package.json (length changes so FileStamp invalidates even within same tick).
+        write(
+            &root,
+            "package.json",
+            r#"{"workspaces":["packages/*","apps/*"]}"#,
+        );
+        let second = cache.usage(&spec, budget).await.unwrap();
+        assert_eq!(count(&second, &CatalogId::Default, "react"), 2);
+
+        // Delete sibling package.json -> FileStamp becomes None -> immediate invalidation to 0.
+        fs::remove_file(root.join("package.json")).unwrap();
+        let third = cache.usage(&spec, budget).await.unwrap();
+        assert_eq!(count(&third, &CatalogId::Default, "react"), 0);
+    }
+
+    #[tokio::test]
+    async fn test_cache_isolates_different_catalog_sources_at_same_root() {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "packages/a/package.json", &pkg(REACT));
+        write(&root, "apps/b/package.json", &pkg(REACT));
+        write(&root, "package.json", r#"{"workspaces":["packages/*"]}"#);
+
+        let cache = CatalogUsageCache::default();
+        let budget = Duration::from_secs(10);
+
+        let pnpm = cache
+            .usage(
+                &WorkspaceUsageSpec::Direct {
+                    source: CatalogSource::PnpmWorkspace,
+                    members: members(&root, &["packages/*", "apps/*"]),
+                },
+                budget,
+            )
+            .await
+            .unwrap();
+        let yarn = cache
+            .usage(
+                &WorkspaceUsageSpec::SiblingPackageJson { root: root.clone() },
+                budget,
+            )
+            .await
+            .unwrap();
+        let bun = cache
+            .usage(
+                &WorkspaceUsageSpec::Direct {
+                    source: CatalogSource::PackageJson,
+                    members: members(&root, &["apps/*"]),
+                },
+                budget,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(count(&pnpm, &CatalogId::Default, "react"), 2);
+        assert_eq!(count(&yarn, &CatalogId::Default, "react"), 1);
+        assert_eq!(count(&bun, &CatalogId::Default, "react"), 1);
+    }
+
+    #[tokio::test]
+    async fn test_sibling_package_json_malformed_degrades_to_empty_globs() {
+        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "packages/a/package.json", &pkg(REACT));
+        write(&root, "package.json", "{ not valid json");
+
+        let cache = CatalogUsageCache::default();
+        let index = cache
+            .usage(
+                &WorkspaceUsageSpec::SiblingPackageJson { root },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count(&index, &CatalogId::Default, "react"), 0);
+        assert_eq!(index.completeness(), Completeness::Complete);
     }
 
     #[cfg(unix)]
