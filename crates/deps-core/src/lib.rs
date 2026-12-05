@@ -262,6 +262,7 @@ pub use deps_dev::{
     GossipRiskLevel, ProvenanceStatus, ScorecardSummary, SupplyChainTrustSignal, TyposquatSignal,
 };
 pub use detached_flight::{FlightEnd, FlightHandle, SingleFlight};
+pub use diagnostic::QUARANTINED_DIAGNOSTIC_CODE;
 pub use ecosystem::{
     BlockedRegistryOccurrence, BlockedSourceClass, ConfigOwner, ConfigReach, Dependency,
     DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
@@ -335,9 +336,10 @@ pub use path_segment::{DotSegmentError, SafePathSegment, SegmentedPathName};
 pub use position::{Position, Range};
 pub use registry::{
     ChainNotFound, Deprecation, FetchDeadline, Metadata, MetadataAny, MissingPublishTime,
-    PreparedSelection, PublishTimeDemand, Registry, RegistryAny, ReleaseAge, RemovalStatus,
-    Version, VersionAny, VersionQuery, classify_default_registry_url, existence_wildcard_req,
-    find_latest_stable, has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
+    PreparedSelection, PublishTimeDemand, Quarantine, Registry, RegistryAny, ReleaseAge,
+    RemovalStatus, Version, VersionAny, VersionCatalog, VersionQuery,
+    classify_default_registry_url, existence_wildcard_req, find_latest_stable,
+    has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
     is_existence_wildcard_str, not_found_or, select_latest_for_existence,
 };
 pub use registry_endpoint::{CachedEndpoint, EgressTier, EndpointFingerprint, RegistryEndpoint};

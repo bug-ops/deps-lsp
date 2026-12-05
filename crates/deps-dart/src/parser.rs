@@ -30,13 +30,18 @@
 //! version/source info — see `test_aliased_dependency_to_unresolvable_anchor_still_present`.
 
 use crate::types::{DartDependency, DependencySection, DependencySource};
-use deps_core::lsp_helpers::{LineOffsetTable, MarkedScalar, is_plain_null};
+use deps_core::lsp_helpers::{
+    CoreSchemaType, LineOffsetTable, MarkedScalar, is_core_schema_tag, is_plain_null,
+};
 use deps_core::position::Range;
 use deps_core::yaml_anchor::{AnchorLimits, ScalarAnchorTable};
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
-use deps_core::{DependencyBudget, DepsError, Result};
-use std::collections::HashMap;
+use deps_core::{
+    DependencyBudget, DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Result,
+};
+use std::collections::{HashMap, HashSet};
 use url::Url;
+use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
@@ -54,9 +59,9 @@ pub struct DartParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
-    /// Dependency sections that are not a mapping (#2204), read by
-    /// [`deps_core::ParseResult::invalid_declarations`].
-    pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
+    /// Dependency sections and dependency entries with unsupported shapes (#2204, #2321),
+    /// read by [`deps_core::ParseResult::invalid_declarations`].
+    pub invalid_declarations: Vec<InvalidDeclarationOccurrence>,
 }
 
 /// Builds a scalar's [`FieldValue`], forcing [`FieldValue::Unpositioned`] while replaying a
@@ -287,6 +292,54 @@ struct FramePayload {
     /// `HostedValue` only: fields accumulated so far.
     hosted_name: Option<FieldValue>,
     hosted_url: Option<FieldValue>,
+    /// `DependencyEntryValue | GitValue | HostedValue` only: whether at least one
+    /// recognized key received a `NullLike` scalar/alias (keeping e.g. `{version: ~}` valid
+    /// while `{}` and `{bogus: 1}` remain invalid).
+    saw_dep_key: bool,
+    /// `DependencyEntryValue | GitValue | HostedValue` only: whether a recognized key
+    /// received an invalid scalar, wrong-shaped child container, invalid child mapping,
+    /// closed-container alias, or unrecorded alias.
+    saw_bad_field: bool,
+}
+
+/// Classification of a YAML scalar (direct or aliased) for dependency value parsing.
+enum ScalarClassification {
+    UsableString(String),
+    NullLike,
+    Unsupported,
+}
+
+/// Classifies a YAML scalar's resolved text/style/tag into a usable string, null-like absence,
+/// or an unsupported YAML type (such as booleans or non-`!!str` explicit tags).
+///
+/// Mirrors `deps-npm`'s workspace catalog scalar classification: plain `Yaml::String`,
+/// `Yaml::Real`, and `Yaml::Integer` are accepted as literal text (preserving numeric version
+/// shorthands like `1.2`), quoted/block scalars are always strings, and plain booleans like
+/// `true` are rejected.
+fn classify_scalar(text: String, style: TScalarStyle, tag: Option<&Tag>) -> ScalarClassification {
+    if is_plain_null(style, tag, &text) {
+        return ScalarClassification::NullLike;
+    }
+    let usable = match tag {
+        Some(tag) => is_core_schema_tag(tag, CoreSchemaType::Str),
+        None if style == TScalarStyle::Plain => matches!(
+            Yaml::from_str(&text),
+            Yaml::String(_) | Yaml::Real(_) | Yaml::Integer(_)
+        ),
+        None => true,
+    };
+    if usable {
+        ScalarClassification::UsableString(text)
+    } else {
+        ScalarClassification::Unsupported
+    }
+}
+
+/// Resolution result for a YAML alias in value position.
+enum AliasResolution {
+    Scalar(ScalarClassification),
+    Container(FrameKind),
+    Unrecorded,
 }
 
 impl FramePayload {
@@ -315,27 +368,124 @@ impl FramePayload {
             | PendingKey::EnvSdk => {}
         }
     }
-}
 
-/// Records the root's section key when its value, not being a mapping or null, is about to be
-/// consumed.
-fn report_wrong_typed_section(
-    pending: PendingKey,
-    key: &mut Option<MarkedScalar>,
-    wrong: &mut WrongSections,
-) {
-    if matches!(pending, PendingKey::Section(_))
-        && let Some(key) = key.take()
-        && wrong.budget.allow()
-    {
-        wrong.keys.push(key);
+    fn apply_field_value(
+        &mut self,
+        key: PendingKey,
+        classified: ScalarClassification,
+        make_field: impl FnOnce(String) -> FieldValue,
+    ) {
+        if key == PendingKey::None {
+            return;
+        }
+        match classified {
+            ScalarClassification::NullLike => self.saw_dep_key = true,
+            ScalarClassification::UsableString(text) => self.assign_field(key, make_field(text)),
+            ScalarClassification::Unsupported => self.saw_bad_field = true,
+        }
     }
 }
 
-/// Wrong-typed section keys under their own cap, so a notice never displaces a dependency (#2222).
-struct WrongSections {
-    keys: Vec<MarkedScalar>,
+/// Distinguishes why an invalid notice was recorded before mapping to [`InvalidDeclarationReason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvalidDeclarationKind {
+    WrongSection,
+    UnsupportedDependencyValue,
+}
+
+impl InvalidDeclarationKind {
+    const fn reason(self) -> InvalidDeclarationReason {
+        match self {
+            Self::WrongSection | Self::UnsupportedDependencyValue => {
+                InvalidDeclarationReason::UnsupportedValue
+            }
+        }
+    }
+}
+
+struct InvalidEntry {
+    scalar: MarkedScalar,
+    is_replay: bool,
+    kind: InvalidDeclarationKind,
+}
+
+/// Records the root's section key when its value, not being a mapping or null, is about to be
+/// consumed. Always recorded with `is_replay = false` because `FrameRole::Root` is never entered
+/// inside container-anchor replay.
+fn report_wrong_typed_section(
+    pending: PendingKey,
+    key: &mut Option<MarkedScalar>,
+    invalid: &mut InvalidDeclarations,
+) {
+    if matches!(pending, PendingKey::Section(_))
+        && let Some(key) = key.take()
+    {
+        invalid.record(key, false, InvalidDeclarationKind::WrongSection);
+    }
+}
+
+/// Invalid section and dependency-value notices under their own cap, so a notice never
+/// displaces a valid dependency (#2222, #2321).
+struct InvalidDeclarations {
+    entries: Vec<InvalidEntry>,
     budget: DependencyBudget,
+}
+
+impl InvalidDeclarations {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            budget: DependencyBudget::new(cap),
+        }
+    }
+
+    fn record(&mut self, scalar: MarkedScalar, is_replay: bool, kind: InvalidDeclarationKind) {
+        if self.budget.allow() {
+            self.entries.push(InvalidEntry {
+                scalar,
+                is_replay,
+                kind,
+            });
+        }
+    }
+
+    fn into_occurrences(
+        self,
+        content: &str,
+        line_table: &LineOffsetTable,
+    ) -> Vec<InvalidDeclarationOccurrence> {
+        let mut seen_replay: HashSet<(String, u8)> = HashSet::new();
+        let mut out = Vec::with_capacity(self.entries.len());
+        for entry in self.entries {
+            let reason = entry.kind.reason();
+            let reason_tag = match reason {
+                InvalidDeclarationReason::MalformedCoordinate => 0,
+                InvalidDeclarationReason::MissingCoordinate => 1,
+                InvalidDeclarationReason::UnsupportedValue => 2,
+            };
+            if entry.is_replay {
+                let key = entry.scalar.into_text();
+                if !seen_replay.insert((key.clone(), reason_tag)) {
+                    continue;
+                }
+                // A replayed scalar's marker points at the anchor definition, not the alias
+                // site — emit `Range::default()` so diagnostics never misblame the anchor.
+                out.push(InvalidDeclarationOccurrence {
+                    range: Range::default(),
+                    key,
+                    reason,
+                });
+            } else {
+                let range = entry.scalar.range(content, line_table).unwrap_or_default();
+                out.push(InvalidDeclarationOccurrence {
+                    range,
+                    key: entry.scalar.into_text(),
+                    reason,
+                });
+            }
+        }
+        out
+    }
 }
 
 /// The generic frame-stack mechanics ([`deps_core::yaml_walk::FrameStack`]) driven by
@@ -377,8 +527,8 @@ struct PubspecReceiver {
     stack: Stack,
     entries: Vec<RawDependency>,
     sdk: Option<String>,
-    /// Keys of dependency sections whose value is not a mapping.
-    wrong_sections: WrongSections,
+    /// Keys of dependency sections and dependency entries whose values are invalid.
+    invalid_declarations: InvalidDeclarations,
     /// Scalar text, style, and tag seen under a YAML anchor (`&name`), keyed by
     /// `yaml-rust2`'s internal anchor id — looked up on `Event::Alias` so an aliased
     /// dependency value (`pkg: *shared`) still resolves to real text instead of being
@@ -432,10 +582,7 @@ impl PubspecReceiver {
             stack: Stack::new(),
             entries: Vec::new(),
             sdk: None,
-            wrong_sections: WrongSections {
-                keys: Vec::new(),
-                budget: DependencyBudget::new(cap),
-            },
+            invalid_declarations: InvalidDeclarations::new(cap),
             anchors: ScalarAnchorTable::new(AnchorLimits::UNBOUNDED),
             event_log: Vec::new(),
             container_anchors: HashMap::new(),
@@ -554,14 +701,65 @@ impl PubspecReceiver {
         (FrameRole::Irrelevant, None)
     }
 
+    fn apply_section_scalar(
+        &mut self,
+        section: Option<DependencySection>,
+        name: MarkedScalar,
+        classified: ScalarClassification,
+        make_field: impl FnOnce(String) -> FieldValue,
+    ) {
+        let is_replay = self.replay_depth > 0;
+        match classified {
+            ScalarClassification::NullLike => {
+                Self::push_entry(
+                    &mut self.entries,
+                    &mut self.budget,
+                    section,
+                    name,
+                    is_replay,
+                    || RawDependencyValue::Unresolved,
+                );
+            }
+            ScalarClassification::UsableString(text) => {
+                Self::push_entry(
+                    &mut self.entries,
+                    &mut self.budget,
+                    section,
+                    name,
+                    is_replay,
+                    || RawDependencyValue::Simple(make_field(text)),
+                );
+            }
+            ScalarClassification::Unsupported => {
+                self.invalid_declarations.record(
+                    name,
+                    is_replay,
+                    InvalidDeclarationKind::UnsupportedDependencyValue,
+                );
+            }
+        }
+    }
+
+    fn resolve_alias(&self, anchor_id: usize) -> AliasResolution {
+        if let Some((text, (style, tag))) = self.anchors.get(anchor_id) {
+            return AliasResolution::Scalar(classify_scalar(
+                text.to_string(),
+                *style,
+                tag.as_ref(),
+            ));
+        }
+        if let Some((kind, _)) = self.container_anchors.get(&anchor_id) {
+            return AliasResolution::Container(*kind);
+        }
+        AliasResolution::Unrecorded
+    }
+
     fn push_container(&mut self, kind: FrameKind) {
         let (new_role, new_section) = self.compute_child_role(kind);
         let is_replay = self.replay_depth > 0;
         let Self {
             stack,
-            entries,
-            wrong_sections,
-            budget,
+            invalid_declarations,
             ..
         } = self;
 
@@ -569,7 +767,7 @@ impl PubspecReceiver {
             && let Some(top) = stack.top_mut()
         {
             let pending = *top.pending_key();
-            report_wrong_typed_section(pending, &mut top.payload.root_key, wrong_sections);
+            report_wrong_typed_section(pending, &mut top.payload.root_key, invalid_declarations);
         }
 
         let mut payload = FramePayload {
@@ -577,20 +775,29 @@ impl PubspecReceiver {
             ..FramePayload::default()
         };
 
-        // Carries a pending dependency name down into the child's `DependencyEntryValue`
-        // payload, or finalizes it as `Unresolved` if the child isn't one (e.g. a sequence
-        // value). No-op while the parent awaits a key, since `pending_dep_name` is `None` then.
-        if let Some(top) = stack.top_mut()
-            && *top.role() == FrameRole::DependencySectionValue
-            && let Some(name) = top.payload.pending_dep_name.take()
-        {
-            if new_role == FrameRole::DependencyEntryValue {
-                payload.dep_name = Some(name);
-            } else {
-                let section = top.payload.section;
-                Self::push_entry(entries, budget, section, name, is_replay, || {
-                    RawDependencyValue::Unresolved
-                });
+        if let Some(top) = stack.top_mut() {
+            match *top.role() {
+                FrameRole::DependencySectionValue => {
+                    if let Some(name) = top.payload.pending_dep_name.take() {
+                        if new_role == FrameRole::DependencyEntryValue {
+                            payload.dep_name = Some(name);
+                        } else {
+                            // Sequences (and other non-mapping containers) are invalid
+                            // dependency values and must not consume `self.budget`.
+                            invalid_declarations.record(
+                                name,
+                                is_replay,
+                                InvalidDeclarationKind::UnsupportedDependencyValue,
+                            );
+                        }
+                    }
+                }
+                FrameRole::DependencyEntryValue | FrameRole::GitValue | FrameRole::HostedValue => {
+                    if *top.pending_key() != PendingKey::None && new_role == FrameRole::Irrelevant {
+                        top.payload.saw_bad_field = true;
+                    }
+                }
+                FrameRole::Root | FrameRole::EnvironmentValue | FrameRole::Irrelevant => {}
             }
         }
 
@@ -605,6 +812,7 @@ impl PubspecReceiver {
         let Self {
             stack,
             entries,
+            invalid_declarations,
             budget,
             ..
         } = self;
@@ -614,40 +822,68 @@ impl PubspecReceiver {
                     && let Some(parent) = stack.top()
                     && *parent.role() == FrameRole::DependencySectionValue
                 {
-                    let section = parent.payload.section;
-                    Self::push_entry(entries, budget, section, name, is_replay, || {
-                        RawDependencyValue::Entry {
-                            version: frame.payload.version,
-                            git: frame.payload.git,
-                            path: frame.payload.path,
-                            sdk: frame.payload.sdk,
-                            hosted: frame.payload.hosted,
-                        }
-                    });
+                    let has_dep_field = frame.payload.version.is_some()
+                        || frame.payload.git.is_some()
+                        || frame.payload.path.is_some()
+                        || frame.payload.sdk.is_some()
+                        || frame.payload.hosted.is_some()
+                        || frame.payload.saw_dep_key;
+                    if !frame.payload.saw_bad_field && has_dep_field {
+                        let section = parent.payload.section;
+                        Self::push_entry(entries, budget, section, name, is_replay, || {
+                            RawDependencyValue::Entry {
+                                version: frame.payload.version,
+                                git: frame.payload.git,
+                                path: frame.payload.path,
+                                sdk: frame.payload.sdk,
+                                hosted: frame.payload.hosted,
+                            }
+                        });
+                    } else {
+                        invalid_declarations.record(
+                            name,
+                            is_replay,
+                            InvalidDeclarationKind::UnsupportedDependencyValue,
+                        );
+                    }
                 }
             }
             FrameRole::GitValue => {
                 if let Some(parent) = stack.top_mut()
                     && *parent.role() == FrameRole::DependencyEntryValue
                 {
-                    parent.payload.git = Some(Box::new(RawGitValue::Map {
-                        url: frame.payload.git_url,
-                        rev: frame.payload.git_ref,
-                        path: frame.payload.git_path,
-                    }));
+                    if !frame.payload.saw_bad_field && frame.payload.git_url.is_some() {
+                        parent.payload.git = Some(Box::new(RawGitValue::Map {
+                            url: frame.payload.git_url,
+                            rev: frame.payload.git_ref,
+                            path: frame.payload.git_path,
+                        }));
+                    } else {
+                        parent.payload.saw_bad_field = true;
+                    }
                 }
             }
             FrameRole::HostedValue => {
                 if let Some(parent) = stack.top_mut()
                     && *parent.role() == FrameRole::DependencyEntryValue
                 {
-                    parent.payload.hosted = Some(Box::new(RawHostedValue::Map {
-                        name: frame.payload.hosted_name,
-                        url: frame.payload.hosted_url,
-                    }));
+                    if !frame.payload.saw_bad_field
+                        && (frame.payload.hosted_url.is_some()
+                            || frame.payload.hosted_name.is_some())
+                    {
+                        parent.payload.hosted = Some(Box::new(RawHostedValue::Map {
+                            name: frame.payload.hosted_name,
+                            url: frame.payload.hosted_url,
+                        }));
+                    } else {
+                        parent.payload.saw_bad_field = true;
+                    }
                 }
             }
-            _ => {}
+            FrameRole::Root
+            | FrameRole::EnvironmentValue
+            | FrameRole::DependencySectionValue
+            | FrameRole::Irrelevant => {}
         }
     }
 
@@ -662,12 +898,6 @@ impl PubspecReceiver {
         if anchor_id != 0 {
             self.anchors.record(anchor_id, &value, (style, tag.clone()));
         }
-        // A value-less key (`pkg:` mid-typing) surfaces as an empty plain scalar — without this
-        // check it would resolve to `version_req = Some("")` anchored on the *next* key's
-        // position, since `locate_value_span` short-circuits for an empty needle. Treated as
-        // absent instead, matching `Yaml::Null` handling. An explicit non-null tag
-        // (`!!str null`) overrides this — see [`is_plain_null`].
-        let is_null = is_plain_null(style, tag.as_ref(), &value);
         let replay_depth = self.replay_depth;
 
         match self.stack.scalar_position() {
@@ -691,87 +921,65 @@ impl PubspecReceiver {
                 }
             }
             ScalarPosition::Value => {
+                let classified = classify_scalar(value, style, tag.as_ref());
                 let Self {
                     stack,
-                    entries,
                     sdk,
-                    wrong_sections,
-                    budget,
+                    invalid_declarations,
                     ..
                 } = self;
                 let Some(top) = stack.top_mut() else {
                     return;
                 };
+                let mut section_entry = None;
                 match *top.role() {
                     FrameRole::DependencySectionValue => {
-                        if let Some(name) = top.payload.pending_dep_name.take() {
-                            let section = top.payload.section;
-                            Self::push_entry(
-                                entries,
-                                budget,
-                                section,
-                                name,
-                                replay_depth > 0,
-                                || {
-                                    if is_null {
-                                        RawDependencyValue::Unresolved
-                                    } else {
-                                        RawDependencyValue::Simple(scalar_field(
-                                            replay_depth,
-                                            value,
-                                            style,
-                                            marker,
-                                        ))
-                                    }
-                                },
+                        section_entry = top
+                            .payload
+                            .pending_dep_name
+                            .take()
+                            .map(|name| (top.payload.section, name));
+                    }
+                    FrameRole::Root => {
+                        if !matches!(classified, ScalarClassification::NullLike) {
+                            let pending = *top.pending_key();
+                            report_wrong_typed_section(
+                                pending,
+                                &mut top.payload.root_key,
+                                invalid_declarations,
                             );
                         }
                     }
-                    FrameRole::Root if !is_null => {
-                        let pending = *top.pending_key();
-                        report_wrong_typed_section(
-                            pending,
-                            &mut top.payload.root_key,
-                            wrong_sections,
-                        );
-                    }
-                    FrameRole::Root | FrameRole::Irrelevant => {}
                     FrameRole::EnvironmentValue => {
-                        if *top.pending_key() == PendingKey::EnvSdk && !is_null {
-                            *sdk = Some(value);
+                        if *top.pending_key() == PendingKey::EnvSdk
+                            && let ScalarClassification::UsableString(ref text) = classified
+                        {
+                            *sdk = Some(text.clone());
                         }
                     }
                     FrameRole::DependencyEntryValue
                     | FrameRole::GitValue
-                    | FrameRole::HostedValue
-                        if !is_null =>
-                    {
+                    | FrameRole::HostedValue => {
                         let key = *top.pending_key();
-                        top.payload
-                            .assign_field(key, scalar_field(replay_depth, value, style, marker));
+                        top.payload.apply_field_value(key, classified, |text| {
+                            scalar_field(replay_depth, text, style, marker)
+                        });
+                        stack.consume_value();
+                        return;
                     }
-                    // A null value for one of the keys above — treated the same as the key
-                    // being absent entirely.
-                    FrameRole::DependencyEntryValue
-                    | FrameRole::GitValue
-                    | FrameRole::HostedValue => {}
+                    FrameRole::Irrelevant => {}
                 }
                 stack.consume_value();
+                if let Some((section, name)) = section_entry {
+                    self.apply_section_scalar(section, name, classified, |text| {
+                        scalar_field(replay_depth, text, style, marker)
+                    });
+                }
             }
         }
     }
 
     fn on_alias(&mut self, anchor_id: usize, marker: &Marker) {
-        // Re-checks `is_plain_null` against the anchor's own style/text — `on_scalar`'s null
-        // filter runs at the anchor's definition site, not per alias, so without this an
-        // aliased null (`shared: &s ~` / `pkg: *shared`) would resolve to `Some("~")` instead
-        // of absent (review finding #1).
-        let resolved = self
-            .anchors
-            .get(anchor_id)
-            .filter(|(text, (style, tag))| !is_plain_null(*style, tag.as_ref(), text))
-            .map(|(text, (style, _tag))| (text.to_string(), *style));
-
         match self.stack.scalar_position() {
             ScalarPosition::Outside => {}
             // Mirrors `on_scalar`'s key branch. Previously left `awaiting_key` stuck `true`
@@ -779,13 +987,14 @@ impl PubspecReceiver {
             // name/value and corrupting the rest of the section (review finding #2). An
             // unresolvable alias still flips the state correctly, just with no name attached.
             ScalarPosition::Key => {
+                let resolved = self
+                    .anchors
+                    .get(anchor_id)
+                    .filter(|(text, (style, tag))| !is_plain_null(*style, tag.as_ref(), text))
+                    .map(|(text, (style, _tag))| (text.to_string(), *style));
                 let role = self.stack.top_role_or(FrameRole::Irrelevant);
                 match (role, resolved) {
                     (FrameRole::DependencySectionValue, Some((text, style))) => {
-                        // The marker comes from this alias occurrence, but the text and style
-                        // are the anchor's own — `MarkedScalar` never reads `style` when
-                        // computing a range, and using the anchor's style keeps this consistent
-                        // with the `is_plain_null` check against the anchor's style above.
                         if let Some(top) = self.stack.top_mut() {
                             top.payload.pending_dep_name =
                                 Some(MarkedScalar::new(text, style, marker));
@@ -807,22 +1016,12 @@ impl PubspecReceiver {
             ScalarPosition::Value => {
                 // A whole-section/mapping alias (`dependencies: *shared_map`, `environment:
                 // *shared_env`) — replay the anchor's buffered subtree so `push_container`'s
-                // `compute_child_role` routes it as a live start event would. Scoped to `Root`
-                // only: `environment: *shared_env` itself fires with the root frame on top (the
-                // alias is the value of the `environment:` key, before any `EnvironmentValue`
-                // frame is pushed). A dependency's own value aliasing a whole mapping
-                // (`pkg: *shared_entry`) is deliberately left to the scalar-only resolution
-                // below — see `test_aliased_dependency_to_unresolvable_anchor_still_present`.
+                // `compute_child_role` routes it as a live start event would.
                 let role = self.stack.top_role_or(FrameRole::Irrelevant);
                 if role == FrameRole::Root
                     && let Some((kind, range)) = self.container_anchors.get(&anchor_id).cloned()
                 {
-                    // The one clone this design pays for replay (see `RecordingFrame`'s docs) —
-                    // once per actual alias occurrence, not per event for every open anchor.
                     let Some(slice) = self.event_log.get(range) else {
-                        // A miss means the container_anchors/event_log invariant broke. Fail
-                        // loudly in debug/tests; in release, skip the alias gracefully rather
-                        // than panicking the LSP server.
                         debug_assert!(
                             false,
                             "container_anchors[{anchor_id}] range is out of bounds for event_log"
@@ -830,12 +1029,12 @@ impl PubspecReceiver {
                         return;
                     };
                     let events: Vec<(Event, Marker)> = slice.to_vec();
-                    self.replay_depth += 1;
-                    // Replay pushes/pops directly, out of band from any live key/value position
-                    // — this branch only runs in `ScalarPosition::Value`, so it can never be
-                    // mistaken for a complex key's subtree.
                     debug_assert!(!self.stack.is_complex_key_position());
+                    // Push the root's child container BEFORE incrementing `replay_depth` so
+                    // any wrong-typed-section notice on the live root key (`dependencies: *seq`)
+                    // keeps its source range rather than being treated as replayed.
                     self.push_container(kind);
+                    self.replay_depth += 1;
                     for (event, event_marker) in events {
                         self.on_event(event, event_marker);
                     }
@@ -844,69 +1043,88 @@ impl PubspecReceiver {
                     return;
                 }
 
-                let replay_depth = self.replay_depth;
+                let resolution = self.resolve_alias(anchor_id);
+                let is_replay = self.replay_depth > 0;
                 let Self {
                     stack,
-                    entries,
                     sdk,
-                    wrong_sections,
-                    budget,
+                    invalid_declarations,
                     ..
                 } = self;
                 let Some(top) = stack.top_mut() else {
                     return;
                 };
+                let mut section_entry = None;
+                let mut scalar_for_section = None;
                 match *top.role() {
                     FrameRole::DependencySectionValue => {
                         if let Some(name) = top.payload.pending_dep_name.take() {
                             let section = top.payload.section;
-                            Self::push_entry(
-                                entries,
-                                budget,
-                                section,
-                                name,
-                                replay_depth > 0,
-                                || {
-                                    resolved.map_or(RawDependencyValue::Unresolved, |(text, _)| {
-                                        RawDependencyValue::Simple(FieldValue::Unpositioned(text))
-                                    })
-                                },
-                            );
+                            match resolution {
+                                AliasResolution::Scalar(classified) => {
+                                    section_entry = Some((section, name));
+                                    scalar_for_section = Some(classified);
+                                }
+                                AliasResolution::Container(FrameKind::Mapping) => {
+                                    section_entry = Some((section, name));
+                                }
+                                AliasResolution::Container(FrameKind::Sequence)
+                                | AliasResolution::Unrecorded => {
+                                    invalid_declarations.record(
+                                        name,
+                                        is_replay,
+                                        InvalidDeclarationKind::UnsupportedDependencyValue,
+                                    );
+                                }
+                            }
                         }
                     }
                     FrameRole::DependencyEntryValue
                     | FrameRole::GitValue
                     | FrameRole::HostedValue => {
-                        if let Some((text, _style)) = resolved {
-                            let key = *top.pending_key();
-                            top.payload
-                                .assign_field(key, FieldValue::Unpositioned(text));
+                        let key = *top.pending_key();
+                        match resolution {
+                            AliasResolution::Scalar(classified) => {
+                                top.payload.apply_field_value(
+                                    key,
+                                    classified,
+                                    FieldValue::Unpositioned,
+                                );
+                            }
+                            AliasResolution::Container(_) | AliasResolution::Unrecorded => {
+                                if key != PendingKey::None {
+                                    top.payload.saw_bad_field = true;
+                                }
+                            }
                         }
                     }
-                    // Mirrors `on_scalar`'s `EnvironmentValue` arm (critic finding C1): an
-                    // alias to a scalar anchor used as `sdk:`'s value must resolve like a
-                    // direct scalar, not fall through as a no-op.
                     FrameRole::EnvironmentValue => {
                         if *top.pending_key() == PendingKey::EnvSdk
-                            && let Some((text, _style)) = resolved
+                            && let AliasResolution::Scalar(ScalarClassification::UsableString(text)) =
+                                resolution
                         {
                             *sdk = Some(text);
                         }
                     }
-                    // A scalar alias is as wrong-typed as the literal scalar it stands for.
-                    FrameRole::Root if resolved.is_some() => {
-                        let pending = *top.pending_key();
-                        report_wrong_typed_section(
-                            pending,
-                            &mut top.payload.root_key,
-                            wrong_sections,
-                        );
+                    FrameRole::Root => {
+                        if let AliasResolution::Scalar(classified) = resolution
+                            && !matches!(classified, ScalarClassification::NullLike)
+                        {
+                            let pending = *top.pending_key();
+                            report_wrong_typed_section(
+                                pending,
+                                &mut top.payload.root_key,
+                                invalid_declarations,
+                            );
+                        }
                     }
-                    // `Root` already tried the container-anchor replay above; what is left is
-                    // a null or unresolvable alias, a graceful no-op like `Irrelevant`.
-                    FrameRole::Root | FrameRole::Irrelevant => {}
+                    FrameRole::Irrelevant => {}
                 }
                 stack.consume_value();
+                if let Some((section, name)) = section_entry {
+                    let classified = scalar_for_section.unwrap_or(ScalarClassification::NullLike);
+                    self.apply_section_scalar(section, name, classified, FieldValue::Unpositioned);
+                }
             }
         }
     }
@@ -1149,15 +1367,8 @@ pub fn parse_pubspec_yaml(content: &str, doc_uri: &Url) -> Result<DartParseResul
         .map(|raw| build_dependency(content, &line_table, raw))
         .collect();
     let invalid_declarations = receiver
-        .wrong_sections
-        .keys
-        .into_iter()
-        .map(|key| deps_core::InvalidDeclarationOccurrence {
-            range: key.range(content, &line_table).unwrap_or_default(),
-            key: key.into_text(),
-            reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
-        })
-        .collect();
+        .invalid_declarations
+        .into_occurrences(content, &line_table);
 
     Ok(DartParseResult {
         dependencies,
@@ -1962,15 +2173,31 @@ dependencies:
 
     #[test]
     fn test_self_referential_alias_does_not_hang() {
-        // Pitfall 2: `a: &a\n  x: *a` is valid YAML (yaml-rust2 emits `Alias` for it rather
-        // than erroring) — the alias fires while the anchor's own `container_anchors` entry is
-        // still being recorded (not yet finalized on its `MappingEnd`), so the lookup misses
-        // and falls through to the existing graceful "unresolvable" no-op rather than
-        // recursing.
+        // Pitfall 2 / #2321: `shared: &shared\n  x: *shared` emits `Alias` while `&shared`
+        // is still open (unrecorded) and has only unknown keys, so it terminates without
+        // hanging, emits no valid dependency, and records one invalid notice for `"shared"`.
         let yaml = "dependencies:\n  shared: &shared\n    x: *shared\n";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].name.as_ref(), "shared");
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
+        assert_eq!(result.invalid_declarations[0].key, "shared");
+        assert_eq!(
+            result.invalid_declarations[0].reason,
+            InvalidDeclarationReason::UnsupportedValue
+        );
+    }
+
+    #[test]
+    fn test_self_referential_alias_in_version_does_not_hang() {
+        let yaml = "dependencies:\n  shared: &shared\n    version: *shared\n";
+        let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
+        assert_eq!(result.invalid_declarations[0].key, "shared");
+        assert_eq!(
+            result.invalid_declarations[0].reason,
+            InvalidDeclarationReason::UnsupportedValue
+        );
     }
 
     #[test]
@@ -2628,5 +2855,179 @@ flutter:
             receiver.budget.truncation(),
             Some(deps_core::DependencyTruncation { kept: cap, total })
         );
+    }
+
+    #[test]
+    fn test_wrong_typed_entries_do_not_consume_budget_at_small_cap() {
+        let cap = 2;
+        let yaml = "\
+dependencies:
+  bad_seq: [1]
+  bad_empty: {}
+  bad_bool: true
+  bad_git:
+    git: {bogus: 1}
+  valid_1: ^1.0.0
+  valid_2: ^2.0.0
+  bad_after_cap_1: [2]
+  bad_after_cap_2: {version: true}
+";
+        let mut receiver = PubspecReceiver::new(cap);
+        let mut parser = Parser::new_from_str(yaml);
+        parser.load(&mut receiver, false).unwrap();
+
+        assert_eq!(receiver.entries.len(), cap);
+        assert_eq!(receiver.budget.truncation(), None);
+        assert_eq!(receiver.invalid_declarations.entries.len(), cap);
+        assert_eq!(
+            receiver.invalid_declarations.budget.truncation(),
+            Some(deps_core::DependencyTruncation {
+                kept: cap,
+                total: 6
+            })
+        );
+    }
+
+    #[test]
+    fn test_invalid_nested_git_hosted_path_sdk_subfields_reject_entry() {
+        let cases = [
+            "dependencies:\n  a:\n    git:\n      url: https://example.com/r.git\n      ref: true\n",
+            "dependencies:\n  a:\n    git:\n      url: ~\n",
+            "dependencies:\n  a:\n    git:\n      url: [1]\n",
+            "dependencies:\n  a:\n    version: ^1.0.0\n    git:\n      bogus: 1\n",
+            "dependencies:\n  a:\n    hosted:\n      name: ~\n      url: ~\n",
+            "dependencies:\n  a:\n    hosted:\n      url: [1]\n",
+            "dependencies:\n  a:\n    path: true\n",
+            "dependencies:\n  a:\n    sdk: [1]\n",
+        ];
+        for yaml in cases {
+            let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+            assert!(result.dependencies.is_empty(), "{yaml}");
+            assert_eq!(result.invalid_declarations.len(), 1, "{yaml}");
+            assert_eq!(result.invalid_declarations[0].key, "a", "{yaml}");
+        }
+    }
+
+    #[test]
+    fn test_aliased_field_and_section_edge_cases() {
+        let yaml = "\
+b_true: &b true
+m_map: &m
+  x: 1
+n_null: &n ~
+dependencies:
+  bad_ver_bool:
+    version: *b
+  bad_ver_map:
+    version: *m
+  ok_ver_null:
+    version: *n
+  ok_hosted_name_only:
+    hosted:
+      name: custom_name
+dev_dependencies: *b
+dependency_overrides: *n
+";
+        let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+        let names: Vec<&str> = result
+            .dependencies
+            .iter()
+            .map(|d| d.name.as_ref())
+            .collect();
+        assert_eq!(names, ["ok_ver_null", "ok_hosted_name_only"]);
+
+        let invalid_keys: Vec<&str> = result
+            .invalid_declarations
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect();
+        assert_eq!(
+            invalid_keys,
+            ["bad_ver_bool", "bad_ver_map", "dev_dependencies"]
+        );
+    }
+
+    #[test]
+    fn test_replayed_invalid_declarations_dedup_keeps_live_occurrence_distinct() {
+        let yaml = "\
+shared_sec: &shared_sec
+  bad: true
+dependencies: *shared_sec
+dev_dependencies: *shared_sec
+dependency_overrides:
+  bad: true
+";
+        let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 2);
+        assert_eq!(result.invalid_declarations[0].key, "bad");
+        assert_eq!(result.invalid_declarations[0].range, Range::default());
+        assert_eq!(result.invalid_declarations[1].key, "bad");
+        assert_ne!(result.invalid_declarations[1].range, Range::default());
+    }
+
+    #[test]
+    fn test_aliased_sequence_section_keeps_live_section_range() {
+        let yaml = "s: &s [1]\ndependencies: *s\n";
+        let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
+        assert_eq!(result.invalid_declarations[0].key, "dependencies");
+        assert_ne!(result.invalid_declarations[0].range, Range::default());
+        assert_eq!(result.invalid_declarations[0].range.start.line, 1);
+    }
+
+    #[test]
+    fn test_mutation_guard_cases_for_containers_null_key_and_replayed_alias() {
+        // { path: ./a, version: [1] } rejected even with valid sibling `path`, while
+        // { path: ./a, extra: [1] } and { path: ./a, unknown: *m } stay valid.
+        let yaml = "\
+m: &m
+  x: 1
+n: &n ~
+dependencies:
+  bad_ver_seq:
+    path: ./a
+    version: [1]
+  ok_unknown_seq:
+    path: ./a
+    extra: [1]
+  ok_unknown_alias:
+    path: ./a
+    unknown: *m
+  bad_ver_alias:
+    path: ./a
+    version: *m
+  *n : ^1.0.0
+  http: ^2.0.0
+";
+        let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
+        let names: Vec<&str> = result
+            .dependencies
+            .iter()
+            .map(|d| d.name.as_ref())
+            .collect();
+        assert_eq!(names, ["ok_unknown_seq", "ok_unknown_alias", "http"]);
+
+        let invalid_keys: Vec<&str> = result
+            .invalid_declarations
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect();
+        assert_eq!(invalid_keys, ["bad_ver_seq", "bad_ver_alias"]);
+
+        // Invalid alias inside a replayed container emits Range::default() and deduplicates.
+        let replay_yaml = "\
+bad_bool: &b true
+shared_sec: &shared_sec
+  bad: *b
+dependencies: *shared_sec
+dev_dependencies: *shared_sec
+";
+        let replay_res = parse_pubspec_yaml(replay_yaml, &test_uri()).unwrap();
+        assert!(replay_res.dependencies.is_empty());
+        assert_eq!(replay_res.invalid_declarations.len(), 1);
+        assert_eq!(replay_res.invalid_declarations[0].key, "bad");
+        assert_eq!(replay_res.invalid_declarations[0].range, Range::default());
     }
 }

@@ -68,6 +68,7 @@ fn kind_for(category: Category) -> DiagnosticKind {
         Category::UnknownRef => DiagnosticKind::UnknownRef,
         Category::License => DiagnosticKind::LicensePolicy,
         Category::Deprecated => DiagnosticKind::Deprecated,
+        Category::Quarantined => DiagnosticKind::Quarantined,
         Category::Other => DiagnosticKind::Notice,
     }
 }

@@ -141,6 +141,9 @@ const fn advisory_id(finding: &CheckFinding) -> Option<&OsvId> {
 /// The SARIF rule id `finding` belongs to — see the module doc for the advisory-first,
 /// category-fallback rule.
 fn sarif_rule_id(finding: &CheckFinding) -> &str {
+    if matches!(finding.kind, DiagnosticKind::Quarantined) {
+        return deps_core::diagnostic::QUARANTINED_DIAGNOSTIC_CODE;
+    }
     advisory_id(finding).map_or_else(|| finding.category().as_str(), OsvId::as_str)
 }
 

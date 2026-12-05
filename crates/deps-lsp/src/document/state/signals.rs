@@ -233,6 +233,7 @@ impl std::fmt::Debug for PackageSignals {
             .field("registry_baseline_count", &registry_baseline.len())
             .field("yanked_versions_count", &outcomes.yanked_count())
             .field("deprecations_count", &outcomes.deprecation_count())
+            .field("quarantines_count", &outcomes.quarantine_count())
             .field("fetch_failed_count", &outcomes.fetch_failure_count())
             .finish()
     }

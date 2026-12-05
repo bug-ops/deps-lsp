@@ -52,7 +52,7 @@ pub struct NpmEcosystem {
     /// one process-wide policy handle with `ServerState` (mirrors
     /// `deps_cargo::ecosystem::CargoEcosystem`'s identical `context` field).
     context: NpmParseContext,
-    /// Memoized `pnpm-workspace.yaml` catalog reference counts for the hover "Used by" line.
+    /// Memoized catalog reference counts for the hover "Used by" line (pnpm, Bun, Yarn).
     #[cfg(feature = "lsp-responses")]
     catalog_usage: crate::catalog_usage::CatalogUsageCache,
 }
@@ -274,20 +274,50 @@ impl TypedEcosystem for NpmEcosystem {
         _versions: deps_core::VersionData<'a>,
     ) -> deps_core::ecosystem::BoxFuture<'a, HoverDecorator<'a>> {
         Box::pin(async move {
-            let usage_line = match (
-                matches!(
-                    hovered.origin,
-                    crate::types::NpmDependencyOrigin::CatalogEntry { .. }
-                ),
-                parsed.typed().workspace_members.as_ref(),
-            ) {
-                (true, Some(members)) => self
+            let spec = match &hovered.origin {
+                crate::types::NpmDependencyOrigin::CatalogEntry { site, .. } => {
+                    let typed = parsed.typed();
+                    if site.is_top_level_package_json() && typed.top_level_catalog_shadowed {
+                        None
+                    } else {
+                        match NpmManifestKind::from_uri(&typed.uri) {
+                            NpmManifestKind::PackageJson => {
+                                typed.workspace_members.as_ref().map(|members| {
+                                    crate::catalog_usage::WorkspaceUsageSpec::Direct {
+                                        source: crate::types::CatalogSource::PackageJson,
+                                        members: members.clone(),
+                                    }
+                                })
+                            }
+                            NpmManifestKind::PnpmWorkspace => {
+                                typed.workspace_members.as_ref().map(|members| {
+                                    crate::catalog_usage::WorkspaceUsageSpec::Direct {
+                                        source: crate::types::CatalogSource::PnpmWorkspace,
+                                        members: members.clone(),
+                                    }
+                                })
+                            }
+                            NpmManifestKind::YarnRc => {
+                                crate::parser::manifest_directory(&typed.uri).map(|root| {
+                                    crate::catalog_usage::WorkspaceUsageSpec::SiblingPackageJson {
+                                        root,
+                                    }
+                                })
+                            }
+                        }
+                    }
+                }
+                crate::types::NpmDependencyOrigin::Manifest { .. }
+                | crate::types::NpmDependencyOrigin::Override { .. } => None,
+            };
+            let usage_line = match spec {
+                Some(spec) => self
                     .catalog_usage
-                    .usage(members, CATALOG_USAGE_WAIT_BUDGET)
+                    .usage(&spec, CATALOG_USAGE_WAIT_BUDGET)
                     .await
                     .as_deref()
                     .and_then(|index| catalog_usage_line(hovered, index)),
-                _ => None,
+                None => None,
             };
             let lines = [
                 catalog_hover_line(hovered),
@@ -952,6 +982,7 @@ mod tests {
                 invalid_declarations: Vec::new(),
                 duplicate_default_catalog: None,
                 workspace_members: None,
+                top_level_catalog_shadowed: false,
             }
         }
 

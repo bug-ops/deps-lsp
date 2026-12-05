@@ -32,6 +32,7 @@ pub(crate) fn preserve_cache(new_state: &mut DocumentState, old_state: &Document
         vulnerabilities = old_state.signals.vulnerabilities.len(),
         outcomes_yanked = old_state.signals.outcomes.yanked_count(),
         outcomes_deprecated = old_state.signals.outcomes.deprecation_count(),
+        outcomes_quarantined = old_state.signals.outcomes.quarantine_count(),
         outcomes_fetch_failed = old_state.signals.outcomes.fetch_failure_count(),
         "preserving version cache"
     );

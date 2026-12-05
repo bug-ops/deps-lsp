@@ -12,7 +12,7 @@ tags:
   - competitive-parity
   - priority/p2
 created: 2026-12-02
-status: draft
+status: shipped
 related:
   - "[[plan]]"
   - "[[constitution]]"
@@ -26,9 +26,9 @@ related:
 > [!info] Metadata
 > **Author**: continuous-improvement research cycle (2026-12-02), parity gap plus false diagnostic
 > **Type / priority**: enhancement, P2
-> **Branch**: suggested `feat/<issue>-bun-yarn-catalogs`
-> **Issue**: #2307
-> **Phase**: specify and plan. Open `[NEEDS CLARIFICATION]` items: 0 (all 8 resolved 2026-12-02, section 9).
+> **Branch**: `feat/2321-p2-p3-issue-batch` (base #2307 shipped in PR #2333)
+> **Issue**: #2307 (base), extended by #2328 and #2329
+> **Phase**: shipped. Open `[NEEDS CLARIFICATION]` items: 0 (original 8 resolved 2026-12-02; OQ-8 updated and OQ-9 added 2026-12-04, section 9).
 
 > [!abstract]
 > deps-lsp resolves `catalog:` specifiers only against `pnpm-workspace.yaml` ([[046-pnpm-catalogs/spec|spec 046]],
@@ -90,10 +90,8 @@ dependencies at their definition site, with no pnpm-specific message for a Bun o
 > - `overrides` / `resolutions` as dependency sections (Bun root `overrides` referencing `catalog:` is resolved like any
 >   reference, per FR-006, but override entries are not surfaced as dependencies; pnpm already does that in 078
 >   follow-up F-1, Bun and Yarn equivalents are a separate spec).
-> - The "Used by N workspace packages" hover line for Bun and Yarn catalogs (needs Bun/Yarn workspace-member
->   discovery from `workspaces`; pnpm has it from `packages:` globs). Follow-up.
 > - The `npm:<pkg>@catalog:<name>` combination form (same exclusion as 046).
-> - Resolving `workspace:` protocol references.
+> - Resolving `workspace:`, `patch:`, or `exec:` protocol targets against the registry or rewriting them via update actions (`classify_non_registry_specifier` marks them non-registry `DependencySource::Workspace` per FR-014); Yarn `builtin:` protocol handling remains out of scope / deferred.
 > - Lockfile-based in-use version for Bun/Yarn catalog entries beyond what the existing Bun and Yarn lockfile
 >   providers already give a `package.json` dependency (FR-017 states the exact scope).
 > - Any edit under `crates/deps-zed` (separate repository).
@@ -180,6 +178,34 @@ SO THAT the message helps whichever manager I use.
 GIVEN a package.json with "left-pad": "catalog:" and no pnpm-workspace.yaml, no .yarnrc.yml catalog and no package.json catalog in any ancestor
 WHEN diagnostics run
 THEN the message names all three possible definition sites (FR-009), not only pnpm-workspace.yaml
+```
+
+### US-007: Workspace usage counts in Bun and Yarn catalog hover (`#2328`)
+
+AS A Bun or Yarn monorepo developer
+I WANT hovering a catalog entry in my root `package.json` or `.yarnrc.yml` to show how many workspace packages reference it
+SO THAT Bun and Yarn catalogs have the same hover visibility as `pnpm-workspace.yaml`.
+
+**Acceptance criteria:**
+```
+GIVEN a Bun root package.json (with workspaces.catalog(s) or top-level catalog(s)) or a Yarn .yarnrc.yml paired with sibling package.json
+WHEN I hover a non-shadowed catalog entry
+THEN hover renders "**Used by** N workspace package(s)" (or "**Used by** at least N workspace package(s)" when bounded/truncated, or "Not referenced by any workspace package" when 0)
+  AND a shadowed top-level Bun entry (workspaces also declares catalogs) omits the usage line without walking workspace members
+  AND creating, editing, or deleting a Yarn project's sibling package.json invalidates the cached count immediately
+```
+
+### US-008: Yarn `patch:` and `exec:` protocols bypass registry checks (`#2329`)
+
+AS A Yarn or npm developer
+I WANT `patch:` and `exec:` dependency specifiers (including bare `patch:` / `exec:`) treated as non-registry workspace sources
+SO THAT deps-lsp never looks them up on npmjs.org, reports false outdated warnings, or overwrites them during bulk updates.
+
+**Acceptance criteria:**
+```
+GIVEN dependencies or catalog entries in package.json, Bun catalogs, pnpm-workspace.yaml, or .yarnrc.yml using `patch:...`, `exec:...`, `patch:`, or `exec:`
+WHEN parsed, diagnosed, or planned for bulk updates
+THEN each classifies as DependencySource::Workspace with 0 Outdated diagnostics and 0 update edits
 ```
 
 ## 3. Functional Requirements
@@ -272,9 +298,11 @@ WHEN a catalog entry is outdated, deprecated, yanked, vulnerable, unknown or uns
 
 ### FR-014
 
-WHEN a catalog entry's value is a non-registry specifier (`npm:` alias, git, `file:`, `link:`, URL, placeholder) THE SYSTEM SHALL apply the classification already used for `package.json` dependencies, and WHEN it is non-scalar (object, array, number, boolean, null) THE SYSTEM SHALL skip that entry without affecting the rest of the file.
+WHEN a dependency or catalog entry's value is a non-registry specifier (`npm:` alias, git, `file:`, `link:`, `portal:`, `workspace:`, `patch:`, `exec:` — including empty-tail `"patch:"` and `"exec:"` — URL, placeholder) THE SYSTEM SHALL classify `patch:` and `exec:` alongside `workspace:` in `classify_non_registry_specifier` as `DependencySource::Workspace` before `parse_npm_alias` and semver fallback across `package.json`, Bun catalogs, `pnpm-workspace.yaml`, and `.yarnrc.yml` (emitting no outdated diagnostics and no bulk update edits, while avoiding CWE-532 unredacted path logging), and WHEN an entry is non-scalar (object, array, number, boolean, null) THE SYSTEM SHALL skip that entry without affecting the rest of the file. Yarn `builtin:` stays unclassified / deferred.
 
 **Priority**: must
+
+Change record: [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-and-patch-exec|delta, 2026-12-04]] (`#2329`).
 
 ### FR-015
 
@@ -326,27 +354,39 @@ WHEN an existing `package.json` has no `catalog`, `catalogs` or `workspaces.cata
 
 **Priority**: must
 
+### FR-023: Bun and Yarn catalog hover usage counts (`#2328`)
+
+WHEN hovering a catalog entry in `pnpm-workspace.yaml`, a catalog-declaring root `package.json` (Bun), or `.yarnrc.yml` (Yarn) THE SYSTEM SHALL resolve workspace usage counts via `CatalogUsageIndex` / `CatalogUsageCache` keyed by `(PathBuf, CatalogSource)` over `WorkspaceUsageSpec`, rendering `"**Used by** N workspace package(s)"` (or `"**Used by** at least N workspace package(s)"` when truncated, or `"Not referenced by any workspace package"` when `0` and complete):
+- `NpmManifestKind::PackageJson` → `WorkspaceUsageSpec::Direct { source: CatalogSource::PackageJson, members }` where `NpmParseResult::workspace_members` is populated via `WorkspaceMembers::from_package_json` (supporting `"workspaces": [...]` and `"workspaces": {"packages": [...]}`, bounded by `MAX_PACKAGE_GLOBS = 1000` before `PackageGlob::parse`, defaulting to empty globs when omitted so `Tally::add_manifest` still scans the root `package.json`);
+- `NpmManifestKind::PnpmWorkspace` → `WorkspaceUsageSpec::Direct { source: CatalogSource::PnpmWorkspace, members }`;
+- `NpmManifestKind::YarnRc` → `WorkspaceUsageSpec::SiblingPackageJson { root }` keeping `NpmParseResult::workspace_members == None`, computing `deps_core::FileStamp::of_path(&root.join("package.json"))` inside `spawn_blocking` (subtracted from `budget`) prior to `claim` so creating, editing, or deleting sibling `package.json` immediately invalidates the cache slot (`stale = None`), and reading `<root>/package.json` via `read_to_string_capped_no_follow` + `parse_json_checked` (degrading cleanly to empty globs on missing/malformed JSON).
+- Shadowed top-level Bun catalog entries (`site.is_top_level_package_json() && parsed.typed().top_level_catalog_shadowed`): `decorate_hover` SHALL omit the usage line (`None`) without running any workspace walk.
+
+**Priority**: must
+
+Change record: [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-and-patch-exec|delta, 2026-12-04]] (`#2328`).
+
 ## 4. Non-Functional Requirements
 
 ### NFR-SEC-001
 
-All parsing of `.yarnrc.yml` and of the extra `package.json` fields SHALL use the existing bounds: `check_yaml_bounds` for YAML, `parse_json_checked` nesting-depth for JSON, the capped read path (`fs_probe`) and `MAX_CACHED_FILE_BYTES`, the per-entry `MAX_REQUIREMENT_LEN` cap before `node_semver`, and `MAX_DEPENDENCIES_PER_DOCUMENT` shared by regular and catalog entries (CWE-400; #1483, #1490). Catalog and package names rendered into diagnostics or hover go through the existing `sanitize_invisible` / `escape_markdown` / `truncate_for_diagnostic` pipeline (#1222, #1256, #1266).
+All parsing of `.yarnrc.yml` and of the extra `package.json` fields SHALL use the existing bounds: `check_yaml_bounds` for YAML, `parse_json_checked` nesting-depth for JSON, the capped read path (`fs_probe`) and `MAX_CACHED_FILE_BYTES`, the per-entry `MAX_REQUIREMENT_LEN` cap before `node_semver`, `MAX_PACKAGE_GLOBS` (`1000`) bounding `WorkspaceMembers::from_package_json` array iteration prior to `PackageGlob::parse`, and `MAX_DEPENDENCIES_PER_DOCUMENT` shared by regular and catalog entries (CWE-400; #1483, #1490, #2328). Catalog and package names rendered into diagnostics or hover go through the existing `sanitize_invisible` / `escape_markdown` / `truncate_for_diagnostic` pipeline (#1222, #1256, #1266).
 
 ### NFR-SEC-002
 
-`Debug` for any new type that holds a raw specifier, catalog name or entry value SHALL redact via `redact_declaration_key`, as `CatalogName`/`CatalogOrigin` do (CWE-532, #1222).
+`Debug` for any new type that holds a raw specifier, catalog name or entry value SHALL redact via `redact_declaration_key`, as `CatalogName`/`CatalogOrigin` do (CWE-532, #1222); `patch:` and `exec:` specifiers map to `DependencySource::Workspace` so raw targets never touch `Path` `Debug` output or registry URLs (`#2329`).
 
 ### NFR-PERF-001
 
-A definition file SHALL be parsed at most once per file-change event (mtime-gated cache), not per request, and handlers SHALL stay non-blocking. A `package.json` with no `catalog:` reference SHALL pay no extra filesystem call (the existing fast-path string check is preserved); the four extra catalog-field reads SHALL add no perceptible latency to `didOpen` for a typical manifest.
+A definition file SHALL be parsed at most once per file-change event (mtime-gated cache), not per request, and handlers SHALL stay non-blocking. A `package.json` with no `catalog:` reference SHALL pay no extra filesystem call (the existing fast-path string check is preserved); the four extra catalog-field reads SHALL add no perceptible latency to `didOpen` for a typical manifest. For hover usage counts (`#2328`), `CatalogUsageCache` runs sibling `FileStamp::of_path` and `CatalogUsageIndex::build` inside `spawn_blocking` bounded within `CATALOG_USAGE_WAIT_BUDGET` (`budget.saturating_sub(started.elapsed())`).
 
 ### NFR-MNT-001
 
-Shared behavior SHALL live in `deps-core` or the existing `deps-npm` catalog modules and not be re-implemented per source: one JSON catalog-field reader, one YAML position parser reused by pnpm and Yarn flavors, one `CatalogOutcome` taxonomy, one resolve function. The existing `catalog.rs` and the new definition readers SHALL NOT disagree about which entries exist (single interpretation per file kind, 078 NFR-004).
+Shared behavior SHALL live in `deps-core` or the existing `deps-npm` catalog modules and not be re-implemented per source: one JSON catalog-field reader, one YAML position parser reused by pnpm and Yarn flavors, one `CatalogOutcome` taxonomy, one resolve function, and one `CatalogUsageCache` / `CatalogUsageIndex` over `WorkspaceUsageSpec`. The existing `catalog.rs` and the new definition readers SHALL NOT disagree about which entries exist (single interpretation per file kind, 078 NFR-004).
 
 ### NFR-MNT-002
 
-Type safety: definition kind is the exhaustive `CatalogSource`; catalog identity stays `CatalogId` (default distinct from a catalog literally named `default`); `CatalogSite` is extended exhaustively with no `_ =>` arm; no new stringly-typed dispatch and no `as_any()`-driven checks.
+Type safety: definition kind is the exhaustive `CatalogSource` (deriving `Hash` for `(PathBuf, CatalogSource)` usage cache keying); catalog identity stays `CatalogId` (default distinct from a catalog literally named `default`); `CatalogSite`, `WorkspaceUsageSpec`, and `UsageFingerprint` are exhaustive with no `_ =>` arm; no new stringly-typed dispatch and no `as_any()`-driven checks.
 
 ### NFR-COM-001
 
@@ -363,8 +403,9 @@ Messages for a Bun or Yarn project SHALL name the file kind involved; no message
 | Catalog definition source | Which file kind holds a catalog definition | `CatalogSource`: pnpm workspace file, Yarn rc file, package.json |
 | Catalog definition | Parsed catalogs of one definition file | source kind, file URL, catalogs keyed by `CatalogId`, defect (none / malformed / duplicate default) |
 | Catalog site | Where inside the file a catalog is declared | pnpm: `catalog:`, `catalogs.default:`, `catalogs.<name>:`; Yarn: `catalog:`, `catalogs.<name>:`; Bun: top-level `catalog`, top-level `catalogs.<name>`, `workspaces.catalog`, `workspaces.catalogs.<name>` |
-| Catalog entry | One package-to-range pair | name, specifier text, key range, version range, quoting style, classification |
+| Catalog entry | One package-to-range pair | name, specifier text, key range, version range, quoting style, classification (`DependencySource::Workspace` for `workspace:`, `patch:`, `exec:`) |
 | Catalog origin | Result of resolving a `catalog:` reference (exists today) | specifier, `CatalogId`, outcome, entry location, new: `CatalogSource` of the definition used |
+| `WorkspaceUsageSpec` / `UsageFingerprint` | Hover usage index source and cache-invalidation fingerprint (`CatalogUsageCache` keyed by `(PathBuf, CatalogSource)`) | `Direct { source, members }` (`PnpmWorkspace`, catalog-declaring `PackageJson`); `SiblingPackageJson { root }` with `FileStamp` (`YarnRc`); `NpmParseResult::top_level_catalog_shadowed` |
 
 ## 6. Edge Cases and Error Handling
 
@@ -379,7 +420,11 @@ Messages for a Bun or Yarn project SHALL name the file kind involved; no message
 | `catalog` value is not an object (`"catalog": "x"`, array) | Treated as malformed for that definition: references report the malformed outcome naming package.json; no panic |
 | `catalog` is `null` | Treated as absent (046 null rule), falls through to other definitions of the same catalog |
 | Entry value is not a string (`"react": {"version": "^18"}`, number, bool) | Entry skipped (FR-014); a reference to it reports the malformed-entry outcome |
-| Entry value is `catalog:` (recursive) or `workspace:*` or a git URL | Non-semver entry: hover only, no diagnostic, no rewrite (046 rule) |
+| Entry value is `catalog:` (recursive), `workspace:*`, `patch:...`, `exec:...` (incl. bare `patch:`/`exec:`), or a git URL | Non-registry `DependencySource`: hover only, no outdated diagnostic, no bulk update rewrite (`builtin:` remains `Registry` / deferred) |
+| Shadowed top-level Bun catalog entry hovered | Usage line omitted (`None`) without walking workspace members |
+| Bun `workspaces` omitted or object without `packages` | Empty member globs (`WorkspaceMembers::from_package_json`); root `package.json` still scanned for self-references |
+| Bun `workspaces` glob array exceeds `MAX_PACKAGE_GLOBS` (`1000`) | Array capped before `PackageGlob::parse`; `Completeness::Truncated` renders `"**Used by** at least N workspace package(s)"` |
+| Yarn `.yarnrc.yml` sibling `package.json` missing, malformed, edited, or deleted | Missing/malformed degrades cleanly to empty globs (`"Not referenced by any workspace package"`); create/edit/delete changes `FileStamp` and invalidates `CatalogUsageCache` immediately (`stale = None`) |
 | Duplicate key inside a catalog object | Last key wins at resolution (matches `serde_json` and `find_last_prop`); both occurrences are located, the earlier one gets no edit action |
 | JSONC comments or trailing commas in package.json | Handled by the existing JSONC AST; positions stay exact |
 | `.yarnrc.yml` with unrelated settings (`npmScopes`, `nodeLinker`, `npmMinimalAgeGate`) | Ignored structurally; release-age parsing unchanged |
@@ -407,6 +452,10 @@ Messages for a Bun or Yarn project SHALL name the file kind involved; no message
 | SC-007 | Resource caps: 7 MB crafted `.yarnrc.yml`, deep package.json nesting, alias bomb | peak RSS within the #1483 bounds; no panic |
 | SC-008 | Live gate against the real npm registry (project Registry Integration Gate) for one Bun and one Yarn fixture | hover, diagnostics and update action correct and recorded in `.local/testing/regressions.md` |
 | SC-009 | Both-files-open scenario for a catalog entry and its reference | exactly the FR-016 outcome, verified live |
+| SC-010 | Bun and Yarn catalog hover usage parity (`#2328`) | `"**Used by** N workspace package(s)"` / `"Not referenced by any workspace package"` matches pnpm; shadowed top-level Bun omits usage line; Yarn sibling `package.json` edit/delete invalidates cache immediately; `workspaces` array > `MAX_PACKAGE_GLOBS` truncates cleanly |
+| SC-011 | `patch:` / `exec:` protocol classification (`#2329`) | Full and empty-tail `patch:` / `exec:` classify as `DependencySource::Workspace` across `package.json`, Bun catalogs, `pnpm-workspace.yaml`, and `.yarnrc.yml`, with 0 `Outdated` diagnostics and 0 update edits |
+
+Change record: [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-and-patch-exec|delta, 2026-12-04]] (`#2328`, `#2329`).
 
 ## 8. Agent Boundaries
 
@@ -432,25 +481,27 @@ Messages for a Bun or Yarn project SHALL name the file kind involved; no message
 
 ## 9. Open Questions
 
-> [!success] All clarifications resolved (2026-12-02)
+> [!success] All clarifications resolved (2026-12-02; OQ-8 updated and OQ-9 added 2026-12-04)
 > Each default proposed by the architect was approved by the user. No `[NEEDS CLARIFICATION]` item remains.
 
 | # | Topic | Decision | Applied in |
 |---|-------|----------|------------|
 | 1 | Tie-break with several definition kinds and no deciding lock file | Lock file decides; otherwise pnpm > Yarn > Bun | FR-002, plan D-3 |
-| 2 | Bun catalog at top level and under `workspaces` | Probed live (bun 1.4.5): `workspaces.*` catalog fields, when present, replace all top-level `catalog`/`catalogs` wholesale; shadowed entries stay located (FR-015), no defect | FR-007, plan D-4 |
+| 2 | Bun catalog at top level and under `workspaces` | Probed live (bun 1.4.5): `workspaces.*` catalog fields, when present, replace all top-level `catalog`/`catalogs` wholesale; shadowed entries stay located (FR-015), no defect, and omit hover usage line (`#2328`) | FR-007, FR-023, plan D-4 |
 | 3 | Yarn `catalogs.default` | Silent synonym of `catalog:`; no duplicate-default defect | FR-008, plan D-5 |
 | 4 | In-use version attribution (`bun.lock`, `yarn.lock`) | Range-satisfies heuristic only (078 D-4); no exact attribution; no version when none satisfies | FR-017 |
 | 5 | Watched config versus restricted refresh | `package.json` not watched (pull refresh, 046 FR-007); `.yarnrc.yml` watched (`RewritesRequirements`) | FR-019, plan D-9 |
 | 6 | Nested Bun layout root | Nearest ancestor `package.json` that declares any catalog field | FR-001 |
 | 7 | Yarn rc discovery | Nearest ancestor `.yarnrc.yml` holding catalog sections; parent rc files are not merged | FR-001 |
-| 8 | Yarn protocol prefixes | No special handling; the existing non-registry classifier applies unchanged; a mishandled prefix found later becomes a follow-up issue | FR-001..FR-017 |
+| 8 | Yarn protocol prefixes | Implemented (`#2329` on `feat/2321-p2-p3-issue-batch`): `classify_non_registry_specifier` classifies `patch:` and `exec:` (including empty tails) as `DependencySource::Workspace` across `package.json`, Bun catalogs, `pnpm-workspace.yaml`, and `.yarnrc.yml`; `builtin:` remains deferred/out of scope | FR-014 |
+| 9 | Bun and Yarn catalog hover usage parity (`#2328`) | Supersedes original Out-of-Scope deferral: `CatalogUsageIndex` / `CatalogUsageCache` keyed by `(PathBuf, CatalogSource)` over `WorkspaceUsageSpec` (`Direct` for pnpm/Bun, `SiblingPackageJson` with `FileStamp` invalidation for Yarn), omitting the usage line when `top_level_catalog_shadowed` | FR-023, plan §1–§12 |
 
 ## 10. See Also
 
 - [[constitution]] — project principles
 - [[MOC-specs]] — all specifications
 - [[plan]] — technical design for this spec
+- [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-and-patch-exec|2026-12-04 delta]] — Bun/Yarn hover usage counts (`#2328`) and `patch:`/`exec:` protocol classification (`#2329`)
 - [[046-pnpm-catalogs/spec|046 pnpm catalogs]] — outcome taxonomy, totality invariant and nearest-ancestor rule reused here
 - [[078-pnpm-workspace-catalog-editing/spec|078 pnpm-workspace.yaml as a dependency file]] — YAML position parser, `CatalogEntry` origin, FR-031 de-duplication policy, CLI parity
 - [Bun catalogs](https://bun.com/docs/pm/catalogs), [Yarn catalogs](https://yarnpkg.com/features/catalogs)

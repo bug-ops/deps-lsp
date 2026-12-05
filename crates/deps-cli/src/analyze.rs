@@ -19,7 +19,7 @@ use deps_core::{
     Ecosystem, EcosystemId, GossipFindings, LicenseSource, NormalizedName, PublishTime, VersionData,
 };
 use deps_engine::classify::diff::{
-    merge_deprecations_after_fetch, merge_lookup_misses_after_fetch,
+    merge_deprecations_after_fetch, merge_lookup_misses_after_fetch, merge_quarantines_after_fetch,
 };
 use deps_engine::classify::fetch::{
     apply_fetch_outcomes, fetch_latest_versions_parallel, prepare_fetch,
@@ -464,14 +464,19 @@ pub async fn analyze_manifest(
     let fetch_failed: HashSet<NormalizedName> = fetch_result.fetch_failed.keys().cloned().collect();
 
     let mut outcomes = DependencyOutcomes::new();
-    let fetched_names: Vec<NormalizedName> = fetch_result.versions.keys().cloned().collect();
+    let completed_names: Vec<NormalizedName> = attempted_names
+        .iter()
+        .filter(|name| !fetch_failed.contains(*name))
+        .cloned()
+        .collect();
     apply_fetch_outcomes(
         &mut outcomes,
         fetch_result.yanked_versions,
         fetch_result.fetch_failed,
         collided_names,
     );
-    merge_deprecations_after_fetch(&mut outcomes, &fetched_names, fetch_result.deprecations);
+    merge_deprecations_after_fetch(&mut outcomes, &completed_names, fetch_result.deprecations);
+    merge_quarantines_after_fetch(&mut outcomes, &completed_names, fetch_result.quarantines);
     merge_lookup_misses_after_fetch(&mut outcomes, &attempted_names, fetch_result.lookup_misses);
     let cached_versions = fetch_result.versions;
     // Tier-1 license backfill (issue #660/#661 precedent): populated for native-list

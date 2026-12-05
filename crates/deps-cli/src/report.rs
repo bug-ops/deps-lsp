@@ -25,10 +25,11 @@ use std::sync::{Arc, LazyLock};
 
 /// A category a [`CheckFinding`] can be classified into.
 ///
-/// The ten `--fail-on` tokens: the seven FR-009 defines, plus [`Category::Other`] (#1733),
-/// [`Category::ShaCommentMismatch`] (#1748) and [`Category::UnknownRef`] (#1766).
+/// The eleven `--fail-on` category tokens: the seven FR-009 defines, plus [`Category::Other`] (#1733),
+/// [`Category::ShaCommentMismatch`] (#1748), [`Category::UnknownRef`] (#1766) and
+/// [`Category::Quarantined`] (#2324).
 ///
-/// `Other` covers a `generate_diagnostics` finding that matches none of the nine (an
+/// `Other` covers a `generate_diagnostics` finding that matches none of the ten specific categories (an
 /// "Unknown package", a collapsed registry-lookup failure, or a
 /// workspace-registry/offline/dependency-count notice). It is selectable via
 /// `--fail-on other` (which therefore fails any manifest without a lock file and every
@@ -79,6 +80,8 @@ pub enum Category {
     License,
     /// The registry reports the package itself as deprecated/abandoned.
     Deprecated,
+    /// The registry reports the package as quarantined (e.g. PEP 792 `quarantined`).
+    Quarantined,
     /// A `generate_diagnostics` finding that does not map to any category above.
     Other,
 }
@@ -97,6 +100,7 @@ impl Category {
             Self::UnknownRef => "unknown-ref",
             Self::License => "license",
             Self::Deprecated => "deprecated",
+            Self::Quarantined => "quarantined",
             Self::Other => "other",
         }
     }
@@ -144,6 +148,7 @@ impl Category {
             Self::Deprecated => {
                 "The registry reports the package itself as deprecated or abandoned."
             }
+            Self::Quarantined => "The registry reports the package as quarantined.",
             Self::Other => "A finding that does not map to any of the other categories.",
         }
     }
@@ -183,6 +188,7 @@ impl<'de> serde::Deserialize<'de> for Category {
             "unknown-ref" => Ok(Self::UnknownRef),
             "license" => Ok(Self::License),
             "deprecated" => Ok(Self::Deprecated),
+            "quarantined" => Ok(Self::Quarantined),
             "other" => Ok(Self::Other),
             other => Err(serde::de::Error::unknown_variant(
                 other,
@@ -196,6 +202,7 @@ impl<'de> serde::Deserialize<'de> for Category {
                     "unknown-ref",
                     "license",
                     "deprecated",
+                    "quarantined",
                     "other",
                 ],
             )),
@@ -442,8 +449,9 @@ impl FailOnPolicy {
     ///
     /// `unchecked` is additive: the explicit category tokens are used when any are present,
     /// otherwise [`Self::default_categories`] stays in force, and `unchecked` only switches the
-    /// coverage gate on. `--fail-on unchecked` therefore keeps `vulnerable,yanked,unsatisfiable`,
-    /// while `--fail-on outdated,unchecked` fails on `outdated` plus the gate.
+    /// coverage gate on. `--fail-on unchecked` therefore keeps
+    /// `vulnerable,yanked,unsatisfiable,quarantined`, while `--fail-on outdated,unchecked` fails on
+    /// `outdated` plus the gate.
     ///
     /// # Examples
     ///
@@ -525,8 +533,8 @@ impl FailOnPolicy {
         self.categories.contains(&Category::Vulnerable)
     }
 
-    /// The default policy (FR-010): `vulnerable,yanked,unsatisfiable` — the categories that
-    /// represent a broken or unsafe build, as opposed to advisory-only categories.
+    /// The default policy (FR-010): `vulnerable,yanked,unsatisfiable,quarantined` — the
+    /// categories that represent a broken or unsafe build, as opposed to advisory-only categories.
     ///
     /// # Examples
     ///
@@ -543,6 +551,7 @@ impl FailOnPolicy {
             Category::Vulnerable,
             Category::Yanked,
             Category::Unsatisfiable,
+            Category::Quarantined,
         ])
     }
 
@@ -1180,6 +1189,7 @@ const fn classify(kind: &DiagnosticKind) -> Category {
         DiagnosticKind::Unsatisfiable => Category::Unsatisfiable,
         DiagnosticKind::LicensePolicy => Category::License,
         DiagnosticKind::Deprecated => Category::Deprecated,
+        DiagnosticKind::Quarantined => Category::Quarantined,
         DiagnosticKind::MutableRefPin(_) => Category::MutableRefPin,
         DiagnosticKind::ShaCommentMismatch => Category::ShaCommentMismatch,
         DiagnosticKind::UnknownRef => Category::UnknownRef,
@@ -1227,6 +1237,7 @@ pub(crate) fn kind_for(category: Category) -> DiagnosticKind {
         Category::UnknownRef => DiagnosticKind::UnknownRef,
         Category::License => DiagnosticKind::LicensePolicy,
         Category::Deprecated => DiagnosticKind::Deprecated,
+        Category::Quarantined => DiagnosticKind::Quarantined,
         Category::Other => DiagnosticKind::Notice,
     }
 }
@@ -1265,6 +1276,7 @@ mod tests {
         assert_eq!(Category::UnknownRef.as_str(), "unknown-ref");
         assert_eq!(Category::License.as_str(), "license");
         assert_eq!(Category::Deprecated.as_str(), "deprecated");
+        assert_eq!(Category::Quarantined.as_str(), "quarantined");
         assert_eq!(Category::Other.as_str(), "other");
     }
 
@@ -1282,6 +1294,7 @@ mod tests {
             Category::UnknownRef,
             Category::License,
             Category::Deprecated,
+            Category::Quarantined,
             Category::Other,
         ] {
             let json = serde_json::to_string(&category).expect("Category must serialize");
@@ -1306,6 +1319,7 @@ mod tests {
         assert!(policy.matches(&[finding(Category::Vulnerable)]));
         assert!(policy.matches(&[finding(Category::Yanked)]));
         assert!(policy.matches(&[finding(Category::Unsatisfiable)]));
+        assert!(policy.matches(&[finding(Category::Quarantined)]));
         assert!(!policy.matches(&[finding(Category::Outdated)]));
         assert!(!policy.matches(&[finding(Category::License)]));
         assert!(!policy.matches(&[finding(Category::Deprecated)]));
@@ -1400,6 +1414,7 @@ mod tests {
             (DiagnosticKind::Unsatisfiable, Category::Unsatisfiable),
             (DiagnosticKind::LicensePolicy, Category::License),
             (DiagnosticKind::Deprecated, Category::Deprecated),
+            (DiagnosticKind::Quarantined, Category::Quarantined),
             (DiagnosticKind::Typosquat, Category::Other),
             (
                 DiagnosticKind::MutableRefPin(GitTagsPlatform::GithubActions),

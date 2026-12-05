@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-cli**: `Category::Quarantined` (`--fail-on quarantined`) is added to `FailOnPolicy::default_categories()`, so `deps-cli check` now exits 1 by default on PEP 792 quarantined PyPI packages (#2324)
+- **deps-core**: `DependencyOutcome` gains `quarantine: Option<Quarantine>`, `FetchResult` gains `quarantines`, `Registry` gains `fetch_version_catalog` (`VersionCatalog`), `DiagnosticKind` gains `Quarantined`, and `Dependency` gains `supports_single_file_rename()` (#2324, #2330)
 - **deps-core**: `Registry::{get_versions_with, get_versions_from, get_versions_from_with_demand, get_versions_within}` and the `impl_registry_versions_method!(get_versions_with)` arm are replaced by `fetch_versions(VersionQuery)`; `clippy.toml` bans direct `Registry::get_versions` calls (#2333)
 - **deps-core**: `xml_text::FieldText::{append, append_reference, is_poisoned}` are replaced by the `ElementText` builder (#2333)
 - **deps-nuget, deps-pypi, deps-dart**: `NuGetVersion`, `PypiVersion` and `DartVersion` gain a `deprecation` field (#2333)
@@ -19,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
+- **deps-pypi, deps-core, deps-cli, deps-lsp**: surface PEP 792 `quarantined` project status as a non-suppressible `Error` diagnostic (`quarantined-package`), `### Quarantined` hover section, SARIF rule, and default `deps-cli check` gate, including when `versions` is empty or resolution fails (#2324)
+- **deps-npm**: show `"Used by N workspace packages"` hover usage counts for Bun (`package.json` catalogs, respecting `workspaces.catalog` shadowing) and Yarn (`.yarnrc.yml`) catalogs alongside `pnpm-workspace.yaml` (#2328)
+- **deps-nuget**: scan and bulk-update `<PackageReference Update="..." Version="..." />` (demoting superseded same-file `Include` entries) and `VersionOverride` (attribute and `<VersionOverride>` child) (#2318, #2317)
 - **deps-npm**: Bun (`workspaces.catalog(s)`, top-level `catalog(s)`) and Yarn (`.yarnrc.yml`) catalogs are read like pnpm catalogs (#2333)
 - **deps-nuget, deps-dart, deps-pypi**: package-level deprecation diagnostics (NuGet deprecation, Dart discontinued, PyPI deprecated/archived) (#2333)
 - **deps-cli, deps-lsp**: `deps-cli update --only <patch|minor|major>` and the opt-in `code_lens.scoped_updates` scoped bulk updates (#2333)
@@ -27,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- **deps-dart**: classify wrong-typed dependency entries before charging `DependencyBudget` so invalid entries no longer displace valid dependencies at the cap (#2321)
+- **deps-npm**: treat Yarn `patch:` and `exec:` protocol specifiers as non-registry `Workspace` sources so `package.json` and `.yarnrc.yml` entries are never reported outdated or overwritten by updates (#2329)
+- **deps-nuget**: gate single-file `"Replace with X"` package renames under Central Package Management (`Directory.Packages.props` / `ManagePackageVersionsCentrally`) and refresh open projects on `Directory.Packages.props` watch events (#2330)
 - **deps-lsp**: the Swift vulnerability quick-fix test no longer queries the GitHub API, which made it fail on Windows CI (#2277)
 - **deps-lsp**: bulk edits planned before a close and reopen at the same version are refused (#2292)
 - **deps-lsp**: code actions and completion of a disk-loaded document wait for its parsing `didOpen` (#2292)

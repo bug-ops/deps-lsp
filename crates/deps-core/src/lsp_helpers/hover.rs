@@ -11,8 +11,8 @@ use crate::licenses::resolve_license_entries_for_display;
 use crate::osv::ScanOutcome;
 use crate::{
     ConcreteVersion, Dependency, Deprecation, GossipLowUsage, LicenseSource, PackageKey,
-    ProvenanceStatus, PublishTime, Registry, SupplyChainTrustSignal, TypedParseResult, Version,
-    VersionReq,
+    ProvenanceStatus, PublishTime, Quarantine, Registry, SupplyChainTrustSignal, TypedParseResult,
+    Version, VersionReq,
 };
 
 use super::diagnostics::{MAX_DIAGNOSTIC_NAME_CHARS, MAX_DIAGNOSTIC_VALUE_CHARS};
@@ -25,9 +25,9 @@ use super::diagnostics::{MAX_DIAGNOSTIC_PROSE_CHARS, MAX_VERSION_DIAGNOSTIC_CHAR
 use super::hover_markdown::{FieldKind, HoverMarkdown};
 use super::{
     AuxiliaryLookup, CooldownBlocker, CooldownPrecedence, DependencyFormatter, DiagnosticMessages,
-    EcosystemFormatter, FetchContext, HOVER_RECENT_VERSIONS, HoverProvenance,
+    EcosystemFormatter, FetchContext, HOVER_RECENT_VERSIONS, HoverProvenance, InteractiveFetch,
     InteractiveFetchRequest, LatestVerdict, LookupMiss, SiblingMatchNote, SuppressionKind,
-    VersionData, await_interactive_fetch, await_interactive_versions, cooldown_precedence,
+    VersionData, await_interactive_fetch, await_interactive_version_catalog, cooldown_precedence,
     escape_markdown, in_use_version, latest_verdict, markdown_code_span, position_in_range,
     resolve_in_use_version, resolve_scan_outcome,
 };
@@ -130,18 +130,10 @@ where
         formatter,
         FetchContext::Hover,
     );
-    let fetched = if resolvable {
-        let memoized = fetch_request.is_memoized(registry);
-        let answer = FetchedVersions::from_interactive(
-            await_interactive_versions(registry, fetch_request.clone(), freshness).await,
-        );
-        Some(if memoized {
-            answer.seen_by_the_next_request()
-        } else {
-            answer
-        })
+    let (fetched, live_quarantine, live_deprecation) = if resolvable {
+        fetch_hover_catalog(registry, &fetch_request, freshness).await
     } else {
-        None
+        (None, None, None)
     };
     let available_versions = fetched.as_ref().and_then(|f| f.live().cloned());
 
@@ -226,6 +218,9 @@ where
             vuln_keys: vuln_keys.as_ref(),
             vuln_outcome,
             suppressed,
+            resolvable,
+            live_quarantine: live_quarantine.as_ref(),
+            live_deprecation: live_deprecation.as_ref(),
         },
         now,
     );
@@ -350,10 +345,13 @@ struct PackageContext<'a, D> {
     vuln_keys: Option<&'a crate::osv::VulnKeys>,
     vuln_outcome: Option<&'a ScanOutcome>,
     suppressed: super::SuppressedKinds,
+    resolvable: bool,
+    live_quarantine: Option<&'a Quarantine>,
+    live_deprecation: Option<&'a Deprecation>,
 }
 
-/// Appends the package-level deprecation section and the per-version advisory section, minus
-/// whatever the user's per-package suppression hides.
+/// Appends the package-level quarantine/deprecation sections and the per-version advisory
+/// section, minus whatever the user's per-package suppression hides.
 fn push_package_context_hover_sections<F: DependencyFormatter>(
     markdown: &mut HoverMarkdown,
     formatter: &F,
@@ -367,10 +365,23 @@ fn push_package_context_hover_sections<F: DependencyFormatter>(
         vuln_keys,
         vuln_outcome,
         suppressed,
+        resolvable,
+        live_quarantine,
+        live_deprecation,
     } = ctx;
+    let quarantine = resolvable
+        .then(|| {
+            versions
+                .outcomes
+                .and_then(|o| o.quarantine(key.normalized()))
+        })
+        .flatten()
+        .or(live_quarantine);
+    push_quarantine_hover_section(markdown, quarantine);
     let deprecation = versions
         .outcomes
         .and_then(|o| o.deprecation(key.normalized()))
+        .or(live_deprecation)
         .filter(|_| !suppressed.contains(SuppressionKind::Deprecated));
     // Package-level context (#205) renders before per-version security advisories:
     // deprecation is a property of the package, advisories of the version.
@@ -1470,6 +1481,48 @@ const fn severity_label(severity: crate::osv::VulnSeverity) -> &'static str {
 /// Deliberately not deduped against npm's per-row `*(deprecated)*` "Recent versions"
 /// labels (S4, plan.md D6): suppressing those would require threading this finding into
 /// the version-list renderer, which takes no such parameter today.
+async fn fetch_hover_catalog<R: Registry + ?Sized>(
+    registry: &R,
+    fetch_request: &InteractiveFetchRequest<'_>,
+    freshness: crate::freshness::FreshnessSettings,
+) -> (
+    Option<FetchedVersions>,
+    Option<Quarantine>,
+    Option<Deprecation>,
+) {
+    let memoized = fetch_request.is_memoized(registry);
+    let (versions_answer, live_quarantine, live_deprecation) =
+        match await_interactive_version_catalog(registry, fetch_request.clone(), freshness).await {
+            InteractiveFetch::Live(catalog) => (
+                InteractiveFetch::Live(catalog.versions),
+                catalog.quarantine,
+                catalog.deprecation,
+            ),
+            InteractiveFetch::Degraded(reason) => (InteractiveFetch::Degraded(reason), None, None),
+        };
+    let answer = FetchedVersions::from_interactive(versions_answer);
+    let fetched = if memoized {
+        answer.seen_by_the_next_request()
+    } else {
+        answer
+    };
+    (Some(fetched), live_quarantine, live_deprecation)
+}
+
+fn push_quarantine_hover_section(markdown: &mut HoverMarkdown, quarantine: Option<&Quarantine>) {
+    let Some(quarantine) = quarantine else {
+        return;
+    };
+
+    markdown.push_static("### Quarantined\n\n");
+    markdown.push_static("This package is quarantined by the registry.");
+    markdown.push_static("\n\n");
+    if let Some(reason) = quarantine.reason.as_deref().filter(|r| !r.is_empty()) {
+        markdown.push_text(reason, FieldKind::Prose);
+        markdown.push_static("\n\n");
+    }
+}
+
 fn push_deprecation_hover_section(
     markdown: &mut HoverMarkdown,
     formatter: &dyn EcosystemFormatter,
@@ -2660,6 +2713,22 @@ mod tests {
             !markdown.as_str().contains('\u{0600}'),
             "U+0600 must be stripped from the name-shaped replacement field; got: {markdown:?}"
         );
+    }
+
+    #[test]
+    fn push_quarantine_hover_section_renders_heading_and_sanitized_reason_without_replacement() {
+        let quarantine = Quarantine {
+            reason: Some(format!("Malicious{}wheel", '\u{202e}')),
+        };
+        let mut markdown = HoverMarkdown::new();
+        push_quarantine_hover_section(&mut markdown, Some(&quarantine));
+        let hover = markdown.finish(None);
+        let rendered = hover.markdown();
+        assert!(rendered.contains("### Quarantined"));
+        assert!(rendered.contains("This package is quarantined by the registry."));
+        assert!(rendered.contains("Malicious wheel"));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains("Suggested replacement"));
     }
 
     /// `deprecation.reason` is genuine prose and stays on `FieldKind::Prose` — it must

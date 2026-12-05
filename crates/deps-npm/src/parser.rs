@@ -59,10 +59,15 @@ pub struct NpmParseResult {
     /// the default catalog twice (a top-level `catalog:` and `catalogs.default:`), which pnpm
     /// rejects for the whole workspace (spec 078 FR-030). Always `None` for a `package.json`.
     pub duplicate_default_catalog: Option<deps_core::position::Range>,
-    /// Where the workspace is rooted and which directories its `packages:` globs select, for a
-    /// parsed `pnpm-workspace.yaml` with a filesystem location (#1878). Always `None` for a
-    /// `package.json`.
+    /// Where the workspace is rooted and which directories its member globs select, for a
+    /// parsed `pnpm-workspace.yaml` or catalog-declaring `package.json` with a filesystem location
+    /// (#1878, #2328). Always `None` for `.yarnrc.yml` and for a `package.json` without catalogs.
     pub workspace_members: Option<crate::workspace_members::WorkspaceMembers>,
+    /// Whether `workspaces` in a `package.json` declares catalogs, shadowing any top-level
+    /// `catalog`/`catalogs` fields (spec 106 FR-007). Always `false` for `pnpm-workspace.yaml`
+    /// and `.yarnrc.yml`.
+    #[cfg(feature = "lsp-responses")]
+    pub(crate) top_level_catalog_shadowed: bool,
 }
 
 /// The `.npmrc`-derived registry bookkeeping of one parse, as returned by
@@ -207,6 +212,9 @@ pub fn parse_package_json_with_context(
     // Bun catalogs: a root `package.json` declaring `catalog`/`catalogs` (top-level or under
     // `workspaces`) has its entries checked as dependencies at their definition site (spec 106).
     let package_catalogs = crate::package_catalog::read(&root, ast.as_ref(), content, &line_table);
+    #[cfg(feature = "lsp-responses")]
+    let top_level_catalog_shadowed = package_catalogs.top_level_shadowed;
+    let declares_catalogs = package_catalogs.declares;
     crate::workspace::push_catalog_entries(
         &mut dependencies,
         &mut budget,
@@ -222,6 +230,13 @@ pub fn parse_package_json_with_context(
     }
     crate::native::apply_to_manifest(&mut dependencies, uri, manifest_dir.as_deref(), ctx);
 
+    let workspace_members = if declares_catalogs {
+        manifest_dir
+            .map(|dir| crate::workspace_members::WorkspaceMembers::from_package_json(dir, &root))
+    } else {
+        None
+    };
+
     Ok(NpmParseResult {
         dependencies,
         uri: uri.clone(),
@@ -231,7 +246,9 @@ pub fn parse_package_json_with_context(
         dependency_truncation: budget.truncation(),
         invalid_declarations,
         duplicate_default_catalog: None,
-        workspace_members: None,
+        workspace_members,
+        #[cfg(feature = "lsp-responses")]
+        top_level_catalog_shadowed,
     })
 }
 
@@ -267,10 +284,11 @@ pub(crate) fn resolve_dependency_sources(
     let mut blocked_registries = Vec::new();
     let mut rejected_registries = Vec::new();
     for dep in dependencies {
-        // #1202: a `git+`/`file:`/`link:`/`portal:`/`github:`/`workspace:` specifier is not a
-        // registry reference at all — `.npmrc` scope/registry resolution has no meaning for
-        // it, and applying it anyway would silently reclassify a non-registry dependency back
-        // to `Registry`/`AlternateRegistry`, sending its name to a registry over the network.
+        // #1202/#2329: a `git+`/`file:`/`link:`/`portal:`/`github:`/`workspace:`/`patch:`/`exec:`
+        // specifier is not a registry reference at all — `.npmrc` scope/registry resolution has no
+        // meaning for it, and applying it anyway would silently reclassify a non-registry
+        // dependency back to `Registry`/`AlternateRegistry`, sending its name to a registry over
+        // the network.
         let version_req = dep
             .version_req
             .as_ref()
@@ -353,11 +371,11 @@ fn parse_dependency_section(
     result
 }
 
-/// Classifies an npm dependency specifier that names a non-registry source directly (#1202) —
-/// `git+`/`git://`, `github:`/`gitlab:`/`bitbucket:`/`gist:`, bare GitHub shorthand
-/// (`owner/repo`), `file:`/`link:`/`portal:`, a bare relative/absolute local path, a direct
-/// tarball URL, and `workspace:` all bypass the registry entirely, so `.npmrc` scope/registry
-/// resolution must never run for them (see the call site in
+/// Classifies an npm dependency specifier that names a non-registry source directly
+/// (#1202, #2329) — `git+`/`git://`, `github:`/`gitlab:`/`bitbucket:`/`gist:`, bare GitHub
+/// shorthand (`owner/repo`), `file:`/`link:`/`portal:`, a bare relative/absolute local path, a
+/// direct tarball URL, and `workspace:`/`patch:`/`exec:` all bypass the registry entirely, so
+/// `.npmrc` scope/registry resolution must never run for them (see the call site in
 /// [`parse_package_json_with_context`]).
 ///
 /// Returns `None` for anything else (a plain semver range, an `npm:` alias, a dist-tag, ...),
@@ -407,7 +425,8 @@ fn classify_non_registry_specifier(value: &str) -> Option<deps_core::parser::Dep
             path: rest.to_string(),
         });
     }
-    if value.starts_with("workspace:") {
+    if value.starts_with("workspace:") || value.starts_with("patch:") || value.starts_with("exec:")
+    {
         return Some(deps_core::parser::DependencySource::Workspace);
     }
     if value.starts_with("http://") || value.starts_with("https://") {
@@ -968,6 +987,50 @@ mod tests {
         assert_eq!(
             result.dependencies[0].source,
             deps_core::parser::DependencySource::Workspace
+        );
+    }
+
+    #[test]
+    fn test_dependency_with_patch_and_exec_protocols() {
+        let json = r#"{
+  "dependencies": {
+    "patched": "patch:lodash@npm%3A4.17.21#./my.patch",
+    "gen": "exec:./gen.js",
+    "bare-patch": "patch:",
+    "bare-exec": "exec:",
+    "builtin-deferred": "builtin:node-gyp"
+  }
+}"#;
+
+        let result = parse_package_json(json, &test_uri()).unwrap();
+        let by_name = |name: &str| {
+            result
+                .dependencies
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+                .source
+                .clone()
+        };
+        assert_eq!(
+            by_name("patched"),
+            deps_core::parser::DependencySource::Workspace
+        );
+        assert_eq!(
+            by_name("gen"),
+            deps_core::parser::DependencySource::Workspace
+        );
+        assert_eq!(
+            by_name("bare-patch"),
+            deps_core::parser::DependencySource::Workspace
+        );
+        assert_eq!(
+            by_name("bare-exec"),
+            deps_core::parser::DependencySource::Workspace
+        );
+        assert_eq!(
+            by_name("builtin-deferred"),
+            deps_core::parser::DependencySource::Registry
         );
     }
 

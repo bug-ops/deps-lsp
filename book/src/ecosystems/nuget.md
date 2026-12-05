@@ -7,7 +7,9 @@ NuGet is the ecosystem with the most manifest formats `deps-lsp` supports in one
 
 - **`.csproj`/`.fsproj`/`.vbproj`** (SDK-style project files) — modern `<PackageReference
   Include="..." Version="..." />` entries, in either attribute form or nested-element form
-  (`<PackageReference Include="..."><Version>...</Version></PackageReference>`).
+  (`<PackageReference Include="..."><Version>...</Version></PackageReference>`), plus
+  `<PackageReference Update="..." Version="..." />` and Central Package Management
+  `VersionOverride="..."` / `<VersionOverride>` overrides (see [Update, Remove, and VersionOverride](#update-remove-and-versionoverride)).
 - **`Directory.Packages.props`** — .NET's **Central Package Management** file: a single
   `<PackageVersion Include="..." Version="..." />` list shared across every project in a
   repository, with individual `.csproj` files' `<PackageReference>` entries then referencing
@@ -83,6 +85,28 @@ update` lists them in the plan as `one of several per-environment constraints; r
 collapse the split`. To change one, use the per-position quick fix on that candidate. A single conditional child with no
 other candidate is read as the version.
 
+## `Update`, `Remove`, and `VersionOverride`
+
+MSBuild project files and `Directory.Packages.props` also support item updates, removals, and
+Central Package Management overrides:
+
+- **`<PackageReference Update="...">`**: when it carries a `Version`/`<Version>` or
+  `VersionOverride`/`<VersionOverride>`, `deps-nuget` checks it as a dependency. An unconditional
+  `Update` supersedes any earlier same-file `Include` for the same package (case-insensitively), so
+  that earlier `Include` is no longer checked or rewritten by updates. A conditional `Update` (or one
+  with conditional version children) marks both the still-effective entry and the `Update` entry as
+  multiple-constraint entries — each is checked individually, bulk updates leave them alone, and
+  per-position quick fixes can still edit them.
+- **Metadata-only updates, removals, and metadata blocks**: `<PackageReference Update="Foo"
+  PrivateAssets="all" />` (no version or override), `<PackageReference Remove="..." />`, and
+  elements inside `<ItemDefinitionGroup>` or `<Target>` without `Include`/`Update` are ignored
+  without emitting invalid-declaration notices.
+- **`VersionOverride` (Central Package Management)**: both the `VersionOverride="..."` attribute
+  and `<VersionOverride>` child elements are supported on `<PackageReference>` (and
+  `<PackageVersion>`). An unconditional `VersionOverride` masks `Version`/`<Version>` on the same
+  item. When conditional `<VersionOverride>` children appear alongside `Version`/`<Version>` without
+  an unconditional override, every candidate is checked and marked as a multiple-constraint entry.
+
 ## Deprecated Packages
 
 nuget.org lets an author mark a package version deprecated. When the latest version of a package carries
@@ -91,9 +115,20 @@ that mark, `deps-lsp` shows the [package deprecation diagnostic](../cross-ecosys
 text combines the registry's `reasons` (`Legacy` reads "legacy package", `CriticalBugs` reads "critical
 bugs"; `Other` and unknown values add no text) with the author's message.
 
-When the author names an alternate package, a `Replace with <package>` quick fix renames the dependency.
-It is offered for nuget.org packages only: a private feed's deprecation is still reported, but its alternate package is
-never offered as a rename target. The data comes from the registration hive, so a feed
+When the author names an alternate package, hover displays `Suggested replacement: <package>`, and
+a `Replace with <package>` quick fix renames the dependency in place. That quick fix is offered
+only for `nuget.org` packages under **direct** version management (`<PackageReference>` without
+Central Package Management, `packages.config`, or a project/props file that sets
+`<ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>`):
+
+- A private feed's deprecation is still reported, but its alternate package is never offered as a
+  rename target.
+- Under **Central Package Management** (`Directory.Packages.props`, or a project governed by
+  `<ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>` declared locally or
+  inherited from `Directory.Packages.props`), the `Replace with <package>` quick fix is suppressed
+  so a single-file rename cannot leave `.csproj` and `Directory.Packages.props` out of sync
+  (`NU1010`). Hover still shows `Suggested replacement: <package>`, while the `Cmd+.` footer is
+  omitted when no code actions apply. The data comes from the registration hive, so a feed
 without `RegistrationsBaseUrl`, or a failed registration request, gives no finding while the version
 list stays intact. Detection does not depend on `freshness.enabled`; with freshness disabled, hover therefore walks the
 registration hive twice (once for deprecation, once for unlisted versions).

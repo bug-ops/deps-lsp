@@ -19,7 +19,7 @@ use deps_core::ResolvedVersionsMap;
 use deps_core::policy_config::FetchConcurrency;
 use deps_core::policy_config::FetchTimeout;
 use deps_engine::classify::diff::{
-    merge_deprecations_after_fetch, merge_lookup_misses_after_fetch,
+    merge_deprecations_after_fetch, merge_lookup_misses_after_fetch, merge_quarantines_after_fetch,
 };
 use deps_engine::classify::fetch::{
     DepSources, FailureSummary, FetchResult, apply_fetch_outcomes, fetch_latest_versions_parallel,
@@ -245,11 +245,15 @@ pub(crate) fn merge_registry_fetch_result(
     } = fetched;
     if let Some(mut doc) = state.documents.get_mut(uri) {
         doc.signals.registry_baseline.record(requested);
-        // Captured before `fetch_result.versions` is consumed below: every name
-        // successfully fetched this round, used by the S1 deprecation-clearing
-        // loop further down to distinguish "fetched and clean" from "not fetched
-        // this round" — only the former may clear a stale finding.
-        let fetched_names: Vec<NormalizedName> = fetch_result.versions.keys().cloned().collect();
+        // Captured before `fetch_result.versions` and `fetch_result.fetch_failed` are consumed
+        // below: every attempted name whose fetch actually completed (including `"versions": []`
+        // packages, excluding `fetch_failed`), so clean re-fetches clear stale findings while
+        // transient failures preserve them (#2324).
+        let completed_names: Vec<NormalizedName> = attempted_names
+            .iter()
+            .filter(|name| !fetch_result.fetch_failed.contains_key(*name))
+            .cloned()
+            .collect();
         for (name, version) in fetch_result.versions {
             doc.signals.cached_versions.insert(name, version);
         }
@@ -265,8 +269,13 @@ pub(crate) fn merge_registry_fetch_result(
         );
         merge_deprecations_after_fetch(
             &mut doc.signals.outcomes,
-            &fetched_names,
+            &completed_names,
             fetch_result.deprecations,
+        );
+        merge_quarantines_after_fetch(
+            &mut doc.signals.outcomes,
+            &completed_names,
+            fetch_result.quarantines,
         );
         merge_lookup_misses_after_fetch(
             &mut doc.signals.outcomes,

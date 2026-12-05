@@ -226,11 +226,13 @@ sibling is classified as such instead of defaulting to `registry.npmjs.org` — 
 `git+ssh://`/`git+https://`/`git://` URLs, a bare HTTPS URL to a known git host
 (GitHub/GitLab/Bitbucket) ending in `.git`, `github:`/`gitlab:`/`bitbucket:`/`gist:`
 shorthand (`owner/repo[#ref]`), a direct tarball URL, `file:`/`link:`/`portal:`-prefixed and
-bare local paths (`./`, `../`, `~/`, or a Windows drive letter), and `workspace:` protocol
-dependencies. A dependency resolved this way is never sent to the registry, drops its
-public-registry hover link, and is excluded from OSV vulnerability scanning against the
-public package name — matching the treatment Cargo already gives a `git =`/`path =`
-dependency (resolves #1202).
+bare local paths (`./`, `../`, `~/`, or a Windows drive letter), and `workspace:`, Yarn Berry
+`patch:` (e.g. `patch:lodash@npm%3A4.17.21#./my.patch`), and `exec:` (e.g. `exec:./gen.js`) protocol
+dependencies (including bare `patch:` / `exec:`). A dependency resolved this way is never sent to
+the registry, is never reported as outdated or rewritten by updates (`deps-cli update`, code lens,
+or per-line update actions), drops its public-registry hover link, and is excluded from OSV
+vulnerability scanning against the public package name — matching the treatment Cargo already gives
+a `git =`/`path =` dependency (resolves #1202, #2329).
 
 ## `npm:` Alias Resolution
 
@@ -362,7 +364,13 @@ error.
 
 **Editing the definition.** Open the definition file (`.yarnrc.yml` or the root `package.json`) and every
 registry-resolvable entry gets inlay hints, diagnostics, hover, completion and update code actions on
-its own version text. One edit updates every member that references the entry, and `deps-cli update`
+its own version text. Hovering an active entry also shows `Used by N workspace packages` (or
+`Not referenced by any workspace package`), using the root `package.json`'s `workspaces` globs for
+Bun and the sibling `package.json`'s `workspaces` globs for Yarn (`.yarnrc.yml`), with the same
+bounded walk and 30-second cache as [pnpm](#pnpm-overrides-and-catalog-usage). For Bun, when
+`workspaces.catalog` or `workspaces.catalogs` shadows top-level `catalog`/`catalogs` entries, hover
+omits the usage line on the shadowed top-level entries because no `catalog:` reference resolves
+against them. One edit updates every member that references the entry, and `deps-cli update`
 rewrites only the definition file.
 
 The fail-closed rule from [pnpm Catalogs](#pnpm-catalogs) applies unchanged: a reference that does not
@@ -374,8 +382,7 @@ names that file, never `pnpm-workspace.yaml`.
 **Known limitations**:
 - A `catalog:` value inside Bun's `overrides` is not resolved.
 - Like any manifest, a definition file tracks at most `MAX_DEPENDENCIES_PER_DOCUMENT` (5000) catalog entries; Bun's four `package.json` sites share that cap, and entries beyond it are not checked.
-- The "Used by N packages" hover on a catalog entry and the pnpm-only duplicate-default-catalog error
-  exist for `pnpm-workspace.yaml` only.
+- The pnpm-only duplicate-default-catalog error exists for `pnpm-workspace.yaml` only.
 - `.yarnrc.yml` catalog values with a protocol prefix are not given special treatment.
 - Bun's in-use version comes from the text `bun.lock`, Yarn's from `yarn.lock`, and both use the
   range-satisfies heuristic: no version is shown when none of the locked versions satisfies the entry.
@@ -457,7 +464,7 @@ nesting limits as for other YAML manifests apply.
 
 Entries of the `overrides:` section in `pnpm-workspace.yaml` are dependencies like catalog entries: they get hints, diagnostics and update actions, and `deps-cli check` and `update` treat them as targets. A selector key such as `bar>foo@<2` (parent chain, then `name@range`) is split by pnpm's rule: a `>` separates parents only when it does not follow a space, `|` or `@`, so `axios@>=0.8.1 <0.28.0` stays one selector. Values `-`, `$ref` and `catalog:` produce no dependency. **Known limitation**: when the lock file holds a single version of an override target that does not satisfy the override range, that version is shown as is.
 
-Hovering a catalog entry shows `Used by N workspace packages`. The count comes from a bounded walk of the `packages:` globs (no `..`, absolute paths or symlinks, `node_modules`, `target`, `dist`, `vendor` and dot directories skipped; at most 20,000 directory entries, 1,000 `package.json` files, 1 MiB per manifest and 2 seconds). When a bound is reached the hover says `at least N`. The result is cached for 30 seconds and refreshed in the background, so hover never waits for a stale index.
+Hovering an active catalog entry in `pnpm-workspace.yaml`, `.yarnrc.yml`, or a Bun root `package.json` shows `Used by N workspace packages` (or `Not referenced by any workspace package`). The count comes from a bounded walk of the workspace member globs (`packages:` in `pnpm-workspace.yaml`, or `workspaces` in the root/sibling `package.json`; no `..`, absolute paths or symlinks, `node_modules`, `target`, `dist`, `vendor` and dot directories skipped; at most 20,000 directory entries, 1,000 `package.json` files, 1 MiB per manifest and 2 seconds). When a bound is reached the hover says `Used by at least N workspace packages`. Shadowed top-level Bun catalog entries omit the line. The result is cached for 30 seconds and refreshed in the background, so hover never waits for a stale index.
 
 ## Package Name Validation
 

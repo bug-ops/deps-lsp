@@ -637,6 +637,9 @@ fn commit_open_fetch_result(
         for (name, d) in fetch_result.deprecations {
             outcomes.set_deprecation(name, d);
         }
+        for (name, q) in fetch_result.quarantines {
+            outcomes.set_quarantine(name, q);
+        }
         for (name, v) in fetch_result.yanked_versions {
             outcomes.set_yanked(name, v);
         }

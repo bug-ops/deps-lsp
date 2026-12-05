@@ -472,7 +472,7 @@ fn offered_replacement_name<'a>(
     versions: VersionData<'a>,
     formatter: &dyn EcosystemFormatter,
 ) -> Option<&'a str> {
-    if !formatter.supports_package_rename() {
+    if !formatter.supports_package_rename() || !dep.supports_single_file_rename() {
         return None;
     }
     let key = PackageKey::new(dep.name(), formatter);

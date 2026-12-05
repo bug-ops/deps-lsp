@@ -158,6 +158,7 @@ impl SuppressedKinds {
             // advisories (#1960, `push_vulnerability_diagnostics`).
             DiagnosticKind::FlaggedLatest
             | DiagnosticKind::UnverifiedLatest
+            | DiagnosticKind::Quarantined
             | DiagnosticKind::AdvisoryOverflow
             | DiagnosticKind::AdvisoryExempted
             | DiagnosticKind::Unsatisfiable

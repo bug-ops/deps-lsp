@@ -6,9 +6,8 @@
 //! cache reconciliation (`preserve_cache`, `drop_cache_for_forced_refetch`) stays in `deps-lsp`
 //! since it mutates `DocumentState` fields these functions never touch.
 
-use deps_core::Deprecation;
-use deps_core::NormalizedName;
 use deps_core::lsp_helpers::{DependencyOutcomes, LookupMiss};
+use deps_core::{Deprecation, NormalizedName, Quarantine};
 use std::collections::HashMap;
 
 /// Merges a partial fetch's #205 deprecation findings into `outcomes`' deprecation channel
@@ -59,6 +58,26 @@ pub fn merge_deprecations_after_fetch(
     for name in fetched_names {
         if let Some(deprecation) = fetched_deprecations.remove(name) {
             outcomes.set_deprecation(name.clone(), deprecation);
+        }
+    }
+}
+
+/// Merges a partial fetch's quarantine findings (#2324) into `outcomes`' quarantine channel.
+///
+/// Keyed by `completed_names` (`attempted_names` minus `fetch_failed`) so an empty-versions
+/// quarantined project (`versions: []`) is still recorded and an `"active"` re-fetch clears
+/// the stale finding, while a transient `fetch_failed` leaves the prior quarantine intact.
+pub fn merge_quarantines_after_fetch(
+    outcomes: &mut DependencyOutcomes,
+    completed_names: &[NormalizedName],
+    mut fetched_quarantines: HashMap<NormalizedName, Quarantine>,
+) {
+    for name in completed_names {
+        outcomes.clear_quarantine(name);
+    }
+    for name in completed_names {
+        if let Some(quarantine) = fetched_quarantines.remove(name) {
+            outcomes.set_quarantine(name.clone(), quarantine);
         }
     }
 }
@@ -260,6 +279,50 @@ mod tests {
         assert_eq!(
             outcomes.lookup_miss(&name("vendor/a")),
             Some(LookupMiss::NoComparableVersions)
+        );
+    }
+
+    #[test]
+    fn test_merge_quarantines_after_fetch_sets_clears_and_retains() {
+        let mut outcomes = DependencyOutcomes::new();
+        outcomes.set_quarantine(
+            name("untouched"),
+            Quarantine {
+                reason: Some("old".to_owned()),
+            },
+        );
+        outcomes.set_quarantine(
+            name("recovered"),
+            Quarantine {
+                reason: Some("cleared".to_owned()),
+            },
+        );
+
+        let mut fetched = HashMap::new();
+        fetched.insert(
+            name("newly-quarantined"),
+            Quarantine {
+                reason: Some("bad".to_owned()),
+            },
+        );
+        merge_quarantines_after_fetch(
+            &mut outcomes,
+            &[name("recovered"), name("newly-quarantined")],
+            fetched,
+        );
+
+        assert_eq!(
+            outcomes.quarantine(&name("untouched")),
+            Some(&Quarantine {
+                reason: Some("old".to_owned()),
+            })
+        );
+        assert_eq!(outcomes.quarantine(&name("recovered")), None);
+        assert_eq!(
+            outcomes.quarantine(&name("newly-quarantined")),
+            Some(&Quarantine {
+                reason: Some("bad".to_owned()),
+            })
         );
     }
 }

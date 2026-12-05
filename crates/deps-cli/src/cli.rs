@@ -72,15 +72,15 @@ pub struct CheckArgs {
 
     /// Comma-separated categories that make the run exit with code 1: `outdated`, `yanked`,
     /// `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch`, `unknown-ref`,
-    /// `license`, `deprecated`, `other`.
-    /// Defaults to `vulnerable,yanked,unsatisfiable` when omitted (FR-010); an explicit
+    /// `license`, `deprecated`, `quarantined`, `other`.
+    /// Defaults to `vulnerable,yanked,unsatisfiable,quarantined` when omitted (FR-010); an explicit
     /// value replaces that default. `sha-comment-mismatch` selects SHA pins whose version
     /// comment is not confirmed by the repository's tag index. `unknown-ref` selects tag pins
     /// whose ref is neither a published tag nor a branch of the repository (a full release
     /// no tag matches, or a partial tag such as `v40` that is not a branch either); branch
     /// existence is probed against the GitHub/GitLab API, so set `GITHUB_TOKEN`/`GITLAB_TOKEN`
     /// in CI to avoid probes being skipped on the anonymous rate budget. `other`
-    /// covers every finding matching none of the nine specific categories, including informational notices:
+    /// covers every finding matching none of the ten specific categories, including informational notices:
     /// offline, skipped lookups for manifests without a lock file, unresolved GitLab hosts,
     /// dependency-ceiling and registry-fetch failures. It therefore fails any manifest
     /// without a lock file and every `--offline` run.
@@ -92,7 +92,7 @@ pub struct CheckArgs {
     /// though some already carry advisories), or when vulnerability scanning is disabled in
     /// the config. It adds to the
     /// categories rather than replacing them: `--fail-on unchecked` keeps the default
-    /// `vulnerable,yanked,unsatisfiable`, and `--fail-on outdated,unchecked` fails on `outdated`
+    /// `vulnerable,yanked,unsatisfiable,quarantined`, and `--fail-on outdated,unchecked` fails on `outdated`
     /// plus the gate. It cannot be combined with `--offline`, which checks nothing (exit 2).
     #[arg(long, value_delimiter = ',')]
     pub fail_on: Vec<FailOnToken>,

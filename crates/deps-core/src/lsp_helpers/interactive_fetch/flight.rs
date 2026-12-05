@@ -11,12 +11,14 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
+#[cfg(test)]
+use super::SharedVersions;
 use super::attempt::{AttemptBudget, Attempted, InteractiveFetchError};
 use super::key::{LookupKey, LookupKind};
 use super::memo::Decision;
 use super::{
-    InteractiveFetch, InteractiveFetchGate, InteractiveFetchRequest, NoLiveList, SharedVersions,
-    log_skipped, now,
+    InteractiveFetch, InteractiveFetchGate, InteractiveFetchRequest, NoLiveList,
+    SharedVersionCatalog, log_skipped, now,
 };
 use crate::freshness::FreshnessSettings;
 use crate::registry::PublishTimeDemand;
@@ -75,7 +77,7 @@ impl FlightKey {
 /// What a leader hands its followers.
 #[derive(Clone)]
 pub(super) enum FlightResult {
-    Live(SharedVersions),
+    Live(SharedVersionCatalog),
     /// The leader got no live list. A follower reports it as unverified: only the request that
     /// received a registry error itself may fail open (the memo replay rule, OQ-5).
     Failed,
@@ -84,23 +86,26 @@ pub(super) enum FlightResult {
 impl std::fmt::Debug for FlightResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Live(list) => f.debug_tuple("Live").field(&list.len()).finish(),
+            Self::Live(catalog) => f
+                .debug_tuple("Live")
+                .field(&catalog.versions.len())
+                .finish(),
             Self::Failed => f.write_str("Failed"),
         }
     }
 }
 
 impl FlightResult {
-    fn of(result: &InteractiveFetch<SharedVersions>) -> Self {
+    fn of(result: &InteractiveFetch<SharedVersionCatalog>) -> Self {
         match result {
-            InteractiveFetch::Live(list) => Self::Live(Arc::clone(list)),
+            InteractiveFetch::Live(catalog) => Self::Live(catalog.clone()),
             InteractiveFetch::Degraded(_) => Self::Failed,
         }
     }
 
-    fn into_fetch(self) -> InteractiveFetch<SharedVersions> {
+    fn into_fetch(self) -> InteractiveFetch<SharedVersionCatalog> {
         match self {
-            Self::Live(list) => InteractiveFetch::Live(list),
+            Self::Live(catalog) => InteractiveFetch::Live(catalog),
             Self::Failed => InteractiveFetch::Degraded(NoLiveList::Unverified),
         }
     }
@@ -147,6 +152,7 @@ async fn follow(follower: Follower<FlightResult>, deadline: Instant) -> Followed
 /// Awaits a version list for `request`, sharing one registry poll between concurrent callers.
 ///
 /// `fetch` is polled at most once, and only if this request becomes the leader.
+#[cfg(test)]
 pub(super) async fn await_shared<E: InteractiveFetchError>(
     gate: &InteractiveFetchGate,
     lookup: Arc<LookupKey>,
@@ -154,6 +160,33 @@ pub(super) async fn await_shared<E: InteractiveFetchError>(
     request: &InteractiveFetchRequest<'_>,
     shape: ListShape,
 ) -> InteractiveFetch<SharedVersions> {
+    await_shared_catalog(
+        gate,
+        lookup,
+        async move {
+            fetch.await.map(|versions| SharedVersionCatalog {
+                versions,
+                quarantine: None,
+                deprecation: None,
+            })
+        },
+        request,
+        shape,
+    )
+    .await
+    .map_live(|catalog| catalog.versions)
+}
+
+/// Awaits a version catalog for `request`, sharing one registry poll between concurrent callers.
+///
+/// `fetch` is polled at most once, and only if this request becomes the leader.
+pub(super) async fn await_shared_catalog<E: InteractiveFetchError>(
+    gate: &InteractiveFetchGate,
+    lookup: Arc<LookupKey>,
+    fetch: impl Future<Output = Result<SharedVersionCatalog, E>>,
+    request: &InteractiveFetchRequest<'_>,
+    shape: ListShape,
+) -> InteractiveFetch<SharedVersionCatalog> {
     let admitted = match gate.admit_request(&lookup, request) {
         Ok(admitted) => admitted,
         Err(kind) => return InteractiveFetch::Degraded(kind),
@@ -202,15 +235,15 @@ pub(super) async fn await_shared<E: InteractiveFetchError>(
 
 /// What a leader ended with.
 enum Led {
-    Answered(InteractiveFetch<SharedVersions>),
+    Answered(InteractiveFetch<SharedVersionCatalog>),
     /// The leader's own result is not an answer for followers: the endpoint's breaker refused
     /// the poll, or the attempt began with too little budget for its failure to mean anything.
-    Unanswered(InteractiveFetch<SharedVersions>),
+    Unanswered(InteractiveFetch<SharedVersionCatalog>),
 }
 
 async fn lead<E: InteractiveFetchError>(
     gate: &InteractiveFetchGate,
-    fetch: impl Future<Output = Result<SharedVersions, E>>,
+    fetch: impl Future<Output = Result<SharedVersionCatalog, E>>,
     deadline: Instant,
     lookup: &Arc<LookupKey>,
     request: &InteractiveFetchRequest<'_>,

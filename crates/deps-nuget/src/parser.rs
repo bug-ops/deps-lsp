@@ -27,7 +27,7 @@
 //! compile and produce garbage ranges. `test_attribute_byte_range_matches_source_bytes`
 //! guards against that regression.
 
-use crate::types::NuGetDependency;
+use crate::types::{NuGetDependency, PackageManagement};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::position::Range;
 use deps_core::xml_text::{ElementText, FieldText};
@@ -76,6 +76,9 @@ pub struct NuGetParseResult {
     /// Package elements that name no package (#2181), read by
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
+    /// Value of `<ManagePackageVersionsCentrally>` in this manifest (`None` if omitted or
+    /// unparseable).
+    pub(crate) manage_package_versions_centrally: Option<bool>,
 }
 
 deps_core::impl_parse_result!(
@@ -111,7 +114,16 @@ pub fn parse_project_file(content: &str, doc_uri: &Url) -> Result<NuGetParseResu
 ///
 /// Same as [`parse_project_file`].
 pub fn parse_directory_packages_props(content: &str, doc_uri: &Url) -> Result<NuGetParseResult> {
-    parse_reference_elements(content, doc_uri, "PackageVersion")
+    let mut result = parse_reference_elements(content, doc_uri, "PackageVersion")?;
+    let management = if result.manage_package_versions_centrally == Some(false) {
+        PackageManagement::Direct
+    } else {
+        PackageManagement::Central
+    };
+    for dep in &mut result.dependencies {
+        dep.management = management;
+    }
+    Ok(result)
 }
 
 /// Parses a legacy `packages.config` file, extracting `package` entries.
@@ -169,6 +181,7 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
         rejected_registries: Vec::new(),
         dependency_truncation: budget.truncation(),
         invalid_declarations,
+        manage_package_versions_centrally: None,
     })
 }
 
@@ -235,36 +248,54 @@ fn parse_package_element(
         source: deps_core::parser::DependencySource::Registry,
         feed_route: None,
         rewrite_restriction: None,
+        management: PackageManagement::Direct,
     })
 }
 
 /// Accumulator for a single `PackageReference`/`PackageVersion` entry being parsed.
 #[derive(Default)]
 struct DepAccum {
-    name: Option<String>,
-    name_span: (usize, usize),
-    version: Option<String>,
-    version_span: (usize, usize),
+    include: Option<(String, (usize, usize))>,
+    update: Option<(String, (usize, usize))>,
+    has_remove: bool,
+    /// True inside `<ItemDefinitionGroup>` or `<Target>`, suppressing `MissingCoordinate` when
+    /// nameless.
+    in_metadata_scope: bool,
+    has_condition: bool,
+    version: Option<(String, (usize, usize))>,
     /// The `<Version>` children; they take precedence over the `Version` attribute.
     version_children: VersionChildren,
-    /// The `<Version>` child that is currently open.
-    open_version: Option<OpenVersionChild>,
-    /// The element amends, removes or defines metadata for items declared elsewhere
-    /// (`Update`/`Remove`, `ItemDefinitionGroup`, `Target`), so it legitimately carries no
-    /// `Include`.
-    amends_item: bool,
+    version_override: Option<(String, (usize, usize))>,
+    /// The `<VersionOverride>` children; unconditional overrides mask `Version` / `<Version>`.
+    version_override_children: VersionChildren,
+    /// The `<Version>` or `<VersionOverride>` child that is currently open.
+    open_child: Option<OpenChild>,
     /// Byte span of the element's tag name, anchoring a notice about a nameless element.
     element_span: (usize, usize),
 }
 
-/// How one `<Version>` child closed.
+/// Which version-carrying child element is currently open inside a `PackageReference`/`PackageVersion`.
+enum OpenChild {
+    Version(OpenVersionChild),
+    VersionOverride(OpenVersionChild),
+}
+
+impl OpenChild {
+    fn text_mut(&mut self) -> &mut OpenVersionChild {
+        match self {
+            Self::Version(inner) | Self::VersionOverride(inner) => inner,
+        }
+    }
+}
+
+/// How one `<Version>` or `<VersionOverride>` child closed.
 enum ChildOutcome {
     Text(FieldText),
     Empty,
     Undecodable,
 }
 
-/// A `<Version>` child between its opening and closing tag.
+/// A `<Version>` or `<VersionOverride>` child between its opening and closing tag.
 struct OpenVersionChild {
     text: ElementText,
     conditional: bool,
@@ -288,17 +319,23 @@ impl OpenVersionChild {
     }
 }
 
-/// What an item's `<Version>` element children add up to, in document order.
+/// What an item's `<Version>` or `<VersionOverride>` element children add up to, in document order.
 #[derive(Default)]
 struct VersionChildren {
     any_conditional: bool,
+    has_unconditional: bool,
     outcomes: Vec<ChildOutcome>,
 }
 
 impl VersionChildren {
     fn record(&mut self, conditional: bool, outcome: ChildOutcome) {
         self.any_conditional |= conditional;
+        self.has_unconditional |= !conditional;
         self.outcomes.push(outcome);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.outcomes.is_empty()
     }
 }
 
@@ -348,12 +385,25 @@ fn has_condition(e: &BytesStart<'_>) -> bool {
         .any(|attr| attr.key.local_name().as_ref() == "Condition")
 }
 
+enum ItemAction {
+    Include {
+        name: String,
+        name_span: (usize, usize),
+    },
+    Update {
+        name: String,
+        name_span: (usize, usize),
+    },
+}
+
 /// Collects what the elements of one MSBuild file declare, under the shared budget.
 struct Collected<'a> {
     content: &'a str,
     line_table: &'a LineOffsetTable,
     tag_name: &'a str,
     dependencies: Vec<NuGetDependency>,
+    /// Indices in `self.dependencies` of still-effective items per case-folded NuGet package name.
+    active_by_name: std::collections::HashMap<String, Vec<usize>>,
     invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: deps_core::DependencyBudget,
     /// Separate from `budget`, so a notice never displaces a dependency.
@@ -362,23 +412,223 @@ struct Collected<'a> {
 
 impl Collected<'_> {
     fn push(&mut self, accum: DepAccum) {
-        if accum.name.is_none() {
-            if !accum.amends_item && self.invalid_budget.allow() {
-                self.invalid_declarations.push(nameless_element(
-                    self.content,
-                    self.line_table,
-                    accum.element_span,
-                    self.tag_name,
-                ));
-            }
+        if accum.has_remove {
             return;
         }
-        for dep in finalize_dep(self.content, self.line_table, accum) {
-            if self.budget.allow() {
-                self.dependencies.push(dep);
+        let action = match (accum.include, accum.update) {
+            (Some((name, name_span)), _) => ItemAction::Include { name, name_span },
+            (None, Some((name, name_span))) => ItemAction::Update { name, name_span },
+            (None, None) => {
+                if !accum.in_metadata_scope && self.invalid_budget.allow() {
+                    self.invalid_declarations.push(nameless_element(
+                        self.content,
+                        self.line_table,
+                        accum.element_span,
+                        self.tag_name,
+                    ));
+                }
+                return;
+            }
+        };
+
+        let no_version_or_override = accum.version.is_none()
+            && accum.version_children.is_empty()
+            && accum.version_override.is_none()
+            && accum.version_override_children.is_empty();
+        if matches!(action, ItemAction::Update { .. }) && no_version_or_override {
+            return;
+        }
+
+        let unconditional_override =
+            accum.version_override.is_some() || accum.version_override_children.has_unconditional;
+        let is_unconditional_update = !accum.has_condition
+            && if unconditional_override {
+                !accum.version_override_children.any_conditional
+            } else {
+                accum.version_override_children.is_empty()
+                    && !accum.version_children.any_conditional
+            };
+
+        let (fields, force_multiple_constraints) = if unconditional_override {
+            (
+                combine_version(accum.version_override, accum.version_override_children),
+                false,
+            )
+        } else if !accum.version_override_children.is_empty() {
+            let mut fields = Vec::new();
+            if accum.version.is_some() || !accum.version_children.is_empty() {
+                fields.extend(combine_version(accum.version, accum.version_children));
+            }
+            fields.extend(combine_version(None, accum.version_override_children));
+            (fields, true)
+        } else {
+            (
+                combine_version(accum.version, accum.version_children),
+                false,
+            )
+        };
+
+        match action {
+            ItemAction::Include { name, name_span } => {
+                let key = name.to_lowercase();
+                let deps = finalize_dep(
+                    self.content,
+                    self.line_table,
+                    &name,
+                    name_span,
+                    fields,
+                    force_multiple_constraints,
+                );
+                let active = self.active_by_name.entry(key).or_default();
+                for dep in deps {
+                    if self.budget.allow() {
+                        active.push(self.dependencies.len());
+                        self.dependencies.push(dep);
+                    }
+                }
+            }
+            ItemAction::Update { name, name_span } => {
+                let key = name.to_lowercase();
+                let mut deps = finalize_dep(
+                    self.content,
+                    self.line_table,
+                    &name,
+                    name_span,
+                    fields,
+                    force_multiple_constraints,
+                );
+                if is_unconditional_update {
+                    if let Some(prior_indices) = self.active_by_name.remove(&key) {
+                        for idx in prior_indices {
+                            if let Some(dep) = self.dependencies.get_mut(idx) {
+                                dep.rewrite_restriction =
+                                    Some(deps_core::RewriteRestriction::VersionSelector);
+                            }
+                        }
+                    }
+                    let active = self.active_by_name.entry(key).or_default();
+                    for dep in deps {
+                        if self.budget.allow() {
+                            active.push(self.dependencies.len());
+                            self.dependencies.push(dep);
+                        }
+                    }
+                } else {
+                    let active = self.active_by_name.entry(key).or_default();
+                    for &idx in active.iter() {
+                        if let Some(dep) = self.dependencies.get_mut(idx) {
+                            dep.rewrite_restriction =
+                                Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
+                        }
+                    }
+                    for dep in &mut deps {
+                        dep.rewrite_restriction =
+                            Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
+                    }
+                    for dep in deps {
+                        if self.budget.allow() {
+                            active.push(self.dependencies.len());
+                            self.dependencies.push(dep);
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+fn parse_msbuild_bool(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Tracks `<ManagePackageVersionsCentrally>` elements inside `<PropertyGroup>` blocks.
+#[derive(Default)]
+struct CpmPropertyTracker {
+    property_group_depth: usize,
+    open: Option<ElementText>,
+    value: Option<bool>,
+}
+
+impl CpmPropertyTracker {
+    fn on_empty(&mut self, tag: &str) {
+        if self.property_group_depth > 0 && tag == "ManagePackageVersionsCentrally" {
+            self.value = None;
+        }
+    }
+
+    fn on_start(&mut self, tag: &str) {
+        if tag == "PropertyGroup" {
+            self.property_group_depth += 1;
+        } else if self.property_group_depth > 0 && tag == "ManagePackageVersionsCentrally" {
+            self.open = Some(ElementText::open());
+        }
+    }
+
+    fn on_text(&mut self, content: &str, raw: &str) {
+        if let Some(open) = self.open.as_mut() {
+            open.push_fragment(content, raw, &decode_text(raw));
+        }
+    }
+
+    fn on_cdata(&mut self, content: &str, raw: &str) {
+        if let Some(open) = self.open.as_mut() {
+            open.push_fragment(content, raw, raw);
+        }
+    }
+
+    fn on_general_ref(&mut self, raw: &str, start: usize, end: usize) {
+        if let Some(open) = self.open.as_mut() {
+            open.push_reference(raw, start, end);
+        }
+    }
+
+    fn on_end(&mut self, tag: &str) {
+        if tag == "PropertyGroup" {
+            self.property_group_depth = self.property_group_depth.saturating_sub(1);
+        } else if tag == "ManagePackageVersionsCentrally"
+            && let Some(open) = self.open.take()
+        {
+            self.value = match open.close() {
+                Some(Ok(field)) => parse_msbuild_bool(&field.into_value()),
+                Some(Err(_)) | None => None,
+            };
+        }
+    }
+}
+
+/// Extracts `<ManagePackageVersionsCentrally>` from a `Directory.Packages.props` file;
+/// returns `None` if omitted, unparseable, or malformed XML.
+pub(crate) fn parse_manage_package_versions_centrally(content: &str) -> Option<bool> {
+    let mut reader = Reader::from_str(content);
+    reader.config_mut().trim_text(true);
+    let mut tracker = CpmPropertyTracker::default();
+
+    loop {
+        let text_pos = reader.buffer_position();
+        let event = reader.read_event().ok()?;
+        match event {
+            Event::Empty(ref e) => tracker.on_empty(e.local_name().as_ref()),
+            Event::Start(ref e) => tracker.on_start(e.local_name().as_ref()),
+            Event::Text(ref e) => tracker.on_text(content, e.trim()),
+            Event::CData(ref e) => tracker.on_cdata(content, e.trim()),
+            Event::GeneralRef(ref e) => {
+                let end = reader.buffer_position() as usize;
+                tracker.on_general_ref(e.as_ref(), text_pos as usize, end);
+            }
+            Event::End(ref e) => tracker.on_end(e.local_name().as_ref()),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    tracker.value
 }
 
 fn parse_reference_elements(
@@ -392,11 +642,13 @@ fn parse_reference_elements(
 
     let mut current: Option<DepAccum> = None;
     let mut metadata_depth = 0usize;
+    let mut cpm_tracker = CpmPropertyTracker::default();
     let mut collected = Collected {
         content,
         line_table: &line_table,
         tag_name,
         dependencies: Vec::new(),
+        active_by_name: std::collections::HashMap::new(),
         invalid_declarations: Vec::new(),
         budget: deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT),
         invalid_budget: deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT),
@@ -410,48 +662,71 @@ fn parse_reference_elements(
 
         match event {
             Event::Empty(ref e) => {
-                if e.local_name().as_ref() == tag_name {
+                let local = e.local_name();
+                if local.as_ref() == tag_name {
                     let mut accum = accum_from_attrs(content, e);
-                    accum.amends_item |= metadata_depth > 0;
+                    accum.in_metadata_scope |= metadata_depth > 0;
                     collected.push(accum);
-                } else if let Some(accum) = current.as_mut()
-                    && e.local_name().as_ref() == "Version"
-                {
-                    accum
-                        .version_children
-                        .record(has_condition(e), ChildOutcome::Empty);
+                } else if let Some(accum) = current.as_mut() {
+                    match local.as_ref() {
+                        "Version" => accum
+                            .version_children
+                            .record(has_condition(e), ChildOutcome::Empty),
+                        "VersionOverride" => accum
+                            .version_override_children
+                            .record(has_condition(e), ChildOutcome::Empty),
+                        _ => {}
+                    }
+                } else {
+                    cpm_tracker.on_empty(local.as_ref());
                 }
             }
             Event::Start(ref e) => {
-                if is_metadata_scope(e.local_name().as_ref()) {
+                let local = e.local_name();
+                if is_metadata_scope(local.as_ref()) {
                     metadata_depth += 1;
                 }
-                if e.local_name().as_ref() == tag_name {
+                if local.as_ref() == tag_name {
                     let mut accum = accum_from_attrs(content, e);
-                    accum.amends_item |= metadata_depth > 0;
+                    accum.in_metadata_scope |= metadata_depth > 0;
                     current = Some(accum);
-                } else if let Some(accum) = current.as_mut()
-                    && e.local_name().as_ref() == "Version"
-                {
-                    accum.open_version = Some(OpenVersionChild::new(e));
+                } else if let Some(accum) = current.as_mut() {
+                    match local.as_ref() {
+                        "Version" => {
+                            accum.open_child = Some(OpenChild::Version(OpenVersionChild::new(e)));
+                        }
+                        "VersionOverride" => {
+                            accum.open_child =
+                                Some(OpenChild::VersionOverride(OpenVersionChild::new(e)));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    cpm_tracker.on_start(local.as_ref());
                 }
             }
             Event::Text(ref e) => {
+                let raw = e.trim();
                 if let Some(open) = open_version_child(&mut current) {
-                    let raw = e.trim();
                     open.text.push_fragment(content, raw, &decode_text(raw));
+                } else {
+                    cpm_tracker.on_text(content, raw);
                 }
             }
             Event::CData(ref e) => {
+                let raw = e.trim();
                 if let Some(open) = open_version_child(&mut current) {
-                    let raw = e.trim();
                     open.text.push_fragment(content, raw, raw);
+                } else {
+                    cpm_tracker.on_cdata(content, raw);
                 }
             }
             Event::GeneralRef(ref e) => {
+                let end = reader.buffer_position() as usize;
                 if let Some(open) = open_version_child(&mut current) {
-                    let end = reader.buffer_position() as usize;
                     open.text.push_reference(e.as_ref(), text_pos as usize, end);
+                } else {
+                    cpm_tracker.on_general_ref(e.as_ref(), text_pos as usize, end);
                 }
             }
             Event::End(ref e) => {
@@ -459,16 +734,32 @@ fn parse_reference_elements(
                 if is_metadata_scope(local.as_ref()) {
                     metadata_depth = metadata_depth.saturating_sub(1);
                 }
-                if local.as_ref() == "Version"
-                    && let Some(accum) = current.as_mut()
-                    && let Some(open) = accum.open_version.take()
-                {
-                    let (conditional, outcome) = open.close();
-                    accum.version_children.record(conditional, outcome);
-                } else if local.as_ref() == tag_name
-                    && let Some(accum) = current.take()
-                {
-                    collected.push(accum);
+                if let Some(accum) = current.as_mut() {
+                    match local.as_ref() {
+                        "Version" if matches!(accum.open_child, Some(OpenChild::Version(_))) => {
+                            if let Some(OpenChild::Version(open)) = accum.open_child.take() {
+                                let (conditional, outcome) = open.close();
+                                accum.version_children.record(conditional, outcome);
+                            }
+                        }
+                        "VersionOverride"
+                            if matches!(accum.open_child, Some(OpenChild::VersionOverride(_))) =>
+                        {
+                            if let Some(OpenChild::VersionOverride(open)) = accum.open_child.take()
+                            {
+                                let (conditional, outcome) = open.close();
+                                accum.version_override_children.record(conditional, outcome);
+                            }
+                        }
+                        _ if local.as_ref() == tag_name => {
+                            if let Some(accum) = current.take() {
+                                collected.push(accum);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    cpm_tracker.on_end(local.as_ref());
                 }
             }
             Event::Eof => break,
@@ -484,11 +775,12 @@ fn parse_reference_elements(
         rejected_registries: Vec::new(),
         dependency_truncation: collected.budget.truncation(),
         invalid_declarations: collected.invalid_declarations,
+        manage_package_versions_centrally: cpm_tracker.value,
     })
 }
 
 fn open_version_child(current: &mut Option<DepAccum>) -> Option<&mut OpenVersionChild> {
-    current.as_mut()?.open_version.as_mut()
+    Some(current.as_mut()?.open_child.as_mut()?.text_mut())
 }
 
 fn accum_from_attrs(content: &str, e: &BytesStart<'_>) -> DepAccum {
@@ -499,14 +791,31 @@ fn accum_from_attrs(content: &str, e: &BytesStart<'_>) -> DepAccum {
     for attr in e.attributes().flatten() {
         match attr.key.local_name().as_ref() {
             "Include" => {
-                accum.name_span = attribute_byte_range(content, &attr.value);
-                accum.name = Some(decode_attr_value(&attr.value));
+                accum.include = Some((
+                    decode_attr_value(&attr.value),
+                    attribute_byte_range(content, &attr.value),
+                ));
             }
+            "Update" => {
+                accum.update = Some((
+                    decode_attr_value(&attr.value),
+                    attribute_byte_range(content, &attr.value),
+                ));
+            }
+            "Remove" => accum.has_remove = true,
+            "Condition" => accum.has_condition = true,
             "Version" => {
-                accum.version_span = attribute_byte_range(content, &attr.value);
-                accum.version = Some(decode_attr_value(&attr.value));
+                accum.version = Some((
+                    decode_attr_value(&attr.value),
+                    attribute_byte_range(content, &attr.value),
+                ));
             }
-            "Update" | "Remove" => accum.amends_item = true,
+            "VersionOverride" => {
+                accum.version_override = Some((
+                    decode_attr_value(&attr.value),
+                    attribute_byte_range(content, &attr.value),
+                ));
+            }
             _ => {}
         }
     }
@@ -538,19 +847,16 @@ fn nameless_element(
 fn finalize_dep(
     content: &str,
     line_table: &LineOffsetTable,
-    accum: DepAccum,
+    name: &str,
+    name_span: (usize, usize),
+    fields: Vec<VersionField>,
+    force_multiple_constraints: bool,
 ) -> Vec<NuGetDependency> {
-    let Some(name) = accum.name else {
-        return Vec::new();
-    };
-    let name_range = span_to_range(content, line_table, accum.name_span);
-    let resolved: Vec<(Option<String>, Option<Range>)> = combine_version(
-        accum.version.map(|value| (value, accum.version_span)),
-        accum.version_children,
-    )
-    .into_iter()
-    .map(|field| resolve_version_field(content, line_table, field))
-    .collect();
+    let name_range = span_to_range(content, line_table, name_span);
+    let resolved: Vec<(Option<String>, Option<Range>)> = fields
+        .into_iter()
+        .map(|field| resolve_version_field(content, line_table, field))
+        .collect();
     let any_unresolved = resolved.iter().any(|(version, _)| version.is_none());
     let usable = resolved
         .into_iter()
@@ -558,19 +864,20 @@ fn finalize_dep(
     let unresolved = any_unresolved.then_some((None, None));
 
     let candidates: Vec<_> = usable.chain(unresolved).collect();
-    let rewrite_restriction =
-        (candidates.len() > 1).then_some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
+    let rewrite_restriction = (force_multiple_constraints || candidates.len() > 1)
+        .then_some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
 
     candidates
         .into_iter()
         .map(|(version_requirement, version_range)| NuGetDependency {
-            name: name.as_str().into(),
+            name: name.into(),
             name_range,
             version_requirement: version_requirement.map(Into::into),
             version_range,
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
             rewrite_restriction,
+            management: PackageManagement::Direct,
         })
         .collect()
 }
@@ -1494,7 +1801,7 @@ mod tests {
     #[test]
     fn test_package_elements_without_a_name_are_reported_but_amending_ones_are_not() {
         let result = parse_project_file(
-            "<Project><ItemGroup><PackageReference Version=\"1\" /><PackageReference Update=\"A\" Version=\"1\" /></ItemGroup></Project>",
+            "<Project><ItemGroup><PackageReference Version=\"1\" /><PackageReference Remove=\"A\" /><PackageReference Update=\"B\" PrivateAssets=\"all\" /></ItemGroup></Project>",
             &deps_core::test_util::test_uri("/p/a.csproj"),
         )
         .unwrap();
@@ -1531,5 +1838,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reported(&result), []);
+    }
+
+    #[test]
+    fn test_version_override_child_unconditional_and_conditional_precedence() {
+        let xml = r#"<Project><ItemGroup>
+  <PackageReference Include="Alpha" Version="1.0.0"><VersionOverride>2.0.0</VersionOverride></PackageReference>
+  <PackageReference Include="Beta" Version="1.0.0">
+    <VersionOverride Condition="A">2.0.0</VersionOverride>
+    <VersionOverride>3.0.0</VersionOverride>
+  </PackageReference>
+</ItemGroup></Project>"#;
+        let res = parse_project_file(xml, &test_uri()).unwrap();
+        assert_eq!(res.dependencies.len(), 3);
+        assert_eq!(
+            res.dependencies[0]
+                .version_requirement
+                .as_ref()
+                .map(deps_core::VersionReq::as_str),
+            Some("2.0.0")
+        );
+        assert!(res.dependencies[0].rewrite_restriction.is_none());
+        assert_eq!(
+            res.dependencies[1]
+                .version_requirement
+                .as_ref()
+                .map(deps_core::VersionReq::as_str),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            res.dependencies[2]
+                .version_requirement
+                .as_ref()
+                .map(deps_core::VersionReq::as_str),
+            Some("3.0.0")
+        );
+        assert_eq!(
+            res.dependencies[1].rewrite_restriction,
+            Some(deps_core::RewriteRestriction::OneOfMultipleConstraints)
+        );
+        assert_eq!(
+            res.dependencies[2].rewrite_restriction,
+            Some(deps_core::RewriteRestriction::OneOfMultipleConstraints)
+        );
+    }
+
+    #[test]
+    fn test_manage_package_versions_centrally_case_and_whitespace() {
+        assert_eq!(
+            parse_manage_package_versions_centrally(
+                "<Project><PropertyGroup><ManagePackageVersionsCentrally> TrUe </ManagePackageVersionsCentrally></PropertyGroup></Project>"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_manage_package_versions_centrally(
+                "<Project><PropertyGroup><ManagePackageVersionsCentrally>\n  FALSE\t</ManagePackageVersionsCentrally></PropertyGroup></Project>"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            parse_manage_package_versions_centrally("<Project><ItemGroup /></Project>"),
+            None
+        );
+        assert_eq!(
+            parse_manage_package_versions_centrally("<Project attr=\"unclosed"),
+            None
+        );
     }
 }

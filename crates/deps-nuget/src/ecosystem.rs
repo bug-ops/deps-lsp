@@ -48,6 +48,7 @@ use crate::registry::NuGetRegistry;
 use crate::registry::NuGetRoute;
 #[cfg(feature = "lsp-responses")]
 use crate::types::NuGetDependency;
+use crate::types::PackageManagement;
 
 #[cfg(feature = "lsp-responses")]
 mod lsp;
@@ -66,6 +67,7 @@ pub struct NuGetEcosystem {
     formatter: NuGetFormatter,
     lockfile_provider: Arc<NuGetLockParser>,
     context: NuGetParseContext,
+    cpm_cache: deps_core::MtimeFileCache<Option<bool>>,
 }
 
 impl NuGetEcosystem {
@@ -91,6 +93,10 @@ impl NuGetEcosystem {
             formatter: NuGetFormatter,
             lockfile_provider: Arc::new(NuGetLockParser),
             context,
+            cpm_cache: deps_core::MtimeFileCache::new(
+                deps_core::DEFAULT_MAX_CACHED_FILES,
+                "nuget cpm",
+            ),
         }
     }
 
@@ -119,6 +125,47 @@ impl NuGetEcosystem {
     #[cfg(feature = "lsp-responses")]
     fn with_registry(registry: NuGetRegistry) -> Self {
         Self::with_context(Arc::new(registry), NuGetParseContext::default())
+    }
+
+    fn resolve_management(
+        &self,
+        kind: NuGetManifestKind,
+        local_cpm: Option<bool>,
+        project_dir: Option<&std::path::Path>,
+    ) -> PackageManagement {
+        match kind {
+            NuGetManifestKind::PackagesConfig => PackageManagement::Direct,
+            NuGetManifestKind::DirectoryPackagesProps => {
+                if local_cpm == Some(false) {
+                    PackageManagement::Direct
+                } else {
+                    PackageManagement::Central
+                }
+            }
+            NuGetManifestKind::ProjectFile => match local_cpm {
+                Some(true) => PackageManagement::Central,
+                Some(false) => PackageManagement::Direct,
+                None => {
+                    let Some(dir) = project_dir else {
+                        return PackageManagement::Direct;
+                    };
+                    for ancestor in deps_core::fs_probe::config_ancestors(dir) {
+                        let candidate = ancestor.join("Directory.Packages.props");
+                        if let Some(cached) = self.cpm_cache.get_or_parse(
+                            &candidate,
+                            crate::parser::parse_manage_package_versions_centrally,
+                        ) {
+                            return if *cached == Some(true) {
+                                PackageManagement::Central
+                            } else {
+                                PackageManagement::Direct
+                            };
+                        }
+                    }
+                    PackageManagement::Direct
+                }
+            },
+        }
     }
 
     /// Dispatches to the manifest-kind-specific parser based on the URI's basename.
@@ -189,6 +236,15 @@ impl EcosystemBase for NuGetEcosystem {
         // `NuGetLockParser::locate_lockfile` is what actually finds them, independent of
         // this list, via its own directory scan.
         &["packages.lock.json", "packages.*.lock.json"]
+    }
+
+    fn watched_configs(&self) -> &[deps_core::WatchedConfig] {
+        const WATCHED: &[deps_core::WatchedConfig] = &[deps_core::WatchedConfig::new(
+            "Directory.Packages.props",
+            deps_core::WatchedConfigEffect::RewritesRequirements,
+            deps_core::ConfigReach::Subtree,
+        )];
+        WATCHED
     }
 
     fn registry(&self) -> Arc<dyn Registry> {
@@ -262,19 +318,25 @@ impl TypedEcosystem for NuGetEcosystem {
             // (#1090) so a non-`file:` scheme or remote-host URI falls back the same way,
             // instead of silently walking a real ancestor directory derived from an
             // unguarded `to_file_path`.
-            let config = deps_core::lockfile::resolve_manifest_file_path(uri)
-                .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-                .map_or_default(|dir| {
-                    crate::config::resolve_with_context(
-                        &dir,
-                        &self.context.config_cache,
-                        &self.context.policy,
-                        self.context.user_profile_config.as_ref(),
-                        &self.context.user_profile_sources,
-                    )
-                });
+            let project_dir = deps_core::lockfile::resolve_manifest_file_path(uri)
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+            let management = self.resolve_management(
+                NuGetManifestKind::from_uri(uri),
+                result.manage_package_versions_centrally,
+                project_dir.as_deref(),
+            );
+            let config = project_dir.map_or_default(|dir| {
+                crate::config::resolve_with_context(
+                    &dir,
+                    &self.context.config_cache,
+                    &self.context.policy,
+                    self.context.user_profile_config.as_ref(),
+                    &self.context.user_profile_sources,
+                )
+            });
 
             for dep in &mut result.dependencies {
+                dep.management = management;
                 (dep.source, dep.feed_route) = config.resolve_for(&dep.name);
                 // #965: a plain chain can carry more than one independently blocked source, so
                 // every classification `blocked_class_for` finds becomes its own diagnostic.
@@ -981,6 +1043,7 @@ mod tests {
                 source,
                 feed_route: None,
                 rewrite_restriction: None,
+                management: PackageManagement::Direct,
             }
         }
 
@@ -1021,6 +1084,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             let results = eco
@@ -1079,6 +1143,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             let results = eco
@@ -1107,6 +1172,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             let results = eco
@@ -1155,6 +1221,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             let results = eco
@@ -1207,6 +1274,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             let results = eco
@@ -1302,6 +1370,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             let results = eco
@@ -1356,6 +1425,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
 
             // The alternate occurrence resolves deterministically without network: its index was
@@ -2548,6 +2618,7 @@ mod tests {
                 source: DependencySource::Registry,
                 feed_route: None,
                 rewrite_restriction: None,
+                management: PackageManagement::Direct,
             };
             let parse_result = NuGetParseResult {
                 dependencies: vec![dep],
@@ -2557,6 +2628,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
             let position = Position::new(0, 1);
             let freshness = deps_core::FreshnessSettings::default();
@@ -2609,6 +2681,7 @@ mod tests {
                 rejected_registries: Vec::new(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                manage_package_versions_centrally: None,
             };
             // #919: `detect_completion_context`'s literal-span guard requires `version_range`'s
             // slice of `content` to actually match `dep_with_source`'s declared

@@ -785,6 +785,7 @@ mod tests {
             source: DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            management: crate::types::PackageManagement::Direct,
         };
         assert_eq!(dep.source(), DependencySource::Registry);
 
@@ -1141,6 +1142,7 @@ mod tests {
             source: DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            management: crate::types::PackageManagement::Direct,
         };
 
         let advisory = Arc::new(
@@ -1264,6 +1266,7 @@ mod tests {
             source: DependencySource::Registry,
             feed_route,
             rewrite_restriction: None,
+            management: crate::types::PackageManagement::Direct,
         };
         let f = NuGetFormatter;
         for (route, expected) in [

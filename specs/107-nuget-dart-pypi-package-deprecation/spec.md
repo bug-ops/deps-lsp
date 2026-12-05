@@ -13,7 +13,7 @@ tags:
   - pypi
   - priority/p2
 created: 2026-12-02
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
   - "[[011-deprecation-replacement-diagnostics/spec|011 Deprecation/abandoned diagnostics]]"
@@ -24,10 +24,10 @@ related:
 
 > [!info] Metadata
 > **Author**: continuous-improvement research cycle, 2026-12-02 (finding; unfinished scope of shipped #205 / spec 011)
-> **Issue**: #2308
-> **Branch**: suggested `feat/2308-nuget-dart-pypi-deprecation`
+> **Issue**: #2308 (shipped in PR #2333); extended by #2324 and #2330 (branch `feat/2321-p2-p3-issue-batch`)
+> **Branch**: `feat/2321-p2-p3-issue-batch`
 > **Type**: enhancement, P2, cross-ecosystem parity gap
-> **Clarifications**: all 9 resolved 2026-12-02 (section 9); MOC row added.
+> **Clarifications**: all 9 original clarifications resolved 2026-12-02; OQ-2 and CPM single-file scope updated 2026-12-04 (section 9); MOC row updated.
 
 ## 1. Overview
 
@@ -49,14 +49,15 @@ Reference projects: Version Lens 1.30.0 (2026-10-21) shows deprecation for Compo
 
 ### Goal
 
-A dependency on a NuGet, Dart or PyPI package that its registry marks deprecated, discontinued or archived gets the same warning diagnostic, hover `### Deprecated` section and (only where the registry names a structured successor) "Replace with X" quick fix as npm and Composer, with severity from `diagnostics.deprecated_severity` and suppression via `diagnostics.suppress` / `diagnostics.ignore`.
+A dependency on a NuGet, Dart or PyPI package that its registry marks deprecated, discontinued or archived gets the same warning diagnostic, hover `### Deprecated` section and (only where the registry names a structured successor and single-file rename is safe) "Replace with X" quick fix as npm and Composer, with severity from `diagnostics.deprecated_severity` and suppression via `diagnostics.suppress` / `diagnostics.ignore`. A PyPI package whose PEP 792 status is `quarantined` gets a first-class, non-suppressible `Error` diagnostic (`DiagnosticKind::Quarantined`, `"quarantined-package"`), `### Quarantined` hover section, and default `deps-cli check` failure (`Category::Quarantined`), never emitted as `Deprecated` and never offering a replacement rename.
 
 ### Out of Scope
 
 - Cargo, Go, Bundler, Maven, Gradle, Swift, Deno, GitHub Actions, GitLab CI and pre-commit: no registry-native package-level signal verified here.
 - Transitive dependency deprecation (direct manifest dependencies only, as in 011).
 - A "Replace with X" action for any signal that names a successor only in free text (typosquatting rule, see 011 and the book).
-- PyPI `quarantined` status as a deprecation (it is a malware/security signal, see Open Questions).
+- Multi-file NuGet Central Package Management `WorkspaceEdit` rename across `Directory.Packages.props` and every referencing `.csproj`/`.fsproj`/`.vbproj`, `Directory.Build.props` `<ManagePackageVersionsCentrally>` inheritance, and MSBuild `<Import>` evaluation (deferred beyond single-file CPM gating `#2330`).
+- Treating PyPI `quarantined` status as a `Deprecation` (it is a malware/security signal handled via `DiagnosticKind::Quarantined` / `Quarantine`, see FR-013 and Open Questions).
 - Per-version NuGet deprecation shown for a version other than the resolved latest pick (011 semantics: the finding derives from the resolved pick).
 - Surfacing deps.dev `DEPRECATED` findings (evaluated as an alternative in the plan; not implemented here).
 - Any change to the yanked/`RemovalStatus` semantics.
@@ -117,11 +118,11 @@ SO THAT a free-text message can never rewrite my manifest to an attacker-chosen 
 
 **Acceptance criteria:**
 ```
-GIVEN NuGet alternatePackage.id or Dart replacedBy naming a valid package name
+GIVEN Dart replacedBy or NuGet alternatePackage.id on a PackageManagement::Direct manifest naming a valid package name
 WHEN code actions are requested on the deprecation diagnostic
 THEN a QUICKFIX "Replace with <name>" rewrites only the dependency name range
-GIVEN PyPI (no structured successor field) or a NuGet/Dart entry without one
-THEN no replace action is offered
+GIVEN PyPI (no structured successor field), a NuGet/Dart entry without one, or NuGet PackageManagement::Central (CPM)
+THEN no single-file replace action is offered (under CPM, hover retains "Suggested replacement: <name>" prose)
 ```
 
 ### US-005: Consistency and control
@@ -135,6 +136,37 @@ SO THAT no ecosystem behaves as a special case.
 GIVEN diagnostics.deprecated_severity = error, or diagnostics.suppress/ignore covering the package
 WHEN diagnostics are generated for NuGet, Dart and PyPI manifests
 THEN severity and suppression behave exactly as for npm and Composer
+```
+
+### US-006: PyPI quarantined project error (`#2324`)
+
+AS A Python developer or CI operator
+I WANT a PyPI package marked PEP 792 `quarantined` to fail as a non-suppressible `Error` finding even when it has no published versions
+SO THAT removed malware or compromised packages never fail silently or hide behind per-package suppression or fallback indexes.
+
+**Acceptance criteria:**
+```
+GIVEN a PyPI Simple API response with "project-status": {"status": "quarantined", "reason": "..."} (including "versions": [])
+WHEN diagnostics, hover, or `deps-cli check` run
+THEN DiagnosticKind::Quarantined ("quarantined-package", Severity::Error) is emitted (never Deprecated) and is immune to diagnostics.suppress / diagnostics.ignore
+  AND hover renders a ### Quarantined section with the sanitized reason and no Suggested replacement
+  AND default `deps-cli check` (FailOnPolicy::default_categories()) exits with code 1 while `--fail-on vulnerable` or `--fail-on deprecated` ignore it
+  AND an earlier chained index hop reporting quarantined is never masked by a subsequent active fallback hop
+```
+
+### US-007: NuGet CPM single-file rename gating (`#2330`)
+
+AS A .NET developer using Central Package Management (`Directory.Packages.props`)
+I WANT single-file `"Replace with <name>"` quick-fixes suppressed when renaming one manifest alone would desync `Directory.Packages.props` and `.csproj`
+SO THAT a deprecation quick-fix never breaks a centrally managed solution.
+
+**Acceptance criteria:**
+```
+GIVEN a NuGet manifest under PackageManagement::Central (Directory.Packages.props without ManagePackageVersionsCentrally=false, or a project file with local ManagePackageVersionsCentrally=true or inheriting it from ancestor Directory.Packages.props)
+WHEN a deprecated package has a valid alternatePackage.id
+THEN no single-file "Replace with <name>" code action is offered and CMD_DOT_FOOTER is omitted when rename was the sole quick-fix
+  AND hover preserves "Suggested replacement: <name>" prose inside ### Deprecated
+  AND toggling ManagePackageVersionsCentrally in Directory.Packages.props triggers workspace/diagnostic/refresh for open project files even on an empty DependencyDiff
 ```
 
 ## 3. Functional Requirements
@@ -165,7 +197,7 @@ THE SYSTEM SHALL populate `Deprecation::replacement` only from a structured regi
 
 ### FR-005
 
-WHEN a `Deprecation` carries a replacement that passes `EcosystemFormatter::validate_package_name` for NuGet or Dart THE SYSTEM SHALL offer the existing "Replace with X" quick fix, by overriding `supports_package_rename()` to `true` for those two formatters only.
+WHEN a `Deprecation` carries a replacement that passes `EcosystemFormatter::validate_package_name` for NuGet or Dart AND `dep.supports_single_file_rename()` returns `true` THE SYSTEM SHALL offer the existing "Replace with X" quick fix (`supports_package_rename()` overridden to `true` for those two formatters only, gated per declaration by `Dependency::supports_single_file_rename()`).
 
 **Priority**: must
 
@@ -211,6 +243,29 @@ THE SYSTEM SHALL update the book's "Package Deprecation Diagnostics" ecosystem t
 
 **Priority**: should
 
+### FR-013: PyPI PEP 792 `quarantined` status (`#2324`)
+
+WHEN a PyPI Simple API response carries `project-status.status` = `"quarantined"` (`Pep792Status::Quarantined`) THE SYSTEM SHALL expose `deps_core::Quarantine { reason }` (`reason` trimmed when non-empty, `None` when absent/whitespace, no `replacement` field) via `Registry::fetch_version_catalog` (`VersionCatalog`) and `Version::quarantine()`, without emitting a `Deprecation`. Project-level quarantine SHALL survive `"versions": []`, `LookupMiss::NoComparableVersions`, `diff.version_changed`, and transient `fetch_failed` via `PackageOutcome::quarantine` -> `FetchResult::quarantines` -> `merge_quarantines_after_fetch` (keyed on `completed_names` = `attempted_names` minus `fetch_failed`) -> `DependencyOutcome::quarantine`, and SHALL clear only when a subsequent completed fetch returns a non-quarantined status such as `"active"`.
+
+On a chained PyPI index (`PypiRegistry::get_catalog_chained`), a hop returning `catalog.quarantine.is_some()` SHALL halt the chain immediately even when `catalog.versions.is_empty()` so later fallback hops cannot mask the quarantine signal. Pre-cache rule `apply_quarantined_rule` (gated by `formatter.can_resolve_source(&dep.source())`) SHALL emit `DiagnosticKind::Quarantined` (`QUARANTINED_DIAGNOSTIC_CODE` = `"quarantined-package"`, `Severity::Error`), orthogonal to `Outdated`, `Yanked`, `Deprecated`, and `CMD_DOT_FOOTER`, and immune to `SuppressedKinds::hides` and `RemovalStatus::Yanked`. Interactive hover (`await_interactive_version_catalog` / `fetch_hover_catalog`) SHALL render `### Quarantined` (`"This package is quarantined by the registry."` + `FieldKind::Prose` reason, no replacement link), and `deps-cli` SHALL map `DiagnosticKind::Quarantined` to `Category::Quarantined` (`"quarantined"`), include `Category::Quarantined` in `FailOnPolicy::default_categories()`, and emit SARIF rule id `"quarantined-package"`.
+
+**Priority**: must
+
+Change record: [[107-nuget-dart-pypi-package-deprecation/changes/archive/2026-12-04-quarantine-and-cpm-rename-gating|delta, 2026-12-04]].
+
+### FR-014: NuGet CPM single-file rename gating (`#2330`)
+
+THE SYSTEM SHALL provide `Dependency::supports_single_file_rename(&self) -> bool` (default `true`), checked alongside `formatter.supports_package_rename()` in `offered_replacement_name`, and track `PackageManagement { Direct, Central }` on `NuGetDependency`:
+- `packages.config` → `PackageManagement::Direct`;
+- `Directory.Packages.props` → `PackageManagement::Direct` when `<ManagePackageVersionsCentrally>` parses as `false`, else `PackageManagement::Central`;
+- Project files (`.csproj`/`.fsproj`/`.vbproj`) → local `<ManagePackageVersionsCentrally>` (`true` → `Central`, `false` → `Direct`) overrides nearest ancestor `Directory.Packages.props` (`CpmCache` over `MtimeFileCache<Option<bool>>` up to `config_ancestors`, `Some(true)` → `Central`, else `Direct`; non-`file:` URIs inspect only the local property without disk probing).
+
+WHEN `!dep.supports_single_file_rename()` (`PackageManagement::Central`), `offered_replacement_name` SHALL return `None` (suppressing `"Replace with <name>"` quick-fixes and omitting `CMD_DOT_FOOTER` when rename was the sole quick-fix via `code_actions_offered`), while hover SHALL preserve `"Suggested replacement: <name>"` prose inside `### Deprecated`. `NuGetEcosystem::watched_configs()` SHALL watch `"Directory.Packages.props"` (`WatchedConfigEffect::RewritesRequirements`, `ConfigReach::Subtree`) so edits trigger `commit_parsed_document` replacement of `DocumentState` and `workspace/diagnostic/refresh` on open project documents even when `DependencyDiff` is empty.
+
+**Priority**: must
+
+Change record: [[107-nuget-dart-pypi-package-deprecation/changes/archive/2026-12-04-quarantine-and-cpm-rename-gating|delta, 2026-12-04]].
+
 ## 4. Non-Functional Requirements
 
 ### NFR-PERF-001
@@ -223,11 +278,11 @@ NuGet detection SHALL add no request beyond the registration-index walk already 
 
 ### NFR-SEC-001
 
-Registry-supplied `message`, `reason` and replacement text SHALL pass the existing sanitizers (`sanitize_advisory_text_for_diagnostic`, `sanitize_and_truncate_for_diagnostic`); parsing SHALL use `parse_json_checked` (depth and size limits), and NuGet registration pages SHALL stay inside the `TrustedPrefix` (#795 S2).
+Registry-supplied `message`, `reason` and replacement text SHALL pass the existing sanitizers (`sanitize_advisory_text_for_diagnostic`, `sanitize_and_truncate_for_diagnostic`); `Quarantine::reason` SHALL pass `sanitize_advisory_text_for_diagnostic` in diagnostics and `FieldKind::Prose` sanitization in hover (with no `replacement` field). Parsing SHALL use `parse_json_checked` (depth and size limits), and NuGet registration pages SHALL stay inside the `TrustedPrefix` (#795 S2).
 
 ### NFR-SEC-002
 
-The replacement name SHALL be validated by `validate_package_name` before being offered, and the edit SHALL apply only where the name-span guard in `build_replacement_action` matches the declared name.
+The replacement name SHALL be validated by `validate_package_name` before being offered, the edit SHALL apply only where the name-span guard in `build_replacement_action` matches the declared name, and NuGet CPM declarations (`!dep.supports_single_file_rename()`) SHALL never emit a single-file rename edit.
 
 ### NFR-USE-001
 
@@ -239,16 +294,19 @@ A malformed deprecation payload (wrong JSON type, empty strings, unknown enum va
 
 ### NFR-MNT-001
 
-All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all arm that hides a new variant) except wire-facing enums that must map unknown server values; those use `#[serde(other)]` into an explicit `Unknown` variant that is matched explicitly.
+All new status enums (`Pep792Status { Active, Archived, Deprecated, Quarantined }`, `PackageManagement { Direct, Central }`) SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all arm that hides a new variant) except wire-facing enums that must map unknown server values; those (`NuGetDeprecationReason`, private `WireProjectStatus`) use `#[serde(other)]` into an explicit `Unknown` variant that is matched explicitly.
 
 ## 5. Data Model
 
 | Entity | Description | Key Attributes |
 |--------|-------------|----------------|
 | `Deprecation` (existing) | Package-level payload shared by all ecosystems | `reason: Option<String>`, `replacement: Option<String>` |
+| `Quarantine` (`deps_core::Quarantine`) | Package-level quarantine payload (no replacement) | `reason: Option<String>` |
+| `VersionCatalog` (`deps_core::VersionCatalog`) | Version list plus project-level status signals surviving empty `versions` | `versions: Vec<Box<dyn Version>>`, `quarantine: Option<Quarantine>`, `deprecation: Option<Deprecation>` |
 | NuGet deprecation (wire) | `catalogEntry.deprecation` | `reasons[]` (typed enum), `message`, `alternatePackage{id, range}` |
+| NuGet CPM state (`PackageManagement`) | Single-file rename gating per `NuGetDependency` | `Direct \| Central`, `<ManagePackageVersionsCentrally>` (`Option<bool>`) |
 | Dart status (wire) | top-level package fields | `isDiscontinued`, `replacedBy`, (`isUnlisted` ignored) |
-| PyPI project status (wire) | PEP 792 `project-status` | `status` (typed enum: active, archived, quarantined, deprecated, unknown), `reason` |
+| PyPI project status (wire + domain) | PEP 792 `project-status` (`WireProjectStatus` -> `Pep792Status`) | `Active \| Archived \| Deprecated \| Quarantined` (`Unknown` -> `None`), `reason` |
 
 ## 6. Edge Cases and Error Handling
 
@@ -260,7 +318,8 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 | NuGet `alternatePackage.range` present | Ignored for the name rewrite; see Open Questions on the version attribute |
 | Dart `isDiscontinued` true, `replacedBy` absent or empty | Warning, no replacement, no action |
 | Dart `isDiscontinued` false but `replacedBy` set | No finding |
-| PyPI status `quarantined` | No deprecation finding (security signal, separate scope) |
+| PyPI status `quarantined` | No `Deprecation` finding; emits `DiagnosticKind::Quarantined` (`"quarantined-package"`, `Severity::Error`) and `### Quarantined` hover section, failing default `deps-cli check`; survives `"versions": []`, `NoComparableVersions`, `version_changed`, transient `fetch_failed`, per-package suppression, `RemovalStatus::Yanked`, and chained index hops; cleared on `"active"` re-fetch |
+| NuGet Central Package Management (`PackageManagement::Central`) | `"Replace with <name>"` quick-fix suppressed and `CMD_DOT_FOOTER` omitted; hover preserves `"Suggested replacement: <name>"` prose; `Directory.Packages.props` watch refreshes open projects even on empty diff |
 | PyPI status `archived`, no reason | Warning with generic text "project archived" |
 | PyPI private/alternate index without PEP 792 | No finding |
 | Replacement is itself deprecated | Next refresh flags it (as 011) |
@@ -274,10 +333,14 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 | ID | Metric | Target |
 |----|--------|--------|
 | SC-001 | Live agreement with registry state for NuGet (`Microsoft.Azure.ServiceBus`), Dart (`pedantic`, `js`), PyPI (a `deprecated`/`archived` project) | 100% diagnostic present; active controls silent |
-| SC-002 | Replace action offered iff structured successor present | 100% (NuGet alternatePackage, Dart replacedBy); 0 for PyPI |
+| SC-002 | Replace action offered iff structured successor present and single-file rename safe | 100% (NuGet `PackageManagement::Direct` with `alternatePackage`, Dart `replacedBy`); 0 for PyPI and NuGet `PackageManagement::Central` |
 | SC-003 | Additional HTTP requests per document, default config | 0 for all three ecosystems (measured via debug log) |
 | SC-004 | Cross-ecosystem check: severity, suppression, hover shape identical across npm, Composer, NuGet, Dart, PyPI | Verified in a live session and recorded in `coverage.md` |
 | SC-005 | No regression in yanked/retracted diagnostics for the three ecosystems | Existing tests green, no snapshot changes outside new cases |
+| SC-006 | PyPI PEP 792 `quarantined` (`#2324`) | Emits `DiagnosticKind::Quarantined` (`"quarantined-package"`, `Severity::Error`), `### Quarantined` hover, SARIF rule `"quarantined-package"`, and fails default `deps-cli check` / `--fail-on quarantined` (exit 1) while ignored by `--fail-on vulnerable`/`--fail-on deprecated`; survives `"versions": []`, `NoComparableVersions`, `SuppressedKinds::ALL`, `Yanked`, `version_changed`, transient `fetch_failed`, and chained index hops; clears on `"active"` re-fetch |
+| SC-007 | NuGet CPM single-file rename gating (`#2330`) | `PackageManagement::Central` (`Directory.Packages.props` without `false`, `.csproj` with local `true` or inheriting ancestor `Directory.Packages.props` `true`) suppresses `"Replace with X"` quick-fix and `CMD_DOT_FOOTER` while retaining `"Suggested replacement: X"` hover prose; `PackageManagement::Direct` offers rename; watched `Directory.Packages.props` triggers `workspace/diagnostic/refresh` on open `.csproj` even on empty diff |
+
+Change record: [[107-nuget-dart-pypi-package-deprecation/changes/archive/2026-12-04-quarantine-and-cpm-rename-gating|delta, 2026-12-04]] (`#2324`, `#2330`).
 
 ## 8. Agent Boundaries
 
@@ -287,10 +350,10 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 - Live-verify each registry against the real endpoint (Registry Integration Gate).
 
 ### Ask First
-- Changing the `Deprecation` struct shape or `Version` trait.
+- Changing the `Deprecation` or `Quarantine` struct shape or `Version` / `Registry` traits.
 - Adding a dependency.
 - Adding any deps.dev consumption (third-party egress).
-- Mapping PyPI `quarantined` to anything.
+- Widening NuGet CPM rename to cross-file `WorkspaceEdit` or `Directory.Build.props` inheritance.
 
 ### Never
 - Derive a replacement from free text.
@@ -300,13 +363,13 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 
 ## 9. Open Questions
 
-> [!success] All clarifications resolved (2026-12-02)
+> [!success] All clarifications resolved (2026-12-02; OQ-2 and #2330 CPM scope updated 2026-12-04)
 > Each default proposed by the architect was approved by the user. No `[NEEDS CLARIFICATION]` item remains.
 
 | # | Topic | Decision |
 |---|-------|----------|
 | 1 | PyPI `archived` | A deprecation warning (severity `diagnostics.deprecated_severity`) with reason "project archived" (plus ": <reason>" when given) |
-| 2 | PyPI `quarantined` | No finding in this work; a separate follow-up issue (security, P3) |
+| 2 | PyPI `quarantined` | User-approved `S3`/`L1` (`#2324`, implemented on `feat/2321-p2-p3-issue-batch`): first-class, non-suppressible `Error` finding (`DiagnosticKind::Quarantined`, `"quarantined-package"`), `deps_core::Quarantine { reason }` (no `replacement`), `### Quarantined` hover section, and `Category::Quarantined` (`"quarantined"`) in `FailOnPolicy::default_categories()` (surviving `"versions": []`, `NoComparableVersions`, `version_changed`, transient `fetch_failed`, and chained index hops; cleared on `"active"` re-fetch) |
 | 3 | NuGet with freshness disabled | The registration walk is decoupled from freshness (plan D3, typed `RegistrationNeeds`), so detection is independent of the cooldown setting |
 | 4 | Version after "Replace with X" | The package name only is rewritten (Composer parity); the version requirement is unchanged |
 | 5 | PEP 792 reason key | Verified live before implementation; the observed key is used; when it is absent, the reason is `None` |
@@ -314,6 +377,7 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 | 7 | deps.dev `isDeprecated` / `deprecatedReason` | Not pursued (plan D6); native registry signals only |
 | 8 | Replacement for private NuGet feeds | Offered only for public nuget.org feeds (via `source_is_public_registry_content`); a private feed yields a `Deprecation` without a replacement (plan section 6) |
 | 9 | Completion latency with freshness disabled | Measured by the tester; on a regression, `RegistrationNeeds::Skip` on the completion path (plan section 8) |
+| 10 | NuGet CPM package rename scope (`#2330`) | User-approved single-file gating (`PackageManagement::Central` / `Dependency::supports_single_file_rename()`) suppressing single-file rename quick-fixes under CPM while keeping `"Suggested replacement: <name>"` hover prose and watching `Directory.Packages.props`; multi-file `WorkspaceEdit`, `Directory.Build.props` inheritance, and `<Import>` evaluation remain deferred |
 
 ## 10. See Also
 
@@ -322,6 +386,7 @@ All new status enums SHALL be exhaustive (no `#[non_exhaustive]`, no catch-all a
 - [[011-deprecation-replacement-diagnostics/spec|011 spec]] — shipped npm/Composer scope, typosquatting rule
 - [[072-deps-dev-gossip-signals/spec|072 spec]] — existing deps.dev gate
 - [[plan]] — technical plan for this spec
+- [[107-nuget-dart-pypi-package-deprecation/changes/archive/2026-12-04-quarantine-and-cpm-rename-gating|2026-12-04 delta]] — PyPI PEP 792 `quarantined` (`#2324`) and NuGet CPM single-file rename gating (`#2330`)
 - `crates/deps-core/src/registry.rs` — `Deprecation`, `Version::deprecation()`
 - `crates/deps-core/src/lsp_helpers/code_actions.rs` — `offered_replacement_name`, `build_replacement_action`
 - `crates/deps-composer/src/registry.rs` — `deprecation_from_abandoned` (reference implementation)

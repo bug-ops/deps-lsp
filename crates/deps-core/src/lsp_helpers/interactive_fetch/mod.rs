@@ -69,6 +69,36 @@ use crate::{
 /// ```
 pub type SharedVersions = Arc<[Box<dyn Version>]>;
 
+/// A version list plus project-level status signals shared between the requests of one flight.
+#[derive(Clone)]
+pub struct SharedVersionCatalog {
+    /// Available versions returned by the registry.
+    pub versions: SharedVersions,
+    /// Project-level quarantine status reported by the registry, if any.
+    pub quarantine: Option<crate::Quarantine>,
+    /// Project-level deprecation status reported independently of individual versions, if any.
+    pub deprecation: Option<crate::Deprecation>,
+}
+
+impl From<crate::VersionCatalog> for SharedVersionCatalog {
+    fn from(catalog: crate::VersionCatalog) -> Self {
+        Self {
+            versions: SharedVersions::from(catalog.versions),
+            quarantine: catalog.quarantine,
+            deprecation: catalog.deprecation,
+        }
+    }
+}
+
+impl<T> InteractiveFetch<T> {
+    pub(super) fn map_live<U>(self, f: impl FnOnce(T) -> U) -> InteractiveFetch<U> {
+        match self {
+            Self::Live(value) => InteractiveFetch::Live(f(value)),
+            Self::Degraded(reason) => InteractiveFetch::Degraded(reason),
+        }
+    }
+}
+
 /// Why an interactive request has no live version list, which decides how speculative code
 /// actions treat it.
 ///
@@ -617,9 +647,21 @@ pub async fn await_interactive_versions<R: Registry + ?Sized>(
     request: InteractiveFetchRequest<'_>,
     freshness: FreshnessSettings,
 ) -> InteractiveFetch<SharedVersions> {
+    await_interactive_version_catalog(registry, request, freshness)
+        .await
+        .map_live(|catalog| catalog.versions)
+}
+
+/// Fetches a package's version catalog (`versions`, `quarantine`, `deprecation`) for interactive
+/// hover under the shared fail-fast gate and single-flight coalescer.
+pub async fn await_interactive_version_catalog<R: Registry + ?Sized>(
+    registry: &R,
+    request: InteractiveFetchRequest<'_>,
+    freshness: FreshnessSettings,
+) -> InteractiveFetch<SharedVersionCatalog> {
     let fetch = async {
         registry
-            .fetch_versions(crate::VersionQuery {
+            .fetch_version_catalog(crate::VersionQuery {
                 name: request.package(),
                 source: &request.source,
                 freshness,
@@ -627,12 +669,12 @@ pub async fn await_interactive_versions<R: Registry + ?Sized>(
                 deadline: None,
             })
             .await
-            .map(SharedVersions::from)
+            .map(SharedVersionCatalog::from)
     };
     let Some((gate, lookup)) = request.gated(registry, LookupKind::VersionList) else {
         return plain_bounded_await(fetch, &request, LookupKind::VersionList).await;
     };
-    flight::await_shared(
+    flight::await_shared_catalog(
         gate,
         lookup,
         fetch,
