@@ -33,6 +33,15 @@ fn position_of(text: &str, needle: &str, occurrence: usize) -> Position {
     )
 }
 
+fn test_root(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    // A canonical Windows path is verbatim (`\\?\C:\...`), which `Uri::from_file_path` cannot round-trip.
+    if cfg!(windows) {
+        dir.path().to_path_buf()
+    } else {
+        dir.path().canonicalize().unwrap()
+    }
+}
+
 async fn installed(backend: &Backend, dir: &Path, file: &str, text: &str) -> Uri {
     install(backend, &dir.join(file), text, &SEED).await
 }
@@ -243,7 +252,7 @@ async fn bun_and_yarn_catalog_hover_shows_usage_counts() {
 
     // Bun workspaces.catalog usage count
     let bun_dir = tempfile::tempdir().unwrap();
-    let bun_root = bun_dir.path().canonicalize().unwrap();
+    let bun_root = test_root(&bun_dir);
     let bun_pkg = r#"{"workspaces":{"packages":["packages/*"],"catalog":{"left-pad":"1.0.0"}}}"#;
     std::fs::create_dir_all(bun_root.join("packages/a")).unwrap();
     std::fs::write(bun_root.join("packages/a/package.json"), MEMBER).unwrap();
@@ -258,7 +267,7 @@ async fn bun_and_yarn_catalog_hover_shows_usage_counts() {
 
     // Yarn .yarnrc.yml usage count via sibling package.json
     let yarn_dir = tempfile::tempdir().unwrap();
-    let yarn_root = yarn_dir.path().canonicalize().unwrap();
+    let yarn_root = test_root(&yarn_dir);
     std::fs::create_dir_all(yarn_root.join("packages/a")).unwrap();
     std::fs::write(
         yarn_root.join("package.json"),
@@ -282,7 +291,7 @@ async fn bun_shadowed_top_level_catalog_omits_usage_line() {
     let (service, _socket) = offline_backend();
     let backend = service.inner();
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = test_root(&dir);
 
     let text = r#"{"workspaces":{"packages":["packages/*"],"catalog":{"lodash":"4.17.0"}},"catalog":{"left-pad":"1.0.0"}}"#;
     std::fs::create_dir_all(root.join("packages/a")).unwrap();
