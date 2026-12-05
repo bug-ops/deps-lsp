@@ -2,6 +2,18 @@
 
 use deps_core::position::Range;
 
+/// Whether a NuGet manifest entry is governed by direct per-project versioning or
+/// Central Package Management (CPM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PackageManagement {
+    /// Version is managed in the manifest itself (`packages.config`, project without CPM, or
+    /// `<ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>`).
+    #[default]
+    Direct,
+    /// Version is managed centrally via `Directory.Packages.props`.
+    Central,
+}
+
 /// A single `PackageReference` / `PackageVersion` / `package` entry from a manifest.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +40,9 @@ pub struct NuGetDependency {
     /// dependency is one of several candidates for the same package, so a bulk update must
     /// not collapse them into one version. Per-position actions may still rewrite it.
     pub(crate) rewrite_restriction: Option<deps_core::RewriteRestriction>,
+    /// Whether this entry is governed by Central Package Management (`Central`) or direct
+    /// per-file versioning (`Direct`).
+    pub(crate) management: PackageManagement,
 }
 
 /// How a `NuGet.Config` routes a dependency away from the public nuget.org feed.
@@ -101,6 +116,10 @@ impl deps_core::Dependency for NuGetDependency {
 
     fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
         self.rewrite_restriction
+    }
+
+    fn supports_single_file_rename(&self) -> bool {
+        matches!(self.management, PackageManagement::Direct)
     }
 }
 
@@ -241,6 +260,7 @@ impl deps_core::lsp_helpers::ProbeDependency for NuGetDependency {
             source,
             feed_route: None,
             rewrite_restriction: None,
+            management: PackageManagement::Direct,
         }
     }
 
@@ -270,6 +290,7 @@ mod tests {
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            management: PackageManagement::Direct,
         }
     }
 
@@ -299,6 +320,7 @@ mod tests {
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            management: PackageManagement::Direct,
         };
         assert!(dep.version_requirement().is_none());
         assert!(dep.version_range().is_none());

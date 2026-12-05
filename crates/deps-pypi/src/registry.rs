@@ -11,7 +11,7 @@
 
 use crate::config::{PypiIndexUrl, ResolvedChain};
 use crate::requirement::parse_requirement;
-use crate::types::{PypiPackage, PypiVersion};
+use crate::types::{Pep792Status, PypiPackage, PypiVersion};
 use dashmap::DashMap;
 use deps_core::parser::DependencySource;
 #[cfg(test)]
@@ -439,14 +439,25 @@ impl PypiRegistry {
     /// reaches hover/diagnostics text, not just the `tracing::warn!` below (which still logs
     /// the real underlying error for debugging) — this is NFR-003(3)'s required
     /// distinguishable diagnostic.
-    #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     async fn get_versions_chained(&self, name: &str) -> Result<Vec<PypiVersion>> {
+        self.get_catalog_chained(name).await.map(|c| c.versions)
+    }
+
+    /// Chained Simple API fetch preserving `quarantined` status on an empty-version hop (#2324).
+    ///
+    /// A hop that returns `Ok(catalog)` with `catalog.quarantine.is_some()` stops the chain
+    /// immediately — even when `catalog.versions.is_empty()` — so a later fallback index
+    /// cannot mask the earlier index's quarantine signal.
+    #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
+    async fn get_catalog_chained(&self, name: &str) -> Result<ParsedSimpleApi> {
         let mut not_found = ChainNotFound::new();
-        let mut last_miss: Result<Vec<PypiVersion>> = Err(not_found.error(name, REGISTRY));
+        let mut last_miss: Result<ParsedSimpleApi> = Err(not_found.error(name, REGISTRY));
 
         for hop in std::iter::once(self).chain(self.fallback_chain.iter().map(Arc::as_ref)) {
-            match hop.get_versions(name).await {
-                Ok(versions) if !versions.is_empty() => return Ok(versions),
+            match hop.get_catalog(name).await {
+                Ok(catalog) if catalog.quarantine.is_some() || !catalog.versions.is_empty() => {
+                    return Ok(catalog);
+                }
                 Ok(empty) => {
                     not_found.record_answered_empty();
                     last_miss = Ok(empty);
@@ -462,16 +473,37 @@ impl PypiRegistry {
                         "PyPI alternate-index chain resolution halted on a transport error \
                          — not falling back to pypi.org or the next configured index"
                     );
-                    // M2 fix: returns deps-core's pre-vetted-message `ChainResolutionHalted`
-                    // rather than propagating `other` unchanged, so the diagnostic/hover path
-                    // (via `DepsError::fetch_failure`) can safely surface a fixed, safe hint
-                    // instead of only this log line — see this method's own doc.
                     return Err(other.into_chain_halt());
                 }
             }
         }
 
         last_miss
+    }
+
+    async fn get_catalog(&self, name: &str) -> Result<ParsedSimpleApi> {
+        let normalized = crate::name::normalize(name);
+        if normalized.is_empty() {
+            warn_rejected_value(
+                "pypi_normalized_name_empty",
+                "PyPI simple API request URL",
+                name,
+            );
+            return Err(DepsError::not_found_locally(name, REGISTRY));
+        }
+        let url = simple_api_url(&self.simple_base, &normalized);
+        let headers = [RequestHeader::Accept(SIMPLE_API_ACCEPT)];
+        let data = match self.tier {
+            PypiRegistryTier::Public => self.cache.get_cached_with_headers(&url, &headers).await,
+            PypiRegistryTier::WorkspaceDeclared => {
+                self.cache
+                    .get_cached_workspace_with_headers(&url, &headers)
+                    .await
+            }
+        }
+        .map_err(|e| not_found_or(e, name))?;
+
+        parse_simple_api_catalog(name, &data)
     }
 
     /// Fetches all versions for a package from PyPI's Simple API (PEP 691).
@@ -508,28 +540,7 @@ impl PypiRegistry {
     /// ```
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_versions(&self, name: &str) -> Result<Vec<PypiVersion>> {
-        let normalized = crate::name::normalize(name);
-        if normalized.is_empty() {
-            warn_rejected_value(
-                "pypi_normalized_name_empty",
-                "PyPI simple API request URL",
-                name,
-            );
-            return Err(DepsError::not_found_locally(name, REGISTRY));
-        }
-        let url = simple_api_url(&self.simple_base, &normalized);
-        let headers = [RequestHeader::Accept(SIMPLE_API_ACCEPT)];
-        let data = match self.tier {
-            PypiRegistryTier::Public => self.cache.get_cached_with_headers(&url, &headers).await,
-            PypiRegistryTier::WorkspaceDeclared => {
-                self.cache
-                    .get_cached_workspace_with_headers(&url, &headers)
-                    .await
-            }
-        }
-        .map_err(|e| not_found_or(e, name))?;
-
-        parse_simple_api_response(name, &data)
+        self.get_catalog(name).await.map(|c| c.versions)
     }
 
     /// Finds the latest version matching the given requirement, read as PEP 440 specifiers or
@@ -761,6 +772,32 @@ impl deps_core::Registry for PypiRegistry {
     /// arm is dead here and must not be written — falling back would send a private package
     /// name to the public index, the exact #248-class leak this feature closes). Every other
     /// source keeps today's public-registry path unchanged.
+    fn fetch_version_catalog<'a>(
+        &'a self,
+        query: deps_core::VersionQuery<'a>,
+    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::error::Result<deps_core::VersionCatalog>>
+    {
+        let name = query.name;
+        Box::pin(async move {
+            let parsed = match self.route(query.source) {
+                PypiRoute::Chain(client) => client.get_catalog_chained(name.as_str()).await?,
+                PypiRoute::Public => self.get_catalog(name.as_str()).await?,
+                PypiRoute::Unregistered => {
+                    return Err(deps_core::registry::alternate_not_registered(name));
+                }
+            };
+            Ok(deps_core::VersionCatalog {
+                versions: parsed
+                    .versions
+                    .into_iter()
+                    .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
+                    .collect(),
+                quarantine: parsed.quarantine,
+                deprecation: parsed.deprecation,
+            })
+        })
+    }
+
     fn fetch_versions<'a>(
         &'a self,
         query: deps_core::VersionQuery<'a>,
@@ -931,15 +968,15 @@ struct SimpleApiResponse {
 #[derive(Debug, Deserialize)]
 struct ProjectStatus {
     #[serde(default)]
-    status: PypiProjectStatus,
+    status: WireProjectStatus,
     #[serde(default)]
     reason: Option<String>,
 }
 
-/// The `project-status.status` values of PEP 792; any other value reads as `Unknown`.
+/// Wire representation of PEP 792 `project-status.status`; unknown server strings map to `Unknown`.
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum PypiProjectStatus {
+enum WireProjectStatus {
     Active,
     Archived,
     Quarantined,
@@ -947,6 +984,18 @@ enum PypiProjectStatus {
     #[default]
     #[serde(other)]
     Unknown,
+}
+
+impl WireProjectStatus {
+    const fn into_status(self) -> Option<Pep792Status> {
+        match self {
+            Self::Active => Some(Pep792Status::Active),
+            Self::Archived => Some(Pep792Status::Archived),
+            Self::Quarantined => Some(Pep792Status::Quarantined),
+            Self::Deprecated => Some(Pep792Status::Deprecated),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// A malformed `project-status` reads as absent instead of failing the version list
@@ -969,29 +1018,48 @@ where
     })
 }
 
+fn trimmed_reason(status: &ProjectStatus) -> Option<String> {
+    status
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
 /// The project-level deprecation a `project-status` implies, built once for every version.
 ///
 /// Only `deprecated` and `archived` are findings; `quarantined` is a security signal handled
 /// elsewhere and an unknown status is never treated as deprecated. PEP 792 names no
 /// structured successor, so there is never a replacement.
-fn project_deprecation(status: Option<ProjectStatus>) -> Option<Arc<deps_core::Deprecation>> {
-    let ProjectStatus { status, reason } = status?;
-    let reason = reason
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty());
-    let reason = match status {
-        PypiProjectStatus::Deprecated => reason,
-        PypiProjectStatus::Archived => Some(match reason {
+fn project_deprecation(status: Option<&ProjectStatus>) -> Option<Arc<deps_core::Deprecation>> {
+    let status = status?;
+    let reason = trimmed_reason(status);
+    let reason = match status.status.into_status()? {
+        Pep792Status::Deprecated => reason,
+        Pep792Status::Archived => Some(match reason {
             Some(text) => format!("project archived: {text}"),
             None => "project archived".to_owned(),
         }),
-        PypiProjectStatus::Active | PypiProjectStatus::Quarantined | PypiProjectStatus::Unknown => {
+        Pep792Status::Active | Pep792Status::Quarantined => {
             return None;
         }
     };
     Some(Arc::new(deps_core::Deprecation {
         reason,
         replacement: None,
+    }))
+}
+
+/// The project-level quarantine a `project-status` implies, built once for the catalog and
+/// shared across every version.
+fn project_quarantine(status: Option<&ProjectStatus>) -> Option<Arc<deps_core::Quarantine>> {
+    let status = status?;
+    if status.status.into_status() != Some(Pep792Status::Quarantined) {
+        return None;
+    }
+    Some(Arc::new(deps_core::Quarantine {
+        reason: trimmed_reason(status),
     }))
 }
 
@@ -1171,8 +1239,15 @@ fn build_version_metadata(
     metadata
 }
 
-/// Parse the version list from a PyPI Simple API (PEP 691) JSON response.
-fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<PypiVersion>> {
+struct ParsedSimpleApi {
+    versions: Vec<PypiVersion>,
+    quarantine: Option<deps_core::Quarantine>,
+    deprecation: Option<deps_core::Deprecation>,
+}
+
+/// Parse the version list and project-level status from a PyPI Simple API (PEP 691) JSON
+/// response.
+fn parse_simple_api_catalog(package_name: &str, data: &[u8]) -> Result<ParsedSimpleApi> {
     let response: SimpleApiResponse =
         deps_core::parse_json_checked(data).map_err(|e| DepsError::ApiResponse {
             package: package_name.to_string().into(),
@@ -1183,7 +1258,10 @@ fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<Pypi
     let normalized_name = crate::name::normalize(package_name);
     let metadata_map =
         build_version_metadata(&response.files, &response.versions, &normalized_name);
-    let deprecation = project_deprecation(response.project_status);
+    let deprecation_arc = project_deprecation(response.project_status.as_ref());
+    let quarantine_arc = project_quarantine(response.project_status.as_ref());
+    let deprecation = deprecation_arc.as_deref().cloned();
+    let quarantine = quarantine_arc.as_deref().cloned();
 
     let mut versions_with_parsed: Vec<(PypiVersion, Version)> = response
         .versions
@@ -1198,7 +1276,8 @@ fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<Pypi
                     version: version_str.into(),
                     yanked,
                     published_at,
-                    deprecation: deprecation.clone(),
+                    deprecation: deprecation_arc.clone(),
+                    quarantine: quarantine_arc.clone(),
                 },
                 parsed,
             ))
@@ -1207,7 +1286,17 @@ fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<Pypi
 
     versions_with_parsed.sort_by(|a, b| b.1.cmp(&a.1));
 
-    Ok(versions_with_parsed.into_iter().map(|(v, _)| v).collect())
+    Ok(ParsedSimpleApi {
+        versions: versions_with_parsed.into_iter().map(|(v, _)| v).collect(),
+        quarantine,
+        deprecation,
+    })
+}
+
+/// Parse the version list from a PyPI Simple API (PEP 691) JSON response.
+#[cfg(test)]
+fn parse_simple_api_response(package_name: &str, data: &[u8]) -> Result<Vec<PypiVersion>> {
+    parse_simple_api_catalog(package_name, data).map(|parsed| parsed.versions)
 }
 
 /// Parse package info from PyPI JSON response.
@@ -1377,6 +1466,39 @@ mod tests {
             versions[1].deprecation.as_ref().unwrap(),
         );
         assert!(Arc::ptr_eq(first, second));
+    }
+
+    #[test]
+    fn test_quarantined_project_status_populates_quarantine_only() {
+        use deps_core::Version as _;
+
+        let json = r#"{"name": "evil", "project-status": {"status": "quarantined", "reason": "  Malware wheel  "},
+            "versions": ["1.0.0"], "files": []}"#;
+        let parsed = parse_simple_api_catalog("evil", json.as_bytes()).unwrap();
+        assert!(parsed.deprecation.is_none());
+        assert_eq!(
+            parsed.quarantine,
+            Some(deps_core::Quarantine {
+                reason: Some("Malware wheel".to_owned()),
+            })
+        );
+        assert_eq!(parsed.versions.len(), 1);
+        assert!(parsed.versions[0].deprecation().is_none());
+        assert_eq!(
+            parsed.versions[0].quarantine(),
+            Some(&deps_core::Quarantine {
+                reason: Some("Malware wheel".to_owned()),
+            })
+        );
+
+        let empty_json = r#"{"name": "evil", "project-status": {"status": "quarantined"},
+            "versions": [], "files": []}"#;
+        let empty_parsed = parse_simple_api_catalog("evil", empty_json.as_bytes()).unwrap();
+        assert!(empty_parsed.versions.is_empty());
+        assert_eq!(
+            empty_parsed.quarantine,
+            Some(deps_core::Quarantine { reason: None })
+        );
     }
 
     #[test]
@@ -2005,6 +2127,7 @@ mod tests {
                     yanked: false,
                     published_at: None,
                     deprecation: None,
+                    quarantine: None,
                 }) as Box<dyn deps_core::Version>
             })
             .collect()
@@ -2150,12 +2273,14 @@ mod tests {
                     yanked: true,
                     published_at: None,
                     deprecation: None,
+                    quarantine: None,
                 }),
                 Box::new(PypiVersion {
                     version: "1.0.0".into(),
                     yanked: false,
                     published_at: None,
                     deprecation: None,
+                    quarantine: None,
                 }),
             ];
             req: "*";
@@ -2184,12 +2309,14 @@ mod tests {
                 yanked: false,
                 published_at: None,
                 deprecation: None,
+                quarantine: None,
             }),
             Box::new(PypiVersion {
                 version: "1.0.0".into(),
                 yanked: false,
                 published_at: None,
                 deprecation: None,
+                quarantine: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -2211,12 +2338,14 @@ mod tests {
                 yanked: true,
                 published_at: None,
                 deprecation: None,
+                quarantine: None,
             }),
             Box::new(PypiVersion {
                 version: "1.0.0".into(),
                 yanked: true,
                 published_at: None,
                 deprecation: None,
+                quarantine: None,
             }),
         ];
         let req = VersionReq::new("*");
@@ -2238,12 +2367,14 @@ mod tests {
                 yanked: false,
                 published_at: None,
                 deprecation: None,
+                quarantine: None,
             }),
             Box::new(PypiVersion {
                 version: "1.0.0rc1".into(),
                 yanked: false,
                 published_at: None,
                 deprecation: None,
+                quarantine: None,
             }),
         ];
         let req = VersionReq::new("*");

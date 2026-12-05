@@ -20,7 +20,7 @@ use crate::redact::{RedactedUrl, redact_declaration_key, sanitize_invisible};
 use crate::{
     BlockedRegistryOccurrence, ConcreteVersion, Dependency, Deprecation, DepsDevClient,
     EcosystemId, FetchCompleteness, FetchFailure, InvalidDeclarationReason, NormalizedName,
-    PackageKey, PackageName, ParseResult, PublishTime, RegistryOccurrence,
+    PackageKey, PackageName, ParseResult, PublishTime, Quarantine, RegistryOccurrence,
     RejectedRegistryOccurrence, RemovalStatus, TypedParseResult, TyposquatSignal, VersionReq,
     format_relative_age,
 };
@@ -1197,6 +1197,7 @@ fn apply_dependency_rules<'a, F: DependencyFormatter>(
     let vulnerable_in_use = apply_vulnerability_rule(diagnostics, ctx, vuln_keys);
     apply_license_policy_rule(diagnostics, ctx);
     apply_typosquat_rule(diagnostics, ctx);
+    apply_quarantined_rule(diagnostics, ctx);
     let deprecation_found = apply_deprecation_rule(diagnostics, ctx);
     let in_use_yanked_emitted = apply_in_use_yanked_rule(diagnostics, ctx, deprecation_found);
 
@@ -2252,6 +2253,30 @@ pub async fn force_refresh_gossip_findings(
     client.force_refresh_gossip_findings(&targets).await
 }
 
+/// R3a — package-level quarantine finding (#2324, PEP 792 `quarantined`).
+///
+/// Mirrors [`apply_deprecation_rule`]'s `can_resolve_source` guard against the #248
+/// coincidental-namesake hazard, runs before the `cached_versions` guard so `"versions": []`
+/// packages still surface, and never suppresses R4/R6b/Outdated or gets hidden by
+/// `SuppressedKinds::hides`.
+fn apply_quarantined_rule<F: DependencyFormatter>(
+    diagnostics: &mut Vec<Diagnostic>,
+    ctx: &RuleContext<'_, F>,
+) {
+    let quarantine = ctx
+        .formatter
+        .can_resolve_source(&ctx.dep.source())
+        .then(|| {
+            ctx.versions
+                .outcomes
+                .and_then(|o| o.quarantine(ctx.key.normalized()))
+        })
+        .flatten();
+    if let Some(quarantine) = quarantine {
+        push_quarantined_diagnostic(diagnostics, ctx.dep, quarantine);
+    }
+}
+
 /// R3 — package-level deprecation finding (#205, I4).
 ///
 /// Emitted independently of the in-use-yanked check (R4), for the same FR-007-style
@@ -3232,6 +3257,30 @@ fn version_anchor_range(dep: &dyn Dependency) -> Range {
     } else {
         dep.version_range().unwrap_or_else(|| dep.name_range())
     }
+}
+
+/// Pushes the package-level quarantine [`Diagnostic`] (`Severity::Error`) for `dep` (#2324).
+///
+/// Anchored via [`version_anchor_range`]. `quarantine.reason` is registry-supplied prose,
+/// sanitized with [`sanitize_advisory_text_for_diagnostic`].
+fn push_quarantined_diagnostic(
+    diagnostics: &mut Vec<Diagnostic>,
+    dep: &dyn Dependency,
+    quarantine: &Quarantine,
+) {
+    use std::fmt::Write as _;
+
+    let range: Range = version_anchor_range(dep);
+
+    let mut message = String::from("Package is quarantined by registry");
+    if let Some(reason) = quarantine.reason.as_deref().filter(|r| !r.is_empty()) {
+        let reason = sanitize_advisory_text_for_diagnostic(reason, MAX_DIAGNOSTIC_PROSE_CHARS);
+        let _ = write!(message, ": {reason}");
+    }
+
+    diagnostics.push(
+        Diagnostic::new(DiagnosticKind::Quarantined, range, message).with_severity(Severity::Error),
+    );
 }
 
 /// Pushes the package-level deprecation [`Diagnostic`] for `dep` (issue #205).

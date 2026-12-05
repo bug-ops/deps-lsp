@@ -42,6 +42,9 @@ pub const GITLAB_CI_UNRESOLVED_HOST_DIAGNOSTIC_CODE: &str = "unresolved-gitlab-h
 /// Wire code of the duplicate-default-catalog diagnostic of `pnpm-workspace.yaml`.
 pub const PNPM_DUPLICATE_DEFAULT_CATALOG_DIAGNOSTIC_CODE: &str = "pnpm-duplicate-default-catalog";
 
+/// Wire code of a quarantined-package diagnostic (e.g. PEP 792 `quarantined`).
+pub const QUARANTINED_DIAGNOSTIC_CODE: &str = "quarantined-package";
+
 /// Git-tag-pinning CI platform a mutable-ref-pin diagnostic was raised for.
 ///
 /// A dedicated three-variant enum rather than [`crate::EcosystemId`], which would admit
@@ -108,6 +111,8 @@ pub enum DiagnosticKind {
     LicensePolicy,
     /// The package is deprecated.
     Deprecated,
+    /// The package is quarantined by its registry.
+    Quarantined,
     /// The package name resembles a far more popular one.
     Typosquat,
     /// A mutable git ref (branch or floating tag) is pinned instead of a commit.
@@ -144,6 +149,7 @@ impl DiagnosticKind {
             Self::Unsatisfiable => Some(UNSATISFIABLE_DIAGNOSTIC_CODE),
             Self::LicensePolicy => Some(LICENSE_POLICY_VIOLATION_DIAGNOSTIC_CODE),
             Self::Deprecated => Some(DEPRECATED_DIAGNOSTIC_CODE),
+            Self::Quarantined => Some(QUARANTINED_DIAGNOSTIC_CODE),
             Self::Typosquat => Some(TYPOSQUAT_DIAGNOSTIC_CODE),
             Self::MutableRefPin(GitTagsPlatform::GithubActions) => {
                 Some(GITHUB_ACTIONS_MUTABLE_REF_PIN_DIAGNOSTIC_CODE)

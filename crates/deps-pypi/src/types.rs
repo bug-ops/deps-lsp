@@ -173,6 +173,19 @@ pub enum PypiDependencySection {
 
 pub use deps_core::parser::DependencySource as PypiDependencySource;
 
+/// PEP 792 `project-status.status` lifecycle states recognized by the PyPI Simple API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pep792Status {
+    /// Project is active.
+    Active,
+    /// Project is archived (read-only / unmaintained).
+    Archived,
+    /// Project is deprecated.
+    Deprecated,
+    /// Project is quarantined by the index (security / malware).
+    Quarantined,
+}
+
 /// Version information for a package from PyPI.
 ///
 /// Retrieved from the PyPI JSON API at `https://pypi.org/pypi/{package}/json`.
@@ -207,6 +220,9 @@ pub struct PypiVersion {
     /// `Some` only for a `deprecated` or `archived` project; never carries a replacement,
     /// because PEP 792 has no structured successor field.
     pub deprecation: Option<std::sync::Arc<deps_core::Deprecation>>,
+    /// Project-level quarantine from the PEP 792 `project-status`, shared by every version
+    /// of the project.
+    pub quarantine: Option<std::sync::Arc<deps_core::Quarantine>>,
 }
 
 impl PypiVersion {
@@ -234,6 +250,7 @@ impl PypiVersion {
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         }
     }
 
@@ -256,6 +273,7 @@ impl PypiVersion {
             yanked: true,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         }
     }
 
@@ -325,6 +343,10 @@ impl deps_core::Version for PypiVersion {
 
     fn deprecation(&self) -> Option<&deps_core::Deprecation> {
         self.deprecation.as_deref()
+    }
+
+    fn quarantine(&self) -> Option<&deps_core::Quarantine> {
+        self.quarantine.as_deref()
     }
 
     fn is_prerelease(&self) -> bool {
@@ -623,24 +645,28 @@ mod tests {
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         };
         let alpha = PypiVersion {
             version: "1.0.0a1".into(),
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         };
         let beta = PypiVersion {
             version: "1.0.0b2".into(),
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         };
         let rc = PypiVersion {
             version: "1.0.0rc1".into(),
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         };
 
         assert!(!stable.is_prerelease());
@@ -659,12 +685,14 @@ mod tests {
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         });
         let stable: Box<dyn Version> = Box::new(PypiVersion {
             version: "1.0.0".into(),
             yanked: false,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         });
 
         assert!(rc.is_prerelease());
@@ -680,6 +708,7 @@ mod tests {
             yanked: true,
             published_at: None,
             deprecation: None,
+            quarantine: None,
         };
 
         assert_eq!(version.version_string(), "2.28.2");

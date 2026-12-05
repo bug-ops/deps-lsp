@@ -878,6 +878,15 @@ pub trait Dependency: Send + Sync {
         None
     }
 
+    /// Whether a single-file package-rename quick-fix may rewrite this declaration in place.
+    ///
+    /// Ecosystems with cross-file version management (such as NuGet Central Package Management)
+    /// return `false` when renaming the package in this manifest alone would desync the paired
+    /// central or project manifest.
+    fn supports_single_file_rename(&self) -> bool {
+        true
+    }
+
     /// Range of the dependency name
     fn name_range(&self) -> Range;
 

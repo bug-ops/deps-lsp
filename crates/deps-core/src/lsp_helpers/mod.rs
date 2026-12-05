@@ -151,8 +151,8 @@ pub use in_use_version::{
 pub use inlay_hints::generate_inlay_hints;
 pub use interactive_fetch::{
     AuxiliaryLookup, FetchContext, InteractiveFetch, InteractiveFetchError, InteractiveFetchGate,
-    InteractiveFetchRequest, NoLiveList, SharedVersions, await_interactive_fetch,
-    await_interactive_versions,
+    InteractiveFetchRequest, NoLiveList, SharedVersionCatalog, SharedVersions,
+    await_interactive_fetch, await_interactive_version_catalog, await_interactive_versions,
 };
 pub use probe_pass::{
     BranchProbe, CommitProbe, EVIDENCE_TTL, GitTagVersion, LatestRelease, PROBE_CONCURRENCY,
@@ -1741,6 +1741,8 @@ pub struct DependencyOutcome {
     /// [`Self::fetch_failure`] ("couldn't be asked"). The two [`LookupMiss`] variants are
     /// mutually exclusive by construction.
     pub lookup_miss: Option<LookupMiss>,
+    /// Project-level quarantine status reported by the registry (e.g. PEP 792 `quarantined`).
+    pub quarantine: Option<crate::Quarantine>,
 }
 
 /// Why a successfully answered registry lookup yielded no usable "latest" version.
@@ -1776,6 +1778,7 @@ impl DependencyOutcome {
             && self.deprecation.is_none()
             && self.fetch_failure.is_none()
             && self.lookup_miss.is_none()
+            && self.quarantine.is_none()
     }
 }
 
@@ -1814,6 +1817,12 @@ impl DependencyOutcomes {
         self.0.get(name)?.deprecation.as_ref()
     }
 
+    /// Looks up the package-level quarantine finding for `name`.
+    #[must_use]
+    pub fn quarantine(&self, name: &NormalizedName) -> Option<&crate::Quarantine> {
+        self.0.get(name)?.quarantine.as_ref()
+    }
+
     /// Looks up the fetch-failure finding for `name`.
     #[must_use]
     pub fn fetch_failure(&self, name: &NormalizedName) -> Option<&FetchFailure> {
@@ -1834,6 +1843,11 @@ impl DependencyOutcomes {
     /// Records a package-level deprecation finding for `name`, creating the entry if absent.
     pub fn set_deprecation(&mut self, name: NormalizedName, deprecation: Deprecation) {
         self.0.entry(name).or_default().deprecation = Some(deprecation);
+    }
+
+    /// Records a package-level quarantine finding for `name`, creating the entry if absent.
+    pub fn set_quarantine(&mut self, name: NormalizedName, quarantine: crate::Quarantine) {
+        self.0.entry(name).or_default().quarantine = Some(quarantine);
     }
 
     /// Records a fetch-failure finding for `name`, creating the entry if absent.
@@ -1877,6 +1891,14 @@ impl DependencyOutcomes {
     pub fn clear_deprecation(&mut self, name: &NormalizedName) {
         if let Some(entry) = self.0.get_mut(name) {
             entry.deprecation = None;
+            self.prune(name);
+        }
+    }
+
+    /// Clears the quarantine channel for `name`, pruning the entry if it becomes empty.
+    pub fn clear_quarantine(&mut self, name: &NormalizedName) {
+        if let Some(entry) = self.0.get_mut(name) {
+            entry.quarantine = None;
             self.prune(name);
         }
     }
@@ -1937,6 +1959,12 @@ impl DependencyOutcomes {
         self.0.values().filter(|o| o.deprecation.is_some()).count()
     }
 
+    /// Number of entries with a quarantine finding, for logging/`Debug`.
+    #[must_use]
+    pub fn quarantine_count(&self) -> usize {
+        self.0.values().filter(|o| o.quarantine.is_some()).count()
+    }
+
     /// Number of entries with a fetch-failure finding, for logging/`Debug`.
     #[must_use]
     pub fn fetch_failure_count(&self) -> usize {
@@ -1962,6 +1990,13 @@ impl DependencyOutcomes {
     #[must_use]
     pub fn with_deprecation(mut self, name: NormalizedName, deprecation: Deprecation) -> Self {
         self.set_deprecation(name, deprecation);
+        self
+    }
+
+    /// Chainable builder recording a package-level quarantine finding. Test/fixture ergonomics.
+    #[must_use]
+    pub fn with_quarantine(mut self, name: NormalizedName, quarantine: crate::Quarantine) -> Self {
+        self.set_quarantine(name, quarantine);
         self
     }
 

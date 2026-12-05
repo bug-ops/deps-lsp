@@ -18,11 +18,13 @@ use deps_core::LookupMiss;
 use deps_core::NormalizedName;
 use deps_core::PackageKey;
 use deps_core::PackageVersions;
+use deps_core::Quarantine;
 use deps_core::Registry;
 use deps_core::RemovalStatus;
 use deps_core::ResolvedCandidatesMap;
 use deps_core::ResolvedVersionsMap;
 use deps_core::Version;
+use deps_core::VersionCatalog;
 use deps_core::VersionReq;
 use deps_core::lsp_helpers::{
     CandidatesEnd, CooldownCandidates, CooldownFallback, MAX_COOLDOWN_CANDIDATES,
@@ -265,6 +267,10 @@ pub struct FetchResult {
     /// Derived from the `resolved`/"latest" pick in the fetch loop below, not by scanning
     /// the full `versions` list — see that loop's comments for why.
     pub deprecations: HashMap<NormalizedName, Deprecation>,
+    /// Project-level quarantine findings (e.g. PEP 792 `quarantined`), keyed by normalized
+    /// package name. Populated independently of [`Self::versions`] so `"versions": []`
+    /// responses still surface.
+    pub quarantines: HashMap<NormalizedName, Quarantine>,
     /// Packages whose registry fetch errored or timed out, keyed by normalized package
     /// name. Lets diagnostic generation (#267) distinguish "the registry said this
     /// package doesn't exist" from "the registry couldn't be asked" instead
@@ -398,11 +404,19 @@ impl FetchResult {
             versions,
             yanked_versions,
             deprecations,
+            quarantines: HashMap::new(),
             fetch_failed,
             lookup_misses,
             failure_summary,
             licenses,
         }
+    }
+
+    /// Attaches project-level quarantine findings. Test/fixture ergonomics.
+    #[must_use]
+    pub fn with_quarantines(mut self, quarantines: HashMap<NormalizedName, Quarantine>) -> Self {
+        self.quarantines = quarantines;
+        self
     }
 
     /// Drops the recorded [`LookupMiss`] for every name in `names`.
@@ -628,6 +642,7 @@ pub async fn fetch_latest_versions_parallel(
     let mut yanked_versions = HashMap::new();
     let mut fetch_failed = HashMap::new();
     let mut deprecations = HashMap::new();
+    let mut quarantines = HashMap::new();
     let mut lookup_misses = HashMap::new();
     let mut licenses = HashMap::new();
     let mut failed_count: usize = 0;
@@ -640,10 +655,15 @@ pub async fn fetch_latest_versions_parallel(
         name,
         status,
         yanked,
+        quarantine,
+        project_deprecation,
     } in results
     {
         if let Some(y) = yanked {
             yanked_versions.insert(name.clone(), y);
+        }
+        if let Some(q) = quarantine {
+            quarantines.insert(name.clone(), q);
         }
         match status {
             PackageStatus::Resolved {
@@ -651,7 +671,7 @@ pub async fn fetch_latest_versions_parallel(
                 deprecation,
                 license,
             } => {
-                if let Some(d) = deprecation {
+                if let Some(d) = deprecation.or(project_deprecation) {
                     deprecations.insert(name.clone(), d);
                 }
                 if let Some(lic) = license {
@@ -660,9 +680,15 @@ pub async fn fetch_latest_versions_parallel(
                 versions.insert(name, v);
             }
             PackageStatus::NoComparableVersions => {
+                if let Some(d) = project_deprecation {
+                    deprecations.insert(name.clone(), d);
+                }
                 lookup_misses.insert(name, LookupMiss::NoComparableVersions);
             }
             PackageStatus::NotFound { message, origin } => {
+                if let Some(d) = project_deprecation {
+                    deprecations.insert(name.clone(), d);
+                }
                 let miss = match origin {
                     ErrorOrigin::Endpoint => LookupMiss::NotFound,
                     ErrorOrigin::Unattributed => LookupMiss::NotLookedUp,
@@ -674,6 +700,9 @@ pub async fn fetch_latest_versions_parallel(
                 }
             }
             PackageStatus::Failed { failure, message } => {
+                if let Some(d) = project_deprecation {
+                    deprecations.insert(name.clone(), d);
+                }
                 failed_count += 1;
                 fetch_failed.insert(name, failure);
                 if priority_message.is_none() {
@@ -702,6 +731,7 @@ pub async fn fetch_latest_versions_parallel(
         versions,
         yanked_versions,
         deprecations,
+        quarantines,
         fetch_failed,
         lookup_misses,
         failure_summary,
@@ -761,6 +791,8 @@ struct PackageOutcome {
     name: NormalizedName,
     status: PackageStatus,
     yanked: Option<(ConcreteVersion, RemovalStatus)>,
+    quarantine: Option<Quarantine>,
+    project_deprecation: Option<Deprecation>,
 }
 
 /// A successfully picked "latest" version's extracted fields — [`Pick::Resolved`]'s payload,
@@ -773,6 +805,7 @@ struct ResolvedPick {
     published_at: Option<deps_core::freshness::PublishTime>,
     missing_publish_time: Option<deps_core::MissingPublishTime>,
     deprecation: Option<Deprecation>,
+    quarantine: Option<Quarantine>,
     license: Vec<String>,
 }
 
@@ -795,6 +828,7 @@ impl Pick {
             published_at: v.published_at(),
             missing_publish_time: v.missing_publish_time(),
             deprecation: v.deprecation().cloned(),
+            quarantine: v.quarantine().cloned(),
             license: v.license().to_vec(),
         })
     }
@@ -842,7 +876,7 @@ async fn fetch_and_classify_package(
     let deadline = FetchDeadline::starting_now(fetch_timeout);
     let result = tokio::time::timeout(
         timeout,
-        registry.fetch_versions(deps_core::VersionQuery {
+        registry.fetch_version_catalog(deps_core::VersionQuery {
             name,
             source: &source,
             freshness,
@@ -853,9 +887,17 @@ async fn fetch_and_classify_package(
     .await;
 
     let mut yanked: Option<(ConcreteVersion, RemovalStatus)> = None;
+    let mut quarantine: Option<Quarantine> = None;
+    let mut project_deprecation: Option<Deprecation> = None;
 
     let status = match result {
-        Ok(Ok(versions)) => {
+        Ok(Ok(VersionCatalog {
+            versions,
+            quarantine: catalog_quarantine,
+            deprecation: catalog_deprecation,
+        })) => {
+            quarantine = catalog_quarantine;
+            project_deprecation = catalog_deprecation;
             let available: Arc<[ConcreteVersion]> = versions
                 .iter()
                 .map(|v| v.version_string().clone())
@@ -1006,6 +1048,9 @@ async fn fetch_and_classify_package(
             // of `versions` at all — see `FetchResult::deprecations`'s doc for why this
             // must not scan `versions` instead.
             let deprecation = resolved.and_then(|r| r.deprecation.clone());
+            if quarantine.is_none() {
+                quarantine = resolved.and_then(|r| r.quarantine.clone());
+            }
 
             // #660/#661 tier-1 backfill. Filtered here so an empty license list —
             // indistinguishable from "no data" once merged into
@@ -1108,6 +1153,8 @@ async fn fetch_and_classify_package(
         name: key.normalized().clone(),
         status,
         yanked,
+        quarantine,
+        project_deprecation,
     }
 }
 

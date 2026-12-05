@@ -278,6 +278,22 @@ pub trait Registry: Send + Sync + RegistryAny {
         self.get_versions(query.name)
     }
 
+    /// Fetches a package's version list plus project-level status signals (`quarantine`,
+    /// `deprecation`) that apply even when `versions` is empty.
+    ///
+    /// Default: forwards to [`fetch_versions`](Self::fetch_versions) via
+    /// [`VersionCatalog::from_versions`].
+    fn fetch_version_catalog<'a>(
+        &'a self,
+        query: VersionQuery<'a>,
+    ) -> BoxFuture<'a, Result<VersionCatalog>> {
+        Box::pin(async move {
+            self.fetch_versions(query)
+                .await
+                .map(VersionCatalog::from_versions)
+        })
+    }
+
     /// Finds the latest version matching a version requirement.
     ///
     /// Filter with [`RemovalStatus::blocks_resolution`], never with
@@ -1165,6 +1181,46 @@ pub struct Deprecation {
     pub replacement: Option<String>,
 }
 
+/// Project-level quarantine status reported by a registry (e.g. PEP 792 `quarantined`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarantine {
+    /// Free-text reason the registry gives for the quarantine, if any.
+    pub reason: Option<String>,
+}
+
+/// A package's version list paired with project-level status signals that apply even when
+/// `versions` is empty.
+pub struct VersionCatalog {
+    /// Available versions returned by the registry.
+    pub versions: Vec<Box<dyn Version>>,
+    /// Project-level quarantine status reported by the registry, if any.
+    pub quarantine: Option<Quarantine>,
+    /// Project-level deprecation status reported independently of individual versions, if any.
+    pub deprecation: Option<Deprecation>,
+}
+
+impl std::fmt::Debug for VersionCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersionCatalog")
+            .field("versions_len", &self.versions.len())
+            .field("quarantine", &self.quarantine)
+            .field("deprecation", &self.deprecation)
+            .finish()
+    }
+}
+
+impl VersionCatalog {
+    /// Wraps a plain version list with no project-level quarantine or deprecation.
+    #[must_use]
+    pub const fn from_versions(versions: Vec<Box<dyn Version>>) -> Self {
+        Self {
+            versions,
+            quarantine: None,
+            deprecation: None,
+        }
+    }
+}
+
 /// Version information trait.
 ///
 /// All version types must implement this to work with generic handlers.
@@ -1186,6 +1242,14 @@ pub trait Version: Send + Sync + VersionAny {
     /// overrides this produces no deprecation diagnostic/hover/quickfix at all, rather
     /// than depending on a separate "does this ecosystem report deprecation" predicate.
     fn deprecation(&self) -> Option<&Deprecation> {
+        None
+    }
+
+    /// Package-level quarantine payload, when this version's registry data carries one.
+    ///
+    /// Default `None` — see [`Registry::fetch_version_catalog`] for project-level quarantine
+    /// when a package has no published versions.
+    fn quarantine(&self) -> Option<&Quarantine> {
         None
     }
 
