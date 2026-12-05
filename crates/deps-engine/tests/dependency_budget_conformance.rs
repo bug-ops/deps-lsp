@@ -414,7 +414,6 @@ impl std::fmt::Display for FollowUp {
 /// The test asserts that such a row keeps failing, so fixing it forces the marker's removal.
 const fn known_gap(id: RowId) -> Option<FollowUp> {
     match id {
-        RowId::DartDependencies => Some(FollowUp(2321)),
         RowId::GithubActionsWorkflow | RowId::PreCommitConfig => Some(FollowUp(2300)),
         RowId::GitlabCiConfig => Some(FollowUp(2322)),
         RowId::CargoDependencies
@@ -431,6 +430,7 @@ const fn known_gap(id: RowId) -> Option<FollowUp> {
         | RowId::GoExclude
         | RowId::BundlerGemfile
         | RowId::DartWrongSectionNotice
+        | RowId::DartDependencies
         | RowId::MavenPom
         | RowId::ComposerJson
         | RowId::GradleVersionCatalog
