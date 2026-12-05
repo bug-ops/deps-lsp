@@ -50,22 +50,33 @@ target, unless your requirement itself asks for a pre-release. A pin that is alr
 release, such as `==2.1.0.dev1`, is kept unless it is yanked; see
 [Pins Ahead of the Latest Release](../cross-ecosystem/version-diagnostics.md#pins-ahead-of-the-latest-release).
 
-## Deprecated and Archived Projects
+## Deprecated, Archived, and Quarantined Projects
 
-A project can declare a lifecycle status (PEP 792 `project-status`) in the index response. `deprecated`
-and `archived` projects get the
+A project can declare a lifecycle status (PEP 792 `project-status`) in the index response.
+`deprecated` and `archived` projects get the
 [package deprecation diagnostic](../cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
 (severity from `diagnostics.deprecated_severity`) and a `### Deprecated` hover section, for every version
-of the project:
+of the project.
 
-| `project-status` | Finding |
+`quarantined` projects are surfaced as a dedicated, non-suppressible **error** diagnostic
+(`"quarantined-package"`): `Package is quarantined by registry` (followed by `: <reason>` when a
+non-empty reason is given) and a `### Quarantined` hover section (`This package is quarantined by the
+registry.`, followed by the reason). The finding still fires when the index returns an empty
+`"versions": []` list, and in a custom-index fallback chain an earlier hop returning `quarantined`
+stops resolution immediately so a later hop cannot mask it. Neither `diagnostics.suppress` nor
+`diagnostics.ignore` hides a quarantined diagnostic, and `deps-cli check` fails on `quarantined` by
+default (`--fail-on` defaults to `vulnerable,yanked,unsatisfiable,quarantined`, and `--fail-on
+quarantined` selects it explicitly).
+
+| `project-status` | Diagnostic & Hover |
 |---|---|
-| `deprecated` | the project's own `reason`, when given |
-| `archived` | `project archived`, followed by the reason when given |
-| `active`, `quarantined`, an unknown value, or a malformed field | none |
+| `deprecated` | `deprecated-package` (configurable severity) and `### Deprecated`, showing the project's own `reason` when given |
+| `archived` | `deprecated-package` (configurable severity) and `### Deprecated`, showing `project archived` followed by the reason when given |
+| `quarantined` | `quarantined-package` (`Error`, non-suppressible; fails `deps-cli check` by default) and `### Quarantined` |
+| `active`, an unknown value, or a malformed field | none |
 
-PEP 792 names no successor, so no `Replace with` quick fix is offered for PyPI. The finding is separate
-from PEP 592 yanked releases.
+PEP 792 names no successor, so no `Replace with` quick fix is offered for PyPI (for deprecated,
+archived, or quarantined projects). These findings are separate from PEP 592 yanked releases.
 
 ## Poetry Version Requirements
 

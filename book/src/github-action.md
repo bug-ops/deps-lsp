@@ -27,7 +27,7 @@ jobs:
       - uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
         id: deps-check
         with:
-          fail-on: vulnerable,yanked,unsatisfiable
+          fail-on: vulnerable,yanked,unsatisfiable,quarantined
       - uses: github/codeql-action/upload-sarif@v3
         if: steps.deps-check.outputs.sarif-file != ''
         with:
@@ -55,7 +55,7 @@ action, which GitHub Actions only runs on Linux.
 | Input | Description | Default |
 |-------|-------------|---------|
 | `paths` | Space-separated paths to walk | `deps-cli`'s own default (repository root) |
-| `fail-on` | Comma-separated categories that make `deps-cli` exit `1` — `outdated`, `yanked`, `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch` and `unknown-ref`, `license`, `deprecated`, `unchecked`, `other` | `vulnerable,yanked,unsatisfiable` |
+| `fail-on` | Comma-separated categories that make `deps-cli` exit `1` — `outdated`, `yanked`, `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch` and `unknown-ref`, `license`, `deprecated`, `quarantined`, `unchecked`, `other` | `vulnerable,yanked,unsatisfiable,quarantined` |
 | `cooldown` | Overrides `freshness.cooldown_secs` for this run only (e.g. `3d`) | unset |
 | `config` | Path to a **fully-trusted** `deps.toml` — see the warning below | unset (falls back to `deps-cli`'s own hardened auto-discovery) |
 | `advisory-exemptions` | Path to an operator advisory-exemptions TOML file (`deps-cli check --advisory-exemptions`); requires action image 6.0.0 or later — see warning below | unset (no exemptions) |

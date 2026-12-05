@@ -143,8 +143,12 @@ was suppressed.
 **"Replace with X" code action (Composer, NuGet, Dart).** When the registry names a successor
 package in a structured field (Packagist's `abandoned`, NuGet's `alternatePackage.id`, pub.dev's
 `replacedBy`), a `QUICKFIX` titled `Replace with <package>` rewrites the dependency's name
-in place. NuGet offers it only for packages from nuget.org: a private feed's successor is not a
-trusted rename target. Not offered for PyPI, whose `project-status` names no successor, and not for npm: its only successor signal is free-text prose inside the
+in place. NuGet offers it only for packages from `nuget.org` under direct version management —
+neither a private feed's successor nor a project under
+[Central Package Management](../ecosystems/nuget.md#deprecated-packages) is offered as a
+single-file rename target (hover still shows `Suggested replacement:`). Not offered for PyPI,
+whose `project-status` names no successor, and not for npm: its only successor signal is free-text
+prose inside the
 `deprecated` message, and regex-extracting a package name from registry-controlled text to
 rewrite a manifest is a typosquatting vector — npm still gets the diagnostic and hover (the
 message is shown verbatim, which is the useful part), just not an automated rename.
@@ -153,10 +157,20 @@ message is shown verbatim, which is the useful part), just not an automated rena
 | --------- | ------------- | ------ |
 | npm | Yes | `deprecated` free-text message (no structured replacement — see above) |
 | Composer | Yes, with replace action | `abandoned` (bare `true`, or a string naming a successor package) |
-| NuGet | Yes, with replace action | Registration `catalogEntry.deprecation`: `reasons` (`Legacy` reads "legacy package", `CriticalBugs` "critical bugs"), the feed's `message`, and `alternatePackage.id` as the replacement |
+| NuGet | Yes, with replace action (direct management) | Registration `catalogEntry.deprecation`: `reasons` (`Legacy` reads "legacy package", `CriticalBugs` "critical bugs"), the feed's `message`, and `alternatePackage.id` as the replacement (suppressed under Central Package Management) |
 | Dart | Yes, with replace action | pub.dev `isDiscontinued: true` (worded "This package is discontinued"); `replacedBy` is the replacement |
-| PyPI | Yes | PEP 792 `project-status` of `deprecated` (with its `reason`) or `archived` (reads "project archived"); `active`, `quarantined` and unknown statuses give no finding. No replacement is offered |
+| PyPI | Yes | PEP 792 `project-status` of `deprecated` (with its `reason`) or `archived` (reads "project archived"); `active` and unknown statuses give no deprecation finding (`quarantined` emits its own error diagnostic — see below). No replacement is offered |
 | Cargo, Go, Bundler, Maven, Gradle, Swift, Deno | Not yet | No registry-native package-level deprecation signal wired up yet |
+
+### Quarantined Packages (`quarantined-package`)
+
+Unlike `deprecated` or `archived` (which use `diagnostics.deprecated_severity` and can be
+suppressed), a registry-reported quarantine (currently PyPI's PEP 792 `project-status` of
+`quarantined`) is surfaced as a dedicated, non-suppressible **error** diagnostic
+(`"quarantined-package"`): `Package is quarantined by registry` (followed by `: <reason>` when
+present), with a `### Quarantined` hover section (`This package is quarantined by the registry.`,
+never offering a `Replace with` rename) and included in `deps-cli check`'s default `--fail-on`
+policy (`--fail-on quarantined`). See [PyPI](../ecosystems/pypi.md#deprecated-archived-and-quarantined-projects).
 
 ## Dependency-Count Ceiling Diagnostic (issue #796)
 

@@ -3,7 +3,7 @@
 `deps-cli` runs `deps-lsp`'s dependency-health checks from the command line — no editor
 required. It walks a workspace, routes every manifest it finds through the exact same
 15-ecosystem classification pipeline (`deps-engine`) that powers `deps-lsp`'s hover and
-diagnostics, and reports outdated/yanked/vulnerable/unsatisfiable/deprecated/license/
+diagnostics, and reports outdated/yanked/vulnerable/unsatisfiable/deprecated/quarantined/license/
 mutable-ref-pin/sha-comment-mismatch findings as a table, as JSON, or as SARIF 2.1.0, with a
 CI-friendly exit code.
 
@@ -134,15 +134,17 @@ subcommands. Paths default to the current directory when none are given to `chec
 
 `--fail-on` takes a comma-separated list of: `outdated`, `yanked`, `vulnerable`,
 `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch`, `unknown-ref`, `license`, `deprecated`,
-`other`. It defaults to `vulnerable,yanked,unsatisfiable` when omitted; an explicit `--fail-on`
-replaces that default list rather than extending it. `sha-comment-mismatch` selects SHA pins
+`quarantined`, `other`. It defaults to `vulnerable,yanked,unsatisfiable,quarantined` when omitted;
+an explicit `--fail-on` replaces that default list rather than extending it. `quarantined` selects
+packages whose registry reports a quarantine status (such as PyPI's PEP 792 `quarantined`
+`project-status`), and is included in the default policy. `sha-comment-mismatch` selects SHA pins
 (GitHub Actions/GitLab CI) whose trailing version comment is not confirmed by the repository's
 tag index; it matches regardless of the finding's severity and is never part of the default
 policy. `unknown-ref` selects tag pins whose ref is a full release that no published tag of the
 repository matches, and partial refs such as `@v40` that are neither a published tag nor a branch
 (see [GitHub Actions](ecosystems/github-actions.md#unpublished-refs-and-the-unknown-ref-diagnostic-issue-1766));
 it is likewise severity-agnostic and never part of the default policy. `other` covers every
-finding that matches none of the nine specific categories and is never part of the default
+finding that matches none of the ten specific categories and is never part of the default
 policy.
 
 `unchecked` is not a finding category but a strict, additive run-level gate (see
@@ -222,14 +224,14 @@ closes that blind spot: the run exits `1` when vulnerability data was not checke
 dependency, so a green CI result means every dependency was covered.
 
 ```bash
-# Default categories (vulnerable,yanked,unsatisfiable) plus the coverage gate
+# Default categories (vulnerable,yanked,unsatisfiable,quarantined) plus the coverage gate
 deps-cli check --fail-on unchecked
 
 # Fail on outdated dependencies and on any coverage gap
 deps-cli check --fail-on outdated,unchecked
 ```
 
-The gate is additive: `--fail-on unchecked` alone keeps `vulnerable,yanked,unsatisfiable`, and
+The gate is additive: `--fail-on unchecked` alone keeps `vulnerable,yanked,unsatisfiable,quarantined`, and
 `--fail-on outdated,unchecked` fails on `outdated` plus the gate. A dependency counts as unchecked
 when:
 

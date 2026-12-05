@@ -106,9 +106,10 @@ ignore = ["request", "@types/*"]
 ```
 
 `ignore` takes the same patterns as `package` above and hides all four kinds, the inlay hint, and the
-package from the update lens and update-all. It never hides vulnerability, unknown-package,
-unsatisfiable or typosquat diagnostics, nor the mutable-ref-pin, SHA-comment-mismatch and unknown-ref
-diagnostics. When a package matches both `ignore` and a `suppress` rule, `ignore` wins.
+package from the update lens and update-all. It never hides vulnerability, quarantined,
+unknown-package, unsatisfiable or typosquat diagnostics, nor the mutable-ref-pin,
+SHA-comment-mismatch and unknown-ref diagnostics. When a package matches both `ignore` and a
+`suppress` rule, `ignore` wins.
 
 ### Exempting an advisory (operator file)
 
