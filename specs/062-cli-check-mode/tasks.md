@@ -39,6 +39,22 @@ mapping.
 
 ## Progress
 
+> [!note] Criteria verification (#2287)
+> Ticked criteria were checked against main (crate/file/symbol existence, CI guards in `ci.yml`,
+> CHANGELOG entries #1068/#1070/#1072/#1078, tests such as `diagnostics_parity.rs`, `sarif_schema.rs`).
+> Evolved since shipping, intent unchanged: `merge_no_comparable_versions_after_fetch` is now
+> `merge_lookup_misses_after_fetch`; `exit_code` takes extra coverage/OSV parameters. Left open:
+> - Superseded: `server.rs:524/:712` call sites (T009; only `document/state.rs` calls `from_policy`
+>   now), no `deps-cli` entry in root `[workspace.dependencies]` (T016), walk no longer respects
+>   `.gitignore` by default (#1109; T019 x2), `Category` has 11 variants, not 7 (T020), hook uses
+>   `language: system` (#1074; T029), `composer_minimum_stability` no longer a `fetch.rs` function (T013).
+> - Not met as written: insta snapshots cover only the multi-category case, not no-findings/one-finding
+>   (T022, T023, T027); no one-manifest-per-ecosystem mockito test (T025; parity covers cargo, npm and one
+>   CI-workflow ecosystem); no partially-warm-cache `--offline` test (T025); no test of `--fail-on`
+>   overriding the file (T018).
+> - Manual or historical, no retained evidence: `--help` review, smoke test, live parity check,
+>   pre-commit local install, deliberate re-export break, unchanged-test and same-pass-count claims.
+
 - [x] T001: Extract `deps_core::policy_config` (PR 1a) — **implemented**
 - [x] T002: `deps-lsp::config::DepsConfig` composes `PolicyConfig` (PR 1a) — **implemented**
 - [x] T003: PR 1a verification gate — **implemented**
@@ -147,9 +163,9 @@ correct and unaffected by the `deps-engine` architecture revision
       `PolicyConfig::diff` inside `deps-core`. This bullet describes the pre-#1064 state.
 - [x] `deps-core/src/lib.rs` declares `pub mod policy_config;`
 - [x] `deps-lsp/src/config.rs` no longer defines these types itself
-- [ ] `cargo doc --workspace --no-deps --all-features` (with `RUSTFLAGS="-D warnings"
+- [x] `cargo doc --workspace --no-deps --all-features` (with `RUSTFLAGS="-D warnings"
       RUSTDOCFLAGS="-D warnings"`) passes for the moved module — verify as part of T003
-- [ ] `cargo test --workspace --doc --all-features` passes — verify as part of T003
+- [x] `cargo test --workspace --doc --all-features` passes — verify as part of T003
 **Dependencies**: none
 **Files**: `crates/deps-core/src/policy_config.rs`, `crates/deps-core/src/lib.rs`, `crates/deps-lsp/src/config.rs`
 **Complexity**: medium
@@ -171,8 +187,8 @@ regression tests exist and pass.
       rejects the whole payload) exists in `crates/deps-lsp/src/config.rs`
 - [x] `test_flatten_still_tolerates_unknown_key_nested_inside_a_known_section` (an unknown key
       nested inside a known section is tolerated, forward-compat) exists alongside it
-- [ ] All existing `deps-lsp` config tests pass unchanged — verify as part of T003
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes — verify as
+- [x] All existing `deps-lsp` config tests pass unchanged — verify as part of T003
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes — verify as
       part of T003
 **Dependencies**: T001
 **Files**: `crates/deps-lsp/src/config.rs`
@@ -216,27 +232,27 @@ depending on `deps-core` + all 14 ecosystem crates resolves this. This step is a
 move — no behavior change, no `from_policy` yet (T009).
 **Spec reference**: [[architecture-decision]] §1.1, §3.1, §3.2, §5.1; [[plan#1-architecture]]
 **Acceptance criteria**:
-- [ ] `crates/deps-engine/Cargo.toml` created: depends on `deps-core` (workspace) and all 14
+- [x] `crates/deps-engine/Cargo.toml` created: depends on `deps-core` (workspace) and all 14
       `deps-<ecosystem>` crates as optional dependencies, each gated behind a matching Cargo
       feature (e.g. `cargo = ["dep:deps-cargo"]`), default-on, mirroring today's
       `deps-lsp/Cargo.toml` feature list exactly
-- [ ] `crates/deps-engine/src/lib.rs` declares `#![recursion_limit = "256"]` (matching
+- [x] `crates/deps-engine/src/lib.rs` declares `#![recursion_limit = "256"]` (matching
       `deps-lsp/src/lib.rs:8` and `deps-core/src/lib.rs:9`) and `pub mod setup;`
-- [ ] `crates/deps-engine/src/setup.rs` contains `EcosystemRuntime`, `register_ecosystems`, and
+- [x] `crates/deps-engine/src/setup.rs` contains `EcosystemRuntime`, `register_ecosystems`, and
       the `ecosystem!`/`register!` macros, moved verbatim (identical logic, per-ecosystem
       `#[cfg(feature = "...")]` gating, and the ~110 concrete-type re-exports) from
       `deps-lsp/src/lib.rs:39-522`
-- [ ] `crates/deps-lsp/src/lib.rs` replaces its own definitions with
+- [x] `crates/deps-lsp/src/lib.rs` replaces its own definitions with
       `pub use deps_engine::setup::{EcosystemRuntime, register_ecosystems, /* ...ecosystem re-exports */};`
-- [ ] `crates/deps-lsp/Cargo.toml`'s 14 per-ecosystem optional dependencies + features are
+- [x] `crates/deps-lsp/Cargo.toml`'s 14 per-ecosystem optional dependencies + features are
       replaced by a single `deps-engine` dependency whose own features `deps-lsp`'s features
       forward to (e.g. `cargo = ["deps-engine/cargo"]`) — `deps-lsp`'s
       `[package.metadata.cargo-machete] ignored` list for these dependencies is removed as part
       of this simplification
-- [ ] `composer_minimum_stability` (`fetch.rs:111-119`, `#[cfg(feature = "composer")]`) is
+- [x] `composer_minimum_stability` (`fetch.rs:111-119`, `#[cfg(feature = "composer")]`) is
       **not** moved in this task (it moves in T013) — noted here only so this task's Cargo
       feature wiring anticipates it: `deps-engine`'s `composer` feature must exist before T013
-- [ ] `cargo build --workspace --all-features` and `cargo nextest run -p deps-lsp --all-features` pass
+- [x] `cargo build --workspace --all-features` and `cargo nextest run -p deps-lsp --all-features` pass
 **Dependencies**: T003
 **Files**: `crates/deps-engine/Cargo.toml` (new), `crates/deps-engine/src/lib.rs` (new),
 `crates/deps-engine/src/setup.rs` (new), `crates/deps-lsp/src/lib.rs`,
@@ -257,7 +273,7 @@ claim, so this compile-only test — which runs in the ordinary, blocking test j
 actual enforcement for that claim, not a convenience layered on top of a stronger gate.
 **Spec reference**: [[architecture-decision]] §7.1
 **Acceptance criteria**:
-- [ ] `crates/deps-lsp/tests/public_api_paths.rs` created: a test module (does not need to
+- [x] `crates/deps-lsp/tests/public_api_paths.rs` created: a test module (does not need to
       execute anything at runtime — a `#[test] fn public_api_paths_still_resolve() {}` with the
       `use` statements above it is sufficient) that `use`s `deps_lsp::{EcosystemRuntime,
       register_ecosystems}`, every `deps_lsp::config::*` type, and every one of the ~110
@@ -265,7 +281,7 @@ actual enforcement for that claim, not a convenience layered on top of a stronge
 - [ ] Deliberately breaking one re-export locally (e.g. commenting out one `pub use` in
       `deps-lsp/src/lib.rs`) is manually confirmed to fail this test, to validate the test
       actually gates on the paths it claims to
-- [ ] `cargo nextest run -p deps-lsp --all-features` includes and passes this test
+- [x] `cargo nextest run -p deps-lsp --all-features` includes and passes this test
 **Dependencies**: T004
 **Files**: `crates/deps-lsp/tests/public_api_paths.rs` (new)
 **Complexity**: low
@@ -280,10 +296,10 @@ actual enforcement for that claim, not a convenience layered on top of a stronge
 leak path for `deps-core`'s and individual ecosystem crates' `test-util` carve-outs.
 **Spec reference**: [[architecture-decision]] §7.4 guard 1; [[plan#6-security]]
 **Acceptance criteria**:
-- [ ] The CI guard step is extended (or duplicated) to also run
+- [x] The CI guard step is extended (or duplicated) to also run
       `cargo tree -p deps-engine -e features,no-dev` and, once T016 exists, `cargo tree -p
       deps-cli -e features,no-dev`, each asserting no `test-util` feature appears
-- [ ] The guard fails loudly (non-zero exit, clear message naming which crate leaked which
+- [x] The guard fails loudly (non-zero exit, clear message naming which crate leaked which
       feature) if a `test-util` path is found
 **Dependencies**: T004
 **Files**: `.github/workflows/ci.yml` (or the dedicated guard script it invokes)
@@ -298,9 +314,9 @@ future `deps-mcp`) may depend on another — is currently a convention only. Wit
 check it will erode, most likely rediscovered painfully at #710.
 **Spec reference**: [[architecture-decision]] §3.1, §7.4 guard 2
 **Acceptance criteria**:
-- [ ] New CI step asserts `cargo tree -p deps-cli -e no-dev` does not mention `deps-lsp` (and,
+- [x] New CI step asserts `cargo tree -p deps-cli -e no-dev` does not mention `deps-lsp` (and,
       once T016 exists, the reverse: `deps-lsp` does not mention `deps-cli`)
-- [ ] The check is written so a future `deps-mcp` crate is added to the same assertion set with
+- [x] The check is written so a future `deps-mcp` crate is added to the same assertion set with
       a one-line change, not a rewrite
 **Dependencies**: T004
 **Files**: `.github/workflows/ci.yml` (or the dedicated guard script it invokes)
@@ -311,13 +327,13 @@ check it will erode, most likely rediscovered painfully at #710.
 ### T008: PR 1b-i verification gate
 
 **Acceptance criteria**:
-- [ ] `cargo +nightly fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
+- [x] `cargo +nightly fmt --all -- --check` passes
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
 - [ ] `cargo nextest run --workspace --all-features --no-fail-fast` passes with the same pass
       count as before this step (no test silently dropped by the move)
-- [ ] T005's compile-only test passes
-- [ ] T006 and T007's CI guards pass
-- [ ] `CHANGELOG.md` `[Unreleased]` gets a one-line entry for the internal composition move
+- [x] T005's compile-only test passes
+- [x] T006 and T007's CI guards pass
+- [x] `CHANGELOG.md` `[Unreleased]` gets a one-line entry for the internal composition move
 **Dependencies**: T005, T006, T007
 **Files**: `CHANGELOG.md`
 **Complexity**: medium
@@ -335,7 +351,7 @@ this is a real behavior-preserving refactor of `deps-lsp` call sites, distinct f
 mechanical crate-creation move.
 **Spec reference**: [[architecture-decision]] §8 PR 1b-ii
 **Acceptance criteria**:
-- [ ] `deps_engine::setup::EcosystemRuntime::from_policy(&PolicyConfig) -> EcosystemRuntime` is
+- [x] `deps_engine::setup::EcosystemRuntime::from_policy(&PolicyConfig) -> EcosystemRuntime` is
       added, scoped to construction only
 - [ ] `server.rs:524` and `server.rs:712` both call `EcosystemRuntime::from_policy` instead of
       each hand-building the runtime; the `state.cache`/`state.cold_start_limiter` writes and
@@ -352,11 +368,11 @@ mechanical crate-creation move.
 ### T010: PR 1b-ii verification gate
 
 **Acceptance criteria**:
-- [ ] `cargo +nightly fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
-- [ ] `cargo nextest run --workspace --all-features --no-fail-fast` passes, including the
+- [x] `cargo +nightly fmt --all -- --check` passes
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
+- [x] `cargo nextest run --workspace --all-features --no-fail-fast` passes, including the
       config-reload tests from T009
-- [ ] `CHANGELOG.md` `[Unreleased]` gets a one-line entry for the de-duplicated wiring
+- [x] `CHANGELOG.md` `[Unreleased]` gets a one-line entry for the de-duplicated wiring
 **Dependencies**: T009
 **Files**: `CHANGELOG.md`
 **Complexity**: low
@@ -376,19 +392,19 @@ since `resolved.rs:208-210` is its sole `state` touch and the ecosystem itself a
 `&dyn Ecosystem`).
 **Spec reference**: [[architecture-decision]] §3.2, §3.5(a), N2, N5; [[plan#2-project-structure]]
 **Acceptance criteria**:
-- [ ] `crates/deps-engine/src/progress.rs` defines `ProgressSender`, a now-`pub`
+- [x] `crates/deps-engine/src/progress.rs` defines `ProgressSender`, a now-`pub`
       `ProgressUpdate`, and `pub fn channel(total: usize) -> (ProgressSender, mpsc::Receiver<ProgressUpdate>)`
-- [ ] `deps-lsp/src/progress.rs`'s `RegistryProgress` (owns the `Client`, runs the LSP
+- [x] `deps-lsp/src/progress.rs`'s `RegistryProgress` (owns the `Client`, runs the LSP
       begin→report→end progress lifecycle) stays in `deps-lsp` and calls
       `deps_engine::progress::channel` instead of constructing the moved types' struct literals
       directly
-- [ ] `crates/deps-engine/src/classify/resolved.rs` contains `collect_in_use_versions`,
+- [x] `crates/deps-engine/src/classify/resolved.rs` contains `collect_in_use_versions`,
       `dependency_version_map`, `cached_versions_from_lockfile`, `split_resolved_packages`, and
       `load_resolved_versions` reparameterized to take `&Arc<LockFileCache>` (not `&ServerState`
       and not the two-argument form)
-- [ ] `deps-lsp/src/document/resolved.rs` keeps only `RefetchPolicy` (`:26-36`); its call sites
+- [x] `deps-lsp/src/document/resolved.rs` keeps only `RefetchPolicy` (`:26-36`); its call sites
       pass `&state.lockfile_cache` to the now-`deps_engine` `load_resolved_versions`
-- [ ] `fetch.rs:9`'s import of `RefetchPolicy` still resolves after this move
+- [x] `fetch.rs:9`'s import of `RefetchPolicy` still resolves after this move
 - [ ] The moved functions' existing unit tests move with them into
       `crates/deps-engine/src/classify/resolved.rs` and pass unchanged
 **Dependencies**: T010
@@ -407,11 +423,11 @@ all inside its four `run_*` orchestrators, which stay. The staleness-rejection g
 guards, and `:274` is a doc comment).
 **Spec reference**: [[architecture-decision]] §3.2, §3.5(b), N4, N5
 **Acceptance criteria**:
-- [ ] `crates/deps-engine/src/classify/osv.rs` contains `build_scan_targets` (visibility
+- [x] `crates/deps-engine/src/classify/osv.rs` contains `build_scan_targets` (visibility
       bumped from `pub(crate)`/private to `pub` per N5 — it was previously a private `fn`),
       `resolve_fix_target`, `collect_fix_target_resolutions`, `apply_live_fix_target_statuses`,
       moved verbatim from `deps-lsp/src/document/osv_scan.rs:66,635,685,721`
-- [ ] `deps-lsp/src/document/osv_scan.rs` keeps `run_osv_scan_phase_a`,
+- [x] `deps-lsp/src/document/osv_scan.rs` keeps `run_osv_scan_phase_a`,
       `run_license_prefetch`, `run_osv_phase_b_and_commit`, `run_osv_fix_target_verification`,
       and the `doc.content == snapshot` staleness guards at `:378` and `:532` unchanged, now
       calling into `deps_engine::classify::osv::*`
@@ -442,7 +458,7 @@ reference the moving functions and only 2 construct `ServerState`.
       a code comment, do not silently treat it as a pure verbatim move), `FetchResult`,
       `fetch_latest_versions_parallel`, `fetch_and_classify_package`, moved from
       `deps-lsp/src/document/fetch.rs:29-716`
-- [ ] `deps-lsp/src/document/fetch.rs` keeps `fetch_registry_versions_for_change` and
+- [x] `deps-lsp/src/document/fetch.rs` keeps `fetch_registry_versions_for_change` and
       `fetch_failure_toast`; `merge_registry_fetch_result` is **not yet fully addressed** —
       leave it calling the moved functions for now, its own pure/impure split is T014
 - [ ] 46 of the 51 existing `fetch.rs` test functions move with the code they test and pass
@@ -468,16 +484,16 @@ normalized-dedup + "fetched and clean" S1 rule) — both pure except for a
 (`deps_core::lsp_helpers::DependencyOutcomes`).
 **Spec reference**: [[architecture-decision]] §3.2 (N3 row), §5.6.1, §8 (PR 1c-iv)
 **Acceptance criteria**:
-- [ ] `crates/deps-engine/src/classify/fetch.rs` gains the pure half of
+- [x] `crates/deps-engine/src/classify/fetch.rs` gains the pure half of
       `merge_registry_fetch_result` (`fetch.rs:896-913`: raw→normalized re-keying +
       `set_fetch_failure_if_absent`)
-- [ ] `crates/deps-engine/src/classify/diff.rs` contains `merge_deprecations_after_fetch` and
+- [x] `crates/deps-engine/src/classify/diff.rs` contains `merge_deprecations_after_fetch` and
       `merge_no_comparable_versions_after_fetch`, reparameterized from `doc: &mut DocumentState`
       to `outcomes: &mut deps_core::lsp_helpers::DependencyOutcomes`
-- [ ] `deps-lsp/src/document/diff.rs` keeps **only** `preserve_cache` and
+- [x] `deps-lsp/src/document/diff.rs` keeps **only** `preserve_cache` and
       `drop_cache_for_forced_refetch` (editor-only cache reconciliation) — these two do **not**
       move; do not leave the whole file in `deps-lsp` under a mistaken "diff.rs stays" reading
-- [ ] `deps-lsp/src/document/fetch.rs` keeps only the ~12-line remainder of
+- [x] `deps-lsp/src/document/fetch.rs` keeps only the ~12-line remainder of
       `merge_registry_fetch_result`: the `state.documents.get_mut(...)` lookup and the
       `set_loaded()`/`set_failed()` calls, now calling into the `deps_engine`-hosted pure
       functions for the classification decision itself
@@ -496,14 +512,14 @@ normalized-dedup + "fetched and clean" S1 rule) — both pure except for a
 ### T015: PR 1c verification gate
 
 **Acceptance criteria**:
-- [ ] `cargo +nightly fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
+- [x] `cargo +nightly fmt --all -- --check` passes
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
 - [ ] `cargo nextest run --workspace --all-features --no-fail-fast` passes with the same total
       pass count as before PR 1c (tests relocated, none dropped)
-- [ ] T005's compile-only public-API-path test still passes (capability B's moved items are
+- [x] T005's compile-only public-API-path test still passes (capability B's moved items are
       all `pub(crate)` today except `ProgressSender`, which is re-exported the same way as
       capability A's items)
-- [ ] `CHANGELOG.md` `[Unreleased]` gets a one-line entry for the classification-layer move
+- [x] `CHANGELOG.md` `[Unreleased]` gets a one-line entry for the classification-layer move
 **Dependencies**: T014
 **Files**: `CHANGELOG.md`
 **Complexity**: medium
@@ -518,21 +534,21 @@ normalized-dedup + "fetched and clean" S1 rule) — both pure except for a
 see [[plan#10-constitution-compliance]]).
 **Spec reference**: [[spec#9-open-questions]] (Crate publishing — RESOLVED)
 **Acceptance criteria**:
-- [ ] `crates/deps-cli/Cargo.toml` created: `publish = true`, `version.workspace = true` (etc.,
+- [x] `crates/deps-cli/Cargo.toml` created: `publish = true`, `version.workspace = true` (etc.,
       mirroring `deps-lsp/Cargo.toml`'s package-metadata shape), `author` set from
       `gh auth status` per global `CLAUDE.md`
 - [ ] Root `Cargo.toml`'s `[workspace.dependencies]` gains `deps-cli = { version = "1.0.0",
       path = "crates/deps-cli" }` in alphabetical position, plus new external deps `clap =
       "4.6"` (`derive` feature enabled at the crate level, not the workspace-dependency line)
       and `ignore = "0.4"`, alphabetically sorted with the rest
-- [ ] `deps-cli` depends on `deps-core` (workspace, for `policy_config`/`fs_probe`),
+- [x] `deps-cli` depends on `deps-core` (workspace, for `policy_config`/`fs_probe`),
       `deps-engine` (workspace, for `setup`/`classify`), `clap`, `ignore`, `toml-span`,
       `serde`, `serde_json`, `tokio`, `tracing`/`tracing-subscriber`
-- [ ] `crates/deps-cli/src/main.rs` exists with a stub `fn main()` and the crate builds:
+- [x] `crates/deps-cli/src/main.rs` exists with a stub `fn main()` and the crate builds:
       `cargo build -p deps-cli`
-- [ ] `[workspace] members` picks up the new crate automatically (root `Cargo.toml` uses the
+- [x] `[workspace] members` picks up the new crate automatically (root `Cargo.toml` uses the
       `crates/*` glob) — verify with `cargo metadata` or `cargo check --workspace`
-- [ ] T007's adapter-isolation CI guard is extended to include `deps-cli` (its second half,
+- [x] T007's adapter-isolation CI guard is extended to include `deps-cli` (its second half,
       deferred in T007 until this crate existed)
 **Dependencies**: T015
 **Files**: `crates/deps-cli/Cargo.toml` (new), `crates/deps-cli/src/main.rs` (new), root `Cargo.toml`
@@ -545,14 +561,14 @@ see [[plan#10-constitution-compliance]]).
 **Context**: Defines the exact flag surface from [[spec#4-non-functional-requirements]]/[[plan#4-api-design]]. Unaffected by the `deps-engine` architecture revision.
 **Spec reference**: [[spec#FR-001]], [[spec#FR-006]], [[spec#FR-007]], [[spec#FR-008]], [[spec#FR-009]], [[spec#FR-010]], [[spec#FR-013]], [[spec#FR-014]]
 **Acceptance criteria**:
-- [ ] `Cli` struct (clap `derive(Parser)`) with a `check` subcommand: `PATH...` (0+ positional,
+- [x] `Cli` struct (clap `derive(Parser)`) with a `check` subcommand: `PATH...` (0+ positional,
       default `.`), `--format <table|json|sarif>` (clap `ValueEnum`, default `table`),
       `--fail-on <list>` (comma-separated, parsed into `Vec<Category>`), `--offline` (flag),
       `--cooldown <duration>`, `--config <path>`
-- [ ] Every `///` doc comment on a public item includes a `# Examples` doctest per project
+- [x] Every `///` doc comment on a public item includes a `# Examples` doctest per project
       convention
 - [ ] `deps-cli check --help` output is reviewed manually for clarity (not just that it compiles)
-- [ ] Unit tests: valid `--fail-on` list parses to the right `Vec<Category>`; an unrecognized
+- [x] Unit tests: valid `--fail-on` list parses to the right `Vec<Category>`; an unrecognized
       category is a clap parse error, not a silent no-op
 **Dependencies**: T016
 **Files**: `crates/deps-cli/src/cli.rs` (new)
@@ -568,18 +584,18 @@ still lives in `deps-core`) from a TOML file, with the same fail-closed contract
 configuration" (spec FR-016).
 **Spec reference**: [[spec#FR-014]], [[spec#FR-015]], [[spec#FR-016]]
 **Acceptance criteria**:
-- [ ] `CliConfig` struct (`#[serde(deny_unknown_fields)]`) wraps/flattens
+- [x] `CliConfig` struct (`#[serde(deny_unknown_fields)]`) wraps/flattens
       `deps_core::policy_config::PolicyConfig`, parsed via `toml_span` from `deps.toml` (or
       `--config` path) — reproducing the flatten/deny_unknown_fields asymmetry documented and
       tested in T002 (top-level unknown key rejected, nested unknown key tolerated)
-- [ ] Missing `deps.toml` is not an error — `CliConfig::default()` is used
-- [ ] Malformed/unknown-key `deps.toml` prints the parse error to stderr and the caller (T024)
+- [x] Missing `deps.toml` is not an error — `CliConfig::default()` is used
+- [x] Malformed/unknown-key `deps.toml` prints the parse error to stderr and the caller (T024)
       exits 2 — this function itself returns a `Result`, does not call `std::process::exit`
       directly (testability)
 - [ ] CLI flags (`--offline`, `--cooldown`, `--fail-on`) override the loaded file's
       corresponding value for the run (FR-015) — implemented as a small merge step, not by
       re-parsing
-- [ ] Unit tests: valid file, missing file (defaults), malformed TOML (error), unknown key
+- [x] Unit tests: valid file, missing file (defaults), malformed TOML (error), unknown key
       (error), flag-overrides-file precedence, and the top-level-vs-nested unknown-key asymmetry
 **Dependencies**: T001, T016
 **Files**: `crates/deps-cli/src/config.rs` (new)
@@ -596,14 +612,14 @@ function.
 **Acceptance criteria**:
 - [ ] Walks each given `PATH` with the `ignore` crate (respects `.gitignore`,
       `.git/info/exclude`, global gitignore — `ignore`'s defaults)
-- [ ] Every discovered path is routed through the `EcosystemRegistry` built by
+- [x] Every discovered path is routed through the `EcosystemRegistry` built by
       `deps_engine::setup::register_ecosystems` (T004) or `EcosystemRuntime::from_policy` (T009),
       using its existing `manifest_filenames()`/`manifest_patterns()`/`manifest_extensions()`/`manifest_directory_patterns()`
       resolution unchanged
-- [ ] Every file read (once a manifest is identified) goes through
+- [x] Every file read (once a manifest is identified) goes through
       `deps_core::fs_probe::read_to_string_capped` — no new unbounded read path introduced
       (NFR-002)
-- [ ] Total file count is capped consistent with existing `fs_probe`/`MAX_CONFIG_ANCESTOR_DEPTH`-style
+- [x] Total file count is capped consistent with existing `fs_probe`/`MAX_CONFIG_ANCESTOR_DEPTH`-style
       bounds; exceeding the cap logs a warning and truncates rather than hanging or OOMing
 - [ ] Unit/integration tests: empty directory (zero manifests, not an error), a fixture tree
       with one manifest per ecosystem all discovered, a `.gitignore`'d manifest correctly skipped
@@ -622,7 +638,7 @@ now includes the ~100-150-line orchestrator that calls `deps_engine::classify::{
 osv, diff}` to actually assemble that `VersionData` before calling `generate_diagnostics`.
 **Spec reference**: [[spec#5-data-model]], [[spec#FR-005]]; [[architecture-decision]] §5.6.2
 **Acceptance criteria**:
-- [ ] A `deps-cli`-local orchestrator function calls, in order: `deps_engine::classify::resolved::load_resolved_versions`
+- [x] A `deps-cli`-local orchestrator function calls, in order: `deps_engine::classify::resolved::load_resolved_versions`
       (in-use versions from the lockfile), `deps_engine::classify::fetch::fetch_latest_versions_parallel`
       + `fetch_and_classify_package` (registry fetch), the T014-moved pure half of
       `merge_registry_fetch_result` plus `deps_engine::classify::diff`'s two helpers (assembling
@@ -631,16 +647,16 @@ osv, diff}` to actually assemble that `VersionData` before calling `generate_dia
       `Ecosystem::generate_diagnostics` with the assembled `VersionData`. This task must not
       reimplement any outdated/yanked/vulnerable/etc. classification logic itself — every
       verdict decision is a call into `deps_engine::classify`
-- [ ] `CheckFinding` is built 1:1 from each ecosystem's `generate_diagnostics` output
+- [x] `CheckFinding` is built 1:1 from each ecosystem's `generate_diagnostics` output
 - [ ] `Category` enum covers exactly `outdated`, `yanked`, `vulnerable`, `unsatisfiable`,
       `mutable-ref`, `license`, `deprecated` (FR-009's list) — kept in `deps-cli::report` per
       [[plan#3-data-model]]'s `[NEEDS CLARIFICATION: O-4]` marker; do not move it to
       `deps-core` as part of this task without that question being separately resolved
-- [ ] `FailOnPolicy::matches(&self, findings: &[CheckFinding]) -> bool` is a pure function,
+- [x] `FailOnPolicy::matches(&self, findings: &[CheckFinding]) -> bool` is a pure function,
       unit-tested against every category combination named in FR-009/FR-010
-- [ ] `CheckReport::summary` is a per-category count derived from `findings`, not maintained as
+- [x] `CheckReport::summary` is a per-category count derived from `findings`, not maintained as
       separate mutable state
-- [ ] A cross-ecosystem regression test asserts the CLI's `CheckFinding` for a known fixture
+- [x] A cross-ecosystem regression test asserts the CLI's `CheckFinding` for a known fixture
       (e.g. an existing `.local/testing/regressions.md` manifest, or a new equivalent fixture
       under `crates/deps-cli/tests/fixtures/`) matches the LSP's own diagnostic output for the
       same manifest byte-for-byte on the fields both sides share (SC-001's first, non-live
@@ -657,10 +673,10 @@ orchestrator v1 mistakenly assumed was unnecessary)
 **Spec reference**: [[spec#FR-011]], [[spec#FR-012]]
 **Context**: CI-gating contract. Unaffected by the `deps-engine` architecture revision.
 **Acceptance criteria**:
-- [ ] Pure function `exit_code(report: &CheckReport, policy: &FailOnPolicy, had_registry_error: bool) -> i32`
+- [x] Pure function `exit_code(report: &CheckReport, policy: &FailOnPolicy, had_registry_error: bool) -> i32`
       returns 0 (clean), 1 (policy violation), or 2 (execution error) per FR-011/FR-012 —
       registry-unreachable takes precedence over a clean policy result
-- [ ] Unit tests for all three branches, including the precedence case (both a registry error
+- [x] Unit tests for all three branches, including the precedence case (both a registry error
       and a policy violation present)
 **Dependencies**: T020
 **Files**: `crates/deps-cli/src/exit.rs` (new)
@@ -673,7 +689,7 @@ orchestrator v1 mistakenly assumed was unnecessary)
 **Spec reference**: [[spec#FR-006]]
 **Context**: Default, human-facing output. Unaffected by the `deps-engine` architecture revision.
 **Acceptance criteria**:
-- [ ] Renders a `CheckReport` as a table grouped by file, then severity
+- [x] Renders a `CheckReport` as a table grouped by file, then severity
 - [ ] `insta` snapshot test covering: no findings, one finding, findings across multiple
       categories/files
 **Dependencies**: T020
@@ -688,10 +704,10 @@ orchestrator v1 mistakenly assumed was unnecessary)
 **Context**: Machine-facing output with the versioned schema from the plan. Unaffected by the
 `deps-engine` architecture revision.
 **Acceptance criteria**:
-- [ ] Emits the `schema_version: 1` document shape from [[plan#4-api-design]] exactly (field
+- [x] Emits the `schema_version: 1` document shape from [[plan#4-api-design]] exactly (field
       names, nesting)
 - [ ] `insta` snapshot test(s) covering the same cases as T022
-- [ ] A doc-test or unit test round-trips the JSON back through `serde_json::from_str` into a
+- [x] A doc-test or unit test round-trips the JSON back through `serde_json::from_str` into a
       matching internal shape, guarding against an accidental future field-name typo
 **Dependencies**: T020
 **Files**: `crates/deps-cli/src/format/json.rs` (new)
@@ -705,17 +721,17 @@ orchestrator v1 mistakenly assumed was unnecessary)
 `deps_engine::setup`/`from_policy` rather than a `deps-core`-hosted function.
 **Spec reference**: [[spec#3-functional-requirements]] (FR-001 through FR-016 collectively)
 **Acceptance criteria**:
-- [ ] `main()` parses `Cli` (T017), loads `CliConfig` (T018) — a config-load error prints to
+- [x] `main()` parses `Cli` (T017), loads `CliConfig` (T018) — a config-load error prints to
       stderr and exits 2 without panicking
-- [ ] Builds `EcosystemRegistry` via `deps_engine::setup::EcosystemRuntime::from_policy` (same
+- [x] Builds `EcosystemRegistry` via `deps_engine::setup::EcosystemRuntime::from_policy` (same
       construction path `deps-lsp` uses after T009) using an `HttpCache` respecting
       `CliConfig`'s `cache`/`network` sections
-- [ ] Runs the walk (T019), builds the report via the classification orchestrator (T020),
+- [x] Runs the walk (T019), builds the report via the classification orchestrator (T020),
       applies `--fail-on` (T021), prints via the selected formatter (T022/T023), calls
       `std::process::exit` with the mapped code
-- [ ] `--offline`: verified to issue zero new outbound requests (this is where NFR-004/FR-013's
+- [x] `--offline`: verified to issue zero new outbound requests (this is where NFR-004/FR-013's
       contract is actually enforced end-to-end, not just unit-tested in isolation)
-- [ ] Concurrency uses `futures::stream::buffer_unordered` bounded by `CliConfig`'s
+- [x] Concurrency uses `futures::stream::buffer_unordered` bounded by `CliConfig`'s
       `cache.max_concurrent_fetches`, mirroring `deps_engine::classify::fetch`'s moved pattern
       (plan §8) — not a second, uncapped concurrency path
 - [ ] Manual smoke test: run `deps-cli check` against this repository's own `crates/*/Cargo.toml`
@@ -738,7 +754,7 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 - [ ] `mockito`-backed integration test: a fixture repo with one manifest per enabled
       ecosystem, mocked registry responses, asserts `deps-cli check --format json` produces the
       expected `CheckReport` for every ecosystem
-- [ ] **FR-005 parity test** (automated, not manual-only as v1 had it): the same
+- [x] **FR-005 parity test** (automated, not manual-only as v1 had it): the same
       manifest+lockfile fixture run through both `deps-cli check --format json`'s orchestrator
       (T020) and the LSP's `handlers/diagnostics.rs` path, both now calling the same
       `deps_engine::classify::*` functions, asserting identical findings on every shared field
@@ -761,14 +777,14 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 ### T026: PR 2 verification gate
 
 **Acceptance criteria**:
-- [ ] Full pre-commit check suite from `.claude/rules/branching.md` passes
-- [ ] `cargo deny check` passes with the three new dependencies (`clap`, `ignore`, plus
+- [x] Full pre-commit check suite from `.claude/rules/branching.md` passes
+- [x] `cargo deny check` passes with the three new dependencies (`clap`, `ignore`, plus
       whatever `ignore` pulls transitively) — no new advisory, no license conflict, no
       duplicate-major-version bloat beyond what's already accepted
-- [ ] T006's `test-util` leak guard and T007's adapter-isolation guard both pass for `deps-cli`
-- [ ] `CHANGELOG.md` `[Unreleased]` gets a one-line entry: new `deps-cli check` command
+- [x] T006's `test-util` leak guard and T007's adapter-isolation guard both pass for `deps-cli`
+- [x] `CHANGELOG.md` `[Unreleased]` gets a one-line entry: new `deps-cli check` command
       (table/json)
-- [ ] `README.md` gets a short mention that `deps-cli` exists (full usage docs can follow in
+- [x] `README.md` gets a short mention that `deps-cli` exists (full usage docs can follow in
       T031, but the tool's existence must not go undocumented across two PRs)
 **Dependencies**: T025
 **Files**: `CHANGELOG.md`, `README.md`
@@ -785,9 +801,9 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 **Spec reference**: [[spec#FR-008]], [[spec#US-002]]
 **Context**: GitHub code-scanning integration output.
 **Acceptance criteria**:
-- [ ] Root `Cargo.toml`'s `[workspace.dependencies]` gains `serde-sarif = "0.8"` (alphabetically
+- [x] Root `Cargo.toml`'s `[workspace.dependencies]` gains `serde-sarif = "0.8"` (alphabetically
       sorted)
-- [ ] Emits a SARIF 2.1.0 `sarifLog` with `tool.driver.name = "deps-cli"`, one `run`,
+- [x] Emits a SARIF 2.1.0 `sarifLog` with `tool.driver.name = "deps-cli"`, one `run`,
       `tool.driver.rules` populated from the distinct diagnostic codes present in the report,
       one `result` per `CheckFinding` with its LSP range translated to a SARIF physical-location
       region
@@ -802,11 +818,11 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 
 **Spec reference**: [[spec#SC-002]]
 **Acceptance criteria**:
-- [ ] An automated test validates every SARIF fixture the snapshot tests produce against the
+- [x] An automated test validates every SARIF fixture the snapshot tests produce against the
       SARIF 2.1.0 JSON schema (vendor the schema file under `crates/deps-cli/tests/fixtures/`
       or use a crate that embeds it — decide based on `serde-sarif`'s own validation support,
       checked during implementation)
-- [ ] Test runs in CI (`cargo nextest run -p deps-cli`), not only as a manual step
+- [x] Test runs in CI (`cargo nextest run -p deps-cli`), not only as a manual step
 **Dependencies**: T027
 **Files**: `crates/deps-cli/tests/sarif_schema.rs` (new)
 **Complexity**: medium
@@ -833,11 +849,11 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 
 **Spec reference**: [[spec#FR-018]], [[spec#US-002]]
 **Acceptance criteria**:
-- [ ] `action.yml` (composite action) at the repository root or a dedicated `action/`
+- [x] `action.yml` (composite action) at the repository root or a dedicated `action/`
       directory: builds/installs `deps-cli`, runs `deps-cli check --format sarif`, writes the
       result to a file path the action outputs — does **not** itself call `upload-sarif`
       (FR-018: that step stays in the consumer's own workflow)
-- [ ] A short example workflow snippet in the action's own README/docs showing a consumer
+- [x] A short example workflow snippet in the action's own README/docs showing a consumer
       wiring `upload-sarif` after this action
 **Dependencies**: T026
 **Files**: `action.yml` (new), `action/README.md` (new, if a dedicated directory is used)
@@ -848,17 +864,17 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 ### T031: Docs + CHANGELOG + PR 3 verification gate
 
 **Acceptance criteria**:
-- [ ] `crates/deps-cli/README.md` created via `/readme-generator` conventions: installation,
+- [x] `crates/deps-cli/README.md` created via `/readme-generator` conventions: installation,
       `deps.toml` schema, full flag reference, SARIF/pre-commit/GitHub Action usage examples
-- [ ] Root `README.md` updated (ecosystem/tool table or a new "CLI & CI" section) — use
+- [x] Root `README.md` updated (ecosystem/tool table or a new "CLI & CI" section) — use
       `/readme-generator` skill per `.claude/rules/branching.md`; also mention `deps-engine` as
       an internal (non-user-facing) crate if the crate table lists every published crate
-- [ ] `ECOSYSTEM_GUIDE.md` updated only if this PR changed which ecosystems are covered (it
+- [x] `ECOSYSTEM_GUIDE.md` updated only if this PR changed which ecosystems are covered (it
       does not — no update needed unless scope changed during implementation)
-- [ ] `CHANGELOG.md` `[Unreleased]` gets a one-line entry: SARIF output, pre-commit hook,
+- [x] `CHANGELOG.md` `[Unreleased]` gets a one-line entry: SARIF output, pre-commit hook,
       GitHub Action
-- [ ] Full pre-commit check suite from `.claude/rules/branching.md` passes
-- [ ] `specs/MOC-specs.md`'s row for spec 062 updated to `shipped` with the PR numbers once merged
+- [x] Full pre-commit check suite from `.claude/rules/branching.md` passes
+- [x] `specs/MOC-specs.md`'s row for spec 062 updated to `shipped` with the PR numbers once merged
 **Dependencies**: T028, T029, T030
 **Files**: `crates/deps-cli/README.md` (new), `README.md`, `CHANGELOG.md`, `specs/MOC-specs.md`
 **Complexity**: low

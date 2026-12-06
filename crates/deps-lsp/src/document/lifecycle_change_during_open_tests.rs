@@ -44,7 +44,6 @@ fn fixture() -> Fixture {
 /// Drives a change that captured the in-flight open of `uri`: it must stay pending while the
 /// open has not landed, and be committed once the open inserts the document.
 async fn change_during_open_is_applied_after_the_open_lands(uri: &Uri) {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let state = Arc::new(ServerState::new());
     let (client, config) = create_test_client_and_config();
     let reservation = state.reserve_open(uri);
@@ -79,22 +78,25 @@ async fn change_during_open_is_applied_after_the_open_lands(uri: &Uri) {
     assert_eq!(state.get_document(uri).unwrap().content, CHANGED_CATALOG);
 }
 
-#[tokio::test]
-async fn change_during_a_claimed_open_is_applied_after_the_open_lands() {
-    let fx = fixture();
-    change_during_open_is_applied_after_the_open_lands(&fx.claimed).await;
+#[test]
+fn change_during_a_claimed_open_is_applied_after_the_open_lands() {
+    deps_core::test_util::block_on_guarded(async {
+        let fx = fixture();
+        change_during_open_is_applied_after_the_open_lands(&fx.claimed).await;
+    });
 }
 
-#[tokio::test]
-async fn change_during_a_static_open_is_applied_after_the_open_lands() {
-    let fx = fixture();
-    change_during_open_is_applied_after_the_open_lands(&fx.static_catalog).await;
+#[test]
+fn change_during_a_static_open_is_applied_after_the_open_lands() {
+    deps_core::test_util::block_on_guarded(async {
+        let fx = fixture();
+        change_during_open_is_applied_after_the_open_lands(&fx.static_catalog).await;
+    });
 }
 
 /// Starts a change that waits on a reserved open of `uri`, abandons the open, and returns the
 /// change's outcome.
 async fn change_outcome_when_the_open_is_abandoned(uri: &Uri) -> Result<ChangeOutcome> {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let state = Arc::new(ServerState::new());
     let (client, config) = create_test_client_and_config();
     let reservation = state.reserve_open(uri);
@@ -116,23 +118,27 @@ async fn change_outcome_when_the_open_is_abandoned(uri: &Uri) -> Result<ChangeOu
     outcome
 }
 
-#[tokio::test]
-async fn change_waiting_for_an_abandoned_claimed_open_is_unsupported() {
-    let fx = fixture();
+#[test]
+fn change_waiting_for_an_abandoned_claimed_open_is_unsupported() {
+    deps_core::test_util::block_on_guarded(async {
+        let fx = fixture();
 
-    let outcome = change_outcome_when_the_open_is_abandoned(&fx.claimed).await;
+        let outcome = change_outcome_when_the_open_is_abandoned(&fx.claimed).await;
 
-    assert_matches!(outcome, Err(deps_core::DepsError::UnsupportedEcosystem(_)));
+        assert_matches!(outcome, Err(deps_core::DepsError::UnsupportedEcosystem(_)));
+    });
 }
 
-#[tokio::test]
-async fn change_waiting_for_an_abandoned_static_open_is_dropped() {
-    let fx = fixture();
+#[test]
+fn change_waiting_for_an_abandoned_static_open_is_dropped() {
+    deps_core::test_util::block_on_guarded(async {
+        let fx = fixture();
 
-    let outcome = change_outcome_when_the_open_is_abandoned(&fx.static_catalog).await;
+        let outcome = change_outcome_when_the_open_is_abandoned(&fx.static_catalog).await;
 
-    assert_matches!(
-        outcome,
-        Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked))
-    );
+        assert_matches!(
+            outcome,
+            Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked))
+        );
+    });
 }

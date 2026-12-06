@@ -61,7 +61,6 @@ pub(crate) mod test_helpers {
             VulnSeverity, VulnerabilityMap,
         };
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let state = Arc::new(ServerState::new());
         let url = deps_core::test_util::test_uri("/test/Cargo.toml");
         let uri = crate::lsp_types_interop::to_lsp_uri(&url);

@@ -37,50 +37,56 @@ async fn hints_with_ignore(
     handle_inlay_hints(state, params, &inlay, client, config).await
 }
 
-#[tokio::test]
-async fn ignored_package_keeps_its_in_use_advisory_flag() {
-    let (state, uri) = advisory_state().await;
-    let hints = hints_with_ignore(state, uri).await;
-    let labels = labels(&hints);
-    assert_eq!(labels.len(), 1, "{labels:?}");
-    assert!(labels[0].starts_with('\u{26a0}'), "{labels:?}");
-    let tooltip = format!("{:?}", hints[0].tooltip);
-    assert!(tooltip.contains(ADVISORY_ID), "{tooltip}");
+#[test]
+fn ignored_package_keeps_its_in_use_advisory_flag() {
+    deps_core::test_util::block_on_guarded(async {
+        let (state, uri) = advisory_state().await;
+        let hints = hints_with_ignore(state, uri).await;
+        let labels = labels(&hints);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert!(labels[0].starts_with('\u{26a0}'), "{labels:?}");
+        let tooltip = format!("{:?}", hints[0].tooltip);
+        assert!(tooltip.contains(ADVISORY_ID), "{tooltip}");
+    });
 }
 
-#[tokio::test]
-async fn ignored_package_keeps_its_flagged_latest_hint() {
-    let (state, uri) = advisory_state().await;
-    {
-        let mut doc = state.documents.get_mut(&uri).expect("document");
-        doc.signals.vulnerabilities.clear();
-        let mut status = LatestStatusMap::new();
-        status.insert(
-            deps_core::test_util::vuln_key("serde"),
-            UpgradeStatus::CandidateVulnerable {
-                version: ConcreteVersion::new("1.0.5"),
-                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id(ADVISORY_ID)], 1),
-                worst_severity: Some(VulnSeverity::High),
-                via_sibling_tags: None,
-            },
-        );
-        doc.signals.latest_status = status;
-    }
-    let hints = hints_with_ignore(state, uri).await;
-    let labels = labels(&hints);
-    assert_eq!(labels.len(), 1, "{labels:?}");
-    assert!(labels[0].contains("flagged"), "{labels:?}");
+#[test]
+fn ignored_package_keeps_its_flagged_latest_hint() {
+    deps_core::test_util::block_on_guarded(async {
+        let (state, uri) = advisory_state().await;
+        {
+            let mut doc = state.documents.get_mut(&uri).expect("document");
+            doc.signals.vulnerabilities.clear();
+            let mut status = LatestStatusMap::new();
+            status.insert(
+                deps_core::test_util::vuln_key("serde"),
+                UpgradeStatus::CandidateVulnerable {
+                    version: ConcreteVersion::new("1.0.5"),
+                    advisory_ids: Capped::new(vec![deps_core::test_util::osv_id(ADVISORY_ID)], 1),
+                    worst_severity: Some(VulnSeverity::High),
+                    via_sibling_tags: None,
+                },
+            );
+            doc.signals.latest_status = status;
+        }
+        let hints = hints_with_ignore(state, uri).await;
+        let labels = labels(&hints);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert!(labels[0].contains("flagged"), "{labels:?}");
+    });
 }
 
-#[tokio::test]
-async fn ignored_clean_package_shows_no_hint() {
-    let (state, uri) = advisory_state().await;
-    state
-        .documents
-        .get_mut(&uri)
-        .expect("document")
-        .signals
-        .vulnerabilities
-        .clear();
-    assert!(hints_with_ignore(state, uri).await.is_empty());
+#[test]
+fn ignored_clean_package_shows_no_hint() {
+    deps_core::test_util::block_on_guarded(async {
+        let (state, uri) = advisory_state().await;
+        state
+            .documents
+            .get_mut(&uri)
+            .expect("document")
+            .signals
+            .vulnerabilities
+            .clear();
+        assert!(hints_with_ignore(state, uri).await.is_empty());
+    });
 }

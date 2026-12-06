@@ -53,10 +53,6 @@ async fn diagnostics_snapshot_for(
     manifest_filename: &str,
     content: &str,
 ) -> String {
-    // Held per `deps_core::fs_probe::snapshot_guard`'s doc: called for every ecosystem
-    // (including cargo/npm/nuget/gradle, which transitively touch fs_probe), and this
-    // shared helper runs in the same binary as `document/loader.rs`'s diffing test.
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let state = ServerState::new();
     let uri = deps_core::test_util::test_uri(&format!("/test/{manifest_filename}"));
     let ecosystem = state
@@ -118,11 +114,14 @@ async fn diagnostics_snapshot_for(
 macro_rules! ecosystem_snapshot_test {
     ($test_name:ident, $feature:literal, $ecosystem_id:literal, $manifest_filename:literal, $content:expr) => {
         #[cfg(feature = $feature)]
-        #[tokio::test]
-        async fn $test_name() {
-            let ecosystem_id: deps_core::EcosystemId = $ecosystem_id.parse().unwrap();
-            let rendered =
-                diagnostics_snapshot_for(ecosystem_id, $manifest_filename, $content).await;
+        #[test]
+        fn $test_name() {
+            // Every ecosystem here transitively touches fs_probe, so the test holds the
+            // snapshot guard outside its runtime.
+            let rendered = deps_core::test_util::block_on_guarded(async {
+                let ecosystem_id: deps_core::EcosystemId = $ecosystem_id.parse().unwrap();
+                diagnostics_snapshot_for(ecosystem_id, $manifest_filename, $content).await
+            });
             insta::assert_snapshot!(rendered);
         }
     };

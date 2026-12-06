@@ -291,49 +291,48 @@ mod tests {
         use super::*;
         use crate::document::DocumentState;
 
-        #[tokio::test]
-        async fn test_handle_inlay_hints() {
-            // Held per fs_probe::snapshot_guard's doc: parse_manifest touches fs_probe and
-            // this test shares a binary with document/loader.rs's diffing test.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let config = InlayHintsConfig {
-                enabled: true,
-                up_to_date_text: "✅".to_string(),
-                needs_update_text: "❌ {}".to_string(),
-            };
+        #[test]
+        fn test_handle_inlay_hints() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let config = InlayHintsConfig {
+                    enabled: true,
+                    up_to_date_text: "✅".to_string(),
+                    needs_update_text: "❌ {}".to_string(),
+                };
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let content = r#"[dependencies]
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-            .to_string();
+                .to_string();
 
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
 
-            let params = InlayHintParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: Default::default(),
-                range: tower_lsp_server::ls_types::Range::new(
-                    tower_lsp_server::ls_types::Position::new(0, 0),
-                    tower_lsp_server::ls_types::Position::new(100, 0),
-                ),
-            };
+                let params = InlayHintParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: Default::default(),
+                    range: tower_lsp_server::ls_types::Range::new(
+                        tower_lsp_server::ls_types::Position::new(0, 0),
+                        tower_lsp_server::ls_types::Position::new(100, 0),
+                    ),
+                };
 
-            let (client, full_config) = create_test_client_and_config();
-            let _result = handle_inlay_hints(state, params, &config, client, full_config).await;
+                let (client, full_config) = create_test_client_and_config();
+                let _result = handle_inlay_hints(state, params, &config, client, full_config).await;
+            });
         }
 
         fn hint_label(hint: &InlayHint) -> &str {
@@ -345,68 +344,69 @@ serde = "1.0.0"
 
         /// FR-010: the handler must hand the recorded outcomes to the renderer, so a lookup
         /// failure, a 404 and a local bypass never read as "up to date" (#1932, #1935).
-        #[tokio::test]
-        async fn test_handle_inlay_hints_renders_recorded_outcomes() {
+        #[test]
+        fn test_handle_inlay_hints_renders_recorded_outcomes() {
             use deps_core::{ConcreteVersion, FetchFailure, LookupMiss, NormalizedName};
 
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let config = InlayHintsConfig {
-                enabled: true,
-                up_to_date_text: "UPTODATE".to_string(),
-                needs_update_text: "UPDATE: {}".to_string(),
-            };
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let config = InlayHintsConfig {
+                    enabled: true,
+                    up_to_date_text: "UPTODATE".to_string(),
+                    needs_update_text: "UPDATE: {}".to_string(),
+                };
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let content =
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let content =
                 "[dependencies]\nbypassed = \"1.0.0\"\nfailing = \"1.0.0\"\nmissing = \"1.0.0\"\n"
                     .to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            for name in ["failing", "missing", "bypassed"] {
-                doc_state.signals.resolved_versions.insert(
-                    NormalizedName::for_test(name),
-                    ConcreteVersion::from("1.0.0"),
+                let mut doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                for name in ["failing", "missing", "bypassed"] {
+                    doc_state.signals.resolved_versions.insert(
+                        NormalizedName::for_test(name),
+                        ConcreteVersion::from("1.0.0"),
+                    );
+                }
+                doc_state.signals.outcomes.set_fetch_failure(
+                    NormalizedName::for_test("failing"),
+                    FetchFailure::Transient,
                 );
-            }
-            doc_state
-                .signals
-                .outcomes
-                .set_fetch_failure(NormalizedName::for_test("failing"), FetchFailure::Transient);
-            doc_state
-                .signals
-                .outcomes
-                .set_lookup_miss(NormalizedName::for_test("missing"), LookupMiss::NotFound);
-            doc_state.signals.outcomes.set_lookup_miss(
-                NormalizedName::for_test("bypassed"),
-                LookupMiss::NotLookedUp,
-            );
-            state.update_document(uri.clone(), doc_state);
+                doc_state
+                    .signals
+                    .outcomes
+                    .set_lookup_miss(NormalizedName::for_test("missing"), LookupMiss::NotFound);
+                doc_state.signals.outcomes.set_lookup_miss(
+                    NormalizedName::for_test("bypassed"),
+                    LookupMiss::NotLookedUp,
+                );
+                state.update_document(uri.clone(), doc_state);
 
-            let params = InlayHintParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: Default::default(),
-                range: tower_lsp_server::ls_types::Range::new(
-                    tower_lsp_server::ls_types::Position::new(0, 0),
-                    tower_lsp_server::ls_types::Position::new(100, 0),
-                ),
-            };
+                let params = InlayHintParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: Default::default(),
+                    range: tower_lsp_server::ls_types::Range::new(
+                        tower_lsp_server::ls_types::Position::new(0, 0),
+                        tower_lsp_server::ls_types::Position::new(100, 0),
+                    ),
+                };
 
-            let (client, full_config) = create_test_client_and_config();
-            let hints = handle_inlay_hints(state, params, &config, client, full_config).await;
+                let (client, full_config) = create_test_client_and_config();
+                let hints = handle_inlay_hints(state, params, &config, client, full_config).await;
 
-            let labels: Vec<&str> = hints.iter().map(hint_label).collect();
-            assert_eq!(labels, ["ℹ 1.0.0", "⚠ 1.0.0", "⚠ 1.0.0"], "{labels:?}");
+                let labels: Vec<&str> = hints.iter().map(hint_label).collect();
+                assert_eq!(labels, ["ℹ 1.0.0", "⚠ 1.0.0", "⚠ 1.0.0"], "{labels:?}");
+            });
         }
 
         /// The hint of `serde = "1.0.0"` (locked at 1.0.0) whose `latest` 3.0.0 is inside the
@@ -418,7 +418,6 @@ serde = "1.0.0"
             use deps_core::osv::UpgradeStatus;
             use deps_core::{ConcreteVersion, NormalizedName, PublishTime};
 
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let state = Arc::new(ServerState::new());
             let url = deps_core::test_util::test_uri("/test/Cargo.toml");
             let uri = crate::lsp_types_interop::to_lsp_uri(&url);
@@ -489,14 +488,18 @@ serde = "1.0.0"
                 .collect()
         }
 
-        #[tokio::test]
-        async fn inlay_hint_names_the_eligible_version_instead_of_the_held_latest() {
-            assert_eq!(hint_for_held_latest(Some("2.0.0")).await, ["UPDATE: 2.0.0"]);
+        #[test]
+        fn inlay_hint_names_the_eligible_version_instead_of_the_held_latest() {
+            deps_core::test_util::block_on_guarded(async {
+                assert_eq!(hint_for_held_latest(Some("2.0.0")).await, ["UPDATE: 2.0.0"]);
+            });
         }
 
-        #[tokio::test]
-        async fn inlay_hint_reads_up_to_date_when_nothing_newer_is_eligible() {
-            assert_eq!(hint_for_held_latest(None).await, ["UPTODATE 1.0.0"]);
+        #[test]
+        fn inlay_hint_reads_up_to_date_when_nothing_newer_is_eligible() {
+            deps_core::test_util::block_on_guarded(async {
+                assert_eq!(hint_for_held_latest(None).await, ["UPTODATE 1.0.0"]);
+            });
         }
 
         #[tokio::test]
@@ -529,48 +532,48 @@ serde = "1.0.0"
             assert!(result.is_empty());
         }
 
-        #[tokio::test]
-        async fn test_handle_inlay_hints_custom_config() {
-            // See the comment in `test_handle_inlay_hints` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let config = InlayHintsConfig {
-                enabled: true,
-                up_to_date_text: "OK".to_string(),
-                needs_update_text: "UPDATE: {}".to_string(),
-            };
+        #[test]
+        fn test_handle_inlay_hints_custom_config() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let config = InlayHintsConfig {
+                    enabled: true,
+                    up_to_date_text: "OK".to_string(),
+                    needs_update_text: "UPDATE: {}".to_string(),
+                };
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let content = r#"[dependencies]
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-            .to_string();
+                .to_string();
 
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
 
-            let params = InlayHintParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: Default::default(),
-                range: tower_lsp_server::ls_types::Range::new(
-                    tower_lsp_server::ls_types::Position::new(0, 0),
-                    tower_lsp_server::ls_types::Position::new(100, 0),
-                ),
-            };
+                let params = InlayHintParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: Default::default(),
+                    range: tower_lsp_server::ls_types::Range::new(
+                        tower_lsp_server::ls_types::Position::new(0, 0),
+                        tower_lsp_server::ls_types::Position::new(100, 0),
+                    ),
+                };
 
-            let (client, full_config) = create_test_client_and_config();
-            let _result = handle_inlay_hints(state, params, &config, client, full_config).await;
+                let (client, full_config) = create_test_client_and_config();
+                let _result = handle_inlay_hints(state, params, &config, client, full_config).await;
+            });
         }
     }
 
@@ -579,45 +582,45 @@ serde = "1.0.0"
         use super::*;
         use crate::document::DocumentState;
 
-        #[tokio::test]
-        async fn test_handle_inlay_hints() {
-            // See the comment in `test_handle_inlay_hints` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/package.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let config = InlayHintsConfig {
-                enabled: true,
-                up_to_date_text: "✅".to_string(),
-                needs_update_text: "❌ {}".to_string(),
-            };
+        #[test]
+        fn test_handle_inlay_hints() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/package.json");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let config = InlayHintsConfig {
+                    enabled: true,
+                    up_to_date_text: "✅".to_string(),
+                    needs_update_text: "❌ {}".to_string(),
+                };
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Npm)
-                .unwrap();
-            let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Npm)
+                    .unwrap();
+                let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
 
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
 
-            let params = InlayHintParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: Default::default(),
-                range: tower_lsp_server::ls_types::Range::new(
-                    tower_lsp_server::ls_types::Position::new(0, 0),
-                    tower_lsp_server::ls_types::Position::new(100, 0),
-                ),
-            };
+                let params = InlayHintParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    work_done_progress_params: Default::default(),
+                    range: tower_lsp_server::ls_types::Range::new(
+                        tower_lsp_server::ls_types::Position::new(0, 0),
+                        tower_lsp_server::ls_types::Position::new(100, 0),
+                    ),
+                };
 
-            let (client, full_config) = create_test_client_and_config();
-            let _result = handle_inlay_hints(state, params, &config, client, full_config).await;
+                let (client, full_config) = create_test_client_and_config();
+                let _result = handle_inlay_hints(state, params, &config, client, full_config).await;
+            });
         }
     }
 

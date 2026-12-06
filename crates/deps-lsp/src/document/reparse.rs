@@ -253,42 +253,40 @@ mod tests {
     /// documents exist — proving `ReparseScope::matches` is actually consulted, not just
     /// the emptiness of `state.documents`.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_reparse_open_documents_scope_excluding_every_document_is_noop() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `ecosystem.parse_manifest`
-        // transitively touches fs_probe, and this test runs in the same binary as
-        // `document/loader.rs`'s diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let (client, config) = create_test_client_and_config();
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+    #[test]
+    fn test_reparse_open_documents_scope_excluding_every_document_is_noop() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
 
-        let ecosystem = state.ecosystem_registry.get(EcosystemId::Cargo).unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let mut doc_state =
-            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-        doc_state.set_version(Some(1));
-        state.update_document(uri.clone(), doc_state);
+            let ecosystem = state.ecosystem_registry.get(EcosystemId::Cargo).unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            state.update_document(uri.clone(), doc_state);
 
-        // "npm" matches no document here — the cargo document must be left untouched
-        // (still present, still version 1, no background task installed for it).
-        reparse_open_documents(
-            ReparseScope::Ecosystems(vec![EcosystemId::Npm]),
-            RefetchPolicy::Diff,
-            "test",
-            Arc::clone(&state),
-            client,
-            config,
-        )
-        .await;
+            // "npm" matches no document here — the cargo document must be left untouched
+            // (still present, still version 1, no background task installed for it).
+            reparse_open_documents(
+                ReparseScope::Ecosystems(vec![EcosystemId::Npm]),
+                RefetchPolicy::Diff,
+                "test",
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await;
 
-        let doc = state.get_document(&uri).unwrap();
-        assert_eq!(doc.version, Some(1));
-        assert_eq!(doc.ecosystem, EcosystemId::Cargo);
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.version, Some(1));
+            assert_eq!(doc.ecosystem, EcosystemId::Cargo);
+        });
     }
 }

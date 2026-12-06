@@ -961,41 +961,41 @@ mod tests {
     }
 
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_completion_delegates_to_ecosystem() {
-        // Held per fs_probe::snapshot_guard's doc: parse_manifest touches fs_probe and
-        // this test shares a binary with document/loader.rs's diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[test]
+    fn test_completion_delegates_to_ecosystem() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nserde = \"1.0\"".to_string();
+            let content = "[dependencies]\nserde = \"1.0\"".to_string();
 
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
 
-        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-        state.update_document(uri.clone(), doc);
+            let doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc);
 
-        let params = CompletionParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri },
-                position: Position::new(1, 9),
-            },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-            context: None,
-        };
+            let params = CompletionParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position: Position::new(1, 9),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            };
 
-        let (client, config) = create_test_client_and_config();
-        let _result = handle_completion(state, params, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let _result = handle_completion(state, params, client, config).await;
+        });
     }
 
     /// Issue #1517 (the P0 this fix addresses, live-verified against a real npm/OSV.dev
@@ -1007,126 +1007,127 @@ mod tests {
     /// (`latest_verdict` for the latest item, `candidate_verdict` for every other one) are
     /// each consulted correctly, not that non-latest items are skipped entirely.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_item() {
-        use deps_core::osv::{
-            CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
-            VulnSeverity,
-        };
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_item() {
+        deps_core::test_util::block_on_guarded(async {
+            use deps_core::osv::{
+                CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
+                VulnSeverity,
+            };
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        // Held per fs_probe::snapshot_guard's doc: parse_manifest touches fs_probe and this
-        // test shares a binary with document/loader.rs's diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut latest_status = LatestStatusMap::new();
+            latest_status.insert(
+                deps_core::test_util::vuln_key("serde"),
+                UpgradeStatus::CandidateVulnerable {
+                    version: ConcreteVersion::new("1.2.0"),
+                    advisory_ids: Capped::new(
+                        vec![deps_core::test_util::osv_id("MAL-2026-00001")],
+                        1,
+                    ),
+                    worst_severity: Some(VulnSeverity::Malicious),
+                    via_sibling_tags: None,
+                },
+            );
+            doc.update_latest_status(latest_status);
 
-        let mut latest_status = LatestStatusMap::new();
-        latest_status.insert(
-            deps_core::test_util::vuln_key("serde"),
-            UpgradeStatus::CandidateVulnerable {
-                version: ConcreteVersion::new("1.2.0"),
-                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-00001")], 1),
-                worst_severity: Some(VulnSeverity::Malicious),
-                via_sibling_tags: None,
-            },
-        );
-        doc.update_latest_status(latest_status);
+            // #1524: the non-latest "1.0.0" item is independently verified clean, so it must stay
+            // untouched — distinct from `test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b`
+            // below, which deliberately leaves this map empty to prove the fail-closed default.
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("serde"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("1.0.0"),
+                        UpgradeStatus::CandidateClean {
+                            version: ConcreteVersion::new("1.0.0"),
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        // #1524: the non-latest "1.0.0" item is independently verified clean, so it must stay
-        // untouched — distinct from `test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b`
-        // below, which deliberately leaves this map empty to prove the fail-closed default.
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("serde"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("1.0.0"),
-                    UpgradeStatus::CandidateClean {
-                        version: ConcreteVersion::new("1.0.0"),
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            let mut items = vec![
+                CompletionItem {
+                    label: "1.2.0 (latest)".to_string(),
+                    insert_text: Some("1.2.0".to_string()),
+                    sort_text: Some("00000".to_string()),
+                    preselect: Some(true),
+                    ..Default::default()
+                },
+                CompletionItem {
+                    label: "1.0.0".to_string(),
+                    insert_text: Some("1.0.0".to_string()),
+                    sort_text: Some("00001".to_string()),
+                    preselect: Some(false),
+                    ..Default::default()
+                },
+            ];
 
-        let mut items = vec![
-            CompletionItem {
-                label: "1.2.0 (latest)".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "1.0.0".to_string(),
-                insert_text: Some("1.0.0".to_string()),
-                sort_text: Some("00001".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            },
-        ];
+            // Column 9 sits inside the `"1.0.0"` version range, matching
+            // `test_completion_delegates_to_ecosystem`'s identical position for this same fixture.
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(1, 9),
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        // Column 9 sits inside the `"1.0.0"` version range, matching
-        // `test_completion_delegates_to_ecosystem`'s identical position for this same fixture.
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(1, 9),
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            assert_eq!(
+                items[0].preselect,
+                Some(false),
+                "the flagged latest item must never stay preselected"
+            );
+            assert_eq!(
+                items[0].tags,
+                Some(vec![CompletionItemTag::DEPRECATED]),
+                "got: {:?}",
+                items[0].tags
+            );
+            assert!(
+                items[0]
+                    .sort_text
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with('~')),
+                "must sort after every non-flagged item: {:?}",
+                items[0].sort_text
+            );
+            assert!(
+                items[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("MAL-2026-00001")),
+                "got: {:?}",
+                items[0].detail
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(false),
-            "the flagged latest item must never stay preselected"
-        );
-        assert_eq!(
-            items[0].tags,
-            Some(vec![CompletionItemTag::DEPRECATED]),
-            "got: {:?}",
-            items[0].tags
-        );
-        assert!(
-            items[0]
-                .sort_text
-                .as_deref()
-                .is_some_and(|s| s.starts_with('~')),
-            "must sort after every non-flagged item: {:?}",
-            items[0].sort_text
-        );
-        assert!(
-            items[0]
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("MAL-2026-00001")),
-            "got: {:?}",
-            items[0].detail
-        );
-
-        assert_eq!(
-            items[1].preselect,
-            Some(false),
-            "the non-flagged item's own fields must be untouched"
-        );
-        assert!(items[1].tags.is_none(), "got: {:?}", items[1].tags);
-        assert_eq!(items[1].sort_text.as_deref(), Some("00001"));
+            assert_eq!(
+                items[1].preselect,
+                Some(false),
+                "the non-flagged item's own fields must be untouched"
+            );
+            assert!(items[1].tags.is_none(), "got: {:?}", items[1].tags);
+            assert_eq!(items[1].sort_text.as_deref(), Some("00001"));
+        });
     }
 
     /// Issue #1517 critique S1 (fail-open #1): before this fix, an absent `latest_status`
@@ -1137,57 +1138,59 @@ mod tests {
     /// (fail closed, per its own doc), so the fix must demote the item exactly the same way a
     /// confirmed-flagged one would be, before phase B has ever run.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        // Deliberately never calls `update_latest_status`: `doc.signals.latest_status`
-        // stays at its default, empty `LatestStatusMap` — the exact pre-phase-B state.
-        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-        state.update_document(uri.clone(), doc);
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            // Deliberately never calls `update_latest_status`: `doc.signals.latest_status`
+            // stays at its default, empty `LatestStatusMap` — the exact pre-phase-B state.
+            let doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc);
 
-        let mut items = vec![CompletionItem {
-            label: "1.2.0 (latest)".to_string(),
-            insert_text: Some("1.2.0".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(true),
-            ..Default::default()
-        }];
+            let mut items = vec![CompletionItem {
+                label: "1.2.0 (latest)".to_string(),
+                insert_text: Some("1.2.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            }];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(1, 9),
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(1, 9),
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(false),
-            "an unverified latest (no phase-B entry yet) must never stay preselected"
-        );
-        assert!(
-            items[0]
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("not yet verified")),
-            "got: {:?}",
-            items[0].detail
-        );
+            assert_eq!(
+                items[0].preselect,
+                Some(false),
+                "an unverified latest (no phase-B entry yet) must never stay preselected"
+            );
+            assert!(
+                items[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("not yet verified")),
+                "got: {:?}",
+                items[0].detail
+            );
+        });
     }
 
     /// The OSV gate must find the cursor's dependency in the formatted view by declaration, not
@@ -1318,61 +1321,62 @@ mod tests {
     /// directly treats this version mismatch as `Unverified` (fail closed) regardless of which
     /// direction the mismatch runs.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_fails_closed_on_stale_clean_entry() {
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_fails_closed_on_stale_clean_entry() {
         use deps_core::osv::{LatestStatusMap, UpgradeStatus};
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-        // Stale: phase B last checked "1.1.0" and found it clean, but the registry has since
-        // published "1.2.0" — the item completion is about to offer as "latest" now.
-        let mut latest_status = LatestStatusMap::new();
-        latest_status.insert(
-            deps_core::test_util::vuln_key("serde"),
-            UpgradeStatus::CandidateClean {
-                version: ConcreteVersion::new("1.1.0"),
-            },
-        );
-        doc.update_latest_status(latest_status);
-        state.update_document(uri.clone(), doc);
+            // Stale: phase B last checked "1.1.0" and found it clean, but the registry has since
+            // published "1.2.0" — the item completion is about to offer as "latest" now.
+            let mut latest_status = LatestStatusMap::new();
+            latest_status.insert(
+                deps_core::test_util::vuln_key("serde"),
+                UpgradeStatus::CandidateClean {
+                    version: ConcreteVersion::new("1.1.0"),
+                },
+            );
+            doc.update_latest_status(latest_status);
+            state.update_document(uri.clone(), doc);
 
-        let mut items = vec![CompletionItem {
-            label: "1.2.0 (latest)".to_string(),
-            insert_text: Some("1.2.0".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(true),
-            ..Default::default()
-        }];
+            let mut items = vec![CompletionItem {
+                label: "1.2.0 (latest)".to_string(),
+                insert_text: Some("1.2.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            }];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(1, 9),
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(1, 9),
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(false),
-            "a live latest diverged from a stale clean entry must never stay preselected"
-        );
+            assert_eq!(
+                items[0].preselect,
+                Some(false),
+                "a live latest diverged from a stale clean entry must never stay preselected"
+            );
+        });
     }
 
     /// Impl-critic M1 (#1524): no item in `items` looks like "the latest" (no `preselect: true`,
@@ -1383,101 +1387,101 @@ mod tests {
     /// left every item ungated in exactly this case, the same fail-open bug class #1524 itself
     /// fixes for code actions.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_gates_every_item_when_none_looks_like_latest()
-     {
-        use deps_core::osv::{
-            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-        };
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_gates_every_item_when_none_looks_like_latest() {
+        deps_core::test_util::block_on_guarded(async {
+            use deps_core::osv::{
+                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+            };
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("serde"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("1.2.0"),
-                    UpgradeStatus::CandidateVulnerable {
-                        version: ConcreteVersion::new("1.2.0"),
-                        advisory_ids: Capped::new(
-                            vec![deps_core::test_util::osv_id("MAL-2026-00002")],
-                            1,
-                        ),
-                        worst_severity: Some(VulnSeverity::Malicious),
-                        via_sibling_tags: None,
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("serde"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("1.2.0"),
+                        UpgradeStatus::CandidateVulnerable {
+                            version: ConcreteVersion::new("1.2.0"),
+                            advisory_ids: Capped::new(
+                                vec![deps_core::test_util::osv_id("MAL-2026-00002")],
+                                1,
+                            ),
+                            worst_severity: Some(VulnSeverity::Malicious),
+                            via_sibling_tags: None,
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        // Neither item is preselected or "(latest)"-suffixed — the exact shape the pre-fix
-        // code's own gate required to run at all.
-        let mut items = vec![
-            CompletionItem {
-                label: "1.2.0".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "1.1.0".to_string(),
-                insert_text: Some("1.1.0".to_string()),
-                sort_text: Some("00001".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            },
-        ];
+            // Neither item is preselected or "(latest)"-suffixed — the exact shape the pre-fix
+            // code's own gate required to run at all.
+            let mut items = vec![
+                CompletionItem {
+                    label: "1.2.0".to_string(),
+                    insert_text: Some("1.2.0".to_string()),
+                    sort_text: Some("00000".to_string()),
+                    preselect: Some(false),
+                    ..Default::default()
+                },
+                CompletionItem {
+                    label: "1.1.0".to_string(),
+                    insert_text: Some("1.1.0".to_string()),
+                    sort_text: Some("00001".to_string()),
+                    preselect: Some(false),
+                    ..Default::default()
+                },
+            ];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(1, 9),
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(1, 9),
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].tags,
-            Some(vec![CompletionItemTag::DEPRECATED]),
-            "the flagged item must be demoted even though no item in `items` looks like \
+            assert_eq!(
+                items[0].tags,
+                Some(vec![CompletionItemTag::DEPRECATED]),
+                "the flagged item must be demoted even though no item in `items` looks like \
              \"the latest\": {:?}",
-            items[0].tags
-        );
-        assert!(
-            items[1].tags.is_none(),
-            "an independently unverified item (no candidate_status entry for it) is demoted \
+                items[0].tags
+            );
+            assert!(
+                items[1].tags.is_none(),
+                "an independently unverified item (no candidate_status entry for it) is demoted \
              via sort/detail, but not tagged DEPRECATED (impl-critic S2): {:?}",
-            items[1].tags
-        );
-        assert!(
-            items[1]
-                .sort_text
-                .as_deref()
-                .is_some_and(|s| s.starts_with('~')),
-            "must still be demoted in sort order: {:?}",
-            items[1].sort_text
-        );
+                items[1].tags
+            );
+            assert!(
+                items[1]
+                    .sort_text
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with('~')),
+                "must still be demoted in sort order: {:?}",
+                items[1].sort_text
+            );
+        });
     }
 
     /// When OSV checking does not apply to this scan at all (`vulnerabilities_enabled` false,
@@ -1486,48 +1490,50 @@ mod tests {
     /// the verdict must be `NotApplicable`, not `Unverified` — the preselected item is left
     /// exactly as the ecosystem produced it, matching every other renderer's identical gate.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_not_applicable_when_disabled() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_not_applicable_when_disabled() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-        state.update_document(uri.clone(), doc);
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc);
 
-        let mut items = vec![CompletionItem {
-            label: "1.2.0 (latest)".to_string(),
-            insert_text: Some("1.2.0".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(true),
-            ..Default::default()
-        }];
+            let mut items = vec![CompletionItem {
+                label: "1.2.0 (latest)".to_string(),
+                insert_text: Some("1.2.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            }];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(1, 9),
-            test_osv_checks(false),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(1, 9),
+                test_osv_checks(false),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(true),
-            "OSV disabled/offline must resolve to NotApplicable, leaving the item untouched"
-        );
-        assert!(items[0].tags.is_none());
+            assert_eq!(
+                items[0].preselect,
+                Some(true),
+                "OSV disabled/offline must resolve to NotApplicable, leaving the item untouched"
+            );
+            assert!(items[0].tags.is_none());
+        });
     }
 
     /// Impl-critic N3 (#1524): the S5 fail-closed fallback (a dependency-lookup miss marks
@@ -1538,57 +1544,59 @@ mod tests {
     /// (empty content) to force the lookup miss that would otherwise trigger the fail-closed
     /// path.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_lookup_miss_stays_not_applicable_when_disabled()
-     {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_lookup_miss_stays_not_applicable_when_disabled()
+    {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        assert!(
-            parse_result.dependencies().is_empty(),
-            "fixture must have no dependency to guarantee a lookup miss"
-        );
-        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-        state.update_document(uri.clone(), doc);
+            let content = "[dependencies]\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            assert!(
+                parse_result.dependencies().is_empty(),
+                "fixture must have no dependency to guarantee a lookup miss"
+            );
+            let doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc);
 
-        let mut items = vec![CompletionItem {
-            label: "1.2.0 (latest)".to_string(),
-            insert_text: Some("1.2.0".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(true),
-            ..Default::default()
-        }];
+            let mut items = vec![CompletionItem {
+                label: "1.2.0 (latest)".to_string(),
+                insert_text: Some("1.2.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            }];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(0, 0),
-            test_osv_checks(false),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(0, 0),
+                test_osv_checks(false),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(true),
-            "disabled + lookup miss must still resolve to NotApplicable, not fail closed to \
+            assert_eq!(
+                items[0].preselect,
+                Some(true),
+                "disabled + lookup miss must still resolve to NotApplicable, not fail closed to \
              Unverified: {:?}",
-            items[0]
-        );
-        assert!(items[0].tags.is_none());
-        assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
-        assert!(items[0].detail.is_none());
+                items[0]
+            );
+            assert!(items[0].tags.is_none());
+            assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
+            assert!(items[0].detail.is_none());
+        });
     }
 
     /// Issue #1524's original repro: `feed-widget-helper` pinned at "1.0.4", with both an
@@ -1598,119 +1606,123 @@ mod tests {
     /// *flagged* non-latest item is itself demoted via `candidate_verdict` — not only the
     /// item identified as "latest" via `latest_verdict`.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_non_latest_item() {
-        use deps_core::osv::{
-            CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
-            VulnSeverity,
-        };
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_non_latest_item() {
+        deps_core::test_util::block_on_guarded(async {
+            use deps_core::osv::{
+                CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
+                VulnSeverity,
+            };
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nfeed-widget-helper = \"1.0.4\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let content = "[dependencies]\nfeed-widget-helper = \"1.0.4\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-        let mut latest_status = LatestStatusMap::new();
-        latest_status.insert(
-            deps_core::test_util::vuln_key("feed-widget-helper"),
-            UpgradeStatus::CandidateVulnerable {
-                version: ConcreteVersion::new("1.0.8"),
-                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-16332")], 1),
-                worst_severity: Some(VulnSeverity::Malicious),
-                via_sibling_tags: None,
-            },
-        );
-        doc.update_latest_status(latest_status);
+            let mut latest_status = LatestStatusMap::new();
+            latest_status.insert(
+                deps_core::test_util::vuln_key("feed-widget-helper"),
+                UpgradeStatus::CandidateVulnerable {
+                    version: ConcreteVersion::new("1.0.8"),
+                    advisory_ids: Capped::new(
+                        vec![deps_core::test_util::osv_id("MAL-2026-16332")],
+                        1,
+                    ),
+                    worst_severity: Some(VulnSeverity::Malicious),
+                    via_sibling_tags: None,
+                },
+            );
+            doc.update_latest_status(latest_status);
 
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("feed-widget-helper"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("1.0.6"),
-                    UpgradeStatus::CandidateVulnerable {
-                        version: ConcreteVersion::new("1.0.6"),
-                        advisory_ids: Capped::new(
-                            vec![deps_core::test_util::osv_id("MAL-2026-16331")],
-                            1,
-                        ),
-                        worst_severity: Some(VulnSeverity::Malicious),
-                        via_sibling_tags: None,
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("feed-widget-helper"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("1.0.6"),
+                        UpgradeStatus::CandidateVulnerable {
+                            version: ConcreteVersion::new("1.0.6"),
+                            advisory_ids: Capped::new(
+                                vec![deps_core::test_util::osv_id("MAL-2026-16331")],
+                                1,
+                            ),
+                            worst_severity: Some(VulnSeverity::Malicious),
+                            via_sibling_tags: None,
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        let mut items = vec![
-            CompletionItem {
-                label: "1.0.8 (latest)".to_string(),
-                insert_text: Some("1.0.8".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "1.0.6".to_string(),
-                insert_text: Some("1.0.6".to_string()),
-                sort_text: Some("00001".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            },
-        ];
+            let mut items = vec![
+                CompletionItem {
+                    label: "1.0.8 (latest)".to_string(),
+                    insert_text: Some("1.0.8".to_string()),
+                    sort_text: Some("00000".to_string()),
+                    preselect: Some(true),
+                    ..Default::default()
+                },
+                CompletionItem {
+                    label: "1.0.6".to_string(),
+                    insert_text: Some("1.0.6".to_string()),
+                    sort_text: Some("00001".to_string()),
+                    preselect: Some(false),
+                    ..Default::default()
+                },
+            ];
 
-        // Column 24 sits inside the `"1.0.4"` version range.
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(1, 24),
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            // Column 24 sits inside the `"1.0.4"` version range.
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(1, 24),
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(false),
-            "the flagged latest item must never stay preselected"
-        );
-        assert_eq!(
-            items[1].tags,
-            Some(vec![CompletionItemTag::DEPRECATED]),
-            "the flagged non-latest candidate must be demoted via candidate_verdict, not just \
+            assert_eq!(
+                items[0].preselect,
+                Some(false),
+                "the flagged latest item must never stay preselected"
+            );
+            assert_eq!(
+                items[1].tags,
+                Some(vec![CompletionItemTag::DEPRECATED]),
+                "the flagged non-latest candidate must be demoted via candidate_verdict, not just \
              the one identified as latest: {:?}",
-            items[1].tags
-        );
-        assert!(
-            items[1]
-                .sort_text
-                .as_deref()
-                .is_some_and(|s| s.starts_with('~')),
-            "must sort after any non-flagged item: {:?}",
-            items[1].sort_text
-        );
-        assert!(
-            items[1]
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("MAL-2026-16331")),
-            "got: {:?}",
-            items[1].detail
-        );
+                items[1].tags
+            );
+            assert!(
+                items[1]
+                    .sort_text
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with('~')),
+                "must sort after any non-flagged item: {:?}",
+                items[1].sort_text
+            );
+            assert!(
+                items[1]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("MAL-2026-16331")),
+                "got: {:?}",
+                items[1].detail
+            );
+        });
     }
 
     /// Impl-critic S4 (#1524): PyPI's `is_position_on_dependency` override
@@ -1726,82 +1738,82 @@ mod tests {
     /// have matched and even though `candidate_status` holds a malicious verdict for this
     /// exact dependency name.
     #[cfg(feature = "pypi")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_untouched_for_pypi_package_name_completion()
-     {
-        use deps_core::osv::{
-            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-        };
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_untouched_for_pypi_package_name_completion() {
+        deps_core::test_util::block_on_guarded(async {
+            use deps_core::osv::{
+                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+            };
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/requirements.txt");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/requirements.txt");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "requests==2.28.0\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Pypi)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
+            let content = "requests==2.28.0\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Pypi)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
 
-        // A malicious verdict for "requests" itself, so this test would fail loudly (a
-        // demoted/flagged item) if the `origin` gate were ever removed or bypassed, rather
-        // than passing vacuously because there was nothing to demote.
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("requests"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("2.31.0"),
-                    UpgradeStatus::CandidateVulnerable {
-                        version: ConcreteVersion::new("2.31.0"),
-                        advisory_ids: Capped::new(
-                            vec![deps_core::test_util::osv_id("MAL-2026-00003")],
-                            1,
-                        ),
-                        worst_severity: Some(VulnSeverity::Malicious),
-                        via_sibling_tags: None,
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            // A malicious verdict for "requests" itself, so this test would fail loudly (a
+            // demoted/flagged item) if the `origin` gate were ever removed or bypassed, rather
+            // than passing vacuously because there was nothing to demote.
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("requests"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("2.31.0"),
+                        UpgradeStatus::CandidateVulnerable {
+                            version: ConcreteVersion::new("2.31.0"),
+                            advisory_ids: Capped::new(
+                                vec![deps_core::test_util::osv_id("MAL-2026-00003")],
+                                1,
+                            ),
+                            worst_severity: Some(VulnSeverity::Malicious),
+                            via_sibling_tags: None,
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        let mut items = vec![CompletionItem {
-            label: "requests".to_string(),
-            insert_text: Some("requests".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(false),
-            ..Default::default()
-        }];
+            let mut items = vec![CompletionItem {
+                label: "requests".to_string(),
+                insert_text: Some("requests".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            }];
 
-        // Character 3 ("req|uests") sits squarely inside the package-name span PyPI's
-        // `is_position_on_dependency` widens to also cover, not inside a version range.
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            Position::new(0, 3),
-            test_osv_checks(true),
-            CompletionOrigin::PackageName,
-            &mut items,
-        );
+            // Character 3 ("req|uests") sits squarely inside the package-name span PyPI's
+            // `is_position_on_dependency` widens to also cover, not inside a version range.
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                Position::new(0, 3),
+                test_osv_checks(true),
+                CompletionOrigin::PackageName,
+                &mut items,
+            );
 
-        assert_eq!(items[0].preselect, Some(false));
-        assert!(
-            items[0].tags.is_none(),
-            "a package-name completion item must never be gated: {:?}",
-            items[0].tags
-        );
-        assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
-        assert!(items[0].detail.is_none());
+            assert_eq!(items[0].preselect, Some(false));
+            assert!(
+                items[0].tags.is_none(),
+                "a package-name completion item must never be gated: {:?}",
+                items[0].tags
+            );
+            assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
+            assert!(items[0].detail.is_none());
+        });
     }
 
     /// Impl-critic S5 (#1524), live-verified against real Maven Central + OSV.dev: a
@@ -1817,126 +1829,133 @@ mod tests {
     /// `is_position_on_dependency` directly, missed here, and returned early — every
     /// completion item, including the malicious one, passed through completely untouched.
     #[cfg(feature = "maven")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_gates_self_closing_maven_version_tag() {
-        use deps_core::osv::{
-            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-        };
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_gates_self_closing_maven_version_tag() {
+        deps_core::test_util::block_on_guarded(async {
+            use deps_core::osv::{
+                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+            };
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/pom.xml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/pom.xml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "<project>\n  <dependencies>\n    <dependency>\n      \
+            let content = "<project>\n  <dependencies>\n    <dependency>\n      \
                        <groupId>org.example</groupId>\n      \
                        <artifactId>evil-lib</artifactId>\n      \
                        <version/>\n    </dependency>\n  </dependencies>\n</project>"
-            .to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Maven)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let dep = &parse_result.dependencies()[0];
-        assert_eq!(dep.name().as_str(), "org.example:evil-lib");
-        let version_range = dep
-            .version_range()
-            .expect("self-closing <version/> must still yield a zero-width range");
-        assert_eq!(version_range.start, version_range.end);
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Maven, content.clone(), parse_result);
+                .to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Maven)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let dep = &parse_result.dependencies()[0];
+            assert_eq!(dep.name().as_str(), "org.example:evil-lib");
+            let version_range = dep
+                .version_range()
+                .expect("self-closing <version/> must still yield a zero-width range");
+            assert_eq!(version_range.start, version_range.end);
+            let mut doc = DocumentState::new_from_parse_result(
+                EcosystemId::Maven,
+                content.clone(),
+                parse_result,
+            );
 
-        let mut latest_status = deps_core::osv::LatestStatusMap::new();
-        latest_status.insert(
-            deps_core::test_util::vuln_key("org.example:evil-lib"),
-            UpgradeStatus::CandidateVulnerable {
-                version: ConcreteVersion::new("9.9.9"),
-                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-00004")], 1),
-                worst_severity: Some(VulnSeverity::Malicious),
-                via_sibling_tags: None,
-            },
-        );
-        doc.update_latest_status(latest_status);
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("org.example:evil-lib"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("9.8.0"),
-                    UpgradeStatus::CandidateVulnerable {
-                        version: ConcreteVersion::new("9.8.0"),
-                        advisory_ids: Capped::new(
-                            vec![deps_core::test_util::osv_id("MAL-2026-00005")],
-                            1,
-                        ),
-                        worst_severity: Some(VulnSeverity::Malicious),
-                        via_sibling_tags: None,
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            let mut latest_status = deps_core::osv::LatestStatusMap::new();
+            latest_status.insert(
+                deps_core::test_util::vuln_key("org.example:evil-lib"),
+                UpgradeStatus::CandidateVulnerable {
+                    version: ConcreteVersion::new("9.9.9"),
+                    advisory_ids: Capped::new(
+                        vec![deps_core::test_util::osv_id("MAL-2026-00004")],
+                        1,
+                    ),
+                    worst_severity: Some(VulnSeverity::Malicious),
+                    via_sibling_tags: None,
+                },
+            );
+            doc.update_latest_status(latest_status);
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("org.example:evil-lib"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("9.8.0"),
+                        UpgradeStatus::CandidateVulnerable {
+                            version: ConcreteVersion::new("9.8.0"),
+                            advisory_ids: Capped::new(
+                                vec![deps_core::test_util::osv_id("MAL-2026-00005")],
+                                1,
+                            ),
+                            worst_severity: Some(VulnSeverity::Malicious),
+                            via_sibling_tags: None,
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        // One character before the zero-width point `version_range()` sits at (right after
-        // `<version`, before `/>`) — still visually inside the self-closing tag, but landing
-        // in `n` of `versio[n]` rather than exactly on the point pass 1 requires, so pass 1
-        // misses and this must fall through to pass 2.
-        let position = Position::new(
-            version_range.start.line,
-            version_range.start.character.saturating_sub(1),
-        );
+            // One character before the zero-width point `version_range()` sits at (right after
+            // `<version`, before `/>`) — still visually inside the self-closing tag, but landing
+            // in `n` of `versio[n]` rather than exactly on the point pass 1 requires, so pass 1
+            // misses and this must fall through to pass 2.
+            let position = Position::new(
+                version_range.start.line,
+                version_range.start.character.saturating_sub(1),
+            );
 
-        let mut items = vec![
-            CompletionItem {
-                label: "9.9.9 (latest)".to_string(),
-                insert_text: Some("9.9.9".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "9.8.0".to_string(),
-                insert_text: Some("9.8.0".to_string()),
-                sort_text: Some("00001".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            },
-        ];
+            let mut items = vec![
+                CompletionItem {
+                    label: "9.9.9 (latest)".to_string(),
+                    insert_text: Some("9.9.9".to_string()),
+                    sort_text: Some("00000".to_string()),
+                    preselect: Some(true),
+                    ..Default::default()
+                },
+                CompletionItem {
+                    label: "9.8.0".to_string(),
+                    insert_text: Some("9.8.0".to_string()),
+                    sort_text: Some("00001".to_string()),
+                    preselect: Some(false),
+                    ..Default::default()
+                },
+            ];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            position,
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                position,
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].preselect,
-            Some(false),
-            "the flagged latest item must never stay preselected, even behind a self-closing \
+            assert_eq!(
+                items[0].preselect,
+                Some(false),
+                "the flagged latest item must never stay preselected, even behind a self-closing \
              <version/> tag: {:?}",
-            items[0]
-        );
-        assert_eq!(
-            items[0].tags,
-            Some(vec![CompletionItemTag::DEPRECATED]),
-            "got: {:?}",
-            items[0].tags
-        );
-        assert_eq!(
-            items[1].tags,
-            Some(vec![CompletionItemTag::DEPRECATED]),
-            "the non-latest candidate must be demoted via candidate_verdict too: {:?}",
-            items[1].tags
-        );
+                items[0]
+            );
+            assert_eq!(
+                items[0].tags,
+                Some(vec![CompletionItemTag::DEPRECATED]),
+                "got: {:?}",
+                items[0].tags
+            );
+            assert_eq!(
+                items[1].tags,
+                Some(vec![CompletionItemTag::DEPRECATED]),
+                "the non-latest candidate must be demoted via candidate_verdict too: {:?}",
+                items[1].tags
+            );
+        });
     }
 
     /// Issue #1534: Composer's `PackageRendering::format_version_for_completion` (#1435 S3)
@@ -1949,78 +1968,78 @@ mod tests {
     /// registry version unconditionally), so keying on it instead must let this item match
     /// and stay untouched.
     #[cfg(feature = "composer")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_matches_composer_v_prefixed_insert_text()
-    {
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_matches_composer_v_prefixed_insert_text() {
         use deps_core::osv::{CandidateStatusMap, CandidateStatuses, UpgradeStatus};
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/composer.json");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/composer.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = r#"{"require": {"vendor/package": "^1.0.0"}}"#.to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Composer)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let dep = &parse_result.dependencies()[0];
-        let position: Position = dep.version_range().unwrap().end.into();
-        let mut doc = DocumentState::new_from_parse_result(
-            EcosystemId::Composer,
-            content.clone(),
-            parse_result,
-        );
+            let content = r#"{"require": {"vendor/package": "^1.0.0"}}"#.to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Composer)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let dep = &parse_result.dependencies()[0];
+            let position: Position = dep.version_range().unwrap().end.into();
+            let mut doc = DocumentState::new_from_parse_result(
+                EcosystemId::Composer,
+                content.clone(),
+                parse_result,
+            );
 
-        // Phase B verified the bare "1.0.0" as clean — the actual key its check ran against,
-        // independent of whatever `insert_text` styling later does with it.
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("vendor/package"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("1.0.0"),
-                    UpgradeStatus::CandidateClean {
-                        version: ConcreteVersion::new("1.0.0"),
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            // Phase B verified the bare "1.0.0" as clean — the actual key its check ran against,
+            // independent of whatever `insert_text` styling later does with it.
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("vendor/package"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("1.0.0"),
+                        UpgradeStatus::CandidateClean {
+                            version: ConcreteVersion::new("1.0.0"),
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        // `insert_text` styled with Composer's `v`-prefix — never equal to the bare "1.0.0"
-        // the `candidate_status` map above (and OSV itself) was keyed against.
-        let mut items = vec![CompletionItem {
-            label: "1.0.0".to_string(),
-            insert_text: Some("v1.0.0".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(false),
-            ..Default::default()
-        }];
+            // `insert_text` styled with Composer's `v`-prefix — never equal to the bare "1.0.0"
+            // the `candidate_status` map above (and OSV itself) was keyed against.
+            let mut items = vec![CompletionItem {
+                label: "1.0.0".to_string(),
+                insert_text: Some("v1.0.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            }];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            position,
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                position,
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert!(
-            items[0].tags.is_none(),
-            "a v-prefixed insert_text must not prevent the label's bare version from matching \
+            assert!(
+                items[0].tags.is_none(),
+                "a v-prefixed insert_text must not prevent the label's bare version from matching \
              a verified-clean candidate_status entry: {:?}",
-            items[0].tags
-        );
-        assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
-        assert!(items[0].detail.is_none(), "got: {:?}", items[0].detail);
+                items[0].tags
+            );
+            assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
+            assert!(items[0].detail.is_none(), "got: {:?}", items[0].detail);
+        });
     }
 
     /// Impl-critic S5's second regression case: a default-dispatch ecosystem (Cargo, which
@@ -2032,98 +2051,98 @@ mod tests {
     /// benefits from that fallback too, not only ecosystems with their own
     /// `is_position_on_dependency` override.
     #[cfg(feature = "cargo")]
-    #[tokio::test]
-    async fn test_apply_osv_latest_verdict_to_completions_gates_position_just_before_version_range()
-    {
-        use deps_core::osv::{
-            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-        };
-        use tower_lsp_server::ls_types::Range;
+    #[test]
+    fn test_apply_osv_latest_verdict_to_completions_gates_position_just_before_version_range() {
+        deps_core::test_util::block_on_guarded(async {
+            use deps_core::osv::{
+                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+            };
+            use tower_lsp_server::ls_types::Range;
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let state = Arc::new(ServerState::new());
-        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-        let ecosystem = state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Cargo)
-            .unwrap();
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &url)
-            .await
-            .unwrap();
-        let dep = &parse_result.dependencies()[0];
-        let version_range: Range = dep
-            .version_range()
-            .expect("declared version has a range")
-            .into();
-        let mut doc =
-            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let dep = &parse_result.dependencies()[0];
+            let version_range: Range = dep
+                .version_range()
+                .expect("declared version has a range")
+                .into();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-        let mut candidate_status = CandidateStatusMap::new();
-        candidate_status.insert(
-            deps_core::test_util::vuln_key("serde"),
-            CandidateStatuses::PerVersion(
-                std::iter::once((
-                    ConcreteVersion::new("0.5.0"),
-                    UpgradeStatus::CandidateVulnerable {
-                        version: ConcreteVersion::new("0.5.0"),
-                        advisory_ids: Capped::new(
-                            vec![deps_core::test_util::osv_id("MAL-2026-00006")],
-                            1,
-                        ),
-                        worst_severity: Some(VulnSeverity::Malicious),
-                        via_sibling_tags: None,
-                    },
-                ))
-                .collect(),
-            ),
-        );
-        doc.update_candidate_status(candidate_status);
-        state.update_document(uri.clone(), doc);
+            let mut candidate_status = CandidateStatusMap::new();
+            candidate_status.insert(
+                deps_core::test_util::vuln_key("serde"),
+                CandidateStatuses::PerVersion(
+                    std::iter::once((
+                        ConcreteVersion::new("0.5.0"),
+                        UpgradeStatus::CandidateVulnerable {
+                            version: ConcreteVersion::new("0.5.0"),
+                            advisory_ids: Capped::new(
+                                vec![deps_core::test_util::osv_id("MAL-2026-00006")],
+                                1,
+                            ),
+                            worst_severity: Some(VulnSeverity::Malicious),
+                            via_sibling_tags: None,
+                        },
+                    ))
+                    .collect(),
+                ),
+            );
+            doc.update_candidate_status(candidate_status);
+            state.update_document(uri.clone(), doc);
 
-        // One character before `version_range.start` — `position_in_range` (pass 1) requires
-        // `position.character >= range.start.character` on the start line, so this deliberately
-        // misses pass 1 and must fall through to the same-line pass 2.
-        let position = Position::new(
-            version_range.start.line,
-            version_range.start.character.saturating_sub(1),
-        );
+            // One character before `version_range.start` — `position_in_range` (pass 1) requires
+            // `position.character >= range.start.character` on the start line, so this deliberately
+            // misses pass 1 and must fall through to the same-line pass 2.
+            let position = Position::new(
+                version_range.start.line,
+                version_range.start.character.saturating_sub(1),
+            );
 
-        let mut items = vec![CompletionItem {
-            label: "0.5.0".to_string(),
-            insert_text: Some("0.5.0".to_string()),
-            sort_text: Some("00000".to_string()),
-            preselect: Some(false),
-            ..Default::default()
-        }];
+            let mut items = vec![CompletionItem {
+                label: "0.5.0".to_string(),
+                insert_text: Some("0.5.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            }];
 
-        apply_osv_latest_verdict_to_completions(
-            &state,
-            &uri,
-            position,
-            test_osv_checks(true),
-            CompletionOrigin::Version,
-            &mut items,
-        );
+            apply_osv_latest_verdict_to_completions(
+                &state,
+                &uri,
+                position,
+                test_osv_checks(true),
+                CompletionOrigin::Version,
+                &mut items,
+            );
 
-        assert_eq!(
-            items[0].tags,
-            Some(vec![CompletionItemTag::DEPRECATED]),
-            "a position just outside version_range must still resolve via the same-line \
+            assert_eq!(
+                items[0].tags,
+                Some(vec![CompletionItemTag::DEPRECATED]),
+                "a position just outside version_range must still resolve via the same-line \
              pass-2 fallback, not fail closed to a blanket Unverified/untouched result: {:?}",
-            items[0].tags
-        );
-        assert!(
-            items[0]
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("MAL-2026-00006")),
-            "got: {:?}",
-            items[0].detail
-        );
+                items[0].tags
+            );
+            assert!(
+                items[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("MAL-2026-00006")),
+                "got: {:?}",
+                items[0].detail
+            );
+        });
     }
 
     /// #319 liveness regression: `handle_completion` must release the DashMap shard

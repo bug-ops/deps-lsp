@@ -33,6 +33,16 @@ related:
 - [x] T008: CI dependency-tree guard (FR-007)
 - [x] T009: Full check suite, live verification, `lib.rs` doc fix (FR-009), `CHANGELOG.md`
 
+> [!note] Criteria verification (#2287)
+> Ticked criteria were checked against main (`cargo tree -p deps-cli -e features,no-dev` contains no
+> `tower-lsp-server`; `lsp-responses` features on `deps-core`, `deps-engine` and all 14 ecosystem
+> crates; CI guard in `ci.yml`; `to_lsp_diagnostic` boundary; CHANGELOG #1101). Evolved since
+> shipping, intent unchanged: `generate_diagnostics` now lives on `ParsedManifest`
+> (`deps-core/src/ecosystem/manifest.rs`) and the 3 per-crate overrides no longer exist;
+> `diagnostic::Severity` is deliberately exhaustive (not `#[non_exhaustive]`). Left open (no
+> retained evidence): insta-snapshot-unchanged claims (T004, T007), the visual editor live test
+> (T009) and the `coverage.md`/playbook update (T009).
+
 ---
 
 ## Dependency Graph
@@ -64,18 +74,18 @@ wherever `deps-cli` needs one. Mirrors `deps_core::position`'s existing
 comments with runnable `# Examples` per this project's rustdoc convention.
 **Spec reference**: [[spec#5. Data Model]], [[plan#3. Data Model]]
 **Acceptance criteria**:
-- [ ] `crates/deps-core/src/diagnostic.rs` created with `Diagnostic`,
+- [x] `crates/deps-core/src/diagnostic.rs` created with `Diagnostic`,
       `Severity`, `RelatedInformation`, `CodeDescription` — each
       `#[non_exhaustive]`, with `new()`/`with_*` builder methods
       (`#[must_use]`), field-for-field matching their `ls_types` equivalents
       (`code` as `Option<String>`, not a `NumberOrString`-equivalent — see
       plan's Key Design Decisions)
-- [ ] Every `pub` item has a `///` doc comment with a runnable `# Examples`
+- [x] Every `pub` item has a `///` doc comment with a runnable `# Examples`
       doctest (per this project's rustdoc convention and `position.rs`'s
       existing example)
-- [ ] Module re-exported from `crates/deps-core/src/lib.rs` (`pub mod
+- [x] Module re-exported from `crates/deps-core/src/lib.rs` (`pub mod
       diagnostic;`)
-- [ ] `cargo test --workspace --doc --all-features` passes for the new
+- [x] `cargo test --workspace --doc --all-features` passes for the new
       doctests; `cargo clippy -p deps-core --all-targets --all-features -- -D
       warnings` clean
 **Dependencies**: none
@@ -95,15 +105,15 @@ This is the largest mechanical task; `cargo check` catches any missed site
 as a compile error (plan's Risks §11).
 **Spec reference**: [[spec#FR-002]], [[spec#US-003]]
 **Acceptance criteria**:
-- [ ] `generate_diagnostics_from_cache`'s return type is `Vec<crate::diagnostic::Diagnostic>`
-- [ ] Every construction site in `diagnostics.rs` builds the domain type;
+- [x] `generate_diagnostics_from_cache`'s return type is `Vec<crate::diagnostic::Diagnostic>`
+- [x] Every construction site in `diagnostics.rs` builds the domain type;
       zero remaining `tower_lsp_server::ls_types` imports in this file
-- [ ] `DiagnosticSeverities`'s 6 fields retyped to `diagnostic::Severity`;
+- [x] `DiagnosticSeverities`'s 6 fields retyped to `diagnostic::Severity`;
       its doctests updated to reference the new type
-- [ ] `cargo check -p deps-core --all-features` compiles (downstream call
+- [x] `cargo check -p deps-core --all-features` compiles (downstream call
       sites will still be broken until T002/T003 — that's expected and
       fixed by those tasks, not this one)
-- [ ] Existing unit tests inside `diagnostics.rs`'s own `#[cfg(test)]`
+- [x] Existing unit tests inside `diagnostics.rs`'s own `#[cfg(test)]`
       module updated to construct/assert against the domain type, and pass
 **Dependencies**: T000
 **Files**: `crates/deps-core/src/lsp_helpers/diagnostics.rs`
@@ -118,12 +128,12 @@ No feature gate on this method (plan's Key Design Decisions — it's the
 shared surface both consumers need).
 **Spec reference**: [[spec#FR-002]], [[plan#4. API Design]]
 **Acceptance criteria**:
-- [ ] `Ecosystem::generate_diagnostics`'s signature in `ecosystem.rs`
+- [x] `Ecosystem::generate_diagnostics`'s signature in `ecosystem.rs`
       returns `BoxFuture<'a, Vec<diagnostic::Diagnostic>>`
-- [ ] The default method body (which just forwards to
+- [x] The default method body (which just forwards to
       `generate_diagnostics_from_cache`) compiles unchanged in shape, only
       the type flows through
-- [ ] `cargo check -p deps-core --all-features` compiles for this trait
+- [x] `cargo check -p deps-core --all-features` compiles for this trait
       definition (implementors fixed in T003)
 **Dependencies**: T001
 **Files**: `crates/deps-core/src/ecosystem.rs`
@@ -141,15 +151,15 @@ US-003's acceptance criterion directly (constitution principle 1: one
 representation, not two).
 **Spec reference**: [[spec#US-003]], [[plan#5. Integration Points]]
 **Acceptance criteria**:
-- [ ] `deps-npm/src/ecosystem.rs`'s override returns `Vec<diagnostic::Diagnostic>`,
+- [x] `deps-npm/src/ecosystem.rs`'s override returns `Vec<diagnostic::Diagnostic>`,
       its appended deprecated-package diagnostic(s) built as the domain type
-- [ ] `deps-github-actions/src/ecosystem.rs`'s override — same, for its
+- [x] `deps-github-actions/src/ecosystem.rs`'s override — same, for its
       mutable-ref-pin diagnostic(s)
-- [ ] `deps-gitlab-ci/src/ecosystem.rs`'s override — same
-- [ ] `cargo check --workspace --all-features` compiles across all 3 crates
+- [x] `deps-gitlab-ci/src/ecosystem.rs`'s override — same
+- [x] `cargo check --workspace --all-features` compiles across all 3 crates
       plus `deps-core` (still broken for `deps-lsp`/`deps-cli` call sites
       until T004/T007 — expected)
-- [ ] Each crate's own existing unit/insta tests for these overrides pass
+- [x] Each crate's own existing unit/insta tests for these overrides pass
       unchanged (content-wise) after being updated to construct the domain
       type
 **Dependencies**: T002
@@ -167,15 +177,15 @@ one place `deps-lsp` builds its LSP response. Reuses the existing
 orphan-rule-constrained conversion.
 **Spec reference**: [[spec#US-002]], [[plan#1. Architecture]] (Part A)
 **Acceptance criteria**:
-- [ ] `lsp_types_interop.rs` gains conversion functions (or `From` impls,
+- [x] `lsp_types_interop.rs` gains conversion functions (or `From` impls,
       whichever matches the file's existing style) for `diagnostic::Diagnostic
       -> ls_types::Diagnostic`, `diagnostic::Severity -> ls_types::DiagnosticSeverity`,
       `diagnostic::RelatedInformation -> ls_types::DiagnosticRelatedInformation`,
       `diagnostic::CodeDescription -> ls_types::CodeDescription`
-- [ ] `handlers/diagnostics.rs` calls `Ecosystem::generate_diagnostics`, then
+- [x] `handlers/diagnostics.rs` calls `Ecosystem::generate_diagnostics`, then
       converts each result via the new functions before constructing its
       response — no other control-flow change
-- [ ] `cargo check -p deps-lsp --all-features` compiles
+- [x] `cargo check -p deps-lsp --all-features` compiles
 - [ ] **Every existing `deps-lsp`/ecosystem-crate insta snapshot for
       diagnostics passes unchanged** — run `cargo insta test --workspace
       --all-features` and confirm zero diff before marking this task done
@@ -202,20 +212,20 @@ must extend through `deps-core`'s `completion` module and every ecosystem
 crate's own Cargo.toml/`ecosystem.rs`.
 **Spec reference**: [[spec#FR-001]], [[plan#1. Architecture]] (Part B)
 **Acceptance criteria**:
-- [ ] `deps-core/Cargo.toml`: `tower-lsp-server = { workspace = true,
+- [x] `deps-core/Cargo.toml`: `tower-lsp-server = { workspace = true,
       optional = true }`; new feature `lsp-responses = ["dep:tower-lsp-server"]`;
       **not** added to `default` (Cargo does not allow a `workspace = true`
       dependency edge to turn off a feature the workspace-inherited crate
       defaults on — confirmed empirically when `deps-engine`'s
       `deps-cargo = { workspace = true, optional = true }`-shaped edges hit
       exactly this restriction; see plan's Key Design Decisions)
-- [ ] `lsp_helpers/mod.rs`'s `hover`/`code_actions`/`code_lenses`/`inlay_hints`
+- [x] `lsp_helpers/mod.rs`'s `hover`/`code_actions`/`code_lenses`/`inlay_hints`
       module declarations gated `#[cfg(feature = "lsp-responses")]`;
       `position_in_range`/`LineOffsetTable`/`byte_span_to_range` retyped to
       domain `position::Position`/`position::Range` and stay ungated (needed
       unconditionally by parsing infrastructure); `to_ls_uri`/
       `single_file_edit` gated
-- [ ] `Ecosystem`'s `generate_hover`/`generate_code_actions`/
+- [x] `Ecosystem`'s `generate_hover`/`generate_code_actions`/
       `generate_code_lenses`/`generate_inlay_hints`/`generate_document_links`/
       `generate_completions`/`complete_version`/`complete_package_name`/
       `complete_feature`/`collect_pin_all_to_sha_edits`/`pin_all_to_sha_noun`
@@ -223,17 +233,17 @@ crate's own Cargo.toml/`ecosystem.rs`.
       declaration itself) gated the same way in `ecosystem.rs`;
       `fallback_completion_prefix`/`fallback_completion_is_bare` retyped to
       domain `Position` and stay ungated
-- [ ] `lib.rs`'s `completion` module declaration gated; `position.rs`'s
+- [x] `lib.rs`'s `completion` module declaration gated; `position.rs`'s
       `ls_types` `From` impls and their roundtrip tests gated
       (`Position`/`Range` themselves stay ungated)
-- [ ] `ecosystem_registry.rs`'s test-module mock `Ecosystem` impls and
+- [x] `ecosystem_registry.rs`'s test-module mock `Ecosystem` impls and
       `conformance.rs`'s `assert_completion_guard`/`AlwaysHasResultsRegistry`/
       `completion_guard_conformance!` macro gated to match the trait
-- [ ] `lsp_helpers/test_support.rs`'s fixtures used only by `hover.rs`/
+- [x] `lsp_helpers/test_support.rs`'s fixtures used only by `hover.rs`/
       `code_actions.rs` (e.g. `MockGoFormatter`, `vulnerable_dep`,
       `quickfix_titles`) gated; fixtures shared with `diagnostics.rs` stay
       ungated
-- [ ] Each of the 14 `deps-<ecosystem>` crates (`bundler`, `cargo`,
+- [x] Each of the 14 `deps-<ecosystem>` crates (`bundler`, `cargo`,
       `composer`, `dart`, `deno`, `github-actions`, `gitlab-ci`, `go`,
       `gradle`, `maven`, `npm`, `nuget`, `pypi`, `swift`) gets its own
       Cargo.toml `lsp-responses = ["dep:tower-lsp-server",
@@ -242,7 +252,7 @@ crate's own Cargo.toml/`ecosystem.rs`.
       `optional = true`; `deps-deno`/`deps-gradle` additionally forward
       `deps-npm/lsp-responses`/`deps-maven/lsp-responses` (real,
       non-optional dependencies, not routed through `deps-engine`)
-- [ ] Each of the 14 crates' `generate_completions`/`complete_version`/
+- [x] Each of the 14 crates' `generate_completions`/`complete_version`/
       `complete_package_name` override (every crate has one — either via
       the shared dispatch or, for `deps-maven`/`deps-gradle`, a full
       override) gated `#[cfg(feature = "lsp-responses")]`;
@@ -252,15 +262,15 @@ crate's own Cargo.toml/`ecosystem.rs`.
       `deps-github-actions`'s `build_sha_pin_action`/`splice_resolved_line`,
       `deps-gitlab-ci`'s equivalents); `deps-nuget` also overrides
       `generate_hover` and gets the same treatment
-- [ ] `cargo build -p deps-core --no-default-features` compiles (only
+- [x] `cargo build -p deps-core --no-default-features` compiles (only
       `diagnostic.rs`/`diagnostics.rs`/`generate_diagnostics` remain active)
-- [ ] `cargo build -p deps-core --all-features` (i.e. with `lsp-responses`)
+- [x] `cargo build -p deps-core --all-features` (i.e. with `lsp-responses`)
       compiles identically to before this task
-- [ ] `cargo clippy -p deps-core --all-targets --no-default-features -- -D
+- [x] `cargo clippy -p deps-core --all-targets --no-default-features -- -D
       warnings` is clean (stricter than a bare `--no-default-features`
       check — catches dead-code fallout from gating, e.g. helpers whose
       only caller became gated)
-- [ ] `cargo clippy -p <each ecosystem crate> --no-default-features -- -D
+- [x] `cargo clippy -p <each ecosystem crate> --no-default-features -- -D
       warnings` is clean for all 14 (mirrors CI's
       `cargo hack clippy --workspace --each-feature --no-dev-deps` step,
       which has no `--all-targets` — only the lib target needs to compile
@@ -282,7 +292,7 @@ in since it still needs hover/code-actions/code-lenses/inlay-hints/
 completions, including on its own unconditional dev-dependencies.
 **Spec reference**: [[spec#FR-001]], [[plan#1. Architecture]] (Part B)
 **Acceptance criteria**:
-- [ ] `deps-engine/Cargo.toml`: new `lsp-responses` feature using
+- [x] `deps-engine/Cargo.toml`: new `lsp-responses` feature using
       weak-dependency-feature syntax — `["deps-core/lsp-responses",
       "deps-bundler?/lsp-responses", "deps-cargo?/lsp-responses", ...]` for
       all 14 optional ecosystem dependencies — so it only forwards to an
@@ -290,7 +300,7 @@ completions, including on its own unconditional dev-dependencies.
       `cargo = ["dep:deps-cargo"]`-shaped feature; its `deps-core`/ecosystem
       dependency edges are **not** changed to `default-features = false`
       (disallowed by Cargo for a `workspace = true` edge — see T005)
-- [ ] `deps-lsp/Cargo.toml`: `deps-core`/`deps-engine` dependency lines
+- [x] `deps-lsp/Cargo.toml`: `deps-core`/`deps-engine` dependency lines
       updated to add `features = ["lsp-responses"]` unconditionally (not
       tied to any `deps-lsp` feature toggle, since `deps-lsp` always needs
       the full surface); `[dev-dependencies]` on `deps-npm`/`deps-deno`/
@@ -300,13 +310,13 @@ completions, including on its own unconditional dev-dependencies.
       which ecosystem feature `deps-lsp` itself has selected, so
       `deps-engine`'s weak-dependency forwarding (which only covers
       ecosystems `deps-engine` itself optionally enables) doesn't reach them
-- [ ] `deps-cli/Cargo.toml`: no change yet (still has its own direct
+- [x] `deps-cli/Cargo.toml`: no change yet (still has its own direct
       `ls_types` usage — fixed in T007)
-- [ ] `cargo build -p deps-lsp --all-features` compiles unchanged
-- [ ] `cargo build -p deps-engine --no-default-features --features
+- [x] `cargo build -p deps-lsp --all-features` compiles unchanged
+- [x] `cargo build -p deps-engine --no-default-features --features
       cargo,npm,pypi,go,bundler,dart,maven,gradle,swift,composer,nuget,deno,github-actions,gitlab-ci`
       (i.e. `deps-cli`'s exact feature set, no `lsp-responses`) compiles
-- [ ] `cargo hack clippy -p deps-lsp --each-feature --all-targets
+- [x] `cargo hack clippy -p deps-lsp --each-feature --all-targets
       --keep-going -- -D warnings` and `cargo hack clippy -p deps-engine
       --each-feature --all-targets --keep-going -- -D warnings` (CI's own
       checks) are both clean across every slice
@@ -326,23 +336,23 @@ all currently import `ls_types` types directly, independent of whatever
 — this is a type-only retype, not a formatting-logic rewrite.
 **Spec reference**: [[spec#FR-005]], [[spec#FR-006]], [[spec#SC-001]], [[spec#SC-003]]
 **Acceptance criteria**:
-- [ ] `report.rs`'s `CheckFinding.severity`/`.range` retyped to
+- [x] `report.rs`'s `CheckFinding.severity`/`.range` retyped to
       `deps_core::diagnostic::Severity`/`deps_core::position::Range`;
       `.code`/`.advisory_url` already `Option<String>`, unaffected
-- [ ] `config.rs`'s severity-configuration construction (`DiagnosticSeverities`
+- [x] `config.rs`'s severity-configuration construction (`DiagnosticSeverities`
       builder calls) uses `deps_core::diagnostic::Severity` instead of
       `ls_types::DiagnosticSeverity`
-- [ ] `exit.rs`, `format/mod.rs`, `format/table.rs`, `format/json.rs`,
+- [x] `exit.rs`, `format/mod.rs`, `format/table.rs`, `format/json.rs`,
       `format/sarif.rs` retyped the same way; `severity_str` and any
       `Display`/formatting logic preserved verbatim (only the input type
       changes)
-- [ ] `deps-cli/Cargo.toml`: **no** `default-features = false` needed on its
+- [x] `deps-cli/Cargo.toml`: **no** `default-features = false` needed on its
       `deps-core`/`deps-engine` dependency lines — neither crate defaults to
       `lsp-responses` after T005/T006, so a bare `{ workspace = true }` is
       already clean; direct `tower-lsp-server` dependency line removed once
       no source file under `crates/deps-cli/src/` references
       `tower_lsp_server`/`ls_types` (grep confirms zero matches)
-- [ ] `cargo tree -p deps-cli -e features,no-dev` does not contain
+- [x] `cargo tree -p deps-cli -e features,no-dev` does not contain
       `tower-lsp-server` (spec SC-001) — verified against the *actual*
       resolved dependency tree, not assumed from the Cargo.toml shape alone
       (an earlier, `deps-core`-only-gated version of this change looked
@@ -366,12 +376,12 @@ all currently import `ls_types` types directly, independent of whatever
 `.github/workflows/ci.yml`).
 **Spec reference**: [[spec#FR-007]], [[spec#SC-005]]
 **Acceptance criteria**:
-- [ ] New CI step (or extension of the existing guard job) runs `cargo tree
+- [x] New CI step (or extension of the existing guard job) runs `cargo tree
       -p deps-cli -e features,no-dev` and fails the job if `tower-lsp-server`
       appears in the output
-- [ ] Step passes on the current state of the branch (i.e. runs *after*
+- [x] Step passes on the current state of the branch (i.e. runs *after*
       T007)
-- [ ] Guard step documented with a one-line comment explaining what it
+- [x] Guard step documented with a one-line comment explaining what it
       protects, mirroring the existing `test-util` guard's comment style
 **Dependencies**: T007
 **Files**: `.github/workflows/ci.yml`
@@ -386,13 +396,13 @@ all currently import `ls_types` types directly, independent of whatever
 accuracy) and constitution principle 5 (verify live).
 **Spec reference**: [[spec#FR-009]], [[plan#7. Testing Strategy]] (Live row), [[plan#10. Constitution Compliance]]
 **Acceptance criteria**:
-- [ ] `cargo +nightly fmt --all -- --check`,
+- [x] `cargo +nightly fmt --all -- --check`,
       `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
       `cargo nextest run --workspace --all-features --no-fail-fast`,
       `cargo test --workspace --doc --all-features`, and the rustdoc gate
       (`RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" cargo doc
       --workspace --no-deps --all-features`) all pass
-- [ ] `crates/deps-core/src/lib.rs`'s "LSP type stability" doc section
+- [x] `crates/deps-core/src/lib.rs`'s "LSP type stability" doc section
       updated: `generate_diagnostics` no longer described as `deps-lsp`-only
       (it now also correctly describes `diagnostic::Diagnostic` as the
       feature-independent return type; the other 4 `generate_*` methods'
@@ -403,7 +413,7 @@ accuracy) and constitution principle 5 (verify live).
       vulnerability diagnostics, confirmed visually unchanged in an editor;
       `deps-cli check` on the same manifest confirmed unchanged
       table/JSON/SARIF output
-- [ ] `CHANGELOG.md`'s `[Unreleased]` section gets a `Breaking` entry (one
+- [x] `CHANGELOG.md`'s `[Unreleased]` section gets a `Breaking` entry (one
       line, per this project's changelog conciseness convention) describing
       the `Ecosystem::generate_diagnostics` signature change
 - [ ] `.local/testing/coverage.md` / relevant playbook updated per

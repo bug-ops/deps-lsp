@@ -15,6 +15,16 @@ related:
 
 # Implementation Tasks: PyPI Private/Custom Index Resolution
 
+> [!note] Criteria verification (#2287)
+> Ticked criteria were checked against main (`crates/deps-pypi/src/{config,registry,formatter,parser}`,
+> `deps_core::net_policy` and the unit tests by name; CHANGELOG #516; playbook `pypi.md` records the
+> cycle-026 live run). Evolved without changing intent: `PypiIndexUrl`/`IndexUrlError`/`InvalidEntry`
+> live in `deps-core::net_policy`, `register_chain` is now `register_alternate`, `test-util` forwards
+> `deps-core/test-util`. Left open: the PEP 503 HTML fallback itself is missing (T007/T010: `deps-pypi` only parses the PEP 691 JSON response via `parse_simple_api_catalog`; FR-004's HTML negotiation is not implemented, not merely untested), the hover/diagnostic render test for `AlternateRegistry` (T008), the case-(b) second-dependency cross-check (T010),
+> `ECOSYSTEM_GUIDE.md` (T014, file no longer exists; docs moved to `book/`), `coverage.md` row and
+> `regressions.md` manifest (T014, not found), and claims with no retained evidence: unchanged
+> existing tests/pass-count (T003, T004, T012), manual hover baseline (T012), session log review (T015).
+
 > [!info] References
 > **Spec**: [[spec]]
 > **Plan**: [[plan]]
@@ -109,18 +119,18 @@ fix (S7) upfront since T012's integration tests need it.
 **Spec reference**: [[spec#FR-006]], [[spec#FR-011]], [[spec#NFR-002]]
 **Plan reference**: [[plan#3-data-model]]
 **Acceptance criteria**:
-- [ ] `crates/deps-pypi/src/config.rs` created with `PypiIndexUrlError`,
+- [x] `crates/deps-pypi/src/config.rs` created with `PypiIndexUrlError`,
       `PypiIndexUrl::new`/`new_for_log`, `PypiIndexUrl::as_str`
-- [ ] Rejects non-`https` URLs (except the test-only loopback carve-out)
-- [ ] Rejects any URL with `username()`/`password()` present
-- [ ] Classifies host via `deps_core::net_policy::classify_host` and gates via
+- [x] Rejects non-`https` URLs (except the test-only loopback carve-out)
+- [x] Rejects any URL with `username()`/`password()` present
+- [x] Classifies host via `deps_core::net_policy::classify_host` and gates via
       `RegistryAccessPolicy::get().allows(class)`
-- [ ] Normalizes by trimming a trailing `/` (PEP 503 `/simple/{name}/` path
+- [x] Normalizes by trimming a trailing `/` (PEP 503 `/simple/{name}/` path
       convention, matching `simple_api_url`'s existing join logic)
-- [ ] `crates/deps-pypi/Cargo.toml` gains `test-util = []`, mirroring
+- [x] `crates/deps-pypi/Cargo.toml` gains `test-util = []`, mirroring
       `crates/deps-npm/Cargo.toml:27` — the loopback carve-out is gated on
       `cfg(any(test, feature = "test-util"))`
-- [ ] Unit tests cover every `PypiIndexUrlError` variant
+- [x] Unit tests cover every `PypiIndexUrlError` variant
 **Dependencies**: none
 **Files**: `crates/deps-pypi/src/config.rs` (new), `crates/deps-pypi/Cargo.toml`
 **Complexity**: low
@@ -139,10 +149,10 @@ corrected Poetry-priority mapping.
 **Plan reference**: [[plan#3-data-model]], [[plan#1-architecture]] (chain-key
 identity subsection)
 **Acceptance criteria**:
-- [ ] `InvalidEntry { raw, reason }`, `PypiIndexConfig { primary, extras,
+- [x] `InvalidEntry { raw, reason }`, `PypiIndexConfig { primary, extras,
       named_sources }`, and `ResolvedChain { key, hops, implicit_public_fallback }`
       added to `config.rs`
-- [ ] `resolve_source_for(named_source: Option<&str>) -> DependencySource`:
+- [x] `resolve_source_for(named_source: Option<&str>) -> DependencySource`:
       no override anywhere → `Registry`; explicit primary present → routes
       through the primary+extras chain (case a); no explicit primary but
       extras present → routes through the extras+implicit-public chain
@@ -151,18 +161,18 @@ identity subsection)
       **named source** → `CustomRegistry`; an invalid **extra** does **not**
       produce `CustomRegistry` — it is simply excluded from the chain (see
       `resolved_chains`)
-- [ ] `resolved_chains() -> Vec<ResolvedChain>` returns one chain for the
+- [x] `resolved_chains() -> Vec<ResolvedChain>` returns one chain for the
       primary/extras case (if either is present) and one single-hop chain per
       named source — empty `Vec` when the file declares nothing (US-004)
       **or when every extra was dropped by FR-006 and no explicit primary
       exists (the zero-hop case — see below)**
-- [ ] **Zero-hop case (fixes N5)**: when a case-(b) file's extras are all
+- [x] **Zero-hop case (fixes N5)**: when a case-(b) file's extras are all
       dropped (e.g. `workspace_registries = off`) and no explicit primary was
       declared, `resolve_source_for(None)` returns plain
       `DependencySource::Registry` — **not** an `AlternateRegistry` pointing
       at an empty chain. Test this explicitly; do not leave it to whatever
       the zero-hop registration code happens to do
-- [ ] `ResolvedChain::key` construction: an opaque, single-line hashed token
+- [x] `ResolvedChain::key` construction: an opaque, single-line hashed token
       (`format!("pypi-chain:{:016x}", digest)`, `digest` from
       `std::collections::hash_map::DefaultHasher` over the ordered hop
       strings + the `implicit_public_fallback` flag) — **never** a
@@ -171,10 +181,10 @@ identity subsection)
       asserts** an explicit chain `[A, B]` and an implicit chain that
       resolves to hops `[A, B]` (plus the fallback flag) produce *different*
       keys (regression test for the C2 aliasing defect)
-- [ ] Poetry priority mapping implemented exactly as plan.md's corrected
+- [x] Poetry priority mapping implemented exactly as plan.md's corrected
       decision table: `primary`/`default`/**no `priority` key** → primary;
       `supplemental`/`secondary` → extras; `explicit` → named-source only
-- [ ] Unit tests: primary-only (case a), extras-only with no primary
+- [x] Unit tests: primary-only (case a), extras-only with no primary
       (case b), primary+extras, named-source via `explicit`, unlabeled
       Poetry source → primary (not supplemental) behavior, an invalid extra
       dropped from `resolved_chains` without producing `CustomRegistry`
@@ -196,13 +206,13 @@ leave dependencies declared before a late `--index-url` line unrouted).
 **Spec reference**: [[spec#FR-001]], [[spec#US-001]], [[spec#US-002]]
 **Plan reference**: [[plan#1-architecture]] (two-pass parse)
 **Acceptance criteria**:
-- [ ] Pass 1 scans the whole file and collects every `--index-url <url>`,
+- [x] Pass 1 scans the whole file and collects every `--index-url <url>`,
       `--index-url=<url>`, `-i <url>`, `--extra-index-url <url>`, and
       `--extra-index-url=<url>` occurrence into a `PypiIndexConfig`,
       regardless of position relative to dependency lines
-- [ ] Pass 2 resolves every dependency's source using the fully-collected
+- [x] Pass 2 resolves every dependency's source using the fully-collected
       config via `resolve_source_for(None)`
-- [ ] **Test**: a fixture with `--index-url` positioned *after* the first
+- [x] **Test**: a fixture with `--index-url` positioned *after* the first
       dependency line — that earlier dependency still resolves against the
       declared primary, not `pypi.org` (regression test for the S2 defect)
 - [ ] Existing `KNOWN_OPTIONS`/`strong_signal` classification behavior is
@@ -220,13 +230,13 @@ per-dependency source binding — the direct analogue of npm's `@scope:registry=
 
 **Spec reference**: [[spec#FR-007]], [[spec#US-003]]
 **Acceptance criteria**:
-- [ ] `[[tool.poetry.source]]` entries (`name`, `url`, `priority`) parsed into
+- [x] `[[tool.poetry.source]]` entries (`name`, `url`, `priority`) parsed into
       `PypiIndexConfig.named_sources` and, per the corrected Poetry-priority
       mapping (T002), into `primary`/`extras` as applicable — **including**
       an entry with no `priority` key mapping to primary, not extras
-- [ ] A Poetry dependency declaring `source = "<name>"` resolves via
+- [x] A Poetry dependency declaring `source = "<name>"` resolves via
       `resolve_source_for(Some("<name>"))`
-- [ ] A `source = "<name>"` with no matching `[[tool.poetry.source]]` entry
+- [x] A `source = "<name>"` with no matching `[[tool.poetry.source]]` entry
       resolves to `CustomRegistry` (per spec's edge-case table), not a silent
       `pypi.org` fallback
 - [ ] Existing Poetry `git`/`path`/`url`-derived `PypiDependencySource`
@@ -252,30 +262,30 @@ description.
 **Plan reference**: [[plan#1-architecture]] ("uv's chain shape is its own
 third case")
 **Acceptance criteria**:
-- [ ] `[tool.uv.index]` array-of-tables entries (`name`, `url`, `default`,
+- [x] `[tool.uv.index]` array-of-tables entries (`name`, `url`, `default`,
       `explicit`) parsed using the same `PypiIndexUrl` validation and
       `RegistryAccessPolicy` gate as T003/T004
-- [ ] An entry with neither `default = true` nor `explicit = true` is
+- [x] An entry with neither `default = true` nor `explicit = true` is
       appended to `extras` in declaration order — it is searched
       **automatically** for every dependency (uv's own documented default),
       the direct analogue of `--extra-index-url`, **not** `named_sources`-only
-- [ ] An entry with `default = true` (uv permits at most one) becomes the
+- [x] An entry with `default = true` (uv permits at most one) becomes the
       **final** hop of the chain — uv's lowest-priority, last-resort index,
       replacing the implicit public fallback in that slot. It does **not**
       populate `PypiIndexConfig.primary` and is **not** checked first — a
       test must assert a package present on both a non-default entry and the
       `default` entry resolves via the non-default one
-- [ ] An entry with `explicit = true` is registered into `named_sources`
+- [x] An entry with `explicit = true` is registered into `named_sources`
       only, never auto-included in the chain
-- [ ] `[tool.uv.sources] <dep> = { index = "<name>" }` parsed and resolves
+- [x] `[tool.uv.sources] <dep> = { index = "<name>" }` parsed and resolves
       that dependency via `resolve_source_for(Some("<name>"))` — works for
       both `explicit` and non-`explicit` named entries, mirroring FR-007's
       Poetry handling
-- [ ] A pure-uv `pyproject.toml`'s `PypiIndexConfig.primary` stays `None` —
+- [x] A pure-uv `pyproject.toml`'s `PypiIndexConfig.primary` stays `None` —
       uv never populates the `primary`/FR-005(a) slot; its chain always
       routes through the FR-005(b) shape (test this explicitly, it is easy to
       get backwards)
-- [ ] Every other `[tool.uv.sources]` shape (`git =`, `path =`,
+- [x] Every other `[tool.uv.sources]` shape (`git =`, `path =`,
       `workspace = true`, or any combination without an `index =` key) is
       **not** parsed by this feature — confirmed by a test asserting their
       presence has no effect
@@ -299,9 +309,9 @@ be implemented as written here, not per any earlier description.
 **Plan reference**: [[plan#1-architecture]] (Chain resolution mechanism,
 Chain-key identity), [[plan#3-data-model]]
 **Acceptance criteria**:
-- [ ] `PypiRegistryTier` enum (`Public`/`WorkspaceDeclared`) added to
+- [x] `PypiRegistryTier` enum (`Public`/`WorkspaceDeclared`) added to
       `registry.rs`
-- [ ] `PypiRegistry` gains a **new `simple_base: String` field, distinct
+- [x] `PypiRegistry` gains a **new `simple_base: String` field, distinct
       from the existing `index_url` field** (which remains the package-name
       *search*-index base, untouched in meaning) — only `simple_api_url`
       (PEP 503/691 version fetches, currently built from the module const
@@ -313,12 +323,12 @@ Chain-key identity), [[plan#3-data-model]]
       T008's tier guard lands). **This is the fix for C4** — verify with a
       test that an alternate client's version fetch actually hits the
       configured private host, not `pypi.org`
-- [ ] `PypiRegistry` gains `tier`, `alternates: Arc<DashMap<String,
+- [x] `PypiRegistry` gains `tier`, `alternates: Arc<DashMap<String,
       Arc<Self>>>` (root-owned only), `fallback_chain: Vec<Arc<Self>>`
       (**resolved concrete clients, not raw URLs — this is the fix for C1**)
-- [ ] `with_base(cache, simple_base: &PypiIndexUrl, fallback_chain: Vec<Arc<Self>>)
+- [x] `with_base(cache, simple_base: &PypiIndexUrl, fallback_chain: Vec<Arc<Self>>)
       -> Self` constructs one hop (`WorkspaceDeclared` tier)
-- [ ] `register_chain(root: &Arc<Self>, chain: &ResolvedChain)` — takes the
+- [x] `register_chain(root: &Arc<Self>, chain: &ResolvedChain)` — takes the
       root as a **plain parameter, not `&self`** (fixes N1, second critic
       pass — `self: &Arc<Self>` receivers are unstable). Builds the full hop
       tree (hop 0 as the returned client's own `simple_base`/`tier`; hops
@@ -329,18 +339,18 @@ Chain-key identity), [[plan#3-data-model]]
       root→alternates→head→fallback_chain→root reference cycle) and inserts
       the head into `root.alternates` under `chain.key`. Idempotent per key,
       capped at `MAX_ALTERNATE_REGISTRIES = 256`
-- [ ] `register_named_source(root: &Arc<Self>, index: &PypiIndexUrl)`
+- [x] `register_named_source(root: &Arc<Self>, index: &PypiIndexUrl)`
       registers a single-hop leaf under the source's own URL into
       `root.alternates` — same `root` parameter shape as `register_chain`
-- [ ] `alternate_client(index: &str) -> Option<Arc<Self>>` is a plain map
+- [x] `alternate_client(index: &str) -> Option<Arc<Self>>` is a plain map
       lookup — called **only on the root** (verify: a test constructing a
       non-root chain client and calling `alternate_client` on it directly
       returns `None` for everything, documenting the invariant, not
       asserting it should work — this is intentionally the C1 invariant, not
       a bug to fix here)
-- [ ] `WorkspaceDeclared`-tier fetches route through
+- [x] `WorkspaceDeclared`-tier fetches route through
       `HttpCache::get_cached_workspace_with_headers` (existing, unchanged)
-- [ ] Test: no reference cycle — dropping the `PypiEcosystem`/root after
+- [x] Test: no reference cycle — dropping the `PypiEcosystem`/root after
       registering at least one implicit-fallback chain actually deallocates
       (verifies N1's second fix; a naive `Arc::clone(root)` would leak)
 **Dependencies**: T001
@@ -358,18 +368,18 @@ work, including the corrected failure taxonomy (S5) that distinguishes
 **Spec reference**: [[spec#FR-005]], [[spec#NFR-006]], [[spec#SC-004]]
 **Plan reference**: [[plan#1-architecture]] (Failure taxonomy subsection)
 **Acceptance criteria**:
-- [ ] `get_versions_from`/`get_latest_matching_from` overridden on
+- [x] `get_versions_from`/`get_latest_matching_from` overridden on
       `PypiRegistry`, dispatching on `DependencySource::AlternateRegistry`
       exactly as `NpmRegistry` does for the non-chained case
-- [ ] `get_versions_chained` (private helper): tries `self.get_versions_with`
+- [x] `get_versions_chained` (private helper): tries `self.get_versions_with`
       (hop 0, using `self.simple_base`) first, then each `self.fallback_chain`
       entry's own `get_versions_with` in order — **no further map lookup at
       any point** (verifies T006's C1 fix actually resolves a hop end to end)
-- [ ] Stop condition implements the plan's three-way taxonomy exactly:
+- [x] Stop condition implements the plan's three-way taxonomy exactly:
       `Ok(non-empty)` → terminal, return; `Err(PackageNotFound)` or
       `Ok(empty)` → continue to next hop; any other `Err` → terminal,
       propagate immediately, do **not** try the next hop
-- [ ] **Confirmed trade-off (N4, second critic pass)**: this applies to a
+- [x] **Confirmed trade-off (N4, second critic pass)**: this applies to a
       case-(b) chain exactly as to case (a) — an unreachable hop 0 (a
       declared extra, when no explicit primary exists) halts resolution for
       every dependency in that file, public ones included. This is
@@ -379,11 +389,11 @@ work, including the corrected failure taxonomy (S5) that distinguishes
       pypi.org"), not a generic fetch-error message. Test: a case-(b) chain
       whose sole extra times out produces this distinguishable message, and
       no request reaches the implicit public fallback
-- [ ] `get_latest_matching_chained` derived from `get_versions_chained` +
+- [x] `get_latest_matching_chained` derived from `get_versions_chained` +
       `select_latest_matching[_with_context]` — **no independent chain walk**
       (fixes M4); a winning hop with no version matching the requirement is
       terminal (`Ok(None)`), not a trigger to search further hops
-- [ ] `AlternateRegistry` with no registered `alternate_client` returns
+- [x] `AlternateRegistry` with no registered `alternate_client` returns
       `PackageNotFound { registry: "alternate registry (not registered)" }`
 - [ ] Every hop reuses FR-004's existing PEP 691-then-PEP 503 content
       negotiation unchanged
@@ -405,14 +415,14 @@ it.
 **Spec reference**: [[spec#FR-014]]
 **Plan reference**: [[plan#1-architecture]] (Tier guard on search endpoints)
 **Acceptance criteria**:
-- [ ] `search` returns `Ok(vec![])` immediately for any `WorkspaceDeclared`-
+- [x] `search` returns `Ok(vec![])` immediately for any `WorkspaceDeclared`-
       tier client, issuing no HTTP request
-- [ ] `warm_search_index` no-ops immediately for any `WorkspaceDeclared`-tier
+- [x] `warm_search_index` no-ops immediately for any `WorkspaceDeclared`-tier
       client, never triggering `trigger_index_build`
-- [ ] `get_package_metadata` gains the identical tier guard, even though it
+- [x] `get_package_metadata` gains the identical tier guard, even though it
       has no in-workspace caller today — closing the latent leak before any
       future call site can reach it
-- [ ] Test asserts all three issue zero HTTP requests when called on a
+- [x] Test asserts all three issue zero HTTP requests when called on a
       `WorkspaceDeclared`-tier client (mockito assertion: no matcher hit)
 **Dependencies**: T006
 **Files**: `crates/deps-pypi/src/registry.rs`
@@ -429,13 +439,13 @@ successfully-routed private-index dependency.
 
 **Spec reference**: [[spec#FR-009]]
 **Acceptance criteria**:
-- [ ] `PypiFormatter::can_resolve_source` overridden to accept
+- [x] `PypiFormatter::can_resolve_source` overridden to accept
       `Registry | AlternateRegistry { .. }`, mirroring `NpmFormatter` exactly
-- [ ] `CustomRegistry` continues to fall through to the default
+- [x] `CustomRegistry` continues to fall through to the default
       (`is_version_resolvable() == false`) — no separate override needed
 - [ ] Hover/diagnostics/completion tests confirm an `AlternateRegistry`
       dependency renders identically in shape to a `Registry` one
-- [ ] Document the M1 cosmetic limitation (a plain dependency in an
+- [x] Document the M1 cosmetic limitation (a plain dependency in an
       extras-only file loses its pypi.org hover link even when it actually
       resolves via the implicit public fallback) as a code comment near the
       override, per plan.md §3's formatter note — not something to fix here
@@ -456,24 +466,24 @@ single-URL) registration.
 **Spec reference**: [[spec#FR-008]]
 **Plan reference**: [[plan#2-project-structure]]
 **Acceptance criteria**:
-- [ ] `PypiEcosystem::parse_manifest` builds one `PypiIndexConfig` per parsed
+- [x] `PypiEcosystem::parse_manifest` builds one `PypiIndexConfig` per parsed
       file (via T003/T004/T005's two-pass parsers) and calls
       `PypiIndexConfig::resolved_chains()` to `register_chain` every chain,
       plus `register_named_source` for every named source, with the **root**
       `PypiRegistry` instance
-- [ ] The existing shared `RegistryAccessPolicy` (`registries.workspace_registries`)
+- [x] The existing shared `RegistryAccessPolicy` (`registries.workspace_registries`)
       is threaded through to `PypiIndexUrl::new` — no new `pypi.*` config key
       introduced
-- [ ] A file with no index declaration anywhere never constructs more than an
+- [x] A file with no index declaration anywhere never constructs more than an
       empty/default `PypiIndexConfig` and never calls `register_chain`
-- [ ] **Test A (S6, mixed chain)**: `workspace_registries = off` with a file
+- [x] **Test A (S6, mixed chain)**: `workspace_registries = off` with a file
       declaring an **explicit valid `--index-url`** plus an
       `--extra-index-url` — the extra drops out of the chain (FR-006), but
       the chain still has a working hop (the explicit primary), so every
       dependency in the file resolves via that primary exactly as it would
       under `public_only`/`all`. This is the S6 scenario: a blocked extra
       must not break a chain that still has a valid remaining hop
-- [ ] **Test B (N5, zero-hop, second critic pass)**: `workspace_registries =
+- [x] **Test B (N5, zero-hop, second critic pass)**: `workspace_registries =
       off` with a file declaring **only** `--extra-index-url` entries (no
       explicit primary) — every extra is blocked, the chain has zero hops,
       and per N5's fix every plain dependency in that file resolves as
@@ -499,16 +509,16 @@ value can ever be held, plus the full validation/resolution/chain-key matrix
 **Spec reference**: [[spec#NFR-001]], [[spec#SC-005]]
 **Plan reference**: [[plan#7-testing-strategy]]
 **Acceptance criteria**:
-- [ ] A structural test asserts `PypiIndexConfig`/`PypiIndexUrl`/`InvalidEntry`
+- [x] A structural test asserts `PypiIndexConfig`/`PypiIndexUrl`/`InvalidEntry`
       have no field capable of holding a credential-shaped value (mirrors
       Cargo's/npm's NFR-001 test pattern)
-- [ ] Full `PypiIndexUrlError` matrix covered (already partially in T001;
+- [x] Full `PypiIndexUrlError` matrix covered (already partially in T001;
       this task closes any remaining gaps found during T002-T005)
-- [ ] `PypiIndexConfig::resolve_source_for`/`resolved_chains` matrix:
+- [x] `PypiIndexConfig::resolve_source_for`/`resolved_chains` matrix:
       case (a) primary-only, case (a) primary+extras, case (b) extras-only,
       named-source, unlabeled-Poetry-source-as-primary, invalid-extra-dropped
       (not `CustomRegistry`)
-- [ ] `ResolvedChain::key` uniqueness test (already required by T002 — confirm
+- [x] `ResolvedChain::key` uniqueness test (already required by T002 — confirm
       it exists and passes, not a duplicate task)
 **Dependencies**: T001, T002
 **Files**: `crates/deps-pypi/src/config.rs` (test module), possibly
@@ -525,16 +535,16 @@ failure taxonomy, and the S6 gating fix, per the Registry Integration Gate.
 **Spec reference**: [[spec#SC-001]], [[spec#SC-002]], [[spec#SC-004]],
 [[spec#NFR-006]], [[spec#FR-004]]
 **Acceptance criteria**:
-- [ ] **Case (a)**: explicit primary + extra, package on both → primary
+- [x] **Case (a)**: explicit primary + extra, package on both → primary
       wins (NFR-006)
-- [ ] **Case (b)**: no explicit primary, extra + implicit public, package on
+- [x] **Case (b)**: no explicit primary, extra + implicit public, package on
       both → **extra wins, no request to the public fixture for that name**
       until the extra is confirmed to miss (this is the regression test for
       the C3 security fix — must assert request-count/order via mockito, not
       just the final result)
-- [ ] Package present only on an extra (either case) → resolves there, not
+- [x] Package present only on an extra (either case) → resolves there, not
       "not found" (US-002/SC-002)
-- [ ] Failure taxonomy: primary returns 500/timeout → chain terminates with
+- [x] Failure taxonomy: primary returns 500/timeout → chain terminates with
       that error, extras/public are **not** queried; primary returns 404 →
       falls through; primary returns 200+empty listing → falls through
       identically to 404 (S5)
@@ -548,12 +558,12 @@ failure taxonomy, and the S6 gating fix, per the Registry Integration Gate.
       accidentally scoped to only the affected package)
 - [ ] Alternate index returning PEP 503 HTML (not PEP 691 JSON) parses
       correctly via the existing HTML-fallback path (FR-004)
-- [ ] `search`/`warm_search_index`/`get_package_metadata` issue zero requests
+- [x] `search`/`warm_search_index`/`get_package_metadata` issue zero requests
       on a `WorkspaceDeclared`-tier client (cross-check with T008's unit test
       — this is the integration-level confirmation)
-- [ ] `workspace_registries = off`, **Test A** (mixed: valid explicit primary
+- [x] `workspace_registries = off`, **Test A** (mixed: valid explicit primary
       + blocked extra) — chain still resolves via the primary (S6)
-- [ ] `workspace_registries = off`, **Test B** (extras-only, no primary,
+- [x] `workspace_registries = off`, **Test B** (extras-only, no primary,
       every extra blocked) — zero-hop chain, every dependency in the file
       resolves as plain `Registry` (N5), not per-package fail-closed
 **Dependencies**: T007, T008, T010
@@ -589,13 +599,13 @@ user-visible/security-relevant behaviors a reader would otherwise not expect.
 
 **Spec reference**: [[spec#8-agent-boundaries]]
 **Acceptance criteria**:
-- [ ] `CHANGELOG.md` `[Unreleased]` entry added (one line, PR link added once
+- [x] `CHANGELOG.md` `[Unreleased]` entry added (one line, PR link added once
       known)
 - [ ] `ECOSYSTEM_GUIDE.md` updated to describe PyPI private-index support,
       including the FR-005(a)/(b) ordering rule in plain language and the M1
       hover-link limitation
 - [ ] `.local/testing/coverage.md` PyPI row updated
-- [ ] `.local/testing/playbooks/pypi.md` created (if absent) or updated with
+- [x] `.local/testing/playbooks/pypi.md` created (if absent) or updated with
       private-index test positions
 - [ ] `.local/testing/regressions.md` gets the minimal reproduction manifest
       for the #248-class regression this feature must not reintroduce, plus
@@ -617,12 +627,12 @@ tests alone are insufficient per that rule.
 **Spec reference**: [[spec#8-agent-boundaries]] (Always: "Follow the Registry
 Integration Gate")
 **Acceptance criteria**:
-- [ ] `RUST_LOG=debug cargo run -p deps-lsp` launched against a fixture
+- [x] `RUST_LOG=debug cargo run -p deps-lsp` launched against a fixture
       project with (1) a `requirements.txt` containing an explicit
       `--index-url` + `--extra-index-url` (case a), and (2) a separate
       fixture with only `--extra-index-url` (case b), both pointed at a real
       or `mockito`-mocked devpi/Artifactory-shaped index
-- [ ] Hover output inspected and confirmed correct for a dependency resolved
+- [x] Hover output inspected and confirmed correct for a dependency resolved
       via the private index in both cases, and confirmed that case (b) does
       not issue a request to the real `pypi.org` for a name that resolves on
       the mocked extra (network trace or log inspection)

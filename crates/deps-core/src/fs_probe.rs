@@ -1083,7 +1083,9 @@ static SNAPSHOT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 /// instrumented function without diffing were still free to interleave) until every
 /// fs_probe-touching test in those files took the guard too.
 ///
-/// Use [`snapshot_guard_async`] instead from an `async fn` test.
+/// Use [`snapshot_guard_async`] instead from an `async fn` test. For a test that needs a
+/// runtime, prefer [`crate::test_util::block_on_guarded`], which holds this guard outside the
+/// runtime so detached tasks cannot outlive it.
 ///
 /// # Panics
 ///
@@ -1116,6 +1118,10 @@ pub fn snapshot_guard() -> tokio::sync::MutexGuard<'static, ()> {
 /// duration of the wait — this returns a `tokio::sync::MutexGuard` instead, which is safe to
 /// hold across `.await`.
 ///
+/// A test that builds its own runtime should use [`crate::test_util::block_on_guarded`]
+/// instead: this guard is released before the runtime is dropped, so tasks still running at
+/// drop can bump the counters unguarded.
+///
 /// # Panics
 ///
 /// Never panics — unlike [`snapshot_guard`], this is always safe to call from an async
@@ -1141,6 +1147,13 @@ pub fn snapshot_guard() -> tokio::sync::MutexGuard<'static, ()> {
               whole measured section"]
 pub async fn snapshot_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
     SNAPSHOT_LOCK.lock().await
+}
+
+/// Whether some holder currently owns the snapshot lock, for invariant tests of the guard
+/// helpers.
+#[cfg(test)]
+pub(crate) fn snapshot_lock_is_held() -> bool {
+    SNAPSHOT_LOCK.try_lock().is_err()
 }
 
 #[cfg(test)]
