@@ -8,9 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-core**: `DependencyBudget::allow()` is removed in favor of `admit`/`reject_if_exhausted` plus the new `InvalidDeclarationBudget` (#PR)
-- **deps-core**: `Dependency` gains `indirect_version` (new `IndirectVersion`); `MavenDependency` and `GradleDependency` gain a pub `indirect_version` field (#PR)
-- **deps-core**: `UnplannableReason` gains `EntityEncodedLiteral`, `UpdateCandidate::Unplannable` gains `current`, and `ParsedManifest` gains `count_update_all_scopes` (#PR)
+- **deps-core**: `DependencyBudget::allow()` is removed in favor of `admit`/`reject_if_exhausted` plus the new `InvalidDeclarationBudget` (#2341)
+- **deps-core**: `Dependency` gains `indirect_version` (new `IndirectVersion`); `MavenDependency` and `GradleDependency` gain a pub `indirect_version` field (#2341)
+- **deps-core**: `UnplannableReason` gains `EntityEncodedLiteral`, `UpdateCandidate::Unplannable` gains `current`, and `ParsedManifest` gains `count_update_all_scopes` (#2341)
 - **deps-cli**: `Category::Quarantined` (`--fail-on quarantined`) is added to `FailOnPolicy::default_categories()`, so `deps-cli check` now exits 1 by default on PEP 792 quarantined PyPI packages (#2324)
 - **deps-core**: `DependencyOutcome` gains `quarantine: Option<Quarantine>`, `FetchResult` gains `quarantines`, `Registry` gains `fetch_version_catalog` (`VersionCatalog`), `DiagnosticKind` gains `Quarantined`, and `Dependency` gains `supports_single_file_rename()` (#2324, #2330)
 - **deps-core**: `Registry::{get_versions_with, get_versions_from, get_versions_from_with_demand, get_versions_within}` and the `impl_registry_versions_method!(get_versions_with)` arm are replaced by `fetch_versions(VersionQuery)`; `clippy.toml` bans direct `Registry::get_versions` calls (#2333)
@@ -24,8 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
-- **deps-npm**: resolve `catalog:` references in top-level `overrides` and `resolutions` of any `package.json` (#PR)
-- **deps-lsp**: outdated diagnostics on Maven property and NuGet entity versions say why the version cannot be rewritten (#PR)
+- **deps-npm**: resolve `catalog:` references in top-level `overrides` and `resolutions` of any `package.json` (#2341)
+- **deps-lsp**: outdated diagnostics on Maven property and NuGet entity versions say why the version cannot be rewritten (#2341)
 - **deps-pypi, deps-core, deps-cli, deps-lsp**: surface PEP 792 `quarantined` project status as a non-suppressible `Error` diagnostic (`quarantined-package`), `### Quarantined` hover section, SARIF rule, and default `deps-cli check` gate, including when `versions` is empty or resolution fails (#2324)
 - **deps-npm**: show `"Used by N workspace packages"` hover usage counts for Bun (`package.json` catalogs, respecting `workspaces.catalog` shadowing) and Yarn (`.yarnrc.yml`) catalogs alongside `pnpm-workspace.yaml` (#2328)
 - **deps-nuget**: scan and bulk-update `<PackageReference Update="..." Version="..." />` (demoting superseded same-file `Include` entries) and `VersionOverride` (attribute and `<VersionOverride>` child) (#2318, #2317)
@@ -37,12 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
-- **deps-nuget**: unconditional `PackageReference Remove` demotes earlier same-file entries, nested `<Version>` is ignored, item tag and `Version` names match case-insensitively, repeated conditional `Update` is linear (#PR)
-- **deps-nuget**: deprecation of the latest stable is found behind many pre-releases, hover reuses the registration walk, replacement ids are validated and trusted by feed identity (#PR)
-- **deps-core, deps-gitlab-ci, deps-github-actions, deps-dart**: invalid entries no longer consume the dependency budget, unlocatable `uses:`/`repo:` values report a notice, GitLab component releases use shared tag ordering (#PR)
-- **deps-cli, deps-lsp**: entity-encoded Maven/NuGet versions get an accurate skip reason and `scoped_updates` plans the document once per request (#PR)
-- **deps-lsp**: lifecycle and rapid-config tests hold `fs_probe` snapshot guard until spawned tasks finish (#PR)
-- **book**: yanked-check tables and `composer.md` match the code (#PR)
+- **deps-nuget**: unconditional `PackageReference Remove` demotes earlier same-file entries, nested `<Version>` is ignored, item tag and `Version` names match case-insensitively, repeated conditional `Update` is linear (#2341)
+- **deps-nuget**: deprecation of the latest stable is found behind many pre-releases, hover reuses the registration walk, replacement ids are validated and trusted by feed identity (#2341)
+- **deps-core, deps-gitlab-ci, deps-github-actions, deps-dart**: invalid entries no longer consume the dependency budget, unlocatable `uses:`/`repo:` values report a notice, GitLab component releases use shared tag ordering (#2341)
+- **deps-cli, deps-lsp**: entity-encoded Maven/NuGet versions get an accurate skip reason and `scoped_updates` plans the document once per request (#2341)
+- **deps-lsp**: lifecycle and rapid-config tests hold `fs_probe` snapshot guard until spawned tasks finish (#2341)
+- **book**: yanked-check tables and `composer.md` match the code (#2341)
 - **deps-dart**: classify wrong-typed dependency entries before charging `DependencyBudget` so invalid entries no longer displace valid dependencies at the cap (#2321)
 - **deps-npm**: treat Yarn `patch:` and `exec:` protocol specifiers as non-registry `Workspace` sources so `package.json` and `.yarnrc.yml` entries are never reported outdated or overwritten by updates (#2329)
 - **deps-nuget**: gate single-file `"Replace with X"` package renames under Central Package Management (`Directory.Packages.props` / `ManagePackageVersionsCentrally`) and refresh open projects on `Directory.Packages.props` watch events (#2330)
