@@ -42,7 +42,7 @@ fn cached() -> HashMap<NormalizedName, PackageVersions> {
 #[test]
 fn only_the_replacement_module_is_queried_and_reported() {
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let result = parse_go_mod(GO_MOD, &uri).unwrap();
+    let result = parse_go_mod(GO_MOD, &uri);
     let cached = cached();
     let resolved = HashMap::new();
 
@@ -83,11 +83,7 @@ require (\n\texample.com/original v1.10.1\n\texample.com/fork v1.9.0\n)\n\n\
 exclude example.com/fork v1.9.0\n\n\
 replace example.com/original => example.com/original v1.6.0\n";
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let document = stub_document_with(
-        parse_go_mod(content, &uri).unwrap(),
-        GoFormatter,
-        EcosystemId::Go,
-    );
+    let document = stub_document_with(parse_go_mod(content, &uri), GoFormatter, EcosystemId::Go);
 
     let in_use = collect_in_use_versions(document.as_ref(), &HashMap::new(), &HashMap::new());
 
@@ -107,11 +103,7 @@ fn incompatible_versions_are_queried() {
 require (\n\tgithub.com/golang-jwt/jwt v3.2.1+incompatible\n\texample.com/original v1.0.0\n)\n\n\
 replace example.com/original => example.com/fork v2.1.0+incompatible\n";
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let document = stub_document_with(
-        parse_go_mod(content, &uri).unwrap(),
-        GoFormatter,
-        EcosystemId::Go,
-    );
+    let document = stub_document_with(parse_go_mod(content, &uri), GoFormatter, EcosystemId::Go);
 
     let (targets, _) = build_scan_targets(document.as_ref(), &HashMap::new(), &HashMap::new());
 

@@ -4,8 +4,6 @@
 //! providing LSP functionality for `Cargo.toml` files.
 
 use std::sync::Arc;
-#[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::Range;
 use url::Url;
 
 #[cfg(feature = "lsp-responses")]
@@ -164,16 +162,6 @@ impl TypedEcosystem for CargoEcosystem {
             }
             Ok(result)
         })
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, CargoParseResult>,
-        prefix: String,
-        range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix, range).await.into() })
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -768,9 +756,13 @@ mod tests {
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = CargoEcosystem::new(cache);
 
-            let results = ecosystem
-                .complete_package_names("serd", Range::default())
-                .await;
+            let results = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                "serd",
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                Range::default(),
+            )
+            .await;
             assert!(!results.is_empty());
             assert!(results.iter().any(|r| r.label == "serde"));
         }
@@ -1152,9 +1144,13 @@ mod tests {
             let registry = CargoRegistry::with_crates_io_for_test(Arc::clone(&cache), crates_io);
             let ecosystem = CargoEcosystem::with_registry_for_test(registry);
 
-            let results = ecosystem
-                .complete_package_names("tokio-ut", Range::default())
-                .await;
+            let results = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                "tokio-ut",
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                Range::default(),
+            )
+            .await;
 
             mock.assert_async().await;
             assert_eq!(results.len(), 1);
@@ -1220,9 +1216,13 @@ mod tests {
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = CargoEcosystem::new(cache);
 
-            let results = ecosystem
-                .complete_package_names("tokio-ut", Range::default())
-                .await;
+            let results = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                "tokio-ut",
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                Range::default(),
+            )
+            .await;
             assert!(!results.is_empty());
             assert!(results.iter().any(|r| r.label.contains('-')));
         }
@@ -1302,7 +1302,13 @@ mod tests {
             else {
                 panic!("expected PackageName context, got {context:?}");
             };
-            let direct = ecosystem.complete_package_names(&prefix, range).await;
+            let direct = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                &prefix,
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                range,
+            )
+            .await;
             let via_dispatch = ecosystem
                 .completions(ParsedView::new(&parse_result), position, content, freshness)
                 .await;

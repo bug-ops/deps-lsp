@@ -30,7 +30,7 @@
 //! "#;
 //!
 //! let uri = Url::from_file_path("/test/go.mod").unwrap();
-//! let result = parse_go_mod(content, &uri).unwrap();
+//! let result = parse_go_mod(content, &uri);
 //! assert_eq!(result.dependencies.len(), 1);
 //! ```
 

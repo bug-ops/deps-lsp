@@ -400,7 +400,6 @@ ecosystem!(
         CargoFormatter,
         CargoLockParser,
         CargoParseResult,
-        CargoParser,
         CargoRegistry,
         CargoVersion,
         CrateInfo,
@@ -734,7 +733,7 @@ pub fn register_ecosystems(
         let npm_context = deps_npm::config::NpmParseContext::new(
             Arc::clone(&policy),
             Arc::clone(&npm_config_cache),
-            Arc::new(deps_npm::catalog::PnpmWorkspaceCache::new()),
+            Arc::new(deps_npm::catalog::CatalogDefinitionCache::new()),
         )
         .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown));
         let deno_context =
@@ -766,7 +765,7 @@ pub fn register_ecosystems(
         let npm_context = deps_npm::config::NpmParseContext::new(
             Arc::clone(&policy),
             Arc::new(deps_npm::config::NpmConfigCache::new()),
-            Arc::new(deps_npm::catalog::PnpmWorkspaceCache::new()),
+            Arc::new(deps_npm::catalog::CatalogDefinitionCache::new()),
         )
         .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown));
         registry.register(Arc::new(NpmEcosystem::with_context(

@@ -34,7 +34,7 @@ fn test_catalog_fixture() {
         .find(|d| d.name == "org.springframework.boot:spring-boot-starter")
         .expect("spring-boot-starter not found");
     assert_eq!(spring.version_req, Some("3.2.0".into()));
-    assert_eq!(spring.group_id, "org.springframework.boot");
+    assert_eq!(spring.group_id(), "org.springframework.boot");
 
     let guava = result
         .dependencies
@@ -70,7 +70,7 @@ fn test_catalog_name_ranges_set() {
     for dep in &result.dependencies {
         assert!(!dep.name.as_str().is_empty(), "Dependency has empty name");
         assert!(
-            !dep.group_id.is_empty() && !dep.artifact_id.is_empty(),
+            !dep.group_id().is_empty() && !dep.artifact_id().is_empty(),
             "Dependency {} has empty group_id or artifact_id",
             dep.name.as_str()
         );

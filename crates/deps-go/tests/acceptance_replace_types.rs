@@ -28,7 +28,7 @@ fn excluded() -> GoDirective {
 }
 
 fn entries(content: &str) -> Vec<GoDependency> {
-    parse_go_mod(content, &uri()).expect("parse").dependencies
+    parse_go_mod(content, &uri()).dependencies
 }
 
 fn require_directive(directives: &str) -> GoDirective {

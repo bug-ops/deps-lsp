@@ -10,7 +10,7 @@
 
 use crate::types::{ComposerPackage, ComposerVersion};
 use deps_core::{
-    Deprecation, DepsError, HttpCache, Result, SafePathSegment, SegmentedPathName, StabilityFloor,
+    Deprecation, HttpCache, Result, SafePathSegment, SegmentedPathName, StabilityFloor,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -388,6 +388,16 @@ struct PackagistResponse {
     packages: std::collections::HashMap<String, Vec<MinifiedVersion>>,
 }
 
+/// Packagist's `abandoned` value: a flag, or the name of a replacement package.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum Abandoned {
+    Flag(bool),
+    Replacement(String),
+    /// Any other shape is ignored rather than failing the whole response.
+    Unknown(serde::de::IgnoredAny),
+}
+
 /// Minified version entry from Packagist v2 API.
 ///
 /// The v2 API returns only the first version as complete. Subsequent entries
@@ -401,7 +411,7 @@ struct PackagistResponse {
 struct MinifiedVersion {
     version: Option<String>,
     version_normalized: Option<String>,
-    abandoned: Option<serde_json::Value>,
+    abandoned: Option<Abandoned>,
     /// Publish timestamp (RFC 3339, e.g. `"2026-01-02T08:56:05+00:00"`).
     #[serde(default)]
     time: Option<String>,
@@ -417,7 +427,7 @@ struct MinifiedVersion {
     /// or an array of strings —
     /// [`deps_core::json_helpers::deserialize_string_or_string_array`] accepts both
     /// shapes (see that function's doc for the full input-shape contract), mirroring
-    /// [`Self::abandoned`]'s `Option<serde_json::Value>` defense-in-depth: an
+    /// [`Self::abandoned`]'s [`Abandoned::Unknown`] defense-in-depth: an
     /// unexpected shape here (a bare string, or malformed data of any other JSON
     /// type) must degrade to `None` rather than fail `serde_json::from_slice` for the
     /// *entire* `PackagistResponse` — which would otherwise drop every version of the
@@ -503,25 +513,23 @@ fn expand_minified_versions(entries: Vec<MinifiedVersion>) -> Vec<ComposerVersio
 /// `deps_npm::deprecation_from_message`'s empty-payload guard — though for Composer this
 /// is defense-in-depth rather than an observed real-world case, since a real
 /// `abandoned: true` already takes the same path.
-fn deprecation_from_abandoned(abandoned: Option<&serde_json::Value>) -> Option<Deprecation> {
-    let value = abandoned?;
-    if value.as_bool() == Some(true) {
-        return Some(Deprecation {
-            reason: None,
-            replacement: None,
-        });
-    }
-    let replacement = value.as_str()?;
+fn deprecation_from_abandoned(abandoned: Option<&Abandoned>) -> Option<Deprecation> {
+    let replacement = match abandoned? {
+        Abandoned::Flag(true) => None,
+        Abandoned::Replacement(name) => {
+            Some(name.trim().to_string()).filter(|name| !name.is_empty())
+        }
+        Abandoned::Flag(false) | Abandoned::Unknown(_) => return None,
+    };
     Some(Deprecation {
         reason: None,
-        replacement: (!replacement.trim().is_empty()).then(|| replacement.trim().to_string()),
+        replacement,
     })
 }
 
 /// Parses Packagist v2 API response JSON.
 fn parse_package_metadata(name: &str, data: &[u8]) -> Result<Vec<ComposerVersion>> {
-    let response: PackagistResponse =
-        deps_core::parse_json_checked(data).map_err(|e| DepsError::Json(e.into_serde_json()))?;
+    let response: PackagistResponse = deps_core::parse_json_checked(data)?;
 
     // Packagist uses lowercase package names as keys
     let key = name.to_lowercase();
@@ -552,8 +560,7 @@ struct SearchResult {
 
 /// Parses Packagist search API response.
 fn parse_search_response(data: &[u8]) -> Result<Vec<ComposerPackage>> {
-    let response: SearchResponse =
-        deps_core::parse_json_checked(data).map_err(|e| DepsError::Json(e.into_serde_json()))?;
+    let response: SearchResponse = deps_core::parse_json_checked(data)?;
 
     Ok(response
         .results
@@ -637,6 +644,7 @@ impl deps_core::Registry for PackagistRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deps_core::error::DepsError;
 
     use std::assert_matches;
 
@@ -889,7 +897,7 @@ mod tests {
         let entries = vec![MinifiedVersion {
             version: Some("3.0.0".into()),
             version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(serde_json::Value::String("Use other/package".into())),
+            abandoned: Some(Abandoned::Replacement("Use other/package".into())),
             time: None,
             license: None,
         }];
@@ -913,7 +921,7 @@ mod tests {
         let entries = vec![MinifiedVersion {
             version: Some("3.0.0".into()),
             version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(serde_json::Value::Bool(true)),
+            abandoned: Some(Abandoned::Flag(true)),
             time: None,
             license: None,
         }];
@@ -935,7 +943,7 @@ mod tests {
         let entries = vec![MinifiedVersion {
             version: Some("3.0.0".into()),
             version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(serde_json::Value::String("   ".into())),
+            abandoned: Some(Abandoned::Replacement("   ".into())),
             time: None,
             license: None,
         }];

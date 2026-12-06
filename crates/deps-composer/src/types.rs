@@ -208,127 +208,27 @@ impl ComposerVersion {
     }
 }
 
-/// Whether `s` contains Composer's short `-a`/`-b` stability alias (`-a1`,
-/// `-b2`, `-a.1`, or a bare `-a`/`-b`), matching `composer/semver`'s
-/// `-?(dev|alpha|a|beta|b|RC|rc|patch|p)(\.?\d+)?` grammar for the short
-/// forms.
+/// Whether any comparator operand of `s` (a version or a whole requirement) is below stable.
 ///
-/// Checked directly against the raw `version` rather than relying on
-/// Packagist's `version_normalized` field (which expands `-a1` to
-/// `-alpha1`, already caught by the default heuristic): that field falls
-/// back to `version.clone()` when Packagist omits it, which would silently
-/// drop this coverage for any entry missing it (#327 M2).
-// The `while i + 1 < bytes.len()` loop condition covers both `bytes[i]` and `bytes[i + 1]`.
-#[allow(clippy::indexing_slicing)]
-fn has_short_stability_alias(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'-' && matches!(bytes[i + 1], b'a' | b'b' | b'A' | b'B') {
-            let after = i + 2;
-            let follows_digit_or_end = bytes.get(after).is_none_or(u8::is_ascii_digit);
-            let follows_dot_digit = bytes.get(after) == Some(&b'.')
-                && bytes.get(after + 1).is_some_and(u8::is_ascii_digit);
-            if follows_digit_or_end || follows_dot_digit {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Whether `s` contains a Composer stability keyword (`alpha`/`a`, `beta`/`b`, `RC`, `dev`)
-/// directly adjacent to a numeric run with no separator (e.g. `1.0.0RC1`, `1.0.0a1`,
-/// `1.0.0dev`) — `composer/semver`'s modifier grammar makes the `[._-]?` separator before the
-/// keyword optional for every recognized word (matching
-/// `crate::formatter::qualifier_stability`'s full word list), not just `alpha`/`beta`/
-/// `rc`. The hyphenated forms are already caught by
-/// [`deps_core::has_default_prerelease_marker`]'s `-rc`/`-alpha`/`-beta`/`-dev` substring
-/// checks and [`has_short_stability_alias`]'s hyphenated `-a`/`-b`.
-///
-/// Covering only three of the six recognized words here left this classifier disagreeing with
-/// [`crate::formatter::composer_version_stability`] on bare separator-less short-alias/
-/// `dev` forms (`1.0.0a1`, `1.0.0dev`): the rank function ranks them as prerelease (via the
-/// same word list `qualifier_stability` uses), but this function said "not prerelease" —
-/// and since `registry.rs`'s `effective_minimum_stability` uses this function for "does
-/// the requirement itself pin a prerelease" while the version-side filter uses the rank
-/// function, disagreement meant a pin like `1.0.0a1` could never match its own version — the
-/// exact #421 S1 failure mode, reintroduced by the original #424 S3 fix instead of being
-/// closed by it (critique S2).
-///
-/// Checked directly on the raw string rather than relying on a hyphen-inserting
-/// `version_normalized` to have expanded it: a requirement string has no `version_normalized`
-/// at all, and even for a real [`ComposerVersion`], Packagist supplying `version_normalized`
-/// is not guaranteed, so classification must not depend on which of the two happens to run
-/// first or be present (#424 S3).
-///
-/// The keyword may also sit directly after a `.`/`_` separator that is itself digit-adjacent
-/// (e.g. `2.6.3.alpha`, a live `api-platform/core` tag) — not just directly after a digit —
-/// since `qualifier_stability`'s companion parser (`split_composer_core_and_suffix`)
-/// already strips a leading `.`/`_`/`-` separator before reading the qualifier word, so the
-/// rank function sees `2.6.3.alpha` as prerelease while this substring scan previously did
-/// not, the same #421 S1 failure mode S2 fixed for the hyphen-less case (#424 critique N3).
-/// Deliberately excludes `-`: a hyphen-separated qualifier is already covered by
-/// [`deps_core::has_default_prerelease_marker`]/[`has_short_stability_alias`] via a different
-/// algorithm, so including it here would only duplicate, not extend, coverage.
-// `lower[start..]` indexes `lower` (a lowercased copy of `s`), with `start` derived from a
-// previous ASCII `find` result plus `keyword.len()` (also ASCII), so it is always a char
-// boundary. `bytes[idx - 1]` is guarded by `idx > 0` and `bytes[idx - 2]` by `idx > 1`.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
-fn has_separatorless_stability_keyword(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    let bytes = lower.as_bytes();
-    for keyword in ["alpha", "beta", "rc", "dev", "a", "b"] {
-        let mut start = 0;
-        while let Some(rel) = lower[start..].find(keyword) {
-            let idx = start + rel;
-            let preceded_ok = idx > 0
-                && (bytes[idx - 1].is_ascii_digit()
-                    || (matches!(bytes[idx - 1], b'.' | b'_')
-                        && idx > 1
-                        && bytes[idx - 2].is_ascii_digit()));
-            let after = idx + keyword.len();
-            let followed_by_digit_or_end = bytes.get(after).is_none_or(u8::is_ascii_digit);
-            let followed_by_dot_digit = bytes.get(after) == Some(&b'.')
-                && bytes.get(after + 1).is_some_and(u8::is_ascii_digit);
-            if preceded_ok && (followed_by_digit_or_end || followed_by_dot_digit) {
-                return true;
-            }
-            start = idx + 1;
-        }
-    }
-    false
-}
-
-/// Whether `s` carries any Composer stability marker: `deps-core`'s default hyphen-substring
-/// heuristic (`-alpha`, `-beta`, `-rc`, ...), Composer's short `-a`/`-b` alias (see
-/// [`has_short_stability_alias`]), or a separator-less keyword suffix (see
-/// [`has_separatorless_stability_keyword`]).
-///
-/// Shared by [`ComposerVersion`]'s `is_prerelease()` (via `impl_version!` below, applied to a
-/// concrete version string) and `registry.rs`'s "is this requirement itself prerelease-bearing"
-/// check (applied to a requirement string, e.g. an exact `2.0.0-a1` pin) — both sides must use
-/// the same predicate, or a requirement naming a short-alias prerelease would be misclassified
-/// as stable while the version it pins is correctly classified as unstable, making it
-/// impossible to ever satisfy (#421 S1).
+/// Defined through [`composer_version_stability`](crate::formatter::composer_version_stability),
+/// so a requirement naming a prerelease and the version it pins cannot be classified
+/// differently (#421, #424).
 pub(crate) fn is_prerelease_marker(s: &str) -> bool {
-    deps_core::has_default_prerelease_marker(s)
-        || has_short_stability_alias(s)
-        || has_separatorless_stability_keyword(s)
+    s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|'))
+        .map(|operand| operand.trim_start_matches(['^', '~', '<', '>', '=', '!']))
+        .any(|operand| {
+            crate::formatter::composer_version_stability(operand)
+                < deps_core::StabilityFloor::Stable
+        })
 }
 
-// Layers a Composer-specific short-stability-alias check on raw `version` since Packagist
-// isn't strict semver (#327 M2); `version_normalized` here is defense in depth only, not
-// load-bearing. No `dev-` branch-alias check: `expand_minified_versions` (registry.rs)
-// filters those before construction, so `is_prerelease()` never sees them (#327 M1).
+// Packagist versions are not strict semver (#327 M2); `version_normalized` is defense in depth.
 deps_core::impl_version!(ComposerVersion {
     version: version,
     status: |v: &ComposerVersion| deps_core::RemovalStatus::from_advisory(v.abandoned()),
     published_at: published_at,
     prerelease: |v: &ComposerVersion| {
-        is_prerelease_marker(v.version.as_str())
-            || deps_core::has_default_prerelease_marker(&v.version_normalized)
+        is_prerelease_marker(v.version.as_str()) || is_prerelease_marker(&v.version_normalized)
     },
     deprecation: |v: &ComposerVersion| v.deprecation.as_ref(),
     license: license,

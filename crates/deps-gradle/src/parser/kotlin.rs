@@ -5,19 +5,14 @@
 
 use crate::parser::GradleParseResult;
 use crate::parser::notation::{Dsl, parse_build_script};
-use deps_core::Result;
 use url::Url;
 
 /// Parses a Kotlin-DSL `build.gradle.kts` file into a [`GradleParseResult`].
 ///
-/// Always succeeds: unrecognized statements are simply skipped. Returns [`Result`]
-/// only to match the shared parser signature every ecosystem implements.
-///
-/// # Errors
-///
-/// Infallible by construction: this function never returns `Err`.
-pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
-    Ok(parse_build_script(content, uri, Dsl::Kotlin))
+/// Unrecognized statements are skipped.
+#[must_use]
+pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> GradleParseResult {
+    parse_build_script(content, uri, Dsl::Kotlin)
 }
 
 #[cfg(test)]
@@ -35,7 +30,7 @@ mod tests {
     testImplementation("junit:junit:4.13.2")
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 2);
 
         let spring = &result.dependencies[0];
@@ -54,7 +49,7 @@ mod tests {
     implementation("org.springframework.boot:spring-boot-starter")
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert!(result.dependencies[0].version_req.is_none());
     }
@@ -66,7 +61,7 @@ mod tests {
     unknown("c:d:2.0")
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "a:b");
     }
@@ -80,7 +75,7 @@ mod tests {
     kapt("com.google.dagger:dagger-compiler:2.51")
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 4);
         assert_eq!(result.dependencies[0].configuration, "api");
         assert_eq!(result.dependencies[1].configuration, "compileOnly");
@@ -92,7 +87,7 @@ mod tests {
     fn test_parse_bare_annotation_processor() {
         // Bare (no variant prefix) form of a CONFIGURATION_SUFFIXES entry.
         let content = "dependencies {\n    annotationProcessor(\"com.example:foo:1.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].configuration, "annotationProcessor");
     }
@@ -109,7 +104,7 @@ mod tests {
     provided("javax.servlet:javax.servlet-api:4.0.1")
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
         assert_eq!(result.dependencies[0].configuration, "compile");
         assert_eq!(result.dependencies[1].configuration, "testCompile");
@@ -119,7 +114,7 @@ mod tests {
     #[test]
     fn test_parse_legacy_configuration_no_version() {
         let content = "dependencies {\n    provided(\"javax.servlet:javax.servlet-api\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].configuration, "provided");
         assert!(result.dependencies[0].version_req.is_none());
@@ -128,7 +123,7 @@ mod tests {
     #[test]
     fn test_parse_legacy_configuration_platform() {
         let content = "dependencies {\n    compile(platform(\"org.springframework.boot:spring-boot-dependencies:3.2.0\"))\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].configuration, "compile");
         assert_eq!(
@@ -141,21 +136,21 @@ mod tests {
     #[test]
     fn test_empty_dependencies_block() {
         let content = "dependencies {\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
     }
 
     #[test]
     fn test_no_dependencies_block() {
         let content = "plugins {\n    id(\"java\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
     }
 
     #[test]
     fn test_parse_with_parens_whitespace_no_version() {
         let content = "dependencies {\n    implementation (\"junit:junit\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "junit:junit");
         assert!(result.dependencies[0].version_req.is_none());
@@ -164,7 +159,7 @@ mod tests {
     #[test]
     fn test_parse_with_parens_whitespace_with_version() {
         let content = "dependencies {\n    implementation (\"junit:junit:4.13.2\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "junit:junit");
         assert_eq!(result.dependencies[0].version_req, Some("4.13.2".into()));
@@ -173,7 +168,7 @@ mod tests {
     #[test]
     fn test_parse_with_parens_multiple_spaces_and_tab() {
         let content = "dependencies {\n    implementation   (\"junit:junit:4.13.2\")\n    api\t(\"a:b:1.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 2);
         assert_eq!(result.dependencies[0].name, "junit:junit");
         assert_eq!(result.dependencies[1].name, "a:b");
@@ -182,7 +177,7 @@ mod tests {
     #[test]
     fn test_parse_test_implementation_with_parens_whitespace() {
         let content = "dependencies {\n    testImplementation (\"junit:junit:4.13.2\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].configuration, "testImplementation");
     }
@@ -200,7 +195,7 @@ mod tests {
     implementation (kotlin("stdlib"))
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -215,7 +210,7 @@ mod tests {
     implementation(platform("org.springframework.boot:spring-boot-dependencies:3.2.0"))
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -231,7 +226,7 @@ mod tests {
     implementation(platform("org.springframework.boot:spring-boot-dependencies"))
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -246,7 +241,7 @@ mod tests {
     implementation(enforcedPlatform("org.springframework.boot:spring-boot-dependencies:3.2.0"))
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -259,7 +254,7 @@ mod tests {
     fn test_platform_whitespace_before_parens() {
         let content =
             "dependencies {\n    implementation (platform(\"junit:junit-bom:5.10.0\"))\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "junit:junit-bom");
         assert_eq!(result.dependencies[0].version_req, Some("5.10.0".into()));
@@ -277,7 +272,7 @@ mod tests {
     testFixturesImplementation("g:h:4.0")
 }
 "#;
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 4);
         assert_eq!(
             result.dependencies[0].configuration,
@@ -297,7 +292,7 @@ mod tests {
         // one line must each resolve to their own position, not collapse to
         // the first dependency's position.
         let content = "dependencies {\n    implementation(\"com.example:foo:1.0.0\"); implementation(\"com.example:bar:1.0.0\"); implementation(\"com.example:baz:1.0.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
         let ranges: Vec<_> = result
             .dependencies
@@ -318,7 +313,7 @@ mod tests {
         // version) on one line must each get their own name_range, since
         // name_range uniquely keys OSV/diagnostic lookups.
         let content = "dependencies {\n    implementation(\"com.example:lib:1.0.0\"); testImplementation(\"com.example:lib:1.0.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 2);
         let first = result.dependencies[0].name_range;
         let second = result.dependencies[1].name_range;
@@ -334,7 +329,7 @@ mod tests {
         // a multi-line form doesn't discriminate old vs. new guard code,
         // since the old guard only checked the continuation line's prefix.
         let content = "dependenciesInfo { compile(\"com.example:foo:1.0.0\") }\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
     }
 
@@ -343,11 +338,11 @@ mod tests {
         // S2: the block-open guard must not regress `dependencies` followed
         // by more than one space/tab before `{`.
         let content = "dependencies  {\n    implementation(\"a:b:1.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
 
         let content_tab = "dependencies\t{\n    implementation(\"a:b:1.0\")\n}\n";
-        let result_tab = parse_kotlin_dsl(content_tab, &make_uri()).unwrap();
+        let result_tab = parse_kotlin_dsl(content_tab, &make_uri());
         assert_eq!(result_tab.dependencies.len(), 1);
     }
 
@@ -356,7 +351,7 @@ mod tests {
         // S3: kapt/ksp follow a prefix convention (word + capitalized
         // variant), not the suffix convention used by Implementation/Api.
         let content = "dependencies {\n    kaptTest(\"a:b:1.0\")\n    kaptAndroidTest(\"c:d:2.0\")\n    kspDebug(\"e:f:3.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
         assert_eq!(result.dependencies[0].configuration, "kaptTest");
         assert_eq!(result.dependencies[1].configuration, "kaptAndroidTest");
@@ -371,7 +366,7 @@ mod tests {
         // is bounded — a coordinate-shaped string literal is still required,
         // and Gradle itself would reject an actually-unknown configuration.
         let content = "dependencies {\n    someRandomApi(\"a:b:1.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].configuration, "someRandomApi");
     }
@@ -379,7 +374,7 @@ mod tests {
     #[test]
     fn test_position_tracking() {
         let content = "dependencies {\n    implementation(\"com.example:lib:1.0.0\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name_range.start.line, 1);
@@ -400,7 +395,7 @@ mod tests {
                 let flood = r#"api("g:a:1")api("g:a")"#.repeat(repeats);
                 format!("dependencies {{\n{filler}{flood}\n}}\n")
             },
-            |content| parse_kotlin_dsl(content, &make_uri()).unwrap(),
+            |content| parse_kotlin_dsl(content, &make_uri()),
         );
         assert_eq!(
             result.dependencies.len(),
@@ -412,7 +407,7 @@ mod tests {
     fn test_versionless_after_multibyte_prefix_keeps_utf16_columns() {
         let line = r#"val s = "é😀"; implementation("g:a")"#;
         let content = format!("dependencies {{\n{line}\n}}\n");
-        let result = parse_kotlin_dsl(&content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(&content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         let byte = line.find("g:a").unwrap();
         let expected = u32::try_from(line.get(..byte).unwrap().encode_utf16().count()).unwrap();
@@ -444,7 +439,7 @@ mod tests {
         }
         line.push_str(" }\n");
 
-        let result = parse_kotlin_dsl(&line, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(&line, &make_uri());
 
         assert_eq!(result.dependencies.len(), N);
         let mut got: Vec<_> = result
@@ -460,7 +455,7 @@ mod tests {
     #[test]
     fn test_mixed_ascii_and_non_ascii_lines() {
         let content = "dependencies {\r\n    implementation(\"a:b:1\")\r\n    /*\u{1F600}*/ implementation(\"c:d:2\")\r\n    implementation(\"e:f:3\")\r\n}\r\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         let got: Vec<_> = result
             .dependencies
             .iter()
@@ -478,7 +473,6 @@ mod tests {
 
     fn summary(content: &str) -> Vec<(String, Option<String>)> {
         parse_kotlin_dsl(content, &make_uri())
-            .unwrap()
             .dependencies
             .iter()
             .map(|d| {
@@ -580,7 +574,7 @@ mod tests {
     #[test]
     fn test_positional_with_variable_version_is_reported() {
         let content = "dependencies {\n    implementation(\"org.apache.logging.log4j\", \"log4j-core\", v)\n    implementation(group = \"g\", name = \"n\", version = v)\n    implementation(project(\":lib\"))\n    implementation(libs.foo)\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
         let keys: Vec<_> = result
             .invalid_declarations
@@ -594,7 +588,7 @@ mod tests {
     #[test]
     fn test_dependency_notation_named_argument() {
         let content = "dependencies {\n    implementation(dependencyNotation = \"g:a:1\")\n}\n";
-        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        let result = parse_kotlin_dsl(content, &make_uri());
         assert!(result.invalid_declarations.is_empty());
         assert_eq!(summary(content), [pair("g:a", "1")]);
     }

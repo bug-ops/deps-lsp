@@ -1705,7 +1705,7 @@ mod tests {
                 deps_core::net_policy::WorkspaceRegistryAccess::All,
             )),
             config_cache: std::sync::Arc::new(crate::config::NpmConfigCache::new()),
-            workspace_cache: std::sync::Arc::new(crate::catalog::PnpmWorkspaceCache::new()),
+            workspace_cache: std::sync::Arc::new(crate::catalog::CatalogDefinitionCache::new()),
             ..crate::config::NpmParseContext::default()
         }
     }

@@ -5,12 +5,10 @@
 //! string, several coordinate strings, `group`/`name`/`version` map or named arguments, the
 //! Kotlin positional `("group", "name", "version")` overload, and `platform(...)` wrappers.
 
-use crate::parser::{
-    GradleParseResult, LineOffsetTable, is_dependency_configuration, opens_dependencies_block,
-};
-use crate::types::GradleDependency;
+use crate::parser::mask::MaskedSource;
+use crate::parser::{BlockKeyword, GradleParseResult, LineOffsetTable, find_blocks};
+use crate::types::{ConfigurationName, GradleConfiguration, GradleDependency};
 use deps_core::position::Range;
-use deps_core::quote_scan::{ScanSyntax, blank_comments};
 use deps_core::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
 use std::ops::Range as ByteRange;
 use url::Url;
@@ -54,10 +52,17 @@ const fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// Deepest `"${"${...}"}"` nesting followed; bounds the recursion on crafted input.
+const MAX_INTERPOLATION_NESTING: u8 = 16;
+
 /// Index of the quote closing the string opened at `open`, or `None` when it is unterminated
 /// on its line. A `"` string skips `${ ... }` interpolations, whose nested strings may reuse
 /// the same quote.
-fn string_end(bytes: &[u8], open: usize, end: usize) -> Option<usize> {
+pub(super) fn string_end(bytes: &[u8], open: usize, end: usize) -> Option<usize> {
+    string_end_within(bytes, open, end, MAX_INTERPOLATION_NESTING)
+}
+
+fn string_end_within(bytes: &[u8], open: usize, end: usize, nesting: u8) -> Option<usize> {
     let quote = *bytes.get(open)?;
     let mut i = open + 1;
     while i < end {
@@ -65,7 +70,7 @@ fn string_end(bytes: &[u8], open: usize, end: usize) -> Option<usize> {
             b'\\' => i += 2,
             b'\n' => return None,
             b'$' if quote == b'"' && bytes.get(i + 1) == Some(&b'{') => {
-                i = interpolation_end(bytes, i + 2, end)?;
+                i = interpolation_end(bytes, i + 2, end, nesting.checked_sub(1)?)?;
             }
             b if b == quote => return Some(i),
             _ => i += 1,
@@ -74,13 +79,15 @@ fn string_end(bytes: &[u8], open: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// Index just past the `}` closing an interpolation whose body starts at `start`.
-fn interpolation_end(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+/// Index just past the `}` closing an interpolation whose body starts at `start`, on the same
+/// line (so that an unterminated one is not searched for to the end of the file).
+fn interpolation_end(bytes: &[u8], start: usize, end: usize, nesting: u8) -> Option<usize> {
     let mut depth = 1usize;
     let mut i = start;
     while i < end {
         match *bytes.get(i)? {
-            b'"' | b'\'' => i = string_end(bytes, i, end)? + 1,
+            b'\n' => return None,
+            b'"' | b'\'' => i = string_end_within(bytes, i, end, nesting)? + 1,
             b'{' => {
                 depth += 1;
                 i += 1;
@@ -521,13 +528,13 @@ impl Literals<'_> {
     }
 }
 
-struct Found<'a> {
-    configuration: &'a str,
+struct Found {
+    configuration: ConfigurationName,
     config_span: ByteRange<usize>,
     outcome: Outcome,
 }
 
-fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found<'_>> {
+fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found> {
     let mut parser = Parser {
         src,
         lx: Lexer {
@@ -543,9 +550,9 @@ fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found<'_>> 
             continue;
         }
         let configuration = parser.text(&token.span);
-        if !is_dependency_configuration(configuration) {
+        let Some(configuration) = ConfigurationName::parse(configuration) else {
             continue;
-        }
+        };
         let args = match parser.lx.peek() {
             Some(next) if next.kind == Kind::Open => {
                 parser.lx.next_token();
@@ -563,7 +570,7 @@ fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found<'_>> 
         let mut outcomes = Vec::new();
         literals.interpret(&args, &mut outcomes);
         found.extend(outcomes.into_iter().map(|outcome| Found {
-            configuration,
+            configuration: configuration.clone(),
             config_span: token.span.clone(),
             outcome,
         }));
@@ -571,42 +578,12 @@ fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found<'_>> 
     found
 }
 
-/// Byte ranges of the lines inside (or opening) a `dependencies { }` block of `code`.
-fn dependency_regions(code: &str) -> Vec<ByteRange<usize>> {
-    let mut regions: Vec<ByteRange<usize>> = Vec::new();
-    let mut brace_depth: i32 = 0;
-    let mut in_block = false;
-    let mut block_depth: i32 = 0;
-    let mut offset = 0;
-    for line in code.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let opens = opens_dependencies_block(line.trim());
-        if !in_block && opens {
-            in_block = true;
-            block_depth = brace_depth + 1;
-        }
-        for ch in line.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth -= 1;
-                    if in_block && brace_depth < block_depth {
-                        in_block = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !in_block && !opens {
-            continue;
-        }
-        match regions.last_mut() {
-            Some(last) if last.end == start => last.end = offset,
-            _ => regions.push(start..offset),
-        }
-    }
-    regions
+/// Byte ranges of the bodies of every `dependencies { }` block of `structure`.
+fn dependency_regions(structure: &str) -> Vec<ByteRange<usize>> {
+    find_blocks(structure, BlockKeyword::Dependencies)
+        .into_iter()
+        .map(|block| block.open + 1..block.close.unwrap_or(structure.len()))
+        .collect()
 }
 
 /// Parses a Groovy or Kotlin build script into its dependency declarations.
@@ -615,7 +592,8 @@ fn dependency_regions(code: &str) -> Vec<ByteRange<usize>> {
 /// cannot be read is reported through
 /// [`GradleParseResult::invalid_declarations`] instead of being dropped silently.
 pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradleParseResult {
-    let code = blank_comments(content, ScanSyntax::Groovy);
+    let masked = MaskedSource::new(content);
+    let source = masked.view();
     let table = LineOffsetTable::new(content);
     let range_of = |span: &ByteRange<usize>| {
         Range::new(
@@ -629,8 +607,8 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
     let mut invalid_budget =
         deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    for region in dependency_regions(&code) {
-        for found in scan_region(&code, region, dsl) {
+    for region in dependency_regions(source.structure) {
+        for found in scan_region(source.code, region, dsl) {
             match found.outcome {
                 Outcome::Declared(declared) => {
                     if budget.reject_if_exhausted() {
@@ -641,9 +619,7 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
                         name_range: range_of(&declared.name_span),
                         version_range: declared.version.as_ref().map(|(_, span)| range_of(span)),
                         version_req: declared.version.map(|(text, _)| text.into()),
-                        group_id: declared.group_id,
-                        artifact_id: declared.artifact_id,
-                        configuration: found.configuration.to_string(),
+                        configuration: GradleConfiguration::Declared(found.configuration),
                         source: deps_core::parser::DependencySource::Registry,
                         lock_scope: deps_core::LockScope::Project,
                         indirect_version: None,
@@ -653,7 +629,7 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
                     invalid_budget.record_with(&mut invalid_declarations, || {
                         InvalidDeclarationOccurrence {
                             range: range_of(&found.config_span),
-                            key: found.configuration.to_string(),
+                            key: found.configuration.as_str().to_string(),
                             reason: InvalidDeclarationReason::UnsupportedValue,
                         }
                     });

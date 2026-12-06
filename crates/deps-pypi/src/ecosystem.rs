@@ -176,7 +176,7 @@ impl PypiEcosystem {
         deps_core::completion::complete_package_names_generic(
             self.registry.as_ref(),
             prefix,
-            20,
+            deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
             range,
         )
         .await

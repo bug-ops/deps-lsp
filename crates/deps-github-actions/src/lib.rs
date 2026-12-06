@@ -52,7 +52,8 @@ pub use parser::parse_workflow_yaml;
 pub use precommit::parse_precommit_config;
 pub use registry::{GithubActionsRegistry, RepositoryIndexes};
 pub use types::{
-    GithubActionsDependency, GithubActionsParseResult, GithubActionsVersion, PinStyle, ShaComment,
+    GithubActionsDependency, GithubActionsParseResult, GithubActionsVersion, MutableWorkflowRef,
+    PinStyle, ShaComment,
 };
 
 pub use deps_core::lsp_helpers::ClosingDelimiters;

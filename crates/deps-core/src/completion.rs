@@ -1628,6 +1628,9 @@ pub fn apply_raw_prefix_filter_text(
     }
 }
 
+/// How many results a package-name completion asks a registry's search for.
+pub const PACKAGE_NAME_COMPLETION_LIMIT: usize = 20;
+
 /// Generic package name completion using any `Registry` implementation.
 ///
 /// Searches the registry for packages matching `prefix` and returns up to `limit`

@@ -151,11 +151,11 @@ pub(crate) enum PackageLocation<'a> {
 }
 
 impl PackageLocation<'_> {
-    /// The `url:` literal, or `""` for an `id:` dependency (no Git URL exists).
-    pub(crate) const fn url(&self) -> &str {
+    /// The `url:` literal; `None` for an `id:` dependency, which has no Git URL.
+    pub(crate) const fn url(&self) -> Option<&str> {
         match self {
-            Self::Url(url) => url,
-            Self::Id(_) => "",
+            Self::Url(url) => Some(url),
+            Self::Id(_) => None,
         }
     }
 }

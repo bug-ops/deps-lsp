@@ -483,8 +483,7 @@ impl RegistryRejectionClassifier for SwiftRegistryUrlError {
 ///     r#".package(id: "acme.net", from: "1.0.0")"#,
 ///     &uri,
 ///     &SwiftParseContext::default(),
-/// )
-/// .unwrap();
+/// );
 ///
 /// let url = &parsed.resolved_registries[0].url;
 /// assert_eq!(url.as_str(), "https://swift.acme.dev/api");
@@ -890,7 +889,7 @@ impl SwiftParseContext {
     /// );
     /// let uri = url::Url::parse("untitled:Package.swift").unwrap();
     /// let manifest = r#".package(id: "acme.net", from: "1.0.0")"#;
-    /// let parsed = parse_package_swift_with_context(manifest, &uri, &context).unwrap();
+    /// let parsed = parse_package_swift_with_context(manifest, &uri, &context);
     /// assert!(parsed.resolved_registries.is_empty());
     /// ```
     #[must_use]

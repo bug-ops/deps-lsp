@@ -27,7 +27,9 @@ pub mod types;
 pub mod workspace;
 pub mod workspace_members;
 
-pub use catalog::{CatalogEntryLocation, CatalogOrigin, CatalogOutcome, PnpmWorkspaceCache};
+#[expect(deprecated, reason = "kept until the next major release")]
+pub use catalog::PnpmWorkspaceCache;
+pub use catalog::{CatalogDefinitionCache, CatalogEntryLocation, CatalogOrigin, CatalogOutcome};
 pub use config::{
     DeclaredNpmRegistry, NpmConfig, NpmConfigCache, NpmParseContext, NpmRegistryIndex,
 };

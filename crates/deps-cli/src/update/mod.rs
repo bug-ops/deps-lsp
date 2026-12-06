@@ -1655,9 +1655,9 @@ fn occurrence_cooldown<'a>(
 enum OccurrenceGate {
     /// Excluded by `--package`.
     NotRequested,
-    /// Restricted ([`deps_core::edit::ReportOnlyReason`]): reported, never written, and no
-    /// window or substitute applies.
-    ReportOnly,
+    /// Never writable, being restricted ([`deps_core::edit::ReportOnlyReason`]) or
+    /// [`UnplannableReason::outranks_release_age_hold`]: no window or substitute applies.
+    Unwritable,
     /// Requested and writable: the windows and the fallback guard decide.
     Open,
 }
@@ -1668,16 +1668,24 @@ impl OccurrenceGate {
         package_filter: &[String],
         formatter: &dyn EcosystemFormatter,
     ) -> Self {
-        if !is_requested(
+        if is_requested(
             package_filter,
             candidate_key(candidate).normalized(),
             formatter,
         ) {
-            Self::NotRequested
-        } else if matches!(candidate, UpdateCandidate::ReportOnly { .. }) {
-            Self::ReportOnly
+            match candidate {
+                UpdateCandidate::ReportOnly { .. } => Self::Unwritable,
+                UpdateCandidate::Unplannable { reason, .. }
+                    if reason.outranks_release_age_hold() =>
+                {
+                    Self::Unwritable
+                }
+                UpdateCandidate::Planned(_)
+                | UpdateCandidate::Held { .. }
+                | UpdateCandidate::Unplannable { .. } => Self::Open,
+            }
         } else {
-            Self::Open
+            Self::NotRequested
         }
     }
 }
@@ -2004,9 +2012,9 @@ impl UpdatePlanner<'_> {
                 }),
             _ => None,
         };
-        // The restriction outranks every window: no pause or substitute applies to a declaration
-        // no bulk writer may rewrite. The window still shows, as a note on the skipped row.
-        if gate == OccurrenceGate::ReportOnly {
+        // No pause or substitute applies to a declaration no bulk writer may rewrite. The window
+        // still shows, as a note on the skipped row.
+        if gate == OccurrenceGate::Unwritable {
             let (current, outcome, advisory_ids) =
                 resolve_from_latest(latest_candidate, ignore_rules);
             return build(current, outcome, advisory_ids, None).with_release_age_note(age_note);

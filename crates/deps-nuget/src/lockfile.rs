@@ -34,7 +34,7 @@ use deps_core::PackageName;
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest_with_max_depth, read_and_parse_lockfile,
+    locate_lockfile_for_manifest_with_max_depth, read_and_parse_packages,
     resolve_manifest_file_path,
 };
 use deps_core::lsp_helpers::PackageNaming;
@@ -82,15 +82,12 @@ struct PackagesLock {
 struct LockEntry {
     #[serde(default)]
     resolved: Option<String>,
-    #[serde(default, rename = "contentHash")]
-    content_hash: Option<String>,
 }
 
 /// One target framework's resolution of a package, before the cross-TFM tie-break.
 struct LockCandidate {
     name: String,
     version: String,
-    content_hash: Option<String>,
 }
 
 impl LockFileProvider for NuGetLockParser {
@@ -112,20 +109,12 @@ impl LockFileProvider for NuGetLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing packages.lock.json: {}", lockfile_path.display());
-
-            let packages = read_and_parse_lockfile(
+            let packages = read_and_parse_packages(
                 lockfile_path,
                 "packages.lock.json",
                 parse_packages_lock_json,
             )
             .await?;
-
-            tracing::info!(
-                "Parsed packages.lock.json: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
 
             Ok(packages)
         })
@@ -135,10 +124,10 @@ impl LockFileProvider for NuGetLockParser {
 /// Parses `packages.lock.json` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`NuGetLockParser::parse_lockfile`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
     let lock_data: PackagesLock = deps_core::parse_json_checked(content.as_bytes())
-        .map_err(|e| DepsError::parse_error("packages.lock.json", &e))?;
+        .map_err(|e| DepsError::parse_error_of_kind("packages.lock.json", e.kind(), &e))?;
 
     // Collapse case variants and pick the newest with NuGet's own comparator: the shared
     // string fallback mis-orders 4-component versions (#1873).
@@ -152,7 +141,6 @@ fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
                 candidates.entry(id).or_default().push(LockCandidate {
                     name,
                     version: resolved,
-                    content_hash: entry.content_hash,
                 });
             }
         }
@@ -165,12 +153,7 @@ fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
             crate::version::compare_versions(&a.version, &b.version)
                 .then_with(|| b.name.cmp(&a.name))
         });
-        if let Some(LockCandidate {
-            name,
-            version,
-            content_hash,
-        }) = best
-        {
+        if let Some(LockCandidate { name, version }) = best {
             packages.insert(ResolvedPackage::new(
                 name,
                 version,
@@ -181,7 +164,6 @@ fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
                     // (issue #523's config resolution intentionally stops at
                     // `NuGetDependency::source`, not `ResolvedPackage::source`).
                     url: crate::registry::NUGET_ORG_INDEX_URL.into(),
-                    checksum: content_hash.unwrap_or_default(),
                 },
             ));
         }

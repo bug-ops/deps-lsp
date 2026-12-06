@@ -153,13 +153,11 @@ fn parse_short_notation_entry(
         (span_to_range(content, line_table, span), None)
     };
     Ok(GradleDependency {
-        group_id: short.group.to_string(),
-        artifact_id: short.artifact.to_string(),
         name: format!("{}:{}", short.group, short.artifact).into(),
         name_range,
         version_req: short.version.map(Into::into),
         version_range,
-        configuration: String::new(),
+        configuration: crate::types::GradleConfiguration::VersionCatalog,
         source: deps_core::parser::DependencySource::Registry,
         lock_scope: deps_core::LockScope::Project,
         indirect_version: None,
@@ -182,19 +180,16 @@ fn parse_library_entry(
     let table = item
         .as_table()
         .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
-    let (group_id, artifact_id, name, name_range) =
-        extract_coordinates(table, content, line_table)?;
+    let (name, name_range) = extract_coordinates(table, content, line_table)?;
     let (version_req, version_range, indirect_version) =
         extract_version(table, content, line_table, version_refs);
 
     Ok(GradleDependency {
-        group_id,
-        artifact_id,
         name: name.into(),
         name_range,
         version_req: version_req.map(Into::into),
         version_range,
-        configuration: String::new(),
+        configuration: crate::types::GradleConfiguration::VersionCatalog,
         source: deps_core::parser::DependencySource::Registry,
         lock_scope: deps_core::LockScope::Project,
         indirect_version,
@@ -205,21 +200,16 @@ fn extract_coordinates<'a>(
     table: &'a Table<'a>,
     content: &str,
     line_table: &LineOffsetTable,
-) -> Declared<(String, String, String, Range)> {
+) -> Declared<(String, Range)> {
     if let Some(module_val) = get_table_val(table, "module") {
         let module_str = module_val
             .as_str()
             .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
         let name_range = span_to_range(content, line_table, module_val.span);
-        let (g, a) = module_str
-            .split_once(':')
-            .ok_or(InvalidDeclarationReason::MalformedCoordinate)?;
-        return Ok((
-            g.to_string(),
-            a.to_string(),
-            module_str.to_string(),
-            name_range,
-        ));
+        if !module_str.contains(':') {
+            return Err(InvalidDeclarationReason::MalformedCoordinate);
+        }
+        return Ok((module_str.to_string(), name_range));
     }
     let (Some(group_val), Some(name_val)) =
         (get_table_val(table, "group"), get_table_val(table, "name"))
@@ -230,7 +220,7 @@ fn extract_coordinates<'a>(
         return Err(InvalidDeclarationReason::UnsupportedValue);
     };
     let name_range = span_to_range(content, line_table, name_val.span);
-    Ok((g.to_string(), a.to_string(), format!("{g}:{a}"), name_range))
+    Ok((format!("{g}:{a}"), name_range))
 }
 
 fn extract_version(
@@ -364,8 +354,8 @@ guava = { module = "com.google.guava:guava", version.ref = "guava" }
             .find(|d| d.name == "org.springframework.boot:spring-boot-starter")
             .unwrap();
         assert_eq!(spring.version_req, Some("3.2.0".into()));
-        assert_eq!(spring.group_id, "org.springframework.boot");
-        assert_eq!(spring.artifact_id, "spring-boot-starter");
+        assert_eq!(spring.group_id(), "org.springframework.boot");
+        assert_eq!(spring.artifact_id(), "spring-boot-starter");
     }
 
     #[test]

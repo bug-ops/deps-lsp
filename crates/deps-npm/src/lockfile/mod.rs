@@ -30,7 +30,7 @@
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     EntryOwner, EntryPlacement, ImporterPath, LockFileProvider, ResolvedPackage, ResolvedPackages,
-    ResolvedSource, locate_lockfile_for_manifest, read_and_parse_lockfile,
+    ResolvedSource, locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use deps_core::yaml_scalar_string;
 use serde::Deserialize;
@@ -147,7 +147,6 @@ struct PackageEntry {
     resolved: Option<String>,
 
     /// Integrity hash (sha512-... format)
-    integrity: Option<String>,
 
     /// True for local packages
     link: Option<bool>,
@@ -212,20 +211,12 @@ impl LockFileProvider for NpmLockParser {
 /// Parses a `yarn.lock` at `lockfile_path` into resolved packages (spec 089).
 ///
 /// Parsing runs on the blocking-thread pool inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`], not the calling tokio worker.
+/// [`deps_core::lockfile::read_and_parse_packages`], not the calling tokio worker.
 async fn parse_yarn_lock_file(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing yarn.lock: {}", lockfile_path.display());
-
-    let packages = read_and_parse_lockfile(lockfile_path, "yarn.lock", |content| {
+    let packages = read_and_parse_packages(lockfile_path, "yarn.lock", |content| {
         yarn::parse_yarn_lock(&content)
     })
     .await?;
-
-    tracing::info!(
-        "Parsed yarn.lock: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
@@ -233,20 +224,12 @@ async fn parse_yarn_lock_file(lockfile_path: &Path) -> Result<ResolvedPackages> 
 /// Parses a `bun.lock` at `lockfile_path` into resolved packages (spec 090).
 ///
 /// Parsing runs on the blocking-thread pool inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`], not the calling tokio worker.
+/// [`deps_core::lockfile::read_and_parse_packages`], not the calling tokio worker.
 async fn parse_bun_lock_file(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing bun.lock: {}", lockfile_path.display());
-
-    let packages = read_and_parse_lockfile(lockfile_path, "bun.lock", |content| {
+    let packages = read_and_parse_packages(lockfile_path, "bun.lock", |content| {
         bun::parse_bun_lock(&content)
     })
     .await?;
-
-    tracing::info!(
-        "Parsed bun.lock: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
@@ -280,20 +263,12 @@ pub fn fuzz_parse_yarn_lock(content: &str) {
 
 /// Parses a `package-lock.json` at `lockfile_path` into resolved packages.
 async fn parse_package_lock_json(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing package-lock.json: {}", lockfile_path.display());
-
-    let packages = read_and_parse_lockfile(
+    let packages = read_and_parse_packages(
         lockfile_path,
         "package-lock.json",
         parse_package_lock_json_content,
     )
     .await?;
-
-    tracing::info!(
-        "Parsed package-lock.json: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
@@ -306,10 +281,10 @@ pub(super) fn lockfile_parse_error(file_type: &'static str, message: &str) -> De
 /// Parses `package-lock.json` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`parse_package_lock_json`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_package_lock_json_content(content: String) -> Result<ResolvedPackages> {
     let lock_data: PackageLockJson = deps_core::parse_json_checked(content.as_bytes())
-        .map_err(|e| lockfile_parse_error("package-lock.json", &e.to_string()))?;
+        .map_err(|e| DepsError::parse_error_of_kind("package-lock.json", e.kind(), &e))?;
 
     let mut packages = ResolvedPackages::new();
 
@@ -365,26 +340,18 @@ const MIN_PNPM_LOCKFILE_MAJOR_VERSION: u32 = 6;
 /// resolving one `package.json` selects its own importer's version (nearest ancestor importer
 /// when the manifest is not itself an importer) instead of another importer's (#1993).
 async fn parse_pnpm_lock(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing pnpm-lock.yaml: {}", lockfile_path.display());
-
-    // NFR-001: `read_and_parse_lockfile` runs `parse_pnpm_lock_yaml` on the blocking-thread
+    // NFR-001: `read_and_parse_packages` runs `parse_pnpm_lock_yaml` on the blocking-thread
     // pool, not the calling tokio worker, so a large `pnpm-lock.yaml` can't stall the executor.
-    let packages = read_and_parse_lockfile(lockfile_path, "pnpm-lock.yaml", |content| {
+    let packages = read_and_parse_packages(lockfile_path, "pnpm-lock.yaml", |content| {
         parse_pnpm_lock_yaml(&content)
     })
     .await?;
-
-    tracing::info!(
-        "Parsed pnpm-lock.yaml: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
 
 /// The CPU-bound half of [`parse_pnpm_lock`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_pnpm_lock_yaml(content: &str) -> Result<ResolvedPackages> {
     deps_core::check_yaml_bounds(content, "pnpm-lock.yaml")?;
 
@@ -474,10 +441,7 @@ fn parse_pnpm_lock_yaml(content: &str) -> Result<ResolvedPackages> {
                     ResolvedPackage::new(
                         name.to_string(),
                         version.to_string(),
-                        ResolvedSource::Registry {
-                            url: String::new(),
-                            checksum: String::new(),
-                        },
+                        ResolvedSource::Registry { url: String::new() },
                     )
                     .with_placement(EntryPlacement::Hoisted {
                         owner: owner.clone(),
@@ -576,10 +540,7 @@ fn package_lock_source(key: &str, entry: &PackageEntry, version: &str) -> Resolv
         && installed_under_node_modules
         && node_semver::Version::parse(version).is_ok()
     {
-        return ResolvedSource::Registry {
-            url: String::new(),
-            checksum: String::new(),
-        };
+        return ResolvedSource::Registry { url: String::new() };
     }
     source
 }
@@ -608,17 +569,8 @@ fn parse_npm_source(entry: &PackageEntry) -> ResolvedSource {
             return parse_git_source(resolved_url);
         }
 
-        if let Some(integrity) = &entry.integrity {
-            return ResolvedSource::Registry {
-                url: resolved_url.clone(),
-                checksum: integrity.clone(),
-            };
-        }
-
-        // Fallback: shouldn't happen in v2+, but handle it.
         return ResolvedSource::Registry {
             url: resolved_url.clone(),
-            checksum: String::new(),
         };
     }
 
@@ -659,7 +611,7 @@ fn parse_git_source(url: &str) -> ResolvedSource {
 
     ResolvedSource::Git {
         url: clean_url,
-        rev,
+        rev: deps_core::lockfile::GitRev::new(rev),
     }
 }
 
@@ -931,7 +883,6 @@ importers:
             name: None,
             version: Some("4.18.2".into()),
             resolved: Some("https://registry.npmjs.org/express/-/express-4.18.2.tgz".into()),
-            integrity: Some("sha512-abc123".into()),
             link: None,
             dependencies: HashMap::new(),
         };
@@ -939,12 +890,11 @@ importers:
         let source = parse_npm_source(&entry);
 
         match source {
-            ResolvedSource::Registry { url, checksum } => {
+            ResolvedSource::Registry { url } => {
                 assert_eq!(
                     url,
                     "https://registry.npmjs.org/express/-/express-4.18.2.tgz"
                 );
-                assert_eq!(checksum, "sha512-abc123");
             }
             _ => panic!("Expected Registry source"),
         }
@@ -956,7 +906,6 @@ importers:
             name: None,
             version: Some("1.0.0".into()),
             resolved: None,
-            integrity: None,
             link: Some(true),
             dependencies: HashMap::new(),
         };
@@ -976,7 +925,10 @@ importers:
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -989,7 +941,10 @@ importers:
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -1002,7 +957,7 @@ importers:
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert!(rev.is_empty());
+                assert!(rev.is_none());
             }
             _ => panic!("Expected Git source"),
         }
@@ -1136,7 +1091,10 @@ importers:
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }

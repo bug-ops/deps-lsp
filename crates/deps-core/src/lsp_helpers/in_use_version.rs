@@ -3150,10 +3150,7 @@ mod tests {
         crate::lockfile::ResolvedPackage::new(
             "pkg".into(),
             version.into(),
-            crate::lockfile::ResolvedSource::Registry {
-                url: String::new(),
-                checksum: String::new(),
-            },
+            crate::lockfile::ResolvedSource::Registry { url: String::new() },
         )
         .with_placement(crate::lockfile::EntryPlacement::Hoisted { owner })
     }
@@ -3560,10 +3557,7 @@ mod tests {
                     ResolvedPackage::new(
                         "com.acme:lib".into(),
                         (*version).into(),
-                        ResolvedSource::Registry {
-                            url: String::new(),
-                            checksum: String::new(),
-                        },
+                        ResolvedSource::Registry { url: String::new() },
                     )
                     .with_lock_scope(*scope),
                 );

@@ -917,8 +917,9 @@ struct WorkspaceDiscovery {
 /// existence (plus a read+parse on a hit). Once the workspace root is found, every further
 /// ancestor costs exactly one stat.
 fn discover_workspace(doc_uri: &Url) -> Result<WorkspaceDiscovery> {
-    let path = deps_core::lockfile::resolve_manifest_file_path(doc_uri)
-        .ok_or_else(|| DepsError::InvalidUri(format!("{doc_uri:?}")))?;
+    let path = deps_core::lockfile::resolve_manifest_file_path(doc_uri).ok_or_else(|| {
+        DepsError::InvalidUri(deps_core::redact::url_for_tracing(doc_uri.as_str()))
+    })?;
 
     let mut workspace_root = None;
     let mut config_paths = Vec::new();
@@ -1070,9 +1071,6 @@ fn resolve_native_cooldowns(
         })
         .collect()
 }
-
-/// Parser for Cargo.toml manifests implementing the deps-core traits.
-pub struct CargoParser;
 
 deps_core::impl_parse_result!(
     CargoParseResult,

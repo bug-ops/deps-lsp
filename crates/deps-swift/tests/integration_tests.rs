@@ -46,7 +46,7 @@ fn load_fixture(name: &str) -> String {
 #[test]
 fn test_fixture_simple() {
     let content = load_fixture("simple.swift");
-    let result = parse_package_swift(&content, &fixture_uri("simple.swift")).unwrap();
+    let result = parse_package_swift(&content, &fixture_uri("simple.swift"));
 
     assert_eq!(result.dependencies.len(), 2);
     assert_eq!(result.dependencies[0].name().as_str(), "apple/swift-nio");
@@ -58,7 +58,7 @@ fn test_fixture_simple() {
 #[test]
 fn test_fixture_complex() {
     let content = load_fixture("complex.swift");
-    let result = parse_package_swift(&content, &fixture_uri("complex.swift")).unwrap();
+    let result = parse_package_swift(&content, &fixture_uri("complex.swift"));
 
     assert_eq!(result.dependencies.len(), 9);
 
@@ -117,7 +117,7 @@ fn test_fixture_complex() {
 #[test]
 fn test_fixture_commented() {
     let content = load_fixture("commented.swift");
-    let result = parse_package_swift(&content, &fixture_uri("commented.swift")).unwrap();
+    let result = parse_package_swift(&content, &fixture_uri("commented.swift"));
 
     assert_eq!(result.dependencies.len(), 1);
     assert_eq!(result.dependencies[0].name().as_str(), "real/dep");

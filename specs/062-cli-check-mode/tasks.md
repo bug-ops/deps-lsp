@@ -49,7 +49,7 @@ mapping.
 >   `Category` variants (T020), `language: system` (#1074; T029), `composer_minimum_stability` (T013).
 > - Tests added in #2343/#2344 and ticked: no-findings/one-finding snapshots (T022, T023, T027),
 >   `--offline` overriding the file end to end, `--cooldown` at unit level (T018), partially-warm-cache `--offline` (T025,
->   reworded: FR-013's per-dependency `unknown (offline, no cached data)` marker is not emitted, #1884).
+>   reworded to FR-013's run-wide offline notice, no per-dependency marker, #1884/#2348).
 > - Still open: one-manifest-per-ecosystem mockito test (T025, needs per-ecosystem test seams).
 > - Manual or historical, no retained evidence: `--help` review, smoke test, live parity check,
 >   pre-commit local install, deliberate re-export break, unchanged-test and same-pass-count claims.
@@ -772,9 +772,8 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
       (T020) and the LSP's `handlers/diagnostics.rs` path, both now calling the same
       `deps_engine::classify::*` functions, asserting identical findings on every shared field
 - [x] Network-isolation test: `--offline` against a fixture with a partially-warm cache answers the
-      warm entry from cache; the cold entry gets no per-dependency finding (#1884 — FR-013's
-      `unknown (offline, no cached data)` marker is not emitted) and only the run-wide offline
-      notice is reported; no request is made because `HttpCache` offline mode blocks the send
+      warm entry from cache; the cold entry gets no per-dependency finding (FR-013, #1884) and
+      only the run-wide offline notice is reported; no request is made because `HttpCache` offline mode blocks the send
       (`cache_persistence_restore_cli::offline_check_with_a_partially_warm_cache_answers_warm_and_leaves_cold_without_a_finding`;
       no panicking test double is used, request absence is not asserted directly)
 - [ ] Live cross-tool parity check performed manually per

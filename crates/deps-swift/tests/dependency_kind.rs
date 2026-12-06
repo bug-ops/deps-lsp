@@ -15,7 +15,7 @@ let package = Package(
     ]
 )
 "#;
-    let result = deps_swift::parse_package_swift(manifest, &uri).expect("parse");
+    let result = deps_swift::parse_package_swift(manifest, &uri);
 
     let dependencies = result.dependencies();
     assert_eq!(dependencies.len(), 1);

@@ -91,7 +91,9 @@ pub async fn load_document_from_disk(uri: &Url) -> Result<String> {
         Some(p) => p,
         None => {
             tracing::debug!("Cannot load non-file URI: {:?}", uri);
-            return Err(DepsError::InvalidUri(format!("{uri:?}")));
+            return Err(DepsError::InvalidUri(deps_core::redact::url_for_tracing(
+                uri.as_str(),
+            )));
         }
     };
 
@@ -293,8 +295,7 @@ mod tests {
             let result = load_document_from_disk(&uri).await;
             assert_matches!(
                 result,
-                Err(DepsError::InvalidUri(_)),
-                "expected InvalidUri for untitled: scheme, got {result:?}"
+                Err(DepsError::InvalidUri(message)) if message == uri.as_str()
             );
         });
     }

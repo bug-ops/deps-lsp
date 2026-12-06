@@ -24,8 +24,7 @@ use deps_lsp::{EcosystemRuntime, register_ecosystems};
 #[cfg(feature = "cargo")]
 use deps_lsp::{
     CargoDependency, CargoDependencySection, CargoEcosystem, CargoFormatter, CargoLockParser,
-    CargoParseResult, CargoParser, CargoRegistry, CargoVersion, CrateInfo, CratesIoRegistry,
-    parse_cargo_toml,
+    CargoParseResult, CargoRegistry, CargoVersion, CrateInfo, CratesIoRegistry, parse_cargo_toml,
 };
 
 #[cfg(feature = "npm")]

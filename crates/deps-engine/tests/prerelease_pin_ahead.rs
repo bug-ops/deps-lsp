@@ -229,7 +229,7 @@ async fn a_pin_behind_the_latest_stable_is_still_outdated() {
 async fn go(pin: &str) -> Findings {
     let uri = Url::parse("file:///project/go.mod").unwrap();
     let content = format!("module m\n\nrequire example.com/mod {pin}\n");
-    let parse = deps_go::parse_go_mod(&content, &uri).unwrap();
+    let parse = deps_go::parse_go_mod(&content, &uri);
     findings(
         parse,
         deps_go::GoFormatter,
@@ -275,7 +275,7 @@ async fn a_yanked_pin_ahead_is_offered_the_latest_release() {
     let uri = Url::parse("file:///project/go.mod").unwrap();
     let pin = "v1.2.4-0.20260101000000-abcdefabcdef";
     let content = format!("module m\n\nrequire example.com/mod {pin}\n");
-    let parse = deps_go::parse_go_mod(&content, &uri).unwrap();
+    let parse = deps_go::parse_go_mod(&content, &uri);
     let ordered = findings_with_yanked(
         parse,
         deps_go::GoFormatter,

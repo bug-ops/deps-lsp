@@ -384,7 +384,7 @@ fn hyphen_range_edges(normalized: &str) -> Option<HyphenRangeMatch<'_>> {
 /// Only leaf evaluation and the AND-group's fold differ between the two callers — see
 /// [`RequirementLeaf`].
 fn walk_requirement<L: RequirementLeaf>(leaf: &L, version: &str, requirement: &str) -> bool {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let version = strip_bound_v(version);
     let Some(requirement) = strip_branch_affixes(requirement) else {
         return leaf.on_wildcard();
     };
@@ -503,12 +503,12 @@ impl RequirementLeaf for AdmitLeaf {
     #[allow(clippy::string_slice)]
     fn eval_leaf(&self, version: &str, requirement: &str) -> bool {
         if let Some(req) = requirement.strip_prefix('^') {
-            let req = req.strip_prefix(['v', 'V']).unwrap_or(req);
+            let req = strip_bound_v(req);
             return satisfies_caret(version, req);
         }
 
         if let Some(req) = requirement.strip_prefix('~') {
-            let req = req.strip_prefix(['v', 'V']).unwrap_or(req);
+            let req = strip_bound_v(req);
             return satisfies_tilde_composer(version, req);
         }
 
@@ -843,7 +843,7 @@ fn or_gap_branches(requirement: &str) -> Option<Vec<VersionRange<String>>> {
 /// un-stripped here (e.g. `v1.5.0`, common for `symfony/*`) would silently defeat every gap
 /// comparison.
 fn or_gap_excludes_version(branches: &[VersionRange<String>], version: &str) -> bool {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let version = strip_bound_v(version);
     let cmp = |a: &str, b: &String| compare_versions(a, b);
     deps_core::interval::union_gap_excludes(
         branches,
@@ -1320,7 +1320,12 @@ fn qualifier_stability(word: &str) -> StabilityFloor {
 ///
 /// [`effective_minimum_stability`]: crate::registry::effective_minimum_stability
 pub(crate) fn composer_version_stability(version: &str) -> StabilityFloor {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let version = strip_bound_v(version);
+    // Branch versions (`dev-main`, `1.x-dev`) are dev whatever their numeric core looks like.
+    let lower = version.to_ascii_lowercase();
+    if lower.starts_with("dev-") || lower.ends_with("-dev") {
+        return StabilityFloor::Dev;
+    }
     let (_, suffix) = split_composer_core_and_suffix(version);
     suffix.map_or(StabilityFloor::Stable, |s| parse_composer_qualifier(s).rank)
 }

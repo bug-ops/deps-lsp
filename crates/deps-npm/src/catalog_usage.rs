@@ -392,11 +392,12 @@ impl CatalogUsageCache {
         fingerprint: UsageFingerprint,
     ) -> watch::Receiver<SharedIndex> {
         if self.slots.len() >= MAX_CACHED_ROOTS {
-            self.slots
-                .retain(|_, slot| slot.started.elapsed() < INDEX_TTL);
-            if self.slots.len() >= MAX_CACHED_ROOTS {
-                self.slots.clear();
-            }
+            deps_core::cache_policy::evict_expired_then_clear_all(
+                &self.slots,
+                MAX_CACHED_ROOTS,
+                |slot| slot.started,
+                INDEX_TTL,
+            );
         }
         let mut spawn_for = None;
         let receiver = {

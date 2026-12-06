@@ -20,6 +20,8 @@ const MANUAL_EDIT_SUFFIX: &str = " (manual edit — no automated fix available f
 pub enum PinSubject {
     /// A GitHub Actions `uses:` step.
     GithubAction,
+    /// A GitHub Actions job-level reusable-workflow call, whose ref may be a branch.
+    GithubReusableWorkflow,
     /// A GitLab CI `project:` include.
     GitlabProject,
     /// A GitLab CI `component:` include.
@@ -31,7 +33,7 @@ pub enum PinSubject {
 impl PinSubject {
     const fn platform(self) -> GitTagsPlatform {
         match self {
-            Self::GithubAction => GitTagsPlatform::GithubActions,
+            Self::GithubAction | Self::GithubReusableWorkflow => GitTagsPlatform::GithubActions,
             Self::GitlabProject | Self::GitlabComponent => GitTagsPlatform::GitlabCi,
             Self::PreCommitHook => GitTagsPlatform::PreCommit,
         }
@@ -233,6 +235,10 @@ fn ref_message(
             "{name} is pinned to the mutable tag ref `{tag}`; pin to a full commit SHA to \
              guard against tag mutation{suffix}"
         ),
+        PinSubject::GithubReusableWorkflow => format!(
+            "{name} reusable workflow is pinned to the mutable ref `{tag}`; pin to a full \
+             commit SHA to guard against ref mutation{suffix}"
+        ),
         PinSubject::GitlabProject => format!(
             "{name} project is pinned to the mutable ref `{tag}`; pin to a full commit SHA to \
              guard against ref mutation{suffix}"
@@ -333,6 +339,25 @@ mod tests {
             FixAvailability::ManualOnly,
         );
         assert!(d.message().ends_with(MANUAL_EDIT_SUFFIX));
+    }
+
+    #[test]
+    fn github_reusable_workflow_does_not_call_the_ref_a_tag() {
+        let d = fixed(
+            PinSubject::GithubReusableWorkflow,
+            &name("o/r"),
+            "main",
+            FixAvailability::ManualOnly,
+        );
+        assert!(
+            d.message()
+                .starts_with("o/r reusable workflow is pinned to the mutable ref `main`")
+        );
+        assert!(!d.message().contains("tag"));
+        assert_eq!(
+            d.kind(),
+            &DiagnosticKind::MutableRefPin(GitTagsPlatform::GithubActions)
+        );
     }
 
     #[test]

@@ -1,11 +1,7 @@
 //! Dart ecosystem implementation for deps-lsp.
 
-#[cfg(feature = "lsp-responses")]
-use deps_core::completion::Completions;
 use deps_core::{EcosystemBase, Registry, Result, TypedEcosystem};
 use std::sync::Arc;
-#[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{CompletionItem, Range};
 use url::Url;
 
 use crate::formatter::DartFormatter;
@@ -52,17 +48,6 @@ impl DartEcosystem {
             registry: Arc::new(registry),
             formatter: DartFormatter,
         }
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
-        deps_core::completion::complete_package_names_generic(
-            self.registry.as_ref(),
-            prefix,
-            20,
-            range,
-        )
-        .await
     }
 }
 
@@ -147,16 +132,6 @@ impl TypedEcosystem for DartEcosystem {
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<DartParseResult>> {
         Box::pin(async move { crate::parser::parse_pubspec_yaml(content, uri) })
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, DartParseResult>,
-        prefix: String,
-        range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix, range).await.into() })
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -422,6 +397,8 @@ dependencies:
     #[cfg(feature = "lsp-responses")]
     mod lsp_tests {
         use super::*;
+        use deps_core::completion::Completions;
+        use tower_lsp_server::ls_types::Range;
 
         use deps_core::ParsedView;
         use tower_lsp_server::ls_types::Position;
@@ -538,7 +515,13 @@ dependencies:
             else {
                 panic!("expected PackageName context, got {context:?}");
             };
-            let direct = eco.complete_package_names(&prefix, range).await;
+            let direct = deps_core::completion::complete_package_names_generic(
+                eco.registry.as_ref(),
+                &prefix,
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                range,
+            )
+            .await;
             let via_dispatch = eco
                 .completions(ParsedView::new(&parse_result), position, content, freshness)
                 .await;

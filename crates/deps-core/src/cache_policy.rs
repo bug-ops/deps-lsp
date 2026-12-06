@@ -23,6 +23,7 @@
 //!   count — state a plain `DashMap<K, V>` capacity policy has no field for — so folding it in
 //!   would either lose that accounting or force every other caller to carry an unused field.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -244,6 +245,30 @@ where
     // deadlock against `DashMap`'s internal per-shard locking.
     let victim = map.iter().next().map(|e| e.key().clone());
     if let Some(key) = victim {
+        map.remove(&key);
+    }
+}
+
+/// [`evict_arbitrary_if_full`] for a `HashMap` the caller already holds exclusively.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::cache_policy::evict_arbitrary_from_hash_map_if_full;
+/// use std::collections::HashMap;
+///
+/// let mut map = HashMap::from([(1, "a"), (2, "b")]);
+/// evict_arbitrary_from_hash_map_if_full(&mut map, 2);
+/// assert_eq!(map.len(), 1);
+/// ```
+pub fn evict_arbitrary_from_hash_map_if_full<K, V>(map: &mut HashMap<K, V>, max_entries: usize)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if map.len() < max_entries {
+        return;
+    }
+    if let Some(key) = map.keys().next().cloned() {
         map.remove(&key);
     }
 }

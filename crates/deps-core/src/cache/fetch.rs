@@ -37,6 +37,23 @@ use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+impl HttpCache {
+    /// The address a request for `url` is physically sent to: `url` itself outside tests.
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(
+            clippy::unused_self,
+            reason = "the test-util build reads a mirror from self"
+        )
+    )]
+    fn wire_url<'a>(&self, url: &'a str) -> std::borrow::Cow<'a, str> {
+        #[cfg(feature = "test-util")]
+        return self.mirrored(url);
+        #[cfg(not(feature = "test-util"))]
+        std::borrow::Cow::Borrowed(url)
+    }
+}
+
 /// Sends `request`, recording the arrival of the response headers on `note` for the interactive
 /// fetch gate's breaker evidence (see [`crate::endpoint_contact`]). The returned [`BodyNote`]
 /// must follow the body: [`read_body_capped`], or [`BodyNote::finished`] when none is read.
@@ -810,7 +827,8 @@ impl HttpCache {
         let note = note_request();
         self.note_guarded(transport);
         transport.preflight(url).await?;
-        let mut request = apply_request_headers(transport.client().get(url), extra_headers);
+        let mut request =
+            apply_request_headers(transport.client().get(&*self.wire_url(url)), extra_headers);
         if let Some(etag) = &cached.etag {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
@@ -882,7 +900,8 @@ impl HttpCache {
             RedactedUrl::new(url)
         );
 
-        let request = apply_request_headers(transport.client().get(url), extra_headers);
+        let request =
+            apply_request_headers(transport.client().get(&*self.wire_url(url)), extra_headers);
 
         let (response, body_note) = send_noted(request, url, note).await?;
         observe_live_quota(policy.quota, &response);
@@ -988,8 +1007,12 @@ impl HttpCache {
         self.note_guarded(transport);
         transport.preflight(url).await?;
 
-        let (response, body_note) =
-            send_noted(transport.client().post(url).json(body), url, note).await?;
+        let (response, body_note) = send_noted(
+            transport.client().post(&*self.wire_url(url)).json(body),
+            url,
+            note,
+        )
+        .await?;
 
         if !response.status().is_success() {
             body_note.finished();
@@ -1244,7 +1267,8 @@ impl HttpCache {
         self.note_guarded(transport);
         transport.preflight(url).await?;
 
-        let request = apply_request_headers(transport.client().get(url), extra_headers);
+        let request =
+            apply_request_headers(transport.client().get(&*self.wire_url(url)), extra_headers);
 
         let (response, body_note) = send_noted(request, url, note).await?;
         observe_live_quota(quota, &response);

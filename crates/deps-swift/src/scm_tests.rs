@@ -159,7 +159,7 @@ async fn test_prefetch_warms_the_memo_then_the_reparse_swaps_the_dependency() {
         }
     );
     assert_matches!(&swapped.origin, SwiftOrigin::Swizzled { scm, .. } if scm.wire() == NIO_URL);
-    assert_eq!(swapped.url, NIO_URL);
+    assert_eq!(swapped.url, Some(NIO_URL.into()));
     assert_eq!(swapped.name_range, dependency(&first).name_range);
     assert_eq!(swapped.version_range, dependency(&first).version_range);
     assert_eq!(swapped.version_req, dependency(&first).version_req);
@@ -614,7 +614,6 @@ async fn test_many_misses_are_all_answered_within_the_live_concurrency_limit() {
 fn test_a_reverted_swizzled_dependency_is_exactly_the_declared_one() {
     let uri = Url::parse("file:///x/Package.swift").unwrap();
     let declared = crate::parser::parse_package_swift(NIO, &uri)
-        .unwrap()
         .dependencies
         .remove(0);
     let mut swizzled = declared.clone();
@@ -624,7 +623,7 @@ fn test_a_reverted_swizzled_dependency_is_exactly_the_declared_one() {
         mirrors_public_registry: false,
     };
     swizzled.origin = SwiftOrigin::Swizzled {
-        scm: ScmLookupUrl::parse(&declared.url).unwrap(),
+        scm: ScmLookupUrl::parse(declared.url.as_ref().unwrap().as_str()).unwrap(),
         identity: RegistryIdentityBuf::parse("apple.swift-nio").unwrap(),
         index: RegistryIndexUrl::of(&crate::config::SwiftRegistryUrl::for_test(
             "https://registry.example",

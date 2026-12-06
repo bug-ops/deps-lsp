@@ -5,15 +5,11 @@
 //! inlay hints, hover, code actions, and diagnostics — all via `deps-core`'s generic
 //! handlers, with no Deno-specific handler code (FR-010).
 
-#[cfg(feature = "lsp-responses")]
-use deps_core::completion::Completions;
 use deps_core::{
     ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
     WatchedConfigEffect,
 };
 use std::sync::Arc;
-#[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{CompletionItem, Range};
 
 use crate::formatter::DenoFormatter;
 use crate::parser::DenoParseResult;
@@ -146,19 +142,6 @@ impl DenoEcosystem {
             context: crate::parser::DenoParseContext::default(),
         }
     }
-
-    /// Completes package names by searching whichever registry the typed scheme prefix
-    /// (`jsr:`/`npm:`) selects.
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
-        deps_core::completion::complete_package_names_generic(
-            self.registry.as_ref(),
-            prefix,
-            20,
-            range,
-        )
-        .await
-    }
 }
 
 impl deps_core::ecosystem::private::Sealed for DenoEcosystem {}
@@ -274,16 +257,6 @@ impl TypedEcosystem for DenoEcosystem {
             }
             Ok(result)
         })
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, Self::Parsed>,
-        prefix: String,
-        range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix, range).await.into() })
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -653,6 +626,7 @@ mod tests {
     #[cfg(feature = "lsp-responses")]
     mod lsp_tests {
         use super::*;
+        use tower_lsp_server::ls_types::Range;
 
         use tower_lsp_server::ls_types::Position;
 

@@ -3,7 +3,7 @@
 //! One event-stream pass over the document yields every `catalog:` / `catalogs.<name>:` entry
 //! together with the exact source ranges of its key and version text. Both consumers read this
 //! single interpretation of the file (spec NFR-004): the `package.json` side
-//! ([`crate::catalog::PnpmWorkspaceConfig`], resolving `catalog:` references) and the
+//! ([`crate::catalog::CatalogDefinition`], resolving `catalog:` references) and the
 //! workspace-file side ([`parse_pnpm_workspace_manifest`], surfacing the entries themselves as
 //! dependencies).
 //!

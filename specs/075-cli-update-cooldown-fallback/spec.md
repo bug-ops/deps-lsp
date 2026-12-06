@@ -262,6 +262,12 @@ against whichever target this table selects.
 | `Blocked`, `fallback: Some` | `Planned` / `Unplannable(other)` | `Unplannable(osv)` | none | `NotSafelyEditable` naming FALLBACK version, exit 1 (FR-011/OQ5') |
 | `Blocked`, `fallback: Some` | `Planned` / `Unplannable(other)` | `Unplannable(other)` | none | `WithinFreshnessCooldown` (fallback blocked by a non-OSV reason, e.g. placeholder/unsatisfiable span) |
 
+> [!important] Exception: permanent rewrite restrictions (#2375)
+> When the latest view is `Unplannable(EntityEncodedLiteral)` or `Unplannable(AliasedSpecifier)`,
+> the restriction takes precedence over a release-age hold: the `Blocked` rows above report
+> `NotSafelyEditable` with exit 1 instead of `WithinFreshnessCooldown`, because waiting cannot make
+> the row writable. `NonLiteralSpan` and every other non-OSV reason keep the cooldown reason.
+
 > [!warning] Implementer note
 > This table encodes the intent, not a proof of exhaustiveness. Before merging, run the 5 named
 > regression tests in §7 plus every new test this spec requires; if any row's outcome disagrees
@@ -291,7 +297,7 @@ Additional scenarios:
 
 | ID | Metric | Target | Traceability (tests to keep / invert / add) |
 |----|--------|--------|----------------------------------------------|
-| SC-001 | Existing regression tests keep passing unchanged (except the 2 named inversions) | `crates/deps-cli/src/update/mod.rs`: `test_plan_updates_within_freshness_cooldown_is_skipped` (~834), `test_plan_updates_freshness_cooldown_takes_precedence_but_keeps_gossip_attribution` (~963), `test_plan_updates_flagged_latest_is_never_masked_by_cooldown` (~1134), `test_plan_updates_unverified_latest_is_never_masked_by_cooldown` (~1200), `test_plan_updates_unplannable_candidate_within_cooldown_is_cooldown_skip_not_unsafe` (~1257) — all `latest_only` fixtures, no fallback candidate present, so FR-007's unified pipeline must reduce to today's exact outcome for each | pass unchanged |
+| SC-001 | Existing regression tests keep passing unchanged (except the 2 named inversions) | `crates/deps-cli/src/update/mod.rs`: `test_plan_updates_within_freshness_cooldown_is_skipped` (~834), `test_plan_updates_freshness_cooldown_takes_precedence_but_keeps_gossip_attribution` (~963), `test_plan_updates_flagged_latest_is_never_masked_by_cooldown` (~1134), `test_plan_updates_unverified_latest_is_never_masked_by_cooldown` (~1200), `test_plan_updates_unplannable_candidate_within_cooldown_is_cooldown_skip_not_unsafe` (~1257) — all `latest_only` fixtures, no fallback candidate present, so FR-007's unified pipeline must reduce to today's exact outcome for each. Exception (#2375, §6): a held `EntityEncodedLiteral`/`AliasedSpecifier` row reports `NotSafelyEditable`, exit 1; a held `NonLiteralSpan` row keeps the cooldown reason | pass unchanged |
 | SC-002 | 2 tests inverted by FR-005 (R-S3), named explicitly per critic requirement, not treated as regressions | `crates/deps-core/src/lsp_helpers/mod.rs::gossip_cooldown_for_present_but_no_cooldown_data_is_not_active` (~3478) + its fixture `gossip_findings_fixture_not_in_cooldown`; `crates/deps-core/src/lsp_helpers/diagnostics.rs::test_generate_diagnostics_from_cache_outdated_gossip_not_active_suppresses_local_fallback` (~6475) | updated to assert `Unavailable`/local-heuristic-fallback instead of `NotActive`/suppression |
 | SC-003 | FR-001 (S1) ecosystem-safety guard | New test: the yanked/prerelease repro (§6 S1 repro) resolves to `cooldown_fallback: None`, never picks 1.1.0 | new, must pass |
 | SC-004 | FR-003 (A1) requirement-floor guard | New test: the `>=3.0` repro (§6 A1 repro) resolves to `NoneUsable`, manifest untouched | new, must pass |

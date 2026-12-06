@@ -160,7 +160,10 @@ pub async fn parse_manifest_blocking(
         handle.block_on(ecosystem.parse_manifest(&owned_content, &owned_uri))
     })
     .await
-    .map_err(|e| crate::error::DepsError::parse_error(format!("manifest at {uri:?}"), &e))?
+    .map_err(|e| {
+        let manifest = crate::redact::url_for_tracing(uri.as_str());
+        crate::error::DepsError::parse_error(format!("manifest at {manifest}"), &e)
+    })?
 }
 
 /// Synchronous sibling of [`parse_manifest_blocking`], for a caller that cannot `.await`.
@@ -947,6 +950,14 @@ pub trait Dependency: Send + Sync {
 
     /// Range of the version string
     fn version_range(&self) -> Option<Range>;
+
+    /// Range of a written ref that is deliberately not a [`Self::version_range`], because
+    /// nothing may resolve or rewrite it, yet findings are anchored on it.
+    ///
+    /// Reports use it only to attribute such a finding to this dependency.
+    fn unversioned_ref_range(&self) -> Option<Range> {
+        None
+    }
 
     /// Dependency source (registry, git, path)
     fn source(&self) -> crate::parser::DependencySource;
@@ -2433,9 +2444,17 @@ mod tests {
             ) -> BoxFuture<'a, Completions> {
                 Box::pin(std::future::ready(Completions::new(vec![])))
             }
+            fn complete_package_name<'a>(
+                &'a self,
+                _request: crate::completion::CompletionRequest<'a, Self::Parsed>,
+                _prefix: String,
+                _range: tower_lsp_server::ls_types::Range,
+            ) -> BoxFuture<'a, Completions> {
+                Box::pin(std::future::ready(Completions::default()))
+            }
         }
-        // `complete_package_name`/`complete_feature` use the trait defaults
-        // (`Completions::default()`) — this test only cares about the stamped `origin`.
+        // `complete_feature` uses the trait default — this test only cares about the stamped
+        // `origin`.
 
         let content = "demo\n1.0\nderive\n";
         let dep = OriginMockDep {

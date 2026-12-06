@@ -15,7 +15,7 @@ use deps_core::error::{DepsError, Result};
 use deps_core::json_ast::parse_jsonc_typed;
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
@@ -141,15 +141,10 @@ impl LockFileProvider for DenoLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            let packages = read_and_parse_lockfile(lockfile_path, FILE_TYPE, |content| {
+            let packages = read_and_parse_packages(lockfile_path, FILE_TYPE, |content| {
                 parse_deno_lock(&content)
             })
             .await?;
-            tracing::info!(
-                "Parsed deno.lock: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
             Ok(packages)
         })
     }

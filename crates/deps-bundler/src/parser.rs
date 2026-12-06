@@ -3,7 +3,7 @@
 //! Parses Gemfile files using regex-based line parsing to extract dependencies
 //! with precise LSP positions.
 
-use crate::types::{BundlerDependency, DependencyGroup, DependencySource, SourceScope};
+use crate::types::{BundlerDependency, DependencyGroup, DependencySource, GemRequire, SourceScope};
 use deps_core::Result;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::position::Range;
@@ -14,40 +14,16 @@ use url::Url;
 
 /// Result of parsing a Gemfile.
 #[non_exhaustive]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct BundlerParseResult {
     /// Dependencies found in the `Gemfile`.
     pub dependencies: Vec<BundlerDependency>,
-    /// The `ruby` directive's version constraint, if declared.
-    pub ruby_version: Option<String>,
-    /// The top-level `source` URL, if declared.
-    pub source_url: Option<String>,
     /// URI of the manifest this result was parsed from.
     pub uri: Url,
     /// `Some((kept, total))` once the manifest declared more dependencies than
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
-}
-
-impl std::fmt::Debug for BundlerParseResult {
-    /// Manual, not derived: `source_url` is the verbatim Gemfile `source "..."` literal, which
-    /// can carry a credential (`source "https://user:token@gems.internal"`) (CWE-532, #1222).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BundlerParseResult")
-            .field("dependencies", &self.dependencies)
-            .field("ruby_version", &self.ruby_version)
-            .field(
-                "source_url",
-                &self
-                    .source_url
-                    .as_deref()
-                    .map(deps_core::net_policy::RedactedUrl::new),
-            )
-            .field("uri", &self.uri)
-            .field("dependency_truncation", &self.dependency_truncation)
-            .finish()
-    }
 }
 
 // Compile-time-constant patterns; a malformed literal is a build-visible programmer error,
@@ -949,7 +925,6 @@ fn finalize_pending_gem(
 pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult> {
     let line_table = LineOffsetTable::new(content);
     let mut dependencies = Vec::new();
-    let mut ruby_version = None;
     let mut source_url = None;
     let mut blocks = BlockStack::default();
     let mut pending_gem: Option<PendingGem<'_>> = None;
@@ -1059,8 +1034,7 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
             continue;
         }
 
-        if let Some(caps) = RUBY_VERSION_PATTERN.captures(line) {
-            ruby_version = Some(caps[1].to_string());
+        if RUBY_VERSION_PATTERN.is_match(line) {
             continue;
         }
 
@@ -1207,8 +1181,6 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
 
     Ok(BundlerParseResult {
         dependencies,
-        ruby_version,
-        source_url,
         uri: doc_uri.clone(),
         dependency_truncation: budget.truncation(),
     })
@@ -1872,7 +1844,7 @@ fn extract_platforms(scan: &OptionScan<'_>) -> Vec<String> {
 // `key_match.end()` and `rest.trim_start()`'s skip are always char boundaries — see
 // `option_string_value`'s identical justification.
 #[allow(clippy::string_slice)]
-fn extract_require(scan: &OptionScan<'_>) -> Option<String> {
+fn extract_require(scan: &OptionScan<'_>) -> Option<GemRequire> {
     let key_match = first_code_match_at_depth_zero(scan, &REQUIRE_OPTION)?;
     let rest = &scan.text[key_match.end()..];
     let trimmed = rest.trim_start();
@@ -1882,7 +1854,7 @@ fn extract_require(scan: &OptionScan<'_>) -> Option<String> {
             .next()
             .is_none_or(|c| !c.is_alphanumeric() && c != '_');
         if is_word_boundary {
-            return Some("false".to_string());
+            return Some(GemRequire::Disabled);
         }
     }
     let at = key_match.end() + (rest.len() - trimmed.len());
@@ -1895,11 +1867,8 @@ fn extract_require(scan: &OptionScan<'_>) -> Option<String> {
         at,
         deps_core::quote_scan::ScanSyntax::Ruby,
     )?;
-    Some(scan.text[literal.content].to_string())
+    Some(GemRequire::Path(scan.text[literal.content].to_string()))
 }
-
-/// Parser for Gemfile manifests.
-pub struct BundlerParser;
 
 deps_core::impl_parse_result!(
     BundlerParseResult,
@@ -1923,18 +1892,6 @@ mod tests {
         let path = "/test/Gemfile";
         Url::from_file_path(path).unwrap()
     }
-
-    deps_core::debug_redaction_conformance!(
-        test_bundler_parse_result_debug_redacts_credentials,
-        1,
-        BundlerParseResult {
-            dependencies: vec![],
-            ruby_version: None,
-            source_url: Some(deps_core::conformance::CREDENTIAL_PROBE_URL.to_string()),
-            uri: test_uri(),
-            dependency_truncation: None,
-        },
-    );
 
     #[test]
     fn test_parse_simple_gem() {
@@ -2013,23 +1970,6 @@ gem 'rails', github: 'rails/rails'";
 gem 'local_gem', path: '../local_gem'";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_matches!(result.dependencies[0].source, DependencySource::Path { .. });
-    }
-
-    #[test]
-    fn test_parse_ruby_version() {
-        let gemfile = r"source 'https://rubygems.org'
-ruby '3.2.2'
-gem 'rails'";
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.ruby_version, Some("3.2.2".into()));
-    }
-
-    #[test]
-    fn test_parse_source_url() {
-        let gemfile = r"source 'https://rubygems.org'
-gem 'rails'";
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.source_url, Some("https://rubygems.org".into()));
     }
 
     #[test]
@@ -2374,7 +2314,6 @@ end
 
 gem "rails""#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.ruby_version, Some("3.2.2".into()));
         assert_eq!(result.dependencies.len(), 2);
         assert_eq!(result.dependencies[0].name, "rspec");
         // `parse_group_symbols` checks `:development` before `:test` (matching the existing
@@ -2563,7 +2502,7 @@ gem 'rails', '~> 7.0'";
             result.dependencies[0].version_req,
             Some(">= 5.0, < 6.0".into())
         );
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
     }
 
     /// The parser itself just preserves the raw text of every constraint, unresolved
@@ -2614,7 +2553,7 @@ gem 'tzinfo-data', platforms: [:mingw, :mswin]";
         let gemfile = r"source 'https://rubygems.org'
 gem 'puma', require: false";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
     }
 
     #[test]
@@ -2696,17 +2635,10 @@ gem 'wdm', platforms: :mswin";
         let gemfile = r"source 'https://rubygems.org'
 gem 'my_gem', require: 'custom/path'";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].require, Some("custom/path".into()));
-    }
-
-    #[test]
-    fn test_parse_multiple_sources() {
-        let gemfile = r"source 'https://rubygems.org'
-source 'https://gems.example.com'
-gem 'rails'";
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        // First source should be kept
-        assert_eq!(result.source_url, Some("https://rubygems.org".into()));
+        assert_eq!(
+            result.dependencies[0].require,
+            Some(GemRequire::Path("custom/path".into()))
+        );
     }
 
     #[test]
@@ -2716,7 +2648,6 @@ gem "rails", "~> 7.0""#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "rails");
-        assert_eq!(result.source_url, Some("https://rubygems.org".into()));
     }
 
     #[test]
@@ -2726,7 +2657,7 @@ gem 'sidekiq', '~> 7.0', require: false, group: :production";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies[0].name, "sidekiq");
         assert_eq!(result.dependencies[0].version_req, Some("~> 7.0".into()));
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
         assert_matches!(result.dependencies[0].group, DependencyGroup::Production);
     }
 
@@ -2818,7 +2749,7 @@ gem 'rspec', group: [:test, :development]";
         let gemfile = "gem 'rails'";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        assert!(result.source_url.is_none());
+        assert_eq!(result.dependencies[0].source, DependencySource::Registry);
     }
 
     #[test]
@@ -2943,7 +2874,7 @@ gem "sidekiq", :group => :production"#;
         let gemfile = r#"source "https://rubygems.org"
 gem "puma", :require => false"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
     }
 
     /// Same gap as above for the `require:` option with a custom path value.
@@ -2952,7 +2883,10 @@ gem "puma", :require => false"#;
         let gemfile = r#"source "https://rubygems.org"
 gem "my_gem", :require => "custom/path""#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].require, Some("custom/path".into()));
+        assert_eq!(
+            result.dependencies[0].require,
+            Some(GemRequire::Path("custom/path".into()))
+        );
     }
 
     /// Security regression (#990), same gap as #987 but for the `platforms:` option.
@@ -2986,12 +2920,12 @@ gem "tzinfo-data", :platforms => [:mingw, :mswin]"#;
         assert_eq!(result.dependencies.len(), 4);
 
         assert_matches!(result.dependencies[0].group, DependencyGroup::Test);
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
 
         assert_matches!(result.dependencies[1].group, DependencyGroup::Production);
         assert_eq!(
             result.dependencies[1].require,
-            Some("sidekiq/testing".into())
+            Some(GemRequire::Path("sidekiq/testing".into()))
         );
 
         assert_eq!(result.dependencies[2].platforms, vec!["mswin"]);
@@ -3038,7 +2972,7 @@ gem "rails", force_ruby_platforms: :ruby"#;
 gem "rspec", group: [:test], require: false, platforms: :ruby"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_matches!(result.dependencies[0].group, DependencyGroup::Test);
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
         assert_eq!(result.dependencies[0].platforms, vec!["ruby"]);
     }
 
@@ -3122,7 +3056,7 @@ gem "sidekiq",
         let dep = &result.dependencies[0];
         assert_eq!(dep.name, "sidekiq");
         assert_eq!(dep.version_req, Some("~> 7.0".into()));
-        assert_eq!(dep.require, Some("false".into()));
+        assert_eq!(dep.require, Some(GemRequire::Disabled));
         assert_matches!(dep.group, DependencyGroup::Production);
         assert_eq!(dep.platforms, vec!["ruby"]);
     }
@@ -3152,7 +3086,7 @@ source "https://gems.corp" do
 end"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => assert_eq!(url, "https://gems.corp"),
             other => panic!("expected CustomRegistry, got {other:?}"),
@@ -3390,7 +3324,7 @@ gem "sidekiq-pro",
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].require,
-            Some("sidekiq/pro#{SUFFIX}".into())
+            Some(GemRequire::Path("sidekiq/pro#{SUFFIX}".into()))
         );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
@@ -3453,7 +3387,7 @@ gem "sidekiq-pro",
 end"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => assert_eq!(url, "https://gems.corp"),
             other => panic!("expected CustomRegistry, got {other:?}"),
@@ -3487,7 +3421,10 @@ gem "foo",
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "foo");
-        assert_eq!(result.dependencies[0].require, Some("5.x_bridge".into()));
+        assert_eq!(
+            result.dependencies[0].require,
+            Some(GemRequire::Path("5.x_bridge".into()))
+        );
         assert_eq!(result.dependencies[0].version_req, None);
     }
 
@@ -3499,7 +3436,7 @@ gem "foo",
 gem "sidekiq", require: false, group: :production"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies[0].version_req, None);
-        assert_eq!(result.dependencies[0].require, Some("false".into()));
+        assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
         assert_matches!(result.dependencies[0].group, DependencyGroup::Production);
     }
 
@@ -3514,7 +3451,10 @@ gem "sidekiq",
   require: "5.x_bridge""#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies[0].version_req, Some("~> 7.0".into()));
-        assert_eq!(result.dependencies[0].require, Some("5.x_bridge".into()));
+        assert_eq!(
+            result.dependencies[0].require,
+            Some(GemRequire::Path("5.x_bridge".into()))
+        );
     }
 
     /// Regression (code-review finding, bug 2): a bare backslash outside any quoted string has
@@ -3596,7 +3536,10 @@ end"#;
     fn test_empty_require_option_still_parses() {
         let gemfile = "source \"https://rubygems.org\"\ngem \"x\", require: \"\"";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].require, Some(String::new()));
+        assert_eq!(
+            result.dependencies[0].require,
+            Some(GemRequire::Path(String::new()))
+        );
     }
 
     /// #1020 repro (backslash form): a backslash-escaped apostrophe inside a `"`-delimited
@@ -4399,7 +4342,7 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].require,
-            Some(r#"#{a["b#{c}"]}"#.to_string())
+            Some(GemRequire::Path(r#"#{a["b#{c}"]}"#.to_string()))
         );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
@@ -4421,7 +4364,10 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
         let gemfile = r"gem 'p', require: '#{', source: 'https://gems.corp/'";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].require, Some("#{".to_string()));
+        assert_eq!(
+            result.dependencies[0].require,
+            Some(GemRequire::Path("#{".into()))
+        );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://gems.corp/");
@@ -4460,7 +4406,7 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].require,
-            Some(r"#{x =~ /'/}".to_string())
+            Some(GemRequire::Path(r"#{x =~ /'/}".to_string()))
         );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
@@ -4629,7 +4575,7 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
             DependencySource::CustomRegistry { url } => assert_eq!(url, "https://gems.corp"),
             other => panic!("expected CustomRegistry, got {other:?}"),
         }
-        assert_eq!(dep.require, Some("custom_lib".to_string()));
+        assert_eq!(dep.require, Some(GemRequire::Path("custom_lib".into())));
         assert_eq!(dep.platforms, vec!["mri".to_string()]);
     }
 
@@ -4854,7 +4800,7 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].require,
-            Some(r#"#{ ENV['}a"b']}"#.to_string())
+            Some(GemRequire::Path(r#"#{ ENV['}a"b']}"#.to_string()))
         );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
@@ -4897,7 +4843,7 @@ end"#;
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].require,
-            Some(r"#{x =~ /'/}".to_string())
+            Some(GemRequire::Path(r"#{x =~ /'/}".to_string()))
         );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
@@ -4918,7 +4864,7 @@ end"#;
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].require,
-            Some(r"#{x == ?'}".to_string())
+            Some(GemRequire::Path(r"#{x == ?'}".to_string()))
         );
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {

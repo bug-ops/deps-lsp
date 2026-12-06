@@ -393,6 +393,7 @@ fn non_resolvable(
         source: DependencySource::Registry,
         is_plain_scalar,
         is_last_on_line: true,
+        mutable_workflow_ref: None,
     }
 }
 

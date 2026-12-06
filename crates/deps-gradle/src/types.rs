@@ -4,18 +4,73 @@ use deps_core::position::Range;
 
 pub use deps_maven::MavenVersion as GradleVersion;
 
+/// A configuration name the parser recognizes (`implementation`, `kaptTest`, ...), classified
+/// once when it is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigurationName {
+    name: String,
+    kind: deps_core::DependencyKind,
+}
+
+impl ConfigurationName {
+    /// Returns `None` if `name` is not a Gradle dependency configuration.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        crate::parser::dependency_configuration_kind(name).map(|kind| Self {
+            name: name.to_string(),
+            kind,
+        })
+    }
+
+    /// The name as written in the build script.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Where a Gradle dependency was declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GradleConfiguration {
+    /// A build script's `dependencies { }` entry.
+    Declared(ConfigurationName),
+    /// A settings file's `plugins { }` entry.
+    Plugin,
+    /// A version catalog entry, which names no configuration.
+    VersionCatalog,
+}
+
+impl GradleConfiguration {
+    /// The configuration word: `"plugin"` for a settings plugin, empty for a catalog entry.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Declared(name) => name.as_str(),
+            Self::Plugin => "plugin",
+            Self::VersionCatalog => "",
+        }
+    }
+
+    const fn kind(&self) -> Option<deps_core::DependencyKind> {
+        match self {
+            Self::Declared(name) => Some(name.kind),
+            Self::Plugin | Self::VersionCatalog => None,
+        }
+    }
+}
+
+impl PartialEq<&str> for GradleConfiguration {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 /// A single dependency declaration parsed from a Gradle build script.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, deps_core::redact_debug::RedactingDebug)]
 pub struct GradleDependency {
-    /// Maven `groupId`.
-    #[redact(key)]
-    pub group_id: String,
-    /// Maven `artifactId`.
-    #[redact(key)]
-    pub artifact_id: String,
     /// Canonical identifier: "{groupId}:{artifactId}"
-    #[raw]
+    #[redact(key)]
     pub name: deps_core::PackageName,
     /// Document range of the coordinate, for hover/diagnostic positioning.
     #[raw]
@@ -28,7 +83,7 @@ pub struct GradleDependency {
     pub version_range: Option<Range>,
     /// Gradle configuration (e.g. "implementation", "api", "testImplementation")
     #[raw]
-    pub configuration: String,
+    pub configuration: GradleConfiguration,
     /// Resolved source (#1212): `Registry` unless a `repositories { }` block declares a
     /// repository whose `content { includeGroup(...) }` (or `includeGroupByRegex`/
     /// `includeModule`) restriction statically binds this dependency's group/module to it
@@ -45,6 +100,24 @@ pub struct GradleDependency {
     /// How the version is spelled when the manifest text is not the version itself.
     #[raw]
     pub indirect_version: Option<deps_core::IndirectVersion>,
+}
+
+impl GradleDependency {
+    /// Maven `groupId`: the part of [`Self::name`] before the first `:`.
+    #[must_use]
+    pub fn group_id(&self) -> &str {
+        let name = self.name.as_str();
+        name.split_once(':').map_or(name, |(group, _)| group)
+    }
+
+    /// Maven `artifactId`: the part of [`Self::name`] after the first `:`.
+    #[must_use]
+    pub fn artifact_id(&self) -> &str {
+        self.name
+            .as_str()
+            .split_once(':')
+            .map_or("", |(_, artifact)| artifact)
+    }
 }
 
 impl deps_core::Dependency for GradleDependency {
@@ -73,7 +146,7 @@ impl deps_core::Dependency for GradleDependency {
     }
 
     fn kind(&self) -> Option<deps_core::DependencyKind> {
-        configuration_kind(&self.configuration)
+        self.configuration.kind()
     }
 
     fn indirect_version(&self) -> Option<deps_core::IndirectVersion> {
@@ -81,76 +154,16 @@ impl deps_core::Dependency for GradleDependency {
     }
 }
 
-/// Whether a camelCase configuration name has a standalone `test` word (`testImplementation`,
-/// `androidTestImplementation`), so a name that merely contains the letters (`latestApi`) is
-/// not a test configuration.
-fn has_test_word(configuration: &str) -> bool {
-    let mut word = String::new();
-    let mut previous_lower_or_digit = false;
-    for ch in configuration.chars().chain(std::iter::once('_')) {
-        let boundary =
-            !ch.is_ascii_alphanumeric() || (ch.is_ascii_uppercase() && previous_lower_or_digit);
-        if boundary {
-            if word.eq_ignore_ascii_case("test") {
-                return true;
-            }
-            word.clear();
-        }
-        if ch.is_ascii_alphanumeric() {
-            word.push(ch);
-        }
-        previous_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-    }
-    false
-}
-
-/// Classifies a Gradle configuration name, checked in this order: a configuration with a
-/// `test` word is development, build-time classpaths are build, the common production
-/// configurations (matched case-insensitively) are normal, anything else is unknown.
-fn configuration_kind(configuration: &str) -> Option<deps_core::DependencyKind> {
-    use deps_core::DependencyKind;
-    let name = configuration.to_ascii_lowercase();
-    if has_test_word(configuration) {
-        Some(DependencyKind::Development)
-    } else if name.contains("classpath")
-        || ["annotationprocessor", "kapt", "ksp"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        Some(DependencyKind::Build)
-    } else if [
-        "implementation",
-        "api",
-        "compileonly",
-        "runtimeonly",
-        "compile",
-        "runtime",
-    ]
-    .iter()
-    .any(|suffix| name.ends_with(suffix))
-    {
-        Some(DependencyKind::Normal)
-    } else {
-        None
-    }
-}
-
 /// Builds a neutral dependency for the cross-ecosystem `non_public_route` guard; see
 /// [`ProbeDependency`](deps_core::lsp_helpers::ProbeDependency).
 impl deps_core::lsp_helpers::ProbeDependency for GradleDependency {
     fn probe(name: deps_core::PackageName, source: deps_core::parser::DependencySource) -> Self {
-        let (group_id, artifact_id) = name.as_str().split_once(':').map_or_else(
-            || (name.as_str().to_owned(), String::new()),
-            |(group, artifact)| (group.to_owned(), artifact.to_owned()),
-        );
         Self {
-            group_id,
-            artifact_id,
             name,
             name_range: Range::default(),
             version_req: None,
             version_range: None,
-            configuration: String::from("implementation"),
+            configuration: crate::types::GradleConfiguration::VersionCatalog,
             source,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -181,11 +194,14 @@ mod tests {
             ("contestImplementation", Some(Normal)),
             ("implementation", Some(Normal)),
             ("kapt", Some(Build)),
+            ("annotationProcessor", Some(Build)),
+            ("debugAnnotationProcessor", Some(Build)),
+            ("provided", Some(Normal)),
             ("custom", None),
         ];
         for (configuration, expected) in rows {
             assert_eq!(
-                configuration_kind(configuration),
+                crate::parser::dependency_configuration_kind(configuration),
                 expected,
                 "{configuration}"
             );
@@ -194,13 +210,13 @@ mod tests {
 
     fn test_dep() -> GradleDependency {
         GradleDependency {
-            group_id: "org.springframework.boot".into(),
-            artifact_id: "spring-boot-starter".into(),
             name: "org.springframework.boot:spring-boot-starter".into(),
             name_range: Range::new(Position::new(5, 4), Position::new(5, 30)),
             version_req: Some("3.2.0".into()),
             version_range: Some(Range::new(Position::new(5, 35), Position::new(5, 40))),
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -236,13 +252,13 @@ mod tests {
         use deps_core::Dependency;
 
         let dep = GradleDependency {
-            group_id: "com.example".into(),
-            artifact_id: "test".into(),
             name: "com.example:test".into(),
             name_range: Range::default(),
             version_req: None,
             version_range: None,
-            configuration: "api".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("api").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -267,23 +283,13 @@ mod tests {
     }
 
     #[test]
-    fn test_gradle_dependency_debug_redacts_credential_shaped_group_id() {
+    fn test_gradle_dependency_debug_redacts_credential_shaped_name() {
         let dep = GradleDependency {
-            group_id: "org.example:secretA@hostA.internal".into(),
-            artifact_id: "artifact:secretB@hostB.internal".into(),
-            name: "org.example:artifact".into(),
-            name_range: Range::default(),
-            version_req: None,
-            version_range: None,
-            configuration: "implementation".into(),
-            source: deps_core::parser::DependencySource::Registry,
-            lock_scope: deps_core::LockScope::Project,
-            indirect_version: None,
+            name: "artifact:secretB@hostB.internal".into(),
+            ..test_dep()
         };
         let rendered = format!("{dep:?}");
-        assert!(!rendered.contains("secretA"));
         assert!(!rendered.contains("secretB"));
-        assert!(rendered.contains(r#"group_id: "***@hostA.internal""#));
-        assert!(rendered.contains(r#"artifact_id: "***@hostB.internal""#));
+        assert!(rendered.contains("***@hostB.internal"));
     }
 }

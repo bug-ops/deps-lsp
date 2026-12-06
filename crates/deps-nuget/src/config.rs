@@ -1544,7 +1544,7 @@ pub struct NuGetConfigCache {
     /// reverting a config from X to Y and back to X does not re-warn on the revert to X, since
     /// that exact state was already seen and its hash is still in this set — only ever seeing
     /// a *new* state re-warns, not returning to an old one.
-    warned: dashmap::DashSet<u64>,
+    warned: dashmap::DashMap<u64, ()>,
 }
 
 impl Default for NuGetConfigCache {
@@ -1562,7 +1562,7 @@ impl NuGetConfigCache {
                 deps_core::DEFAULT_MAX_CACHED_FILES,
                 "nuget config",
             ),
-            warned: dashmap::DashSet::new(),
+            warned: dashmap::DashMap::new(),
         }
     }
 
@@ -1573,10 +1573,10 @@ impl NuGetConfigCache {
     /// Returns `true` the first time `key` is seen, `false` on every repeat — see
     /// [`Self::warned`]'s doc for the capacity/eviction policy.
     fn should_warn_once(&self, key: u64) -> bool {
-        if self.warned.len() >= WARNED_CAPACITY && !self.warned.contains(&key) {
-            self.warned.clear();
+        if !self.warned.contains_key(&key) {
+            deps_core::cache_policy::evict_arbitrary_if_full(&self.warned, WARNED_CAPACITY);
         }
-        self.warned.insert(key)
+        self.warned.insert(key, ()).is_none()
     }
 }
 

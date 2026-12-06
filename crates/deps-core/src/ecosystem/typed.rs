@@ -434,8 +434,9 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
     /// field on [`crate::completion::CompletionRequest`] instead of a signature break on only
     /// the hooks that happen to need it today.
     ///
-    /// Default: no package-name search (`Completions::default()`) — correct for an ecosystem
-    /// with no package-name index (`deps-github-actions`, `deps-gitlab-ci`). Says nothing
+    /// Default: searches [`EcosystemBase::registry`] through
+    /// [`crate::completion::complete_package_names_generic`]; a registry with no package-name
+    /// index answers with an empty list. Says nothing
     /// about an ecosystem that overrides [`Self::completions`] wholesale
     /// (`deps-maven`, `deps-gradle`) and so never calls this hook at all — both actually do
     /// serve package-name completion (`groupId`/`artifactId`, a Gradle coordinate), just not
@@ -444,10 +445,19 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
     fn complete_package_name<'a>(
         &'a self,
         _request: crate::completion::CompletionRequest<'a, Self::Parsed>,
-        _prefix: String,
-        _range: tower_lsp_server::ls_types::Range,
+        prefix: String,
+        range: tower_lsp_server::ls_types::Range,
     ) -> BoxFuture<'a, Completions> {
-        Box::pin(std::future::ready(Completions::default()))
+        Box::pin(async move {
+            crate::completion::complete_package_names_generic(
+                self.registry().as_ref(),
+                &prefix,
+                crate::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                range,
+            )
+            .await
+            .into()
+        })
     }
 
     /// Leading version-constraint operators this ecosystem's syntax allows before a bare

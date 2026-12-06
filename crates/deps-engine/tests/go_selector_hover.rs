@@ -23,7 +23,7 @@ exclude github.com/gin-gonic/gin v1.6.0\n";
 #[tokio::test]
 async fn selector_hover_has_no_current_version_cooldown_or_osv_verdict() {
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let parse = parse_go_mod(GO_MOD, &uri).unwrap();
+    let parse = parse_go_mod(GO_MOD, &uri);
     let now = PublishTime::now();
     let yesterday = PublishTime::from_unix_secs(now.as_unix_secs() - 86_400);
     let cached = HashMap::from([(

@@ -12,6 +12,9 @@ use crate::redact::RedactedUrl;
 pub use auth::{CredentialHeader, RateLimitRevocation, RequestAuth, RequestHeader};
 pub use body::BodyLimit;
 use dashmap::DashMap;
+#[cfg(feature = "test-util")]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub use mirror::LoopbackMirror;
 #[doc(hidden)]
 pub use persist::persistable_hosts;
 pub use persist::{CacheDir, FlushOutcome, PageRole, PersistenceTarget};
@@ -26,6 +29,8 @@ mod body;
 mod errors;
 mod fetch;
 mod guard;
+#[cfg(feature = "test-util")]
+mod mirror;
 mod persist;
 mod pool;
 mod redirect;
@@ -274,6 +279,9 @@ pub struct HttpCache {
     /// The optional disk tier below `entries`; memory-only until
     /// [`Self::set_persistence`] says otherwise.
     persistence: persist::Persistence,
+    /// Test-only: where requests are physically sent instead of their real origin.
+    #[cfg(feature = "test-util")]
+    mirror: std::sync::OnceLock<LoopbackMirror>,
 }
 
 impl HttpCache {
@@ -324,6 +332,8 @@ impl HttpCache {
             offline: AtomicBool::new(false),
             cache_enabled: AtomicBool::new(true),
             persistence: persist::Persistence::default(),
+            #[cfg(feature = "test-util")]
+            mirror: std::sync::OnceLock::new(),
         }
     }
 

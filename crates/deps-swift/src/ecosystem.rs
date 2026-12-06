@@ -76,7 +76,12 @@ fn eligible_dependencies(parsed: &SwiftParseResult) -> Vec<(&SwiftDependency, Sc
         .dependencies
         .iter()
         .filter(|dependency| dependency.requirement_form == SwiftRequirementForm::Version)
-        .filter_map(|dependency| Some((dependency, ScmLookupUrl::parse(&dependency.url)?)))
+        .filter_map(|dependency| {
+            Some((
+                dependency,
+                ScmLookupUrl::parse(dependency.url.as_ref()?.as_str())?,
+            ))
+        })
         .collect()
 }
 
@@ -365,7 +370,11 @@ impl SwiftEcosystem {
             return rejected;
         }
 
-        let results = match self.registry.search(query, 20).await {
+        let results = match self
+            .registry
+            .search(query, deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
@@ -486,7 +495,7 @@ impl TypedEcosystem for SwiftEcosystem {
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<SwiftParseResult>> {
         Box::pin(async move {
             let mut result =
-                crate::parser::parse_package_swift_with_context(content, uri, &self.context)?;
+                crate::parser::parse_package_swift_with_context(content, uri, &self.context);
             let refused: Vec<String> = result
                 .resolved_registries
                 .iter()
@@ -1258,7 +1267,7 @@ mod tests {
                 version_req: None,
                 version_range: None,
                 version_literal: None,
-                url: "https://github.com/a".to_string(),
+                url: Some("https://github.com/a".into()),
                 source: deps_core::parser::DependencySource::Registry,
                 requirement_form: SwiftRequirementForm::Version,
                 origin: SwiftOrigin::Declared,
@@ -1297,8 +1306,7 @@ mod tests {
             let parse_result = crate::parser::parse_package_swift(
                 content,
                 &deps_core::test_util::test_uri("/test/Package.swift"),
-            )
-            .unwrap();
+            );
             let offset = content.find(needle).unwrap() + 1;
             let eco = SwiftEcosystem::new(Arc::new(deps_core::HttpCache::new()));
             eco.completions(
@@ -1333,8 +1341,7 @@ mod tests {
             let parsed = crate::parser::parse_package_swift(
                 content,
                 &deps_core::test_util::test_uri("/test/Package.swift"),
-            )
-            .unwrap();
+            );
             let at = |line: u32, character: u32| {
                 name_completion_targets_url(&parsed, Position::new(line, character))
             };
@@ -1426,7 +1433,7 @@ mod tests {
                     deps_core::position::Position::new(1, 5),
                 )),
                 version_literal: None,
-                url: "https://github.com/apple/swift-nio".to_string(),
+                url: Some("https://github.com/apple/swift-nio".into()),
                 source: deps_core::parser::DependencySource::Registry,
                 requirement_form: SwiftRequirementForm::Version,
                 origin: SwiftOrigin::Declared,
@@ -1508,7 +1515,7 @@ mod tests {
             let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let content = r#".package(url: "https://github.com/foo/bar", "1.0.0"..<"2.0.0")"#;
             let uri = deps_core::test_util::test_uri("/test/Package.swift");
-            let parse_result = crate::parser::parse_package_swift(content, &uri).unwrap();
+            let parse_result = crate::parser::parse_package_swift(content, &uri);
             let dep = &parse_result.dependencies[0];
             assert_eq!(
                 dep.version_literal, None,

@@ -5,8 +5,6 @@
 //! `pnpm-workspace.yaml` (spec 078).
 
 #[cfg(feature = "lsp-responses")]
-use deps_core::completion::Completions;
-#[cfg(feature = "lsp-responses")]
 use deps_core::ecosystem::HoverDecorator;
 use deps_core::{
     ConfigReach, EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, WatchedConfig,
@@ -15,8 +13,6 @@ use deps_core::{
     lsp_helpers::DiagnosticSeverities,
 };
 use std::sync::Arc;
-#[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{CompletionItem, Range};
 use url::Url;
 
 use crate::config::NpmParseContext;
@@ -94,26 +90,6 @@ impl NpmEcosystem {
             #[cfg(feature = "lsp-responses")]
             catalog_usage: crate::catalog_usage::CatalogUsageCache::default(),
         }
-    }
-
-    /// Completes package names by searching the npm registry.
-    ///
-    /// Requires at least 2 characters for search. Returns up to 20 results.
-    ///
-    /// Deliberately source-blind (spec FR-011): the string here is a prefix the user typed
-    /// into the name field, not a resolved private dependency name, so it is safe to send to
-    /// the public registry unconditionally — unlike version completion, which gates on
-    /// `can_resolve_source` before ever reaching the registry (see
-    /// [`TypedEcosystem::complete_version`]'s default implementation).
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
-        deps_core::completion::complete_package_names_generic(
-            self.registry.as_ref(),
-            prefix,
-            20,
-            range,
-        )
-        .await
     }
 }
 
@@ -245,16 +221,6 @@ impl TypedEcosystem for NpmEcosystem {
             }
             Ok(result)
         })
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, Self::Parsed>,
-        prefix: String,
-        range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix, range).await.into() })
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -971,6 +937,7 @@ mod tests {
     #[cfg(feature = "lsp-responses")]
     mod lsp_tests {
         use super::*;
+        use tower_lsp_server::ls_types::Range;
 
         use deps_core::EcosystemConfig;
 
@@ -1113,9 +1080,13 @@ mod tests {
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
 
-            let results = ecosystem
-                .complete_package_names("expre", Range::default())
-                .await;
+            let results = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                "expre",
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                Range::default(),
+            )
+            .await;
             // #1283: npm's `-/v1/search` tokenizes rather than prefix-matches, so "express" is
             // not guaranteed among the results for a partial prefix — verified live against
             // "expre", "expr", "exp", and "expres": none surface "express" itself, only the
@@ -1260,9 +1231,13 @@ mod tests {
             );
             let ecosystem = NpmEcosystem::with_registry(Arc::new(registry));
 
-            let results = ecosystem
-                .complete_package_names("@type", Range::default())
-                .await;
+            let results = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                "@type",
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                Range::default(),
+            )
+            .await;
             mock.assert_async().await;
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].label, "@types/node");

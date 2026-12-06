@@ -28,7 +28,7 @@
 use deps_core::error::Result;
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -80,7 +80,7 @@ impl LockFileProvider for GoSumParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            read_and_parse_lockfile(lockfile_path, "go.sum", |content| {
+            read_and_parse_packages(lockfile_path, "go.sum", |content| {
                 Ok(parse_go_sum(&content))
             })
             .await
@@ -143,7 +143,6 @@ pub fn parse_go_sum(content: &str) -> ResolvedPackages {
                 version.to_string(),
                 ResolvedSource::Registry {
                     url: "https://proxy.golang.org".to_string(),
-                    checksum: checksum.to_string(),
                 },
             ));
         }
@@ -349,9 +348,8 @@ golang.org/x/sync v0.5.0/go.mod h1:RxMgew5V=
         assert_eq!(pkg.version, "v1.9.1");
 
         match &pkg.source {
-            ResolvedSource::Registry { url, checksum } => {
+            ResolvedSource::Registry { url } => {
                 assert_eq!(url, "https://proxy.golang.org");
-                assert_eq!(checksum, "h1:4idEAncQnU5cB7BeOkPtxjfCSye0AAm1R0RVIqJ+Jmg=");
             }
             _ => panic!("Expected Registry source"),
         }

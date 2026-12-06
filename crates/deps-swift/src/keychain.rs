@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,12 +32,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use deps_core::secret::Redacted;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout};
+use tracing::Instrument;
 use zeroize::Zeroizing;
 
 use deps_core::keychain_credentials::{
@@ -592,8 +595,16 @@ impl KeychainStore {
         state.next_flight += 1;
         let (sender, outcome) = watch::channel(None);
         let signal = Arc::new(FlightSignal::default());
-        let task =
-            tokio::spawn(Arc::clone(self).run_flight(server.clone(), generation, id, sender));
+        let flight = Arc::clone(self).run_flight(server.clone(), generation, id, sender);
+        // Not `detached_flight`: a generation change must be able to abort this task.
+        let task = tokio::spawn(
+            async move {
+                if AssertUnwindSafe(flight).catch_unwind().await.is_err() {
+                    tracing::error!("keychain lookup flight panicked");
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
         state.entries.insert(
             server.clone(),
             Entry::InFlight(Flight {

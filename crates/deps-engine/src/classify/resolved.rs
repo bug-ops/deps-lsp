@@ -199,7 +199,6 @@ pub fn cached_versions_from_lockfile(resolved: &ResolvedVersionsMap) -> CachedVe
 ///     "1.0.195".into(),
 ///     ResolvedSource::Registry {
 ///         url: "https://github.com/rust-lang/crates.io-index".into(),
-///         checksum: "abc123".into(),
 ///     },
 /// ));
 ///
@@ -717,10 +716,7 @@ mod tests {
                     ResolvedPackage::new(
                         "dep".into(),
                         version.into(),
-                        ResolvedSource::Registry {
-                            url: String::new(),
-                            checksum: String::new(),
-                        },
+                        ResolvedSource::Registry { url: String::new() },
                     )
                     .with_placement(EntryPlacement::Hoisted {
                         owner: EntryOwner::Importer(ImporterPath::parse(importer).unwrap()),
@@ -747,10 +743,7 @@ mod tests {
                 packages.insert(ResolvedPackage::new(
                     name.into(),
                     version.into(),
-                    ResolvedSource::Registry {
-                        url: String::new(),
-                        checksum: String::new(),
-                    },
+                    ResolvedSource::Registry { url: String::new() },
                 ));
             }
 

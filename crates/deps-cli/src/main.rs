@@ -188,6 +188,27 @@ fn with_test_npm_public_base(
     }
 }
 
+/// Variable naming the loopback mock that stands in for every registry (feature `test-util`).
+#[cfg(feature = "test-util")]
+const TEST_HTTP_MIRROR_ENV: &str = "DEPS_CLI_TEST_HTTP_MIRROR";
+
+/// Sends all of `cache`'s requests to the mock named by [`TEST_HTTP_MIRROR_ENV`], if any; an
+/// unusable value is reported and ignored.
+#[cfg(feature = "test-util")]
+fn apply_test_http_mirror(cache: &HttpCache, source: &impl EnvSource) {
+    let Some(raw) = source.var_os(TEST_HTTP_MIRROR_ENV) else {
+        return;
+    };
+    match raw
+        .to_str()
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .and_then(deps_core::cache::LoopbackMirror::new)
+    {
+        Some(mirror) => cache.mirror_requests_for_test(mirror),
+        None => eprintln!("deps-cli: ignoring unusable {TEST_HTTP_MIRROR_ENV}"),
+    }
+}
+
 fn build_runtime_handles(
     policy: &PolicyConfig,
     source: &impl EnvSource,
@@ -211,6 +232,8 @@ fn build_runtime_handles(
     let cache = Arc::new(HttpCache::with_policy(Arc::clone(
         &ecosystem_runtime.policy,
     )));
+    #[cfg(feature = "test-util")]
+    apply_test_http_mirror(&cache, source);
     cache.set_cache_enabled(CacheMode::from_enabled_flag(policy.cache.enabled));
     // FR-013/SC-004: offline gate lives at the shared cache, so callers degrade to
     // cached-only data without their own per-call short-circuit.

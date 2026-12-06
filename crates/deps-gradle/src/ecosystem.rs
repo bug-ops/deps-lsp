@@ -62,31 +62,8 @@ impl GradleEcosystem {
         deps_core::completion::complete_package_names_generic(
             self.registry.as_ref(),
             prefix,
-            20,
+            deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
             range,
-        )
-        .await
-    }
-
-    // Trait-completeness path for `complete_version` (unreachable from the real `Version`-arm
-    // dispatch below, which calls `complete_versions_generic_from` directly with `dep.source()`).
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_versions(
-        &self,
-        package_name: &deps_core::PackageName,
-        prefix: &str,
-        freshness: deps_core::FreshnessSettings,
-    ) -> Vec<CompletionItem> {
-        deps_core::completion::complete_versions_generic_from(
-            self.ecosystem_id(),
-            self.registry.as_ref(),
-            &self.formatter,
-            package_name,
-            &deps_core::parser::DependencySource::Registry,
-            prefix,
-            VERSION_OPERATOR_CHARS,
-            freshness,
-            &deps_core::SelectionContext::none(),
         )
         .await
     }
@@ -331,24 +308,6 @@ impl TypedEcosystem for GradleEcosystem {
                 }
             };
             Completions::from(items).with_origin(origin)
-        })
-    }
-
-    /// Required by [`TypedEcosystem`]; called only from this crate's own
-    /// [`Self::completions`] override (Gradle does not use the shared default
-    /// dispatch — see that method's doc), for the `GradleCompletionContext::Version`
-    /// DSL/catalog context.
-    #[cfg(feature = "lsp-responses")]
-    fn complete_version<'a>(
-        &'a self,
-        request: deps_core::completion::CompletionRequest<'a, GradleParseResult>,
-        package_name: deps_core::PackageName,
-        prefix: String,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move {
-            self.complete_versions(&package_name, &prefix, request.freshness)
-                .await
-                .into()
         })
     }
 }
@@ -2226,7 +2185,7 @@ dependencies {
             }
         }
 
-        // `complete_versions` has no offline guard for an already-well-formed package name, so
+        // `complete_versions_generic_from` has no offline guard for an already-well-formed package name, so
         // the "happy path" needs live Maven Central access, mirroring `deps_maven`'s equivalent
         // characterization test.
         #[tokio::test]
@@ -2242,7 +2201,18 @@ dependencies {
             let position: Position = dep.version_range().unwrap().start.into();
             let freshness = deps_core::FreshnessSettings::default();
 
-            let direct = eco.complete_versions(dep.name(), "", freshness).await;
+            let direct = deps_core::completion::complete_versions_generic_from(
+                eco.ecosystem_id(),
+                eco.registry.as_ref(),
+                &eco.formatter,
+                dep.name(),
+                &deps_core::parser::DependencySource::Registry,
+                "",
+                VERSION_OPERATOR_CHARS,
+                freshness,
+                &deps_core::SelectionContext::none(),
+            )
+            .await;
             let via_dispatch = eco
                 .completions(ParsedView::new(&parse_result), position, content, freshness)
                 .await;

@@ -23,7 +23,7 @@
 //! a parse budget of [`MAX_RUN_PARSES`] cache-miss parses per cache instance. Cached settings
 //! files are always consulted; only a file that would need parsing after the budget is spent is
 //! skipped (so its declarations do not claim). Listing results are memoized per ancestor (at most
-//! [`MAX_FORWARD_MEMO`], cleared when full);
+//! [`MAX_FORWARD_MEMO`], evicting one entry when full);
 //! [`SettingsCatalogCache::reset_forward`] drops the memo and refills the budget.
 //!
 //! Limitations:
@@ -35,6 +35,7 @@
 //! - a settings file created in an already listed child directory is seen after
 //!   [`SettingsCatalogCache::reset_forward`] or by a new instance.
 
+use deps_core::cache_policy::evict_arbitrary_from_hash_map_if_full;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -344,9 +345,7 @@ impl SettingsCatalogCache {
             .and_then(ClaimBound::new)
             .map(|bound| bound.dir().to_path_buf());
         let mut state = self.state();
-        if state.git_dirs.len() >= MAX_FORWARD_MEMO {
-            state.git_dirs.clear();
-        }
+        evict_arbitrary_from_hash_map_if_full(&mut state.git_dirs, MAX_FORWARD_MEMO);
         state.git_dirs.insert(parent.to_path_buf(), found.clone());
         found
     }
@@ -362,9 +361,7 @@ impl SettingsCatalogCache {
         let listing = Arc::new(listing);
         if complete {
             let mut state = self.state();
-            if state.listings.len() >= MAX_FORWARD_MEMO {
-                state.listings.clear();
-            }
+            evict_arbitrary_from_hash_map_if_full(&mut state.listings, MAX_FORWARD_MEMO);
             state
                 .listings
                 .insert(ancestor.to_path_buf(), Arc::clone(&listing));

@@ -2472,23 +2472,28 @@ impl ServerState {
         request: &str,
         reason: DocumentUnavailable,
     ) {
+        let document = deps_core::redact::url_for_tracing(uri.as_str());
         match reason {
             DocumentUnavailable::Unsupported => {
-                tracing::debug!("No ecosystem handles the document for {request}: {uri:?}");
+                tracing::debug!("No ecosystem handles the document for {request}: {document}");
             }
             DocumentUnavailable::ColdStartDisabled => {
-                tracing::debug!("Cold start disabled, document not loaded for {request}: {uri:?}");
+                tracing::debug!(
+                    "Cold start disabled, document not loaded for {request}: {document}"
+                );
             }
             DocumentUnavailable::LoadInFlight => {
                 tracing::debug!(
-                    "Document not tracked yet (open or cold start in flight) for {request}: {uri:?}"
+                    "Document not tracked yet (open or cold start in flight) for {request}: {document}"
                 );
             }
             DocumentUnavailable::NotLoaded if self.capture_open_epoch(uri).is_some() => {
-                tracing::debug!("Document not tracked yet (open in flight) for {request}: {uri:?}");
+                tracing::debug!(
+                    "Document not tracked yet (open in flight) for {request}: {document}"
+                );
             }
             DocumentUnavailable::NotLoaded => {
-                tracing::warn!("Could not load document for {request}: {uri:?}");
+                tracing::warn!("Could not load document for {request}: {document}");
             }
         }
     }

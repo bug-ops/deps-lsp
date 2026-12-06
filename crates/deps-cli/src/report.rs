@@ -638,6 +638,7 @@ pub struct OsvCoverage {
     scan_incomplete: usize,
     query_failed: usize,
     lock_alternatives_unchecked: usize,
+    unreadable_declarations: usize,
 }
 
 impl OsvCoverage {
@@ -650,7 +651,25 @@ impl OsvCoverage {
             scan_incomplete,
             query_failed: 0,
             lock_alternatives_unchecked: 0,
+            unreadable_declarations: 0,
         }
+    }
+
+    /// This coverage with `unreadable_declarations` declarations no parser could turn into a
+    /// dependency (#2387), so nothing about them was checked.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_cli::report::OsvCoverage;
+    ///
+    /// let coverage = OsvCoverage::default().with_unreadable_declarations(1);
+    /// assert_eq!(coverage.unchecked(), 1);
+    /// ```
+    #[must_use]
+    pub const fn with_unreadable_declarations(mut self, unreadable_declarations: usize) -> Self {
+        self.unreadable_declarations = unreadable_declarations;
+        self
     }
 
     /// This coverage with `lock_alternatives_unchecked` dependencies whose other satisfying
@@ -742,6 +761,7 @@ impl OsvCoverage {
         self.scan_incomplete += other.scan_incomplete;
         self.query_failed += other.query_failed;
         self.lock_alternatives_unchecked += other.lock_alternatives_unchecked;
+        self.unreadable_declarations += other.unreadable_declarations;
     }
 
     /// Dependencies whose vulnerability data was not checked, across all gap classes.
@@ -751,6 +771,7 @@ impl OsvCoverage {
             + self.scan_incomplete
             + self.query_failed
             + self.lock_alternatives_unchecked
+            + self.unreadable_declarations
     }
 
     /// The stderr note for this run, or `None` when every dependency was either checked or
@@ -777,7 +798,14 @@ impl OsvCoverage {
                 dependency_count(self.query_failed)
             )
         });
-        let notes: Vec<String> = [unverified, incomplete, failed]
+        let unreadable = (self.unreadable_declarations > 0).then(|| {
+            let declarations = match self.unreadable_declarations {
+                1 => "1 declaration that".to_string(),
+                count => format!("{count} declarations that"),
+            };
+            format!("vulnerability data not checked for {declarations} could not be read")
+        });
+        let notes: Vec<String> = [unverified, incomplete, failed, unreadable]
             .into_iter()
             .flatten()
             .collect();
@@ -962,6 +990,9 @@ pub async fn check_manifest(
     {
         osv_coverage.add_truncated(truncation.omitted());
     }
+    // Every rejection reason counts: whatever the cause, the declared dependency was not scanned.
+    let osv_coverage = osv_coverage
+        .with_unreadable_declarations(analysis.parse_result.invalid_declarations().len());
     let findings = diagnostics
         .into_iter()
         .map(|diagnostic| {
@@ -1041,7 +1072,8 @@ impl<'a> DependencyIndex<'a> {
             if !dep.name_range_is_synthetic() {
                 by_name_range.insert(dep.name_range(), dep);
             }
-            if let Some(version_range) = dep.version_range() {
+            if let Some(version_range) = dep.version_range().or_else(|| dep.unversioned_ref_range())
+            {
                 by_version_range.insert(version_range, dep);
             }
         }

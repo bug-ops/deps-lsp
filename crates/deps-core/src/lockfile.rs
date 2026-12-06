@@ -176,6 +176,30 @@ where
         .map_err(|e| DepsError::parse_error(format!("{file_type} at {}", path.display()), &e))?
 }
 
+/// [`read_and_parse_lockfile`] for a parser yielding [`ResolvedPackages`], logging the one
+/// "parsed lock file" event every provider shares.
+///
+/// # Errors
+///
+/// Same as [`read_and_parse_lockfile`].
+pub async fn read_and_parse_packages<F>(
+    path: &Path,
+    file_type: &str,
+    parse: F,
+) -> Result<ResolvedPackages>
+where
+    F: FnOnce(String) -> Result<ResolvedPackages> + Send + 'static,
+{
+    let packages = read_and_parse_lockfile(path, file_type, parse).await?;
+    tracing::info!(
+        file_type,
+        packages = packages.len(),
+        path = %path.display(),
+        "parsed lock file"
+    );
+    Ok(packages)
+}
+
 /// Resolves a manifest URI to an absolute local filesystem path, rejecting a non-`file:`
 /// scheme, a relative path, or a non-local host.
 ///
@@ -665,7 +689,6 @@ impl ResolvedPackage {
     ///     "1.0.195".to_string(),
     ///     ResolvedSource::Registry {
     ///         url: "https://github.com/rust-lang/crates.io-index".into(),
-    ///         checksum: "abc123".into(),
     ///     },
     /// );
     /// assert!(package.dependencies.is_empty());
@@ -716,32 +739,58 @@ impl ResolvedPackage {
     }
 }
 
+/// The commit or tag a lock file pins a git dependency to.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lockfile::GitRev;
+///
+/// assert_eq!(GitRev::new("abc123").unwrap().as_str(), "abc123");
+/// assert!(GitRev::new("").is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRev(String);
+
+impl GitRev {
+    /// Returns `None` for an empty string, so "no revision" has one representation.
+    #[must_use]
+    pub fn new(rev: impl Into<String>) -> Option<Self> {
+        let rev = rev.into();
+        (!rev.is_empty()).then_some(Self(rev))
+    }
+
+    /// The revision text as the lock file records it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Source of a resolved dependency.
 ///
 /// Indicates where the package was downloaded from or how it was resolved.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub enum ResolvedSource {
-    /// From a registry with optional checksum
+    /// From a registry
     Registry {
         /// Registry URL
         url: String,
-        /// Checksum/integrity hash
-        checksum: String,
     },
     /// From git with commit hash
     Git {
         /// Git repository URL
         url: String,
-        /// Commit SHA or tag
-        rev: String,
+        /// Commit SHA or tag; `None` when the lock file records none.
+        rev: Option<GitRev>,
     },
     /// From local file system
     Path {
         /// Relative or absolute path
         path: String,
     },
-    /// From a registry whose lock format records neither the registry URL nor a checksum
+    /// From a registry whose lock format records no registry URL
     /// (SwiftPM writes `location: ""` for an SE-0292 registry pin).
     RegistryPin,
 }
@@ -767,10 +816,9 @@ impl std::fmt::Debug for ResolvedSource {
     /// filesystem path (CWE-532, #1237).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Registry { url, checksum } => f
+            Self::Registry { url } => f
                 .debug_struct("Registry")
                 .field("url", &crate::net_policy::RedactedUrl::new(url))
-                .field("checksum", checksum)
                 .finish(),
             Self::Git { url, rev } => f
                 .debug_struct("Git")
@@ -803,7 +851,6 @@ impl std::fmt::Debug for ResolvedSource {
 ///         "1.0.195".into(),
 ///         ResolvedSource::Registry {
 ///             url: "https://github.com/rust-lang/crates.io-index".into(),
-///             checksum: "abc123".into(),
 ///         },
 ///     )
 ///     .with_dependencies(vec!["serde_derive".into()]),
@@ -1171,7 +1218,7 @@ impl ResolvedPackages {
     ///     resolved.insert(ResolvedPackage::new(
     ///         name.into(),
     ///         version.into(),
-    ///         ResolvedSource::Registry { url: String::new(), checksum: String::new() },
+    ///         ResolvedSource::Registry { url: String::new() },
     ///     ));
     /// }
     ///
@@ -1212,7 +1259,7 @@ impl ResolvedPackages {
     /// struct Identity;
     /// impl PackageNaming for Identity {}
     ///
-    /// let registry = || ResolvedSource::Registry { url: String::new(), checksum: String::new() };
+    /// let registry = || ResolvedSource::Registry { url: String::new() };
     /// let owned_by = |version: &str, importer: &str| {
     ///     ResolvedPackage::new("left-pad".into(), version.into(), registry()).with_placement(
     ///         EntryPlacement::Hoisted {
@@ -1875,7 +1922,6 @@ mod tests {
             version: "1.0.195".into(),
             source: ResolvedSource::Registry {
                 url: "https://github.com/rust-lang/crates.io-index".into(),
-                checksum: "abc123".into(),
             },
             dependencies: vec!["serde_derive".into()],
             placement: EntryPlacement::default(),
@@ -1908,10 +1954,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "old".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1920,10 +1963,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.195".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "new".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1943,10 +1983,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.195".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "a".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1955,10 +1992,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "0.9.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "b".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1967,10 +2001,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "2.0.0-beta.1".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "c".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2040,10 +2071,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "a".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2052,10 +2080,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "tokio".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "b".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2076,10 +2101,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "a".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2838,7 +2860,7 @@ mod tests {
             version: "1.0.0".to_string(),
             source: ResolvedSource::Git {
                 url: crate::conformance::CREDENTIAL_PROBE_URL.to_string(),
-                rev: "deadbeef".to_string(),
+                rev: GitRev::new("deadbeef"),
             },
             dependencies: vec![crate::conformance::CREDENTIAL_PROBE_KEY.to_string()],
             placement: EntryPlacement::default(),
@@ -2851,7 +2873,6 @@ mod tests {
         1,
         ResolvedSource::Registry {
             url: crate::conformance::CREDENTIAL_PROBE_URL.to_string(),
-            checksum: "abc123".to_string(),
         },
     );
 
@@ -2949,10 +2970,7 @@ mod tests {
         ResolvedPackage::new(
             name.to_string(),
             version.to_string(),
-            ResolvedSource::Registry {
-                url: String::new(),
-                checksum: String::new(),
-            },
+            ResolvedSource::Registry { url: String::new() },
         )
     }
 
@@ -2976,7 +2994,7 @@ mod tests {
             "1.0.0".into(),
             ResolvedSource::Git {
                 url: "https://example.invalid/forked".into(),
-                rev: "abc".into(),
+                rev: GitRev::new("abc"),
             },
         ));
         packages.insert(registry_pkg("mixed", "1.0.0"));

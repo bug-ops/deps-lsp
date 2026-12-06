@@ -584,7 +584,7 @@ pub struct NpmParseContext {
     pub config_cache: Arc<NpmConfigCache>,
     /// Memoizes each distinct `pnpm-workspace.yaml` file's parsed catalogs across every parse
     /// that reads it (spec 046, NFR-001).
-    pub workspace_cache: Arc<crate::catalog::PnpmWorkspaceCache>,
+    pub workspace_cache: Arc<crate::catalog::CatalogDefinitionCache>,
     /// Whether the package manager's own release-age settings are honored; shared live with
     /// the server configuration, like `deps_cargo::parser::CargoParseContext`'s.
     pub(crate) native_cooldown: Arc<deps_core::policy_config::AtomicToggle<NativeCooldownMode>>,
@@ -611,14 +611,14 @@ impl NpmParseContext {
     ///
     /// ```
     /// use deps_core::net_policy::RegistryAccessPolicy;
-    /// use deps_npm::catalog::PnpmWorkspaceCache;
+    /// use deps_npm::catalog::CatalogDefinitionCache;
     /// use deps_npm::config::{NpmConfigCache, NpmParseContext};
     /// use std::sync::Arc;
     ///
     /// let ctx = NpmParseContext::new(
     ///     Arc::new(RegistryAccessPolicy::default()),
     ///     Arc::new(NpmConfigCache::new()),
-    ///     Arc::new(PnpmWorkspaceCache::new()),
+    ///     Arc::new(CatalogDefinitionCache::new()),
     /// );
     /// assert!(Arc::strong_count(&ctx.policy) >= 1);
     /// ```
@@ -626,7 +626,7 @@ impl NpmParseContext {
     pub fn new(
         policy: Arc<RegistryAccessPolicy>,
         config_cache: Arc<NpmConfigCache>,
-        workspace_cache: Arc<crate::catalog::PnpmWorkspaceCache>,
+        workspace_cache: Arc<crate::catalog::CatalogDefinitionCache>,
     ) -> Self {
         Self {
             policy,

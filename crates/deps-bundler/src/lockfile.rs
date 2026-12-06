@@ -5,7 +5,7 @@
 use deps_core::error::Result;
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -48,9 +48,7 @@ impl LockFileProvider for GemfileLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing Gemfile.lock: {}", lockfile_path.display());
-
-            read_and_parse_lockfile(lockfile_path, "Gemfile.lock", |content| {
+            read_and_parse_packages(lockfile_path, "Gemfile.lock", |content| {
                 parse_gemfile_lock(&content)
             })
             .await
@@ -70,7 +68,6 @@ pub fn parse_gemfile_lock(content: &str) -> Result<ResolvedPackages> {
     let mut current_section = Section::None;
     let mut current_source = ResolvedSource::Registry {
         url: "https://rubygems.org".to_string(),
-        checksum: String::new(),
     };
     let mut in_specs = false;
 
@@ -82,11 +79,10 @@ pub fn parse_gemfile_lock(content: &str) -> Result<ResolvedPackages> {
             current_source = match section {
                 Section::Gem => ResolvedSource::Registry {
                     url: "https://rubygems.org".to_string(),
-                    checksum: String::new(),
                 },
                 Section::Git => ResolvedSource::Git {
                     url: String::new(),
-                    rev: String::new(),
+                    rev: None,
                 },
                 Section::Path => ResolvedSource::Path {
                     path: String::new(),
@@ -104,14 +100,8 @@ pub fn parse_gemfile_lock(content: &str) -> Result<ResolvedPackages> {
         if line.starts_with("  remote:") {
             let url = line.trim_start_matches("  remote:").trim().to_string();
             current_source = match current_section {
-                Section::Gem => ResolvedSource::Registry {
-                    url,
-                    checksum: String::new(),
-                },
-                Section::Git => ResolvedSource::Git {
-                    url,
-                    rev: String::new(),
-                },
+                Section::Gem => ResolvedSource::Registry { url },
+                Section::Git => ResolvedSource::Git { url, rev: None },
                 Section::Path => ResolvedSource::Path { path: url },
                 _ => current_source.clone(),
             };
@@ -123,7 +113,7 @@ pub fn parse_gemfile_lock(content: &str) -> Result<ResolvedPackages> {
                 let rev = line.trim_start_matches("  revision:").trim().to_string();
                 current_source = ResolvedSource::Git {
                     url: url.clone(),
-                    rev,
+                    rev: deps_core::lockfile::GitRev::new(rev),
                 };
             }
             continue;
@@ -144,8 +134,6 @@ pub fn parse_gemfile_lock(content: &str) -> Result<ResolvedPackages> {
             }
         }
     }
-
-    tracing::info!("Parsed Gemfile.lock: {} packages", packages.len());
 
     Ok(packages)
 }
@@ -265,7 +253,10 @@ BUNDLED WITH
         match &rails.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/rails/rails.git");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }

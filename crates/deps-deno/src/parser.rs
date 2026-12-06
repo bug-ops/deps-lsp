@@ -28,7 +28,7 @@ use url::Url;
 /// classification (#1212).
 ///
 /// Mirrors the subset of `deps_npm::config::NpmParseContext` this crate actually needs — no
-/// `PnpmWorkspaceCache` equivalent, since Deno has no pnpm-catalog concept.
+/// `CatalogDefinitionCache` equivalent, since Deno has no pnpm-catalog concept.
 ///
 /// `deps_engine::setup::register_ecosystems` constructs one of these sharing the exact same
 /// `Arc<RegistryAccessPolicy>`/`Arc<NpmConfigCache>` handles it hands to `NpmEcosystem`'s own

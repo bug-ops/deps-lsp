@@ -131,10 +131,9 @@ pub struct CatalogEntryLocation {
 ///
 /// Keyed by typed catalog identity so a catalog literally named `default` cannot collide with
 /// the default catalog. `defect` being set means the file is unusable for *any* catalog
-/// specifier — see [`ConfigDefect`]. The name is historic: the type predates Bun and Yarn
-/// support and is kept to avoid public churn.
+/// specifier — see [`ConfigDefect`].
 #[derive(Debug)]
-pub struct PnpmWorkspaceConfig {
+pub struct CatalogDefinition {
     catalogs: HashMap<CatalogId, HashMap<String, ConfigEntry>>,
     defect: Option<ConfigDefect>,
     misshapen: Vec<MisshapenSection>,
@@ -143,7 +142,7 @@ pub struct PnpmWorkspaceConfig {
     declares_catalog: bool,
 }
 
-impl PnpmWorkspaceConfig {
+impl CatalogDefinition {
     fn defective(defect: ConfigDefect, source: CatalogSource) -> Self {
         Self {
             catalogs: HashMap::new(),
@@ -222,17 +221,17 @@ impl PnpmWorkspaceConfig {
     }
 }
 
-/// Parses one definition file's catalog-relevant content into a [`PnpmWorkspaceConfig`].
+/// Parses one definition file's catalog-relevant content into a [`CatalogDefinition`].
 ///
 /// Infallible by design (see [`deps_core::MtimeFileCache::get_or_parse`]'s `parse` parameter):
 /// every failure mode — depth/expansion guard rejection, unparseable YAML, a non-mapping
 /// `catalog:`/`catalogs:`/`catalogs.<name>` — collapses to a defective
-/// [`PnpmWorkspaceConfig`] with [`ConfigDefect::Malformed`] rather than propagating an error,
+/// [`CatalogDefinition`] with [`ConfigDefect::Malformed`] rather than propagating an error,
 /// so a broken definition file degrades this dependency's resolution instead of panicking or
 /// blocking the rest of the document's diagnostics (NFR-003). The one exception is an
 /// unparseable `package.json`, which is simply not a definition: a manifest being edited must
 /// not turn every reference below it into a catalog defect.
-fn parse_definition(content: &str, path: &Path, source: CatalogSource) -> PnpmWorkspaceConfig {
+fn parse_definition(content: &str, path: &Path, source: CatalogSource) -> CatalogDefinition {
     let file = Url::from_file_path(path).ok();
     match source {
         CatalogSource::PnpmWorkspace => parse_yaml_definition(
@@ -256,26 +255,26 @@ fn parse_yaml_definition(
     file: Option<Url>,
     source: CatalogSource,
     flavor: crate::workspace::YamlCatalogFlavor,
-) -> PnpmWorkspaceConfig {
+) -> CatalogDefinition {
     match crate::workspace::parse_workspace_document_as(content, flavor) {
-        Ok(document) => PnpmWorkspaceConfig::from_yaml_document(document, file, source),
-        Err(_) => PnpmWorkspaceConfig::defective(ConfigDefect::Malformed, source),
+        Ok(document) => CatalogDefinition::from_yaml_document(document, file, source),
+        Err(_) => CatalogDefinition::defective(ConfigDefect::Malformed, source),
     }
 }
 
-fn parse_package_json_definition(content: &str, file: Option<Url>) -> PnpmWorkspaceConfig {
+fn parse_package_json_definition(content: &str, file: Option<Url>) -> CatalogDefinition {
     let source = CatalogSource::PackageJson;
     let Ok(root) = deps_core::parse_json_checked::<serde_json::Value>(content.as_bytes()) else {
-        return PnpmWorkspaceConfig::without_catalogs(source);
+        return CatalogDefinition::without_catalogs(source);
     };
     let ast = deps_core::json_ast::JsonAst::parse(content);
     let table = deps_core::lsp_helpers::LineOffsetTable::new(content);
     let found = crate::package_catalog::read(&root, ast.as_ref(), content, &table);
     if !found.declares {
-        return PnpmWorkspaceConfig::without_catalogs(source);
+        return CatalogDefinition::without_catalogs(source);
     }
     let entries: Vec<WorkspaceEntry> = found.resolvable().cloned().collect();
-    PnpmWorkspaceConfig::from_entries(entries, None, found.misshapen, file, source, true)
+    CatalogDefinition::from_entries(entries, None, found.misshapen, file, source, true)
 }
 
 /// Fuzz-only entry point for the catalog definition parsers (issue #727). Gated on the
@@ -290,22 +289,29 @@ pub fn fuzz_parse_pnpm_workspace(content: &str) {
     let _ = crate::native::parse_pnpm(Path::new("/pnpm-workspace.yaml"), content);
 }
 
+/// Former name of [`CatalogDefinition`].
+#[deprecated(since = "7.1.0", note = "renamed to `CatalogDefinition`")]
+pub type PnpmWorkspaceConfig = CatalogDefinition;
+
+/// Former name of [`CatalogDefinitionCache`].
+#[deprecated(since = "7.1.0", note = "renamed to `CatalogDefinitionCache`")]
+pub type PnpmWorkspaceCache = CatalogDefinitionCache;
+
 /// Per-path memoization of catalog definition parses, invalidated by mtime.
 ///
 /// The catalog analogue of [`crate::config::NpmConfigCache`], reusing the same
 /// [`deps_core::MtimeFileCache`] primitive (spec NFR-001). One cache serves every
-/// [`CatalogSource`]: a path has exactly one kind, fixed by its file name. The name is historic
-/// (see [`PnpmWorkspaceConfig`]).
+/// [`CatalogSource`]: a path has exactly one kind, fixed by its file name.
 #[derive(Debug)]
-pub struct PnpmWorkspaceCache(deps_core::MtimeFileCache<PnpmWorkspaceConfig>);
+pub struct CatalogDefinitionCache(deps_core::MtimeFileCache<CatalogDefinition>);
 
-impl Default for PnpmWorkspaceCache {
+impl Default for CatalogDefinitionCache {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl PnpmWorkspaceCache {
+impl CatalogDefinitionCache {
     /// Creates an empty cache.
     #[must_use]
     pub fn new() -> Self {
@@ -318,7 +324,7 @@ impl PnpmWorkspaceCache {
     /// Returns `path`'s parsed contents as a `source` definition, from cache if `path`'s mtime
     /// is unchanged, else re-reading and re-parsing. `None` if `path` does not exist, is not a
     /// regular file (including a directory sharing the name), or cannot be read.
-    fn get_or_parse(&self, path: &Path, source: CatalogSource) -> Option<Arc<PnpmWorkspaceConfig>> {
+    fn get_or_parse(&self, path: &Path, source: CatalogSource) -> Option<Arc<CatalogDefinition>> {
         self.0
             .get_or_parse(path, |content| parse_definition(content, path, source))
     }
@@ -682,7 +688,7 @@ impl CatalogOrigin {
 /// Resolves one dependency's already-parsed catalog `id` against `config`, returning the
 /// outcome and, when the entry exists and was located, its position in the definition file.
 fn resolve(
-    config: Option<&PnpmWorkspaceConfig>,
+    config: Option<&CatalogDefinition>,
     id: &CatalogId,
     dependency_name: &str,
 ) -> (CatalogOutcome, Option<CatalogEntryLocation>) {
@@ -740,9 +746,9 @@ fn resolve(
 /// A `pnpm-workspace.yaml` is a definition by existing (pnpm's own `find-workspace-dir` rule);
 /// a `.yarnrc.yml` or `package.json` only when it declares `catalog` or `catalogs`. `exists()`,
 /// not `is_file()`: a directory sharing a definition's name still counts as found for pnpm — the
-/// file-type check belongs to `PnpmWorkspaceCache::get_or_parse`, so a different ancestor's file
+/// file-type check belongs to `CatalogDefinitionCache::get_or_parse`, so a different ancestor's file
 /// is never silently substituted.
-fn definitions_in(dir: &Path, cache: &PnpmWorkspaceCache) -> Vec<Arc<PnpmWorkspaceConfig>> {
+fn definitions_in(dir: &Path, cache: &CatalogDefinitionCache) -> Vec<Arc<CatalogDefinition>> {
     CatalogSource::PRECEDENCE
         .into_iter()
         .filter_map(|source| {
@@ -753,7 +759,7 @@ fn definitions_in(dir: &Path, cache: &PnpmWorkspaceCache) -> Vec<Arc<PnpmWorkspa
             match (cache.get_or_parse(&path, source), source) {
                 (Some(definition), _) => definition.is_definition().then_some(definition),
                 (None, CatalogSource::PnpmWorkspace) => Some(Arc::new(
-                    PnpmWorkspaceConfig::defective(ConfigDefect::Malformed, source),
+                    CatalogDefinition::defective(ConfigDefect::Malformed, source),
                 )),
                 (None, CatalogSource::YarnRc | CatalogSource::PackageJson) => None,
             }
@@ -765,8 +771,8 @@ fn definitions_in(dir: &Path, cache: &PnpmWorkspaceCache) -> Vec<Arc<PnpmWorkspa
 /// candidate whose lock file sits in `dir`, else the first by precedence (pnpm, Yarn, Bun).
 fn choose_definition(
     dir: &Path,
-    candidates: Vec<Arc<PnpmWorkspaceConfig>>,
-) -> Option<Arc<PnpmWorkspaceConfig>> {
+    candidates: Vec<Arc<CatalogDefinition>>,
+) -> Option<Arc<CatalogDefinition>> {
     let owned = candidates.iter().position(|definition| {
         definition
             .source
@@ -782,8 +788,8 @@ fn choose_definition(
 /// (spec 106 FR-001), matching the single-root-per-tree design of every supported manager.
 fn find_definition(
     manifest_dir: &Path,
-    cache: &PnpmWorkspaceCache,
-) -> Option<Arc<PnpmWorkspaceConfig>> {
+    cache: &CatalogDefinitionCache,
+) -> Option<Arc<CatalogDefinition>> {
     deps_core::fs_probe::config_ancestors(manifest_dir)
         .find_map(|dir| choose_definition(dir, definitions_in(dir, cache)))
 }
@@ -795,25 +801,25 @@ fn find_definition(
 /// `None` means there is nothing to resolve against — no `manifest_dir` at all (e.g. a
 /// non-`file:` manifest URI), or no ancestor definition found. A definition file that was found
 /// but is unreadable (vanished between discovery and read, or is not a regular file) instead
-/// comes back as a defective [`PnpmWorkspaceConfig`] carrying [`ConfigDefect::Malformed`], not
+/// comes back as a defective [`CatalogDefinition`] carrying [`ConfigDefect::Malformed`], not
 /// `None` — [`apply`] treats both `None` and a defective config as an unresolved outcome, but
 /// keeping them distinct here matches [`deps_core::MtimeFileCache::get_or_parse`]'s own contract.
 ///
 /// # Examples
 ///
 /// ```
-/// use deps_npm::catalog::{PnpmWorkspaceCache, load};
+/// use deps_npm::catalog::{CatalogDefinitionCache, load};
 /// use std::path::Path;
 ///
-/// let cache = PnpmWorkspaceCache::new();
+/// let cache = CatalogDefinitionCache::new();
 /// assert!(load(Some(Path::new("/nonexistent/workspace")), &cache).is_none());
 /// assert!(load(None, &cache).is_none());
 /// ```
 #[must_use]
 pub fn load(
     manifest_dir: Option<&Path>,
-    cache: &PnpmWorkspaceCache,
-) -> Option<Arc<PnpmWorkspaceConfig>> {
+    cache: &CatalogDefinitionCache,
+) -> Option<Arc<CatalogDefinition>> {
     find_definition(manifest_dir?, cache)
 }
 
@@ -832,7 +838,7 @@ pub fn load(
 /// unresolved here too. No user story covers it and it is not a regression (today's
 /// pre-feature behavior is identical); see `docs/ECOSYSTEM_GUIDE.md`'s pnpm Catalogs "Known
 /// limitations".
-pub fn apply(deps: &mut [NpmDependency], config: Option<&PnpmWorkspaceConfig>) {
+pub fn apply(deps: &mut [NpmDependency], config: Option<&CatalogDefinition>) {
     for dep in deps {
         let NpmDependencyOrigin::Manifest { catalog_ref, .. } = &mut dep.origin else {
             continue;
@@ -898,7 +904,7 @@ mod tests {
             root.path(),
             "catalogs:\n  legacy:\n    react: \"^16.0.0\"\n",
         );
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:legacy")];
@@ -921,7 +927,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react:\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -945,7 +951,7 @@ mod tests {
             content.push_str(filler);
         }
         workspace(root.path(), &content);
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -962,7 +968,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  vue: ^3.0.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -976,7 +982,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalogs:\n  default:\n    react: ^18.0.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:"), dep("react", "catalog:default")];
@@ -1063,7 +1069,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1085,7 +1091,7 @@ mod tests {
             root.path(),
             "catalog:\n  react: ^18.3.0\ncatalogs:\n  react17:\n    react: ^17.0.2\n",
         );
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:react17")];
@@ -1100,7 +1106,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:default")];
@@ -1115,7 +1121,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalogs:\n  default:\n    react: ^18.3.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1130,7 +1136,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("left-pad", "catalog:")];
@@ -1157,7 +1163,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:react17")];
@@ -1175,7 +1181,7 @@ mod tests {
         // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("left-pad", "catalog:missing-entry")];
@@ -1192,7 +1198,7 @@ mod tests {
     fn test_apply_no_manifest_dir_is_no_workspace_file() {
         // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
         let _guard = deps_core::fs_probe::snapshot_guard();
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(None, &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1211,7 +1217,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "packages:\n  - packages/*\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1232,7 +1238,7 @@ mod tests {
             root.path(),
             "catalog:\n  react: ^18.3.0\ncatalogs:\n  default:\n    react: ^18.3.0\n  react17:\n    react: ^17.0.2\n",
         );
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:"), dep("react", "catalog:react17")];
@@ -1253,7 +1259,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog: \"not-a-map\"\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1273,7 +1279,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalogs:\n  - a\n  - b\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:x")];
@@ -1296,7 +1302,7 @@ mod tests {
             root.path(),
             "catalog:\ncatalogs:\n  default:\n    react: ^18.3.0\n",
         );
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1313,7 +1319,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog: [unterminated\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1332,7 +1338,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react:\n    version: \"^18\"\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1362,7 +1368,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: 1.2\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1385,7 +1391,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  left-pad: \"~*\"\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("left-pad", "catalog:")];
@@ -1411,7 +1417,7 @@ mod tests {
             root.path(),
             &format!("catalog:\n  react: \"{oversized}\"\n"),
         );
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1441,7 +1447,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let at_cap = "x".repeat(deps_core::lsp_helpers::MAX_REQUIREMENT_LEN);
         workspace(root.path(), &format!("catalog:\n  react: \"{at_cap}\"\n"));
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1473,7 +1479,7 @@ mod tests {
             root.path(),
             &format!("catalog:\n  react: \"{at_cap_valid}\"\n"),
         );
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1492,7 +1498,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  left-pad: \"workspace:*\"\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("left-pad", "catalog:")];
@@ -1526,7 +1532,7 @@ mod tests {
         let pkg_dir = nested.join("packages").join("app");
         std::fs::create_dir_all(&pkg_dir).unwrap();
 
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(&pkg_dir), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1541,7 +1547,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("express", "^4.18.2")];
@@ -1560,7 +1566,7 @@ mod tests {
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("pnpm-workspace.yaml")).unwrap();
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1584,7 +1590,7 @@ mod tests {
             content.push_str(&format!("l{i}:\n"));
         }
         workspace(root.path(), &content);
-        let cache = PnpmWorkspaceCache::new();
+        let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
 
         let mut deps = vec![dep("react", "catalog:")];
@@ -1902,7 +1908,7 @@ mod tests {
 
         let _guard = deps_core::fs_probe::snapshot_guard();
         let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let found = load(Some(&current), &PnpmWorkspaceCache::new());
+        let found = load(Some(&current), &CatalogDefinitionCache::new());
         let (stats_after, _) = deps_core::fs_probe::snapshot();
 
         assert!(found.is_none());

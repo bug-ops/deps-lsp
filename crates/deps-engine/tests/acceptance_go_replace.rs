@@ -58,7 +58,7 @@ fn parse_with_env(content: &str, env: &MapEnv) -> (tempfile::TempDir, Url, GoPar
     );
     let dir = tempfile::tempdir().unwrap();
     let uri = Url::from_file_path(dir.path().join("go.mod")).unwrap();
-    let result = parse_go_mod_with_context(content, &uri, &ctx).unwrap();
+    let result = parse_go_mod_with_context(content, &uri, &ctx);
     (dir, uri, result)
 }
 

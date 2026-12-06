@@ -5,6 +5,31 @@ use deps_core::position::Range;
 
 use crate::scm::{SwiftOrigin, SwiftRequirementForm};
 
+/// A repository URL exactly as `Package.swift` writes it, including scp-like `git@host:path`
+/// forms that are not valid URLs. Its `Debug` output redacts credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RepositoryUrl(String);
+
+impl RepositoryUrl {
+    /// The URL as written. May carry a credential; never log it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<T: Into<String>> From<T> for RepositoryUrl {
+    fn from(url: T) -> Self {
+        Self(url.into())
+    }
+}
+
+impl std::fmt::Debug for RepositoryUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        deps_core::redact::url_for_tracing(&self.0).fmt(f)
+    }
+}
+
 /// Parsed dependency from Package.swift with position tracking.
 ///
 /// Package names use `owner/repo` format derived from the Git URL.
@@ -31,9 +56,9 @@ pub struct SwiftDependency {
     /// `None` for branch/revision/path deps, which have no `version_range` to guard.
     #[raw]
     pub version_literal: Option<String>,
-    /// Original Git URL from Package.swift; empty for `id:` and `path:` deps
-    #[redact(url)]
-    pub url: String,
+    /// Repository URL as written in Package.swift; `None` for `id:` and `path:` deps
+    #[raw]
+    pub url: Option<RepositoryUrl>,
     /// Dependency source (registry, git, or path)
     #[raw]
     pub source: DependencySource,
@@ -175,7 +200,7 @@ impl deps_core::lsp_helpers::ProbeDependency for SwiftDependency {
             version_req: None,
             version_range: None,
             version_literal: None,
-            url: String::new(),
+            url: None,
             source,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -202,7 +227,7 @@ mod tests {
             version_req: Some(">=2.0.0, <3.0.0".into()),
             version_range: Some(Range::new(Position::new(0, 20), Position::new(0, 27))),
             version_literal: Some("2.0.0".into()),
-            url: "https://github.com/apple/swift-nio.git".into(),
+            url: Some("https://github.com/apple/swift-nio.git".into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -225,7 +250,7 @@ mod tests {
             version_req: None,
             version_range: None,
             version_literal: None,
-            url: deps_core::conformance::CREDENTIAL_PROBE_URL.into(),
+            url: Some(deps_core::conformance::CREDENTIAL_PROBE_URL.into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -242,13 +267,13 @@ mod tests {
             version_req: None,
             version_range: None,
             version_literal: None,
-            url: "git@github.com:apple/swift-nio.git".into(),
+            url: Some("git@github.com:apple/swift-nio.git".into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
         };
         let rendered = format!("{dep:?}");
-        assert!(rendered.contains(r#"url: "***@github.com:***/swift-nio.git""#));
+        assert!(rendered.contains(r#"url: Some("***@github.com:***/swift-nio.git")"#));
     }
 
     #[test]

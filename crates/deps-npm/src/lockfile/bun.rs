@@ -471,10 +471,7 @@ pub(super) fn parse_bun_lock(content: &str) -> Result<ResolvedPackages> {
                 ResolvedPackage::new(
                     name.clone(),
                     version.clone(),
-                    ResolvedSource::Registry {
-                        url: String::new(),
-                        checksum: String::new(),
-                    },
+                    ResolvedSource::Registry { url: String::new() },
                 )
                 .with_placement(placement),
             );
@@ -738,7 +735,7 @@ mod tests {
         let packages = parse(V2);
         assert_matches!(
             &packages.get("etag").unwrap().source,
-            ResolvedSource::Registry { url, checksum } if url.is_empty() && checksum.is_empty()
+            ResolvedSource::Registry { url } if url.is_empty()
         );
     }
 

@@ -11,7 +11,7 @@ use crate::parser::url_to_identity;
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -93,17 +93,9 @@ impl LockFileProvider for SwiftLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing Package.resolved: {}", lockfile_path.display());
-
             let packages =
-                read_and_parse_lockfile(lockfile_path, "Package.resolved", parse_package_resolved)
+                read_and_parse_packages(lockfile_path, "Package.resolved", parse_package_resolved)
                     .await?;
-
-            tracing::info!(
-                "Parsed Package.resolved: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
 
             Ok(packages)
         })
@@ -113,10 +105,10 @@ impl LockFileProvider for SwiftLockParser {
 /// Parses `Package.resolved` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`SwiftLockParser::parse_lockfile`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_package_resolved(content: String) -> Result<ResolvedPackages> {
     let lock_data: PackageResolved = deps_core::parse_json_checked(content.as_bytes())
-        .map_err(|e| DepsError::parse_error("Package.resolved", &e))?;
+        .map_err(|e| DepsError::parse_error_of_kind("Package.resolved", e.kind(), &e))?;
 
     let mut packages = ResolvedPackages::new();
 
@@ -137,7 +129,10 @@ fn parse_package_resolved(content: String) -> Result<ResolvedPackages> {
                         version,
                         ResolvedSource::Git {
                             url: pin.repository_url,
-                            rev: pin.state.revision.unwrap_or_default(),
+                            rev: pin
+                                .state
+                                .revision
+                                .and_then(deps_core::lockfile::GitRev::new),
                         },
                     ));
                 }
@@ -168,7 +163,10 @@ fn parse_package_resolved(content: String) -> Result<ResolvedPackages> {
                         url_to_identity(&pin.location).unwrap_or(pin.identity),
                         ResolvedSource::Git {
                             url: pin.location,
-                            rev: pin.state.revision.unwrap_or_default(),
+                            rev: pin
+                                .state
+                                .revision
+                                .and_then(deps_core::lockfile::GitRev::new),
                         },
                     ),
                 };
@@ -540,8 +538,7 @@ mod tests {
         let manifest = crate::parser::parse_package_swift(
             r#".package(id: "mona.LinkedList", from: "1.0.0")"#,
             &deps_core::test_util::test_uri("/test/Package.swift"),
-        )
-        .unwrap();
+        );
         let key =
             crate::formatter::SwiftFormatter.normalize_package_name(&manifest.dependencies[0].name);
         assert_eq!(resolved.version(key.as_str()), Some("1.2.0"));
