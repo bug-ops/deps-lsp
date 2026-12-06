@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
-- **deps-pypi**: alternate indexes that serve only PEP 503 HTML are read through an HTML fallback; a non-index HTML page halts the chain instead of falling through to pypi.org (#PR)
+- **deps-pypi**: alternate indexes that serve only PEP 503 HTML are read through an HTML fallback; a non-index HTML page halts the chain instead of falling through to pypi.org (#2353)
 - **deps-npm**: resolve `catalog:` references in top-level `overrides` and `resolutions` of any `package.json` (#2341)
 - **deps-lsp**: outdated diagnostics on Maven property and NuGet entity versions say why the version cannot be rewritten (#2341)
 - **deps-pypi, deps-core, deps-cli, deps-lsp**: surface PEP 792 `quarantined` project status as a non-suppressible `Error` diagnostic (`quarantined-package`), `### Quarantined` hover section, SARIF rule, and default `deps-cli check` gate, including when `versions` is empty or resolution fails (#2324)
@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
-- **deps-lsp, deps-npm, deps-core**: fs_probe-touching tests hold the snapshot guard, so the threaded fs_probe race check no longer flakes (#PR)
-- **deps-cli, deps-pypi**: tests for alternate-index rendering, empty and single-finding report snapshots, partially-warm offline cache and flag-over-config overrides (#PR)
+- **deps-lsp, deps-npm, deps-core**: fs_probe-touching tests hold the snapshot guard, so the threaded fs_probe race check no longer flakes (#2353)
+- **deps-cli, deps-pypi**: tests for alternate-index rendering, empty and single-finding report snapshots, partially-warm offline cache and flag-over-config overrides (#2353)
 - **deps-nuget**: unconditional `PackageReference Remove` demotes earlier same-file entries, nested `<Version>` is ignored, item tag and `Version` names match case-insensitively, repeated conditional `Update` is linear (#2341)
 - **deps-nuget**: deprecation of the latest stable is found behind many pre-releases, hover reuses the registration walk, replacement ids are validated and trusted by feed identity (#2341)
 - **deps-core, deps-gitlab-ci, deps-github-actions, deps-dart**: invalid entries no longer consume the dependency budget, unlocatable `uses:`/`repo:` values report a notice, GitLab component releases use shared tag ordering (#2341)
