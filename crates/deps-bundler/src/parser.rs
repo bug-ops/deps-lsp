@@ -3,7 +3,7 @@
 //! Parses Gemfile files using regex-based line parsing to extract dependencies
 //! with precise LSP positions.
 
-use crate::types::{BundlerDependency, DependencyGroup, DependencySource};
+use crate::types::{BundlerDependency, DependencyGroup, DependencySource, SourceScope};
 use deps_core::Result;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::position::Range;
@@ -911,7 +911,7 @@ fn finalize_pending_gem(
     let scan = OptionScan::new(&joined, pending.is_paren_call);
     let group =
         extract_group(&scan).unwrap_or_else(|| block_group.unwrap_or(DependencyGroup::Default));
-    let source = extract_source(&scan, gemfile_source_url, block_source_url);
+    let (source, source_scope) = extract_source(&scan, gemfile_source_url, block_source_url);
     let platforms = extract_platforms(&scan);
     let require = extract_require(&scan);
 
@@ -925,6 +925,7 @@ fn finalize_pending_gem(
         source,
         platforms,
         require,
+        source_scope,
     }
 }
 
@@ -1170,7 +1171,8 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
             let group = extract_group(&scan)
                 .unwrap_or_else(|| blocks.current_group().unwrap_or(DependencyGroup::Default));
 
-            let source = extract_source(&scan, source_url.as_deref(), blocks.current_source());
+            let (source, source_scope) =
+                extract_source(&scan, source_url.as_deref(), blocks.current_source());
 
             let platforms = extract_platforms(&scan);
             let require = extract_require(&scan);
@@ -1185,6 +1187,7 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
                 source,
                 platforms,
                 require,
+                source_scope,
             }));
         }
     }
@@ -1785,36 +1788,48 @@ fn extract_source(
     scan: &OptionScan<'_>,
     gemfile_source_url: Option<&str>,
     block_source_url: Option<&SourceBlockUrl>,
-) -> DependencySource {
+) -> (DependencySource, SourceScope) {
     if let Some(value) = option_string_value(scan, &GIT_OPTION) {
-        return DependencySource::Git {
-            url: value.to_string(),
-            rev: None,
-        };
+        return (
+            DependencySource::Git {
+                url: value.to_string(),
+                rev: None,
+            },
+            SourceScope::File,
+        );
     }
 
     if let Some(value) = option_string_value(scan, &GITHUB_OPTION) {
-        return DependencySource::Git {
-            url: format!("https://github.com/{value}"),
-            rev: None,
-        };
+        return (
+            DependencySource::Git {
+                url: format!("https://github.com/{value}"),
+                rev: None,
+            },
+            SourceScope::File,
+        );
     }
 
     if let Some(value) = option_string_value(scan, &PATH_OPTION) {
-        return DependencySource::Path {
-            path: value.to_string(),
-        };
+        return (
+            DependencySource::Path {
+                path: value.to_string(),
+            },
+            SourceScope::File,
+        );
     }
 
     if let Some(value) = option_string_value(scan, &SOURCE_OPTION) {
-        return classify_registry_url(value);
+        return (classify_registry_url(value), SourceScope::File);
     }
 
     if let Some(url) = block_source_url {
-        return classify_registry_url(url.as_str());
+        return (classify_registry_url(url.as_str()), SourceScope::Block);
     }
 
-    gemfile_source_url.map_or(DependencySource::Registry, classify_registry_url)
+    (
+        gemfile_source_url.map_or(DependencySource::Registry, classify_registry_url),
+        SourceScope::File,
+    )
 }
 
 /// Scans `scan`'s text — every accumulated line already joined by [`joined_lines`] (so a value

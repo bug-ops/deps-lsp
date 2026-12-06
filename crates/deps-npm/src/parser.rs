@@ -338,6 +338,31 @@ pub(crate) fn resolve_dependency_sources(
     }
 }
 
+/// Whether a plain dependency specifier is an npm dist-tag (`latest`, `next`, `beta`, ...).
+///
+/// npm treats a specifier that is not a valid range but is URL-safe as a tag; a tag floats with
+/// the registry, so the caller gives it the existence-wildcard treatment (#2373) instead of
+/// comparing it against the registry `latest`. Anything with a protocol, path or whitespace is
+/// excluded by the character set. A specifier starting with a digit (or `v` and a digit) is a
+/// mistyped version such as `1.2.3.4`, not a tag, and is left for the version checks.
+fn is_dist_tag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let version_like = match bytes {
+        [first, ..] if first.is_ascii_digit() => true,
+        [b'v' | b'V', second, ..] => second.is_ascii_digit(),
+        _ => false,
+    };
+    !value.is_empty()
+        && !version_like
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && matches!(
+            crate::formatter::parse_range_safe(value),
+            Err(crate::RangeParseError::Malformed(_) | crate::RangeParseError::Panicked)
+        )
+}
+
 /// Parses a single dependency section and extracts positions.
 ///
 /// `positions` is this section's own direct properties, pre-indexed by name (see
@@ -368,6 +393,7 @@ fn parse_dependency_section(
 
         let (package, version_req) = match parse_npm_alias(version_req) {
             Some(alias) => (Some(alias.package.into()), alias.version_req),
+            None if is_dist_tag(version_req) => (None, "*".to_string()),
             None => (None, version_req.to_string()),
         };
 
@@ -1469,6 +1495,52 @@ mod tests {
                 dep.name.as_str()
             );
         }
+    }
+
+    /// #2373: a plain dist-tag specifier floats with the registry, so it is an existence
+    /// wildcard (never outdated, never rewritten) like the alias form.
+    #[test]
+    fn test_is_dist_tag_rejects_version_like_typos() {
+        for tag in ["latest", "next", "beta", "rc-1", "canary.x_y"] {
+            assert!(is_dist_tag(tag), "{tag}");
+        }
+        for not_tag in ["1.2.3.4", "1.0.0.beta", "v1.2.3.4", "", "x", "*", "a b"] {
+            assert!(!is_dist_tag(not_tag), "{not_tag}");
+        }
+    }
+
+    #[test]
+    fn test_parse_dist_tag_specifier_is_existence_wildcard() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
+        let json = r#"{
+  "dependencies": {
+    "typescript": "next",
+    "react": "latest",
+    "vue": "beta",
+    "svelte": "canary-1.x_y",
+    "lodash": "x",
+    "chalk": "4",
+    "left": "https://example.com/a.tgz",
+    "wk": "workspace:*"
+  }
+}"#;
+
+        let result = parse_package_json(json, &test_uri()).unwrap();
+        let req = |name: &str| {
+            result
+                .dependencies
+                .iter()
+                .find(|d| d.name == name)
+                .and_then(|d| d.version_req.clone())
+                .map(|r| r.as_str().to_string())
+        };
+        for tag in ["typescript", "react", "vue", "svelte"] {
+            assert_eq!(req(tag).as_deref(), Some("*"), "{tag}");
+        }
+        assert_eq!(req("lodash").as_deref(), Some("x"));
+        assert_eq!(req("chalk").as_deref(), Some("4"));
+        assert_eq!(req("left").as_deref(), Some("https://example.com/a.tgz"));
+        assert_eq!(req("wk").as_deref(), Some("workspace:*"));
     }
 
     /// Critique M2: a dist-tag alias (`"npm:react@beta"`) is legal npm syntax but not a

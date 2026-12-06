@@ -4,7 +4,7 @@
 //! source positions for LSP operations. Platform packages (php, ext-*, lib-*)
 //! are filtered out as they are not Packagist packages.
 
-use crate::types::{ComposerDependency, ComposerSection};
+use crate::types::{ComposerDependency, ComposerSection, PackagistReplacement};
 use deps_core::Result;
 use deps_core::json_ast::{JsonAst, JsonSection};
 use deps_core::json_helpers::{
@@ -359,10 +359,10 @@ fn parse_composer_json_inner(content: &str, uri: &Url) -> Result<(ComposerParseR
         }
     }
 
-    let (repositories, packagist_disabled) = parse_repositories(&root);
+    let (repositories, packagist_replacement) = parse_repositories(&root);
     let has_bare_repo = has_bare_non_registry_repository(&repositories);
-    if !repositories.is_empty() || packagist_disabled {
-        classify_repositories(&mut dependencies, &repositories, packagist_disabled);
+    if !repositories.is_empty() || packagist_replacement.is_some() {
+        classify_repositories(&mut dependencies, &repositories, packagist_replacement);
     }
 
     let minimum_stability = match root.get("minimum-stability") {
@@ -450,6 +450,7 @@ fn parse_section(
             version_range,
             section,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         }));
     }
 
@@ -519,32 +520,73 @@ impl ComposerRepositoryKind {
     }
 }
 
+/// Keys Composer accepts for disabling the default Packagist repository.
+const PACKAGIST_KEYS: [&str; 2] = ["packagist.org", "packagist"];
+
 /// Parses the manifest-level `repositories` declaration (array or Composer 2's
 /// object-map-by-label form — both carry the same per-entry shape) into the repositories
-/// this parser can classify against, plus whether any entry disables the implicit
-/// `packagist.org` fallback (`{"packagist.org": false}`, critic S3) — Composer's documented
-/// way to opt every otherwise-unmatched dependency out of the public registry entirely.
-fn parse_repositories(root: &Value) -> (Vec<ComposerRepository>, bool) {
+/// this parser can classify against, plus what replaces the implicit `packagist.org` fallback
+/// (critic S3) — Composer's documented way to opt every otherwise-unmatched dependency out of
+/// the public registry entirely.
+///
+/// Packagist counts as disabled by a `{"packagist.org": false}` or `{"packagist": false}`
+/// entry (array form), or by either key set to `false` on the `repositories` object itself
+/// (object-map form, #2376). The second element is:
+/// - `None` when Packagist is not disabled;
+/// - `Some(PackagistReplacement::Mirror)` when it is disabled and a registry-shaped repository
+///   (`composer`, `pear`, ...) remains to serve the packages (#2377);
+/// - `Some(PackagistReplacement::RepositoriesOnly)` when only `vcs`/`path`/`artifact`/`package`
+///   repositories remain.
+fn parse_repositories(root: &Value) -> (Vec<ComposerRepository>, Option<PackagistReplacement>) {
     let Some(repositories) = root.get("repositories") else {
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     };
     let entries: Vec<&Value> = match repositories {
         Value::Array(entries) => entries.iter().collect(),
         Value::Object(entries) => entries.values().collect(),
-        _ => return (Vec::new(), false),
+        _ => return (Vec::new(), None),
     };
-    let packagist_disabled = entries.iter().any(|entry| {
-        entry
-            .as_object()
-            .and_then(|obj| obj.get("packagist.org"))
-            .and_then(Value::as_bool)
-            == Some(false)
+    let disables_packagist = |obj: &serde_json::Map<String, Value>| {
+        PACKAGIST_KEYS
+            .iter()
+            .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(false))
+    };
+    let packagist_disabled = repositories.as_object().is_some_and(disables_packagist)
+        || entries
+            .iter()
+            .any(|entry| entry.as_object().is_some_and(disables_packagist));
+    let has_registry_repository = entries.iter().any(|entry| is_registry_shaped_entry(entry));
+    let replacement = packagist_disabled.then_some(if has_registry_repository {
+        PackagistReplacement::Mirror
+    } else {
+        PackagistReplacement::RepositoriesOnly
     });
     let repos = entries
         .into_iter()
         .filter_map(parse_repository_entry)
         .collect();
-    (repos, packagist_disabled)
+    (repos, replacement)
+}
+
+/// Whether `entry` is a repository of a registry-shaped type (`composer`, `pear`, ...), i.e.
+/// one this parser leaves unclassified because it can serve any package name.
+fn is_registry_shaped_entry(entry: &Value) -> bool {
+    entry
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            !matches!(kind, "package" | "path" | "artifact") && repository_kind(kind).is_none()
+        })
+}
+
+fn repository_kind(kind: &str) -> Option<ComposerRepositoryKind> {
+    match kind {
+        "vcs" | "github" | "gitlab" | "bitbucket" | "git" | "hg" | "fossil" | "perforce"
+        | "svn" => Some(ComposerRepositoryKind::Vcs),
+        "path" => Some(ComposerRepositoryKind::Path),
+        "artifact" => Some(ComposerRepositoryKind::Artifact),
+        _ => None,
+    }
 }
 
 fn parse_repository_entry(entry: &Value) -> Option<ComposerRepository> {
@@ -552,13 +594,7 @@ fn parse_repository_entry(entry: &Value) -> Option<ComposerRepository> {
     match obj.get("type").and_then(Value::as_str)? {
         "package" => parse_package_repository_entry(obj),
         kind_str => {
-            let kind = match kind_str {
-                "vcs" | "github" | "gitlab" | "bitbucket" | "git" | "hg" | "fossil"
-                | "perforce" | "svn" => ComposerRepositoryKind::Vcs,
-                "path" => ComposerRepositoryKind::Path,
-                "artifact" => ComposerRepositoryKind::Artifact,
-                _ => return None,
-            };
+            let kind = repository_kind(kind_str)?;
             let url = obj.get("url").and_then(Value::as_str)?.to_string();
             let only = obj.get("only").and_then(Value::as_array).map(|values| {
                 values
@@ -611,7 +647,7 @@ fn parse_package_repository_entry(
 fn classify_repositories(
     dependencies: &mut [ComposerDependency],
     repositories: &[ComposerRepository],
-    packagist_disabled: bool,
+    packagist_replacement: Option<PackagistReplacement>,
 ) {
     for repo in repositories {
         for dep in &mut *dependencies {
@@ -636,9 +672,10 @@ fn classify_repositories(
         }
     }
 
-    if packagist_disabled {
+    if let Some(replacement) = packagist_replacement {
         for dep in &mut *dependencies {
             if matches!(dep.source, deps_core::parser::DependencySource::Registry) {
+                dep.packagist_replacement = Some(replacement);
                 // `url` normally names a real index this LSP has (or could) resolve against;
                 // there is none here — `packagist.org` is disabled outright, not pointed
                 // elsewhere — so this is the host name being disabled, not a resolvable URL.
@@ -1175,6 +1212,30 @@ mod tests {
             console.source,
             deps_core::parser::DependencySource::Registry
         );
+    }
+
+    /// #2376: the object-map form (`composer config repo.packagist false`) disables Packagist too.
+    #[test]
+    fn test_packagist_disabled_in_object_map_form() {
+        for key in ["packagist.org", "packagist"] {
+            let json = format!(
+                r#"{{
+  "repositories": {{ "{key}": false, "corp": {{ "type": "composer", "url": "https://repo.corp.example" }} }},
+  "require": {{ "acme/internal": "^1.0" }}
+}}"#
+            );
+            let result = parse_composer_json(&json, &test_uri()).unwrap();
+            let dep = result
+                .dependencies
+                .iter()
+                .find(|d| d.name == "acme/internal")
+                .unwrap();
+            assert_ne!(
+                dep.source,
+                deps_core::parser::DependencySource::Registry,
+                "key {key} must disable the Packagist fallback"
+            );
+        }
     }
 
     /// Critic S3: `{"packagist.org": false}` disables the implicit public-registry fallback

@@ -29,4 +29,6 @@ pub use lockfile::ComposerLockParser;
 pub use lockfile::fuzz_parse_composer_lock;
 pub use parser::{ComposerParseResult, parse_composer_json};
 pub use registry::{DEFAULT_REGISTRY_BASES, PackagistRegistry, package_url};
-pub use types::{ComposerDependency, ComposerPackage, ComposerSection, ComposerVersion};
+pub use types::{
+    ComposerDependency, ComposerPackage, ComposerSection, ComposerVersion, PackagistReplacement,
+};

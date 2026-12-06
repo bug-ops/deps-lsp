@@ -29,6 +29,22 @@ pub struct BundlerDependency {
     pub platforms: Vec<String>,
     /// The `require:` argument, if the gem specifies a custom require path.
     pub require: Option<String>,
+    /// How [`Self::source`] was declared; tells a private `source ... do` block from a mirror.
+    pub source_scope: SourceScope,
+}
+
+/// Where a gem's [`DependencySource`] came from in the `Gemfile`.
+///
+/// Only a [`DependencySource::CustomRegistry`] gem is told apart by it: a top-level or
+/// per-gem `source` replaces rubygems.org (a mirror), while a `source "..." do` block is the
+/// documented way to pull specific gems from a private server (#2377).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceScope {
+    /// A file-level `source` line, an inline `source:` option, or the implicit default.
+    #[default]
+    File,
+    /// An enclosing `source "..." do ... end` block.
+    Block,
 }
 
 pub use deps_core::parser::DependencySource;
@@ -221,6 +237,7 @@ impl deps_core::lsp_helpers::ProbeDependency for BundlerDependency {
             source,
             platforms: Vec::new(),
             require: None,
+            source_scope: SourceScope::default(),
         }
     }
 
@@ -246,6 +263,7 @@ mod tests {
             source,
             platforms: vec![],
             require: None,
+            source_scope: SourceScope::default(),
         }
     }
 
@@ -332,6 +350,7 @@ mod tests {
             source: DependencySource::Registry,
             platforms: vec![],
             require: None,
+            source_scope: SourceScope::default(),
         };
 
         assert_eq!(dep.name(), "rails");
@@ -440,6 +459,7 @@ mod tests {
             source: DependencySource::Registry,
             platforms: vec![],
             require: None,
+            source_scope: SourceScope::default(),
         };
 
         assert_eq!(dep.name(), "test");

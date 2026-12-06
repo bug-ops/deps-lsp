@@ -1,4 +1,4 @@
-//! #1917 opt-in guard: only npm, Deno, Go, PyPI and NuGet may route a non-public registry as an
+//! #1917 opt-in guard: only npm, Deno, Go, PyPI, NuGet, Bundler and Composer may route a non-public registry as an
 //! unverified mirror, and each opting-in ecosystem must map to an OSV ecosystem.
 //!
 //! Cross-ecosystem behavioral checks run against every registered ecosystem's own typed
@@ -6,8 +6,9 @@
 //! `Ecosystem::probe_route_non_public_routes`, fed real dependencies built through
 //! `ProbeDependency` (#1977, #1999):
 //!
-//! - a `CustomRegistry` source (a route every hop of which was rejected) is reported as an
-//!   unverified mirror by Go alone, so a new ecosystem silently opting in fails the test;
+//! - a `CustomRegistry` source (a route every hop of which was rejected, or a Bundler
+//!   mirror replacing the public registry, #2377) is reported as an unverified mirror by Go
+//!   and Bundler alone, so a new ecosystem silently opting in fails the test;
 //! - an `AlternateRegistry { mirrors_public_registry: false }` source (GitLab includes, Swift
 //!   swizzled sources, Cargo alias registries, NuGet feeds, ...) stays
 //!   [`NonPublicRoute::Private`] in every ecosystem.
@@ -95,6 +96,8 @@ fn the_derived_unverified_mirror_opt_ins_are_exactly_the_known_set_and_map_to_os
             EcosystemId::Npm,
             EcosystemId::Pypi,
             EcosystemId::Go,
+            EcosystemId::Bundler,
+            EcosystemId::Composer,
             EcosystemId::NuGet,
             EcosystemId::Deno,
         ]
@@ -108,7 +111,7 @@ fn the_derived_unverified_mirror_opt_ins_are_exactly_the_known_set_and_map_to_os
 }
 
 #[test]
-fn only_go_reports_a_rejected_custom_registry_as_an_unverified_mirror() {
+fn only_go_and_bundler_report_a_custom_registry_as_an_unverified_mirror() {
     let source = custom_registry_source();
     let registry = registered_ecosystems();
     let opted_in: Vec<EcosystemId> = EcosystemId::ALL
@@ -116,7 +119,7 @@ fn only_go_reports_a_rejected_custom_registry_as_an_unverified_mirror() {
         .copied()
         .filter(|&id| route_for(&registry, id, &source) == NonPublicRoute::UnverifiedMirror)
         .collect();
-    assert_eq!(opted_in, [EcosystemId::Go]);
+    assert_eq!(opted_in, [EcosystemId::Go, EcosystemId::Bundler]);
 }
 
 #[test]

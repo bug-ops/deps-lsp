@@ -324,15 +324,17 @@ impl DependencyFormatter for PypiFormatter {
         position.character >= start_char && position.character <= end_char
     }
 
-    /// A dependency whose primary `index-url` or uv `default` index replaces public PyPI is an
-    /// unverified mirror; extras, public-containing chains and named sources stay silent
-    /// (#1947).
+    /// A dependency routed through any configured index (a replacing `index-url`, uv `default`,
+    /// an extra or supplemental index, a named source) is an unverified mirror whose skipped
+    /// OSV scan is reported (#1947, #2372); a dependency with no index route stays silent.
     fn non_public_route(&self, dep: &PypiDependency) -> NonPublicRoute {
         match dep.index_route() {
-            Some(PypiIndexRoute::ReplacesPublic) => NonPublicRoute::UnverifiedMirror,
-            Some(PypiIndexRoute::SupplementsPublic | PypiIndexRoute::NamedSource) | None => {
-                NonPublicRoute::Private
-            }
+            Some(
+                PypiIndexRoute::ReplacesPublic
+                | PypiIndexRoute::SupplementsPublic
+                | PypiIndexRoute::NamedSource,
+            ) => NonPublicRoute::UnverifiedMirror,
+            None => NonPublicRoute::Private,
         }
     }
 
@@ -1097,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn test_non_public_route_flags_only_replaced_public_index() {
+    fn test_non_public_route_flags_every_index_route() {
         use crate::types::{PypiDependencySection, PypiDependencySource};
         use deps_core::position::{Position, Range};
 
@@ -1126,9 +1128,12 @@ mod tests {
             ),
             (
                 Some(PypiIndexRoute::SupplementsPublic),
-                NonPublicRoute::Private,
+                NonPublicRoute::UnverifiedMirror,
             ),
-            (Some(PypiIndexRoute::NamedSource), NonPublicRoute::Private),
+            (
+                Some(PypiIndexRoute::NamedSource),
+                NonPublicRoute::UnverifiedMirror,
+            ),
             (None, NonPublicRoute::Private),
         ] {
             assert_eq!(formatter.non_public_route(&dep(route)), expected);

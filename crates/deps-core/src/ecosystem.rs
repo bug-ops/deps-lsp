@@ -864,6 +864,8 @@ pub enum IndirectVersion {
     Property,
     /// Written with XML character or entity references (`1&#46;2`).
     CharacterReferences,
+    /// Embedded in an alias specifier that wraps the version instead of being the version itself.
+    Alias,
 }
 
 impl IndirectVersion {
@@ -889,6 +891,9 @@ impl IndirectVersion {
             }
             Self::CharacterReferences => {
                 "no quick fix: the version is written with XML character references, edit it by hand"
+            }
+            Self::Alias => {
+                "no quick fix: the version is part of an alias specifier, edit it by hand"
             }
         }
     }

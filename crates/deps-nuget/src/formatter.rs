@@ -411,15 +411,15 @@ impl OsvNaming for NuGetFormatter {}
 impl DependencyFormatter for NuGetFormatter {
     type Dep = NuGetDependency;
 
-    /// A dependency on a plain feed chain that dropped nuget.org (`<clear/>` or
-    /// `<remove key="nuget.org"/>`) is an unverified mirror; chains that still reach nuget.org
-    /// and `<packageSourceMapping>` groups stay silent (#1947).
+    /// A dependency on a plain feed chain, whether it dropped nuget.org (`<clear/>`,
+    /// `<remove key="nuget.org"/>`) or merely adds a feed, is an unverified mirror whose skipped
+    /// OSV scan is reported (#1947, #2372); `<packageSourceMapping>` groups stay silent.
     fn non_public_route(&self, dep: &NuGetDependency) -> NonPublicRoute {
         match dep.feed_route() {
-            Some(NuGetFeedRoute::ReplacesPublic) => NonPublicRoute::UnverifiedMirror,
-            Some(NuGetFeedRoute::SupplementsPublic | NuGetFeedRoute::Mapped) | None => {
-                NonPublicRoute::Private
+            Some(NuGetFeedRoute::ReplacesPublic | NuGetFeedRoute::SupplementsPublic) => {
+                NonPublicRoute::UnverifiedMirror
             }
+            Some(NuGetFeedRoute::Mapped) | None => NonPublicRoute::Private,
         }
     }
 }
@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn test_non_public_route_flags_only_replaced_public_feed() {
+    fn test_non_public_route_flags_plain_feed_chains() {
         use deps_core::parser::DependencySource;
         use deps_core::position::Range;
 
@@ -1279,7 +1279,7 @@ mod tests {
             ),
             (
                 Some(NuGetFeedRoute::SupplementsPublic),
-                NonPublicRoute::Private,
+                NonPublicRoute::UnverifiedMirror,
             ),
             (Some(NuGetFeedRoute::Mapped), NonPublicRoute::Private),
             (None, NonPublicRoute::Private),

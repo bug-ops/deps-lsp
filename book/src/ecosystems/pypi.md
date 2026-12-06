@@ -126,6 +126,11 @@ rewritten as PEP 440 ranges. An `=2.19.0` pin keeps its spelling (`=3.1.4`).
 
 `Pipfile` strings are read the same way, so `"*"` is never outdated.
 
+The same rules apply when the requirement sits in an inline table, such as
+`requests = { version = "^2.19", extras = ["socks"] }` in Poetry or a `Pipfile` entry with a
+`version` key: the version is located in the file, so outdated and unsatisfiable findings are
+reported for it.
+
 ## Poetry Multiple Constraints
 
 Poetry lets one package carry different constraints for different environments:
@@ -192,17 +197,18 @@ uv's own lowest-priority, last-resort index — checked *after* every other decl
 uv index, replacing the implicit `pypi.org` slot, never checked first the way an
 explicit `--index-url` primary is.
 
-**Vulnerability scanning.** A dependency whose primary `--index-url` or uv `default = true`
-index replaces public PyPI and no hop of the chain is public is not sent to OSV, because the index
-cannot be verified as a mirror of PyPI. The skip is reported: `deps-cli check` prints the
-"vulnerability data not checked" stderr note and `--fail-on unchecked` fails the run. Extras-only
-chains, chains that still contain `pypi.org`, and uv indexes without `default = true` stay silent. A
-Poetry or uv named source whose URL is the public PyPI index is treated as plain PyPI and is scanned.
+**Vulnerability scanning.** A dependency routed through any configured index is not sent to OSV,
+because the index cannot be verified as a mirror of PyPI. This covers a primary `--index-url` or uv
+`default = true` index that replaces public PyPI, and also extras-only chains, supplemental sources,
+named sources and uv indexes without `default = true`. The skip is reported: `deps-cli check` prints
+the "vulnerability data not checked" stderr note and `--fail-on unchecked` fails the run. A
+dependency with no index route at all stays silent. A Poetry or uv named source whose URL is the
+public PyPI index is treated as plain PyPI and is scanned.
 
 **uv `first-index` limit.** uv's default `first-index` strategy consults a non-default index
-*before* PyPI, but a PyPI proxy declared without `default = true` is only an extra hop in the
-chain, so it stays silent: no vulnerability-skip note and no `--fail-on unchecked` failure. Declare
-the proxy with `default = true` to get the signal.
+*before* PyPI, and a PyPI proxy declared without `default = true` is only an extra hop in the
+chain. Such a dependency is reported like any other index route: the vulnerability-skip note
+appears and `--fail-on unchecked` fails the run.
 
 **Poetry named sources**: a dependency declaring `source = "<name>"` (Poetry) or a
 `[tool.uv.sources] <dep> = { index = "<name>" }` binding (uv) resolves directly
@@ -224,7 +230,10 @@ instance with anonymous read).
 **HTML-only indexes.** Self-hosted indexes (devpi, Artifactory, Azure Artifacts) often serve only
 the PEP 503 HTML Simple API, not the PEP 691 JSON one. Requests to a declared index send
 `Accept: application/vnd.pypi.simple.v1+json, text/html;q=0.1`, and the format of the response is
-detected from its body, so both kinds of index work. Yanked files (`data-yanked`) are honoured.
+detected from its body, so both kinds of index work. Yanked files (`data-yanked`) are honoured, and a project status declared through the PEP 792
+`<meta name="pypi:project-status">` tag (with the optional `pypi:project-status-reason`) is honoured
+too, so `deprecated`, `archived` and `quarantined` projects are reported as described in
+[Deprecated, Archived, and Quarantined Projects](#deprecated-archived-and-quarantined-projects).
 The public `pypi.org` lookup stays JSON-only.
 
 An HTML page counts as a package listing only when one of these holds:
@@ -253,6 +262,23 @@ coming from an unverifiable custom registry, so version lookups stop for it (hov
 hints show "not looked up"), the vulnerability scan is skipped, and `--fail-on unchecked` fails
 the run. Dependencies bound to a named source are unaffected.
 
+**Indexes that answer 403 for unknown packages.** Some indexes are plain S3-backed object stores
+that return `403` instead of `404` for a package they do not host. The PyTorch CPU index
+(`https://download.pytorch.org/whl/cpu`) is the common example. On a declared extra index or an
+explicit primary, a `403` whose body holds the S3 `<Code>AccessDenied</Code>` error document in its
+first 1 KiB is treated as "package not in this index", and the chain continues with the next hop.
+The public `pypi.org` lookup never treats a `403` as a miss. Every other failure halts the chain
+without falling through to `pypi.org`: any other `403` (empty body, a different body, or the marker
+only after the first 1 KiB), `401`, 5xx responses, timeouts and transport errors.
+
+**Residual risk for private S3 indexes.** S3 returns the same `AccessDenied` document when a bucket
+policy (for example an IP or VPC condition) rejects the request, and `deps-lsp` cannot tell that
+apart from "no such project". A private S3-backed index declared as `--extra-index-url` and
+queried from outside its network (a developer off the VPN, say) therefore counts as a miss, and
+with no explicit `--index-url` the package name is then sent to `pypi.org`. Do not declare such an
+index as an extra: set it as the explicit `--index-url`, which replaces `pypi.org` instead of
+leaving it as a later hop.
+
 **Availability trade-off of the security fix above**: a genuine transport error
 (timeout, 5xx, connection refused) on any hop — including a declared extra that
 happens to be hop 0 in the no-explicit-primary case — halts resolution for that
@@ -265,7 +291,8 @@ affected package's name to `pypi.org` precisely when the private index is merely
 unreachable — the same disclosure the resolution-order rule above exists to
 prevent. A distinguishable log message ("extra index unreachable — resolution
 halted, not falling back to pypi.org") accompanies this case so it can be told
-apart from a genuinely missing package.
+apart from a genuinely missing package. The warning names the cause: a transport error, an HTTP
+status error, or a response that is not a recognized index page.
 
 **Reachability policy**: governed by the same `registries.workspace_registries`
 setting documented in [Cargo](cargo.md#customprivate-registries), including its

@@ -69,6 +69,8 @@ related:
 > Full critic findings: `.local/handoff/2026-09-02T21-55-03-critic.md`.
 > **r1 (2026-09-02)** — initial plan, superseded above.
 >
+> **r4 (2026-12-06)** — FR-005(c) amended (user-approved): an S3 `AccessDenied` 403 on any explicitly-declared hop (an extra or an explicit primary, never the implicit `pypi.org` tier) is a miss, not terminal; see Failure taxonomy rule 3 and spec r4. Chain-halt WARN now names its cause (issue #2381).
+>
 > **r3 (2026-09-02)** — a second critic pass on r2 (verdict: downgraded from
 > `critical` to `significant` — all 16 r1 findings confirmed genuinely fixed,
 > no redesign needed) found 6 new Significant defects introduced by r2's own
@@ -338,6 +340,14 @@ outcomes per hop:
    silently masked by a lucky extra that happens to answer; this also means
    an unauthenticated 401/403 (the real Azure Artifacts case, see SC-002's r2
    caveat) terminates the chain rather than silently trying `pypi.org` next.
+   **r4 amendment (2026-12-06, issue #2380)**: the single exception is an
+   HTTP 403 whose body (read up to 1 KiB by the `deps-core` cache) is an S3
+   `<Error><Code>AccessDenied</Code>` document — surfaced as a typed marker and
+   treated as `PackageNotFound` (rule 2) for any declared hop (extra or explicit primary; never the public `pypi.org` tier), since S3-backed
+   indexes such as `download.pytorch.org/whl/cpu` answer it for packages they
+   do not host. Every other 403 (no body, other body, body over 1 KiB), 401
+   and 5xx stay rule 3. The halt WARN names its cause: transport error / HTTP
+   status error / response is not a recognized index page (issue #2381). Accepted residual risk (user sign-off 2026-12-06): a private S3 index denying by bucket policy returns the same document and is indistinguishable from a miss, so its names can leak to `pypi.org`; users should declare it as the primary, not an extra (spec NFR-003).
 
 **Confirmed trade-off (fixes N4, second critic pass)**: rule 3 applied to a
 case-(b) chain (FR-005(b), no explicit primary — hop 0 is a declared extra)
@@ -763,7 +773,7 @@ already implements for `pypi.org` (FR-004):
 |------|---------|---------|----------|
 | 1 | `GET {simple_base}/{normalized_name}/` with `Accept: application/vnd.pypi.simple.v1+json` | PEP 691 JSON body | — |
 | 2 | (if step 1 returns `text/html` or a non-JSON body) | — | Parse as PEP 503 Simple HTML (existing `deps-pypi` HTML parser, unchanged) |
-| 3 | (if step 1/2 return 404, or 200 with an empty listing) | — | FR-005: try next hop in `fallback_chain`, else `PackageNotFound` (terminal) |
+| 3 | (if step 1/2 return 404, a 200 with an empty listing, or r4: a 403 with an S3 `AccessDenied` body) | — | FR-005: try next hop in `fallback_chain`, else `PackageNotFound` (terminal) |
 | 4 | (if step 1/2 return any other error — 5xx, timeout, malformed) | — | Terminal, propagated immediately — does **not** try the next hop (§1 Failure Taxonomy) |
 
 ## 5. Integration Points

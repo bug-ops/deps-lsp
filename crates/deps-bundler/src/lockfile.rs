@@ -23,7 +23,7 @@ impl GemfileLockParser {
 // build-visible programmer error, not attacker-influenceable input.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static GEM_SPEC_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s{4}([a-zA-Z0-9_-]+)\s+\(([^)]+)\)").expect("Invalid regex"));
+    LazyLock::new(|| Regex::new(r"^\s{4}([A-Za-z0-9._-]+)\s+\(([^)]+)\)").expect("Invalid regex"));
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Section {
@@ -134,15 +134,26 @@ pub fn parse_gemfile_lock(content: &str) -> Result<ResolvedPackages> {
             && let Some(caps) = GEM_SPEC_PATTERN.captures(line)
         {
             let name = caps[1].to_string();
-            let version = caps[2].to_string();
+            let version = strip_platform_suffix(&caps[2]).to_string();
 
-            packages.insert(ResolvedPackage::new(name, version, current_source.clone()));
+            let already_listed = packages
+                .all(&name)
+                .is_some_and(|known| known.iter().any(|p| p.version == version));
+            if !already_listed {
+                packages.insert(ResolvedPackage::new(name, version, current_source.clone()));
+            }
         }
     }
 
     tracing::info!("Parsed Gemfile.lock: {} packages", packages.len());
 
     Ok(packages)
+}
+
+/// Drops the `-<platform>` suffix Bundler appends to platform-specific specs
+/// (`1.16.0-x86_64-linux`); RubyGems versions never contain `-` themselves.
+fn strip_platform_suffix(version: &str) -> &str {
+    version.split_once('-').map_or(version, |(v, _)| v)
 }
 
 fn detect_section(line: &str) -> Option<Section> {
@@ -189,6 +200,40 @@ BUNDLED WITH
         assert_eq!(packages.version("rails"), Some("7.0.8"));
         assert_eq!(packages.version("pg"), Some("1.5.4"));
         assert_eq!(packages.version("puma"), Some("6.4.0"));
+    }
+
+    #[test]
+    fn test_platform_suffix_stripped_and_deduplicated() {
+        let lockfile = r"GEM
+  remote: https://rubygems.org/
+  specs:
+    nokogiri (1.16.0-x86_64-linux)
+      racc (~> 1.4)
+    nokogiri (1.16.0-arm64-darwin)
+      racc (~> 1.4)
+    ffi (1.17.0-java)
+    racc (1.7.3)
+
+PLATFORMS
+  arm64-darwin
+  x86_64-linux
+";
+        let packages = parse_gemfile_lock(lockfile).unwrap();
+        assert_eq!(packages.version("nokogiri"), Some("1.16.0"));
+        assert_eq!(packages.all("nokogiri").map(<[_]>::len), Some(1));
+        assert_eq!(packages.version("ffi"), Some("1.17.0"));
+        assert_eq!(packages.version("racc"), Some("1.7.3"));
+    }
+
+    #[test]
+    fn test_dotted_gem_name_parsed() {
+        let lockfile = r"GEM
+  remote: https://rubygems.org/
+  specs:
+    jquery.fileupload-rails (1.0.0)
+";
+        let packages = parse_gemfile_lock(lockfile).unwrap();
+        assert_eq!(packages.version("jquery.fileupload-rails"), Some("1.0.0"));
     }
 
     #[test]

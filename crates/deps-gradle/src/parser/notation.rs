@@ -1,0 +1,671 @@
+//! Statement-level scanner for the `dependencies { }` blocks of Groovy and Kotlin build scripts.
+//!
+//! Comments are blanked first, then each dependency-configuration call is tokenized across
+//! lines, so every Gradle notation reaches the same extraction path: a single coordinate
+//! string, several coordinate strings, `group`/`name`/`version` map or named arguments, the
+//! Kotlin positional `("group", "name", "version")` overload, and `platform(...)` wrappers.
+
+use crate::parser::{
+    GradleParseResult, LineOffsetTable, is_dependency_configuration, opens_dependencies_block,
+};
+use crate::types::GradleDependency;
+use deps_core::position::Range;
+use deps_core::quote_scan::{ScanSyntax, blank_comments};
+use deps_core::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
+use std::ops::Range as ByteRange;
+use url::Url;
+
+/// Which build-script dialect is being scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dsl {
+    /// `build.gradle`: a call may omit its parentheses (`implementation 'g:a:1'`).
+    Groovy,
+    /// `build.gradle.kts`: a call always has parentheses.
+    Kotlin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ident,
+    Str,
+    Open,
+    Close,
+    Comma,
+    Separator,
+    LBrace,
+    RBrace,
+    Semicolon,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: Kind,
+    span: ByteRange<usize>,
+    content: ByteRange<usize>,
+    newline_before: bool,
+}
+
+const fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+const fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Index of the quote closing the string opened at `open`, or `None` when it is unterminated
+/// on its line. A `"` string skips `${ ... }` interpolations, whose nested strings may reuse
+/// the same quote.
+fn string_end(bytes: &[u8], open: usize, end: usize) -> Option<usize> {
+    let quote = *bytes.get(open)?;
+    let mut i = open + 1;
+    while i < end {
+        match *bytes.get(i)? {
+            b'\\' => i += 2,
+            b'\n' => return None,
+            b'$' if quote == b'"' && bytes.get(i + 1) == Some(&b'{') => {
+                i = interpolation_end(bytes, i + 2, end)?;
+            }
+            b if b == quote => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Index just past the `}` closing an interpolation whose body starts at `start`.
+fn interpolation_end(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < end {
+        match *bytes.get(i)? {
+            b'"' | b'\'' => i = string_end(bytes, i, end)? + 1,
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
+    end: usize,
+}
+
+impl Lexer<'_> {
+    fn byte(&self, index: usize) -> Option<u8> {
+        if index < self.end {
+            self.src.as_bytes().get(index).copied()
+        } else {
+            None
+        }
+    }
+
+    fn next_token(&mut self) -> Option<Token> {
+        let mut newline_before = false;
+        while let Some(b) = self.byte(self.pos).filter(u8::is_ascii_whitespace) {
+            newline_before |= b == b'\n';
+            self.pos += 1;
+        }
+        let start = self.pos;
+        let first = self.byte(start)?;
+        let mut content = start..start;
+        let (kind, end) = match first {
+            b'"' | b'\'' => match string_end(self.src.as_bytes(), start, self.end) {
+                Some(close) => {
+                    content = start + 1..close;
+                    (Kind::Str, close + 1)
+                }
+                None => (Kind::Other, start + 1),
+            },
+            b if is_ident_start(b) => {
+                let mut end = start + 1;
+                while self.byte(end).is_some_and(is_ident_byte) {
+                    end += 1;
+                }
+                (Kind::Ident, end)
+            }
+            b'(' | b'[' => (Kind::Open, start + 1),
+            b')' | b']' => (Kind::Close, start + 1),
+            b',' => (Kind::Comma, start + 1),
+            b':' | b'=' => (Kind::Separator, start + 1),
+            b'{' => (Kind::LBrace, start + 1),
+            b'}' => (Kind::RBrace, start + 1),
+            b';' => (Kind::Semicolon, start + 1),
+            _ => {
+                let mut end = start + 1;
+                while self.byte(end).is_some_and(|b| b & 0xC0 == 0x80) {
+                    end += 1;
+                }
+                (Kind::Other, end)
+            }
+        };
+        self.pos = end;
+        Some(Token {
+            kind,
+            span: start..end,
+            content,
+            newline_before,
+        })
+    }
+
+    fn peek(&self) -> Option<Token> {
+        self.clone().next_token()
+    }
+
+    fn peek_kind(&self) -> Option<Kind> {
+        self.peek().map(|t| t.kind)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Arguments end at the `)` closing the call.
+    Parenthesized,
+    /// Groovy paren-less call: arguments end at the end of the statement.
+    Line,
+}
+
+#[derive(Debug)]
+enum Value {
+    Literal {
+        content: ByteRange<usize>,
+        trailing_expression: bool,
+    },
+    /// The arguments of a `platform(...)` wrapper or a Groovy `[...]` list/map literal.
+    Nested(Vec<Arg>),
+    Opaque,
+}
+
+#[derive(Debug)]
+struct Arg {
+    key: Option<ByteRange<usize>>,
+    value: Value,
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    lx: Lexer<'a>,
+}
+
+impl<'a> Parser<'a> {
+    fn text(&self, range: &ByteRange<usize>) -> &'a str {
+        self.src.get(range.clone()).unwrap_or_default()
+    }
+
+    fn at_boundary(&self, mode: Mode, after_comma: bool) -> bool {
+        let Some(token) = self.lx.peek() else {
+            return true;
+        };
+        match mode {
+            Mode::Parenthesized => token.kind == Kind::Close,
+            Mode::Line => {
+                matches!(
+                    token.kind,
+                    Kind::Close | Kind::LBrace | Kind::RBrace | Kind::Semicolon
+                ) || (token.newline_before && !after_comma)
+            }
+        }
+    }
+
+    fn at_arg_end(&self, mode: Mode) -> bool {
+        self.at_boundary(mode, false) || self.lx.peek_kind() == Some(Kind::Comma)
+    }
+
+    fn parse_args(&mut self, mode: Mode) -> Vec<Arg> {
+        let mut args = Vec::new();
+        let mut after_comma = false;
+        while !self.at_boundary(mode, after_comma) {
+            args.push(self.parse_arg(mode));
+            after_comma = self.lx.peek_kind() == Some(Kind::Comma);
+            if after_comma {
+                self.lx.next_token();
+            } else {
+                break;
+            }
+        }
+        if mode == Mode::Parenthesized {
+            self.finish_call();
+        }
+        args
+    }
+
+    fn finish_call(&mut self) {
+        let mut depth = 0usize;
+        while let Some(token) = self.lx.next_token() {
+            match token.kind {
+                Kind::Open => depth += 1,
+                Kind::Close if depth == 0 => return,
+                Kind::Close => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_arg(&mut self, mode: Mode) -> Arg {
+        let mut key = None;
+        let mut head = self.lx.next_token();
+        if let Some(name) = head.as_ref().filter(|t| t.kind == Kind::Ident)
+            && self.lx.peek_kind() == Some(Kind::Separator)
+        {
+            key = Some(name.span.clone());
+            self.lx.next_token();
+            head = self.lx.next_token();
+        }
+        let value = match head {
+            Some(t) if t.kind == Kind::Str => {
+                let trailing_expression = !self.at_arg_end(mode);
+                if trailing_expression {
+                    self.skip_expression(mode, 0);
+                }
+                Value::Literal {
+                    content: t.content,
+                    trailing_expression,
+                }
+            }
+            Some(t)
+                if t.kind == Kind::Ident
+                    && matches!(self.text(&t.span), "platform" | "enforcedPlatform")
+                    && self.lx.peek_kind() == Some(Kind::Open) =>
+            {
+                self.lx.next_token();
+                Value::Nested(self.parse_args(Mode::Parenthesized))
+            }
+            Some(t) if t.kind == Kind::Open && self.text(&t.span) == "[" => {
+                Value::Nested(self.parse_args(Mode::Parenthesized))
+            }
+            Some(t) => {
+                self.skip_expression(
+                    mode,
+                    usize::from(matches!(t.kind, Kind::Open | Kind::LBrace)),
+                );
+                Value::Opaque
+            }
+            None => Value::Opaque,
+        };
+        Arg { key, value }
+    }
+
+    fn skip_expression(&mut self, mode: Mode, mut depth: usize) {
+        loop {
+            if depth == 0 && self.at_arg_end(mode) {
+                return;
+            }
+            let Some(token) = self.lx.next_token() else {
+                return;
+            };
+            match token.kind {
+                Kind::Open | Kind::LBrace => depth += 1,
+                Kind::Close | Kind::RBrace => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A coordinate read from a dependency declaration, as byte spans into the scanned text.
+#[derive(Debug)]
+struct Declared {
+    group_id: String,
+    artifact_id: String,
+    name_span: ByteRange<usize>,
+    version: Option<(String, ByteRange<usize>)>,
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Declared(Declared),
+    Unsupported,
+}
+
+/// Cuts `version` at the first `:` (classifier) or `@` (extension) outside a `${ ... }`.
+fn cut_version(version: &str) -> &str {
+    let mut depth = 0usize;
+    let mut previous_dollar = false;
+    for (index, ch) in version.char_indices() {
+        match ch {
+            '{' if previous_dollar || depth > 0 => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ':' | '@' if depth == 0 => return version.get(..index).unwrap_or(version),
+            _ => {}
+        }
+        previous_dollar = ch == '$';
+    }
+    version
+}
+
+/// `text` trimmed, with the byte span of the trimmed text; `None` when nothing is left.
+fn trimmed_span(text: &str, start: usize) -> Option<(String, ByteRange<usize>)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leading = text.len() - text.trim_start().len();
+    let from = start + leading;
+    Some((trimmed.to_string(), from..from + trimmed.len()))
+}
+
+fn coordinate(src: &str, content: &ByteRange<usize>) -> Option<Declared> {
+    let text = src.get(content.clone())?;
+    let mut parts = text.splitn(3, ':');
+    let group = parts.next()?;
+    let artifact_part = parts.next()?;
+    let artifact = artifact_part.split('@').next().unwrap_or(artifact_part);
+    if group.is_empty()
+        || artifact.is_empty()
+        || group.contains(char::is_whitespace)
+        || artifact.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let version_start = content.start + group.len() + 1 + artifact_part.len() + 1;
+    let version = parts
+        .next()
+        .and_then(|raw| trimmed_span(cut_version(raw), version_start));
+    let name_end = content.start + group.len() + 1 + artifact.len();
+    Some(Declared {
+        group_id: group.to_string(),
+        artifact_id: artifact.to_string(),
+        name_span: content.start..name_end,
+        version,
+    })
+}
+
+fn has_literal(args: &[Arg]) -> bool {
+    args.iter().any(|arg| match &arg.value {
+        Value::Literal { .. } => true,
+        Value::Nested(inner) => has_literal(inner),
+        Value::Opaque => false,
+    })
+}
+
+struct Literals<'a> {
+    src: &'a str,
+}
+
+impl Literals<'_> {
+    fn map_notation(&self, args: &[Arg]) -> Option<Declared> {
+        let literal = |name: &str| {
+            args.iter().find_map(|arg| {
+                let key = arg.key.as_ref()?;
+                (self.src.get(key.clone()) == Some(name)).then_some(&arg.value)
+            })
+        };
+        let content_of = |value: Option<&Value>| match value {
+            Some(Value::Literal {
+                content,
+                trailing_expression: false,
+            }) => Some(content.clone()),
+            _ => None,
+        };
+        let group = content_of(literal("group"))?;
+        let name = content_of(literal("name"))?;
+        let version = match literal("version") {
+            None => None,
+            value => {
+                let content = content_of(value)?;
+                trimmed_span(self.src.get(content.clone())?, content.start)
+            }
+        };
+        Some(Declared {
+            group_id: self.src.get(group.clone())?.to_string(),
+            artifact_id: self.src.get(name.clone())?.to_string(),
+            name_span: group.start..name.end,
+            version,
+        })
+    }
+
+    fn positional(&self, literals: &[&ByteRange<usize>]) -> Option<Declared> {
+        let [group, name, rest @ ..] = literals else {
+            return None;
+        };
+        let version = rest
+            .first()
+            .and_then(|content| trimmed_span(self.src.get((*content).clone())?, content.start));
+        Some(Declared {
+            group_id: self.src.get((*group).clone())?.to_string(),
+            artifact_id: self.src.get((*name).clone())?.to_string(),
+            name_span: group.start..name.end,
+            version,
+        })
+    }
+
+    /// Interprets one call's arguments. A call that carries a string literal yet yields no
+    /// dependency (a variable version, a non-coordinate string) is reported as unsupported
+    /// instead of vanishing; calls without any literal (`project(...)`, `libs.x`) stay silent.
+    fn interpret(&self, args: &[Arg], out: &mut Vec<Outcome>) {
+        let before = out.len();
+        self.collect(args, out);
+        if out.len() == before && has_literal(args) {
+            out.push(Outcome::Unsupported);
+        }
+    }
+
+    /// An argument that carries a coordinate: positional, or the named `dependencyNotation`.
+    fn is_notation_arg(&self, arg: &Arg) -> bool {
+        arg.key
+            .as_ref()
+            .is_none_or(|key| self.src.get(key.clone()) == Some("dependencyNotation"))
+    }
+
+    fn collect(&self, args: &[Arg], out: &mut Vec<Outcome>) {
+        for arg in args {
+            if let Value::Nested(inner) = &arg.value {
+                self.interpret(inner, out);
+            }
+        }
+        let is_map = args.iter().any(|arg| {
+            arg.key
+                .as_ref()
+                .is_some_and(|k| matches!(self.src.get(k.clone()), Some("group" | "name")))
+        });
+        if is_map {
+            out.push(
+                self.map_notation(args)
+                    .map_or(Outcome::Unsupported, Outcome::Declared),
+            );
+            return;
+        }
+
+        let unkeyed: Vec<&Value> = args
+            .iter()
+            .filter(|arg| self.is_notation_arg(arg))
+            .map(|arg| &arg.value)
+            .filter(|value| !matches!(value, Value::Nested(_)))
+            .collect();
+        let literals: Vec<&ByteRange<usize>> = unkeyed
+            .iter()
+            .filter_map(|value| match value {
+                Value::Literal { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        let positional = literals.len() == unkeyed.len()
+            && literals.len() >= 2
+            && literals
+                .first()
+                .and_then(|first| self.src.get((*first).clone()))
+                .is_some_and(|first| !first.contains(':'));
+        if positional {
+            out.extend(self.positional(&literals).map(Outcome::Declared));
+            return;
+        }
+
+        for value in unkeyed {
+            let Value::Literal {
+                content,
+                trailing_expression,
+            } = value
+            else {
+                continue;
+            };
+            if *trailing_expression {
+                out.push(Outcome::Unsupported);
+            } else {
+                out.extend(coordinate(self.src, content).map(Outcome::Declared));
+            }
+        }
+    }
+}
+
+struct Found<'a> {
+    configuration: &'a str,
+    config_span: ByteRange<usize>,
+    outcome: Outcome,
+}
+
+fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found<'_>> {
+    let mut parser = Parser {
+        src,
+        lx: Lexer {
+            src,
+            pos: region.start,
+            end: region.end,
+        },
+    };
+    let literals = Literals { src };
+    let mut found = Vec::new();
+    while let Some(token) = parser.lx.next_token() {
+        if token.kind != Kind::Ident {
+            continue;
+        }
+        let configuration = parser.text(&token.span);
+        if !is_dependency_configuration(configuration) {
+            continue;
+        }
+        let args = match parser.lx.peek() {
+            Some(next) if next.kind == Kind::Open => {
+                parser.lx.next_token();
+                parser.parse_args(Mode::Parenthesized)
+            }
+            Some(next)
+                if dsl == Dsl::Groovy
+                    && !next.newline_before
+                    && matches!(next.kind, Kind::Str | Kind::Ident) =>
+            {
+                parser.parse_args(Mode::Line)
+            }
+            _ => continue,
+        };
+        let mut outcomes = Vec::new();
+        literals.interpret(&args, &mut outcomes);
+        found.extend(outcomes.into_iter().map(|outcome| Found {
+            configuration,
+            config_span: token.span.clone(),
+            outcome,
+        }));
+    }
+    found
+}
+
+/// Byte ranges of the lines inside (or opening) a `dependencies { }` block of `code`.
+fn dependency_regions(code: &str) -> Vec<ByteRange<usize>> {
+    let mut regions: Vec<ByteRange<usize>> = Vec::new();
+    let mut brace_depth: i32 = 0;
+    let mut in_block = false;
+    let mut block_depth: i32 = 0;
+    let mut offset = 0;
+    for line in code.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let opens = opens_dependencies_block(line.trim());
+        if !in_block && opens {
+            in_block = true;
+            block_depth = brace_depth + 1;
+        }
+        for ch in line.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth -= 1;
+                    if in_block && brace_depth < block_depth {
+                        in_block = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !in_block && !opens {
+            continue;
+        }
+        match regions.last_mut() {
+            Some(last) if last.end == start => last.end = offset,
+            _ => regions.push(start..offset),
+        }
+    }
+    regions
+}
+
+/// Parses a Groovy or Kotlin build script into its dependency declarations.
+///
+/// Comments are ignored for both matching and brace tracking; a declaration whose arguments
+/// cannot be read is reported through
+/// [`GradleParseResult::invalid_declarations`] instead of being dropped silently.
+pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradleParseResult {
+    let code = blank_comments(content, ScanSyntax::Groovy);
+    let table = LineOffsetTable::new(content);
+    let range_of = |span: &ByteRange<usize>| {
+        Range::new(
+            table.byte_offset_to_position(content, span.start),
+            table.byte_offset_to_position(content, span.end),
+        )
+    };
+    let mut dependencies = Vec::new();
+    let mut invalid_declarations = Vec::new();
+    let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    let mut invalid_budget =
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+
+    for region in dependency_regions(&code) {
+        for found in scan_region(&code, region, dsl) {
+            match found.outcome {
+                Outcome::Declared(declared) => {
+                    if budget.reject_if_exhausted() {
+                        continue;
+                    }
+                    dependencies.extend(budget.admit(GradleDependency {
+                        name: format!("{}:{}", declared.group_id, declared.artifact_id).into(),
+                        name_range: range_of(&declared.name_span),
+                        version_range: declared.version.as_ref().map(|(_, span)| range_of(span)),
+                        version_req: declared.version.map(|(text, _)| text.into()),
+                        group_id: declared.group_id,
+                        artifact_id: declared.artifact_id,
+                        configuration: found.configuration.to_string(),
+                        source: deps_core::parser::DependencySource::Registry,
+                        lock_scope: deps_core::LockScope::Project,
+                        indirect_version: None,
+                    }));
+                }
+                Outcome::Unsupported => {
+                    invalid_budget.record_with(&mut invalid_declarations, || {
+                        InvalidDeclarationOccurrence {
+                            range: range_of(&found.config_span),
+                            key: found.configuration.to_string(),
+                            reason: InvalidDeclarationReason::UnsupportedValue,
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    GradleParseResult {
+        dependencies,
+        uri: uri.clone(),
+        dependency_truncation: budget.truncation(),
+        invalid_declarations,
+    }
+}

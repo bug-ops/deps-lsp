@@ -77,10 +77,18 @@ A `require` entry bound to a non-`vcs`-heuristic `repositories` entry is classif
 non-registry instead of defaulting to Packagist: a `package`-type repository (matched by
 its embedded `package.name`), an `artifact`-type repository, and an `only`/`exclude`
 wildcard-filtered `vcs`/`path` entry (Composer's `*` glob syntax, not just exact names). A
-top-level `{"packagist.org": false}` entry disables the default registry outright. A
+`{"packagist.org": false}` entry (in the `repositories` array, or the object form
+`"repositories": {"packagist.org": false}` that `composer config repo.packagist false` writes;
+the key `packagist` works too) disables the default registry outright. A
 dependency resolved this way is never sent to Packagist, drops its public-registry hover
 link, and is excluded from OSV vulnerability scanning against the public package name
 (resolves #1202).
+
+When Packagist is disabled and a registry-shaped repository such as a `composer`-type one remains,
+that repository can serve any package name and cannot be verified as a Packagist mirror. The
+skipped OSV scan is then reported: `deps-cli check` prints the "vulnerability data not checked"
+stderr note and `--fail-on unchecked` fails the run. When only `vcs`, `path`, `artifact` or
+`package` repositories remain, the run stays silent.
 
 A bare `vcs`/`path`/`artifact` repository entry with no `only` filter has no static
 per-package name binding in `composer.json` itself (Composer tries every declared
@@ -94,7 +102,9 @@ install` has run) is cross-checked for the affected dependency's own recorded
 `source.type`, and only `"path"` is trusted as a non-registry signal — never `"git"`, since
 `composer.lock` records a `"git"` source for essentially every ordinary Packagist-resolved
 package too (Packagist itself mirrors GitHub/GitLab/Bitbucket-hosted packages), so it cannot
-distinguish a genuinely private package from an ordinary public one (resolves #1212).
+distinguish a genuinely private package from an ordinary public one (resolves #1212). A package
+whose lock entry also carries a `dist` block (and is not a `dev-*` version) counts as
+registry-resolved even when its `source` is `"git"`.
 
 **Known limitation**: the `vcs`-repository case from #1202's original report (a private
 git-hosted package, no lockfile equivalent to Path's unambiguous signal) remains an accepted

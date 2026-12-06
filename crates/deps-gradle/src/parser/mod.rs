@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod groovy;
 pub mod kotlin;
+mod notation;
 pub mod properties;
 pub mod settings;
 
@@ -12,7 +13,8 @@ use crate::types::GradleDependency;
 use deps_core::Result;
 use deps_core::interpolation::PropertyValue;
 use deps_core::position::{Position, Range};
-use regex::{Captures, Regex};
+use deps_core::quote_scan::ScanSyntax;
+use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use url::Url;
@@ -88,51 +90,6 @@ pub(crate) fn opens_dependencies_block(trimmed: &str) -> bool {
     trimmed
         .strip_prefix("dependencies")
         .is_some_and(|rest| rest.trim_start().starts_with('{'))
-}
-
-/// Builds a [`GradleDependency`] from a regex match's captures.
-///
-/// All Groovy and Kotlin DSL regex variants share identical capture group
-/// indices — 1: configuration, 2: group id, 3: artifact id, 4: version (when
-/// present) — so `has_version` alone distinguishes the two capture shapes.
-pub(crate) fn build_dependency(
-    caps: &Captures<'_>,
-    line: &SourceLine<'_>,
-    has_version: bool,
-    config: &str,
-) -> GradleDependency {
-    debug_assert_eq!(
-        caps.len(),
-        if has_version { 5 } else { 4 },
-        "regex capture count must match has_version so group 4 (version) is only read when present"
-    );
-
-    let match_start = caps.get(0).map_or(0, |m| m.start());
-    let group_id = caps.get(2).map_or("", |m| m.as_str()).to_string();
-    let artifact_id = caps.get(3).map_or("", |m| m.as_str()).to_string();
-    let name = format!("{group_id}:{artifact_id}");
-    let name_range = find_name_range(line, match_start, &group_id, &artifact_id);
-
-    let (version_req, version_range) = if has_version {
-        let version = caps.get(4).map_or("", |m| m.as_str()).trim().to_string();
-        let version_range = find_version_range(line, match_start, &version);
-        (Some(version.into()), Some(version_range))
-    } else {
-        (None, None)
-    };
-
-    GradleDependency {
-        group_id,
-        artifact_id,
-        name: name.into(),
-        name_range,
-        version_req,
-        version_range,
-        configuration: config.to_string(),
-        source: deps_core::parser::DependencySource::Registry,
-        lock_scope: deps_core::LockScope::Project,
-        indirect_version: None,
-    }
 }
 
 /// Result of parsing a Gradle build script, settings file, or version catalog.
@@ -289,7 +246,10 @@ pub fn parse_gradle_with_cache(
         kind,
         GradleManifestKind::KotlinBuild | GradleManifestKind::GroovyBuild
     ) {
-        tag_buildscript_scope(&mut result.dependencies, content);
+        // Comment-blanked, byte-offset-preserving copy: a `{`, `}` or keyword inside a comment
+        // must not shift block tracking or produce a restriction.
+        let code = deps_core::quote_scan::blank_comments(content, ScanSyntax::Groovy);
+        tag_buildscript_scope(&mut result.dependencies, content, &code);
 
         // Directory derived via `resolve_manifest_file_path` (#1090), not the raw `uri.path()`
         // string used for dispatch above: that string has no scheme/host check, so joining it
@@ -308,7 +268,7 @@ pub fn parse_gradle_with_cache(
         // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
         // real static per-group binding, unlike general-purpose `repositories { }` DSL
         // evaluation — pure text analysis, no filesystem access needed.
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(&code);
         if !restrictions.is_empty() {
             apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
         }
@@ -330,36 +290,76 @@ deps_core::impl_parse_result!(
 /// One `content { includeGroup(...) }`-style restriction read from a `repositories { }` block
 /// (#1212), naming the repository's own declared `url` (empty when the block declares none,
 /// e.g. a named repository resolved by a plugin).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct RepositoryContentRestriction {
-    /// The bound coordinate: a bare group id (`includeGroup`/`includeGroupByRegex`), or a
-    /// `"group:module"` pair (`includeModule`) matched against the dependency's exact
-    /// `group:artifact`.
-    pattern: String,
-    /// `true` when `pattern` is an `includeGroupByRegex` regular expression rather than an
-    /// exact `includeGroup`/`includeModule` match.
-    is_regex: bool,
+    /// What the repository's `content { }` block binds to it.
+    filter: ContentFilter,
     /// The repository's own declared `url`, becoming `CustomRegistry`'s `url` field for a
     /// matching dependency.
     repository_url: String,
+}
+
+/// One `content { }` rule, a closed set: matched exhaustively, never recovered from a string.
+#[derive(Debug, Clone)]
+enum ContentFilter {
+    /// `includeGroup`: the dependency's exact group id.
+    Group(String),
+    /// `includeGroupByRegex`: a regular expression matching the whole group id.
+    GroupRegex(GroupRegex),
+    /// `includeModule`: the dependency's exact group id and artifact id.
+    Module { group: String, module: String },
+}
+
+/// An `includeGroupByRegex` pattern, compiled once at parse time.
+///
+/// Gradle evaluates the pattern with `java.util.regex`; the `regex` crate lacks some of its
+/// constructs. A pattern it cannot evaluate must never make a private coordinate look public,
+/// so it degrades toward matching more, never less.
+#[derive(Debug, Clone)]
+enum GroupRegex {
+    /// The pattern compiled as written.
+    Exact(Regex),
+    /// The pattern uses lookaround, which only narrows a match: with each lookaround replaced
+    /// by an empty group it matches a superset of the groups the original does.
+    Superset(Regex),
+    /// The pattern cannot be evaluated at all: it is treated as covering every group.
+    Unevaluable,
+}
+
+impl GroupRegex {
+    fn new(source: &str) -> Self {
+        let unescaped = source.replace("\\\\", "\\");
+        if let Some(regex) = compile_anchored(&unescaped) {
+            return Self::Exact(regex);
+        }
+        compile_anchored(&neutralize_lookarounds(&unescaped))
+            .map_or(Self::Unevaluable, Self::Superset)
+    }
+
+    fn is_match(&self, group_id: &str) -> bool {
+        match self {
+            Self::Exact(re) | Self::Superset(re) => re.is_match(group_id),
+            Self::Unevaluable => true,
+        }
+    }
 }
 
 // Compile-time-constant patterns; a malformed literal is a build-visible programmer error,
 // not attacker-influenceable input.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static RE_INCLUDE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeGroup\s*\(\s*["']([^"']+)["']\s*\)"#).expect("RE_INCLUDE_GROUP")
+    Regex::new(r#"includeGroup(?:\s*\(\s*|\s+)["']([^"']+)["']"#).expect("RE_INCLUDE_GROUP")
 });
 // Same guarantee as RE_INCLUDE_GROUP above.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static RE_INCLUDE_GROUP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeGroupByRegex\s*\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"includeGroupByRegex(?:\s*\(\s*|\s+)["']([^"']+)["']"#)
         .expect("RE_INCLUDE_GROUP_REGEX")
 });
 // Same guarantee as RE_INCLUDE_GROUP above.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static RE_INCLUDE_MODULE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeModule\s*\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"includeModule(?:\s*\(\s*|\s+)["']([^"']+)["']\s*,\s*["']([^"']+)["']"#)
         .expect("RE_INCLUDE_MODULE")
 });
 /// Matches a repository's own `url` declaration inside its body: Kotlin's `url = uri("...")`/
@@ -391,11 +391,8 @@ static RE_REPO_CALL_URL: LazyLock<Regex> = LazyLock::new(|| {
 /// this parser's line-scanning (a full Groovy/Kotlin lexer is out of scope, see
 /// [`GradleDependency`]'s `source` doc). `None` if the file has no matching close.
 ///
-/// Known limitation (impl-critic minor, documented not fixed): a `{`/`}` character inside a
-/// `//` line comment or `/* */` block comment is counted as real nesting, desyncing the
-/// remaining scan for the rest of the file. Not fixed by comment-stripping here because a
-/// naive stripper would itself corrupt a `url = "https://..."` literal (`//` inside a URL is
-/// not a comment) — a correct fix needs quote-aware scanning, out of scope for this pass.
+/// Callers pass comment-blanked text (`deps_core::quote_scan::blank_comments`), so a brace inside
+/// a comment is never counted; a brace inside a string literal still is.
 fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0i32;
     for (i, b) in text.as_bytes().iter().enumerate().skip(open) {
@@ -417,8 +414,8 @@ fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
 /// [`deps_core::LockScope::BuildScript`]: those are locked in `buildscript-gradle.lockfile`,
 /// apart from the project's own `gradle.lockfile`. Positional, so a `classpath` string outside
 /// the block stays [`deps_core::LockScope::Project`].
-fn tag_buildscript_scope(dependencies: &mut [GradleDependency], content: &str) {
-    let spans = find_block_spans(content, BlockKeyword::Buildscript);
+fn tag_buildscript_scope(dependencies: &mut [GradleDependency], content: &str, code: &str) {
+    let spans = find_block_spans(code, BlockKeyword::Buildscript);
     if spans.is_empty() {
         return;
     }
@@ -633,8 +630,7 @@ fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestric
                 for caps in RE_INCLUDE_GROUP.captures_iter(content_body) {
                     if let Some(group) = caps.get(1) {
                         out.push(RepositoryContentRestriction {
-                            pattern: group.as_str().to_string(),
-                            is_regex: false,
+                            filter: ContentFilter::Group(group.as_str().to_string()),
                             repository_url: url.clone(),
                         });
                     }
@@ -642,8 +638,10 @@ fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestric
                 for caps in RE_INCLUDE_GROUP_REGEX.captures_iter(content_body) {
                     if let Some(group) = caps.get(1) {
                         out.push(RepositoryContentRestriction {
-                            pattern: group.as_str().to_string(),
-                            is_regex: true,
+                            filter: ContentFilter::GroupRegex(group_regex_for(
+                                group.as_str(),
+                                &url,
+                            )),
                             repository_url: url.clone(),
                         });
                     }
@@ -651,8 +649,10 @@ fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestric
                 for caps in RE_INCLUDE_MODULE.captures_iter(content_body) {
                     if let (Some(group), Some(module)) = (caps.get(1), caps.get(2)) {
                         out.push(RepositoryContentRestriction {
-                            pattern: format!("{}:{}", group.as_str(), module.as_str()),
-                            is_regex: false,
+                            filter: ContentFilter::Module {
+                                group: group.as_str().to_string(),
+                                module: module.as_str().to_string(),
+                            },
                             repository_url: url.clone(),
                         });
                     }
@@ -709,22 +709,93 @@ fn find_content_block(entry: &str) -> Option<&str> {
     Some(&entry[open + 1..close])
 }
 
-/// Compiles an `includeGroupByRegex` pattern (captured verbatim from Gradle Kotlin/Groovy
-/// source) into a [`Regex`] matching Gradle's own whole-group-match semantics (#1212
-/// impl-critic C2).
+/// Compiles an unescaped `includeGroupByRegex` pattern into a [`Regex`] matching Gradle's own
+/// whole-group-match semantics (#1212 impl-critic C2): anchored (`^(?:...)$`), because Gradle
+/// requires the *whole* group id to match, not a substring — an unanchored `androidx.*` would
+/// also match an unrelated group like `com.myandroidxtra.lib`.
 ///
-/// Two corrections vs. compiling the captured source text directly:
-/// - Un-escapes a doubled backslash: `\\.` as written in a Kotlin/Groovy string literal means
-///   a single `\.` after that language's own string-literal parsing, but this parser captures
-///   the raw source text — compiling `\\.` directly means "a literal backslash then any
-///   character", not "a literal dot", so the near-universal real-world spelling
-///   (`includeGroupByRegex("com\\.acme.*")`) never matches anything.
-/// - Anchors the pattern (`^(?:...)$`): Gradle's own implementation requires the *whole*
-///   group id to match, not a substring — an unanchored `androidx.*` would also match an
-///   unrelated group like `com.myandroidxtra.lib`.
-fn compile_group_regex(pattern: &str) -> Option<Regex> {
-    let unescaped = pattern.replace("\\\\", "\\");
-    Regex::new(&format!("^(?:{unescaped})$")).ok()
+/// The caller first un-escapes a doubled backslash: `\\.` as written in a Kotlin/Groovy
+/// string literal means a single `\.` after that language's own string-literal parsing, but
+/// this parser captures the raw source text, so the near-universal real-world spelling
+/// (`includeGroupByRegex("com\\.acme.*")`) would otherwise never match anything.
+fn compile_anchored(pattern: &str) -> Option<Regex> {
+    Regex::new(&format!("^(?:{pattern})$")).ok()
+}
+
+/// Builds the [`GroupRegex`] for a repository's `includeGroupByRegex`, warning when the
+/// pattern cannot be evaluated: that repository then claims every dependency of the manifest.
+/// Only the repository host is logged, never its full URL (which may carry credentials).
+fn group_regex_for(source: &str, repository_url: &str) -> GroupRegex {
+    let regex = GroupRegex::new(source);
+    if matches!(regex, GroupRegex::Unevaluable) {
+        let host = Url::parse(repository_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        tracing::warn!(
+            repository_host = host.as_deref().unwrap_or("unknown"),
+            "includeGroupByRegex pattern cannot be evaluated; the repository is assumed to serve every dependency"
+        );
+    }
+    regex
+}
+
+/// Replaces every lookaround group (`(?=`, `(?!`, `(?<=`, `(?<!`) in `pattern` with the empty
+/// group `(?:)`, skipping escaped characters and character classes. The empty group keeps a
+/// following quantifier (`(?!x){2}`) valid and still binding something.
+fn neutralize_lookarounds(pattern: &str) -> String {
+    const OPENERS: [&str; 4] = ["(?=", "(?!", "(?<=", "(?<!"];
+    let mut out = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    let mut in_class = false;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '\\' {
+            let width = rest.chars().take(2).map(char::len_utf8).sum();
+            let (escaped, tail) = rest.split_at(width);
+            out.push_str(escaped);
+            rest = tail;
+            continue;
+        }
+        if !in_class && OPENERS.iter().any(|opener| rest.starts_with(opener)) {
+            out.push_str("(?:)");
+            rest = skip_group(rest);
+            continue;
+        }
+        match ch {
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ => {}
+        }
+        out.push(ch);
+        rest = rest.get(ch.len_utf8()..).unwrap_or_default();
+    }
+    out
+}
+
+/// `text` (starting at a group's `(`) with that whole group, nested groups included, removed.
+fn skip_group(text: &str) -> &str {
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => {
+                depth -= 1;
+                if depth == 0 {
+                    return text.get(index + 1..).unwrap_or_default();
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
 }
 
 /// Applies every [`RepositoryContentRestriction`] to `dependencies`, reclassifying a matching
@@ -732,31 +803,25 @@ fn compile_group_regex(pattern: &str) -> Option<Regex> {
 /// First matching restriction wins, mirroring Composer's own declaration-order classification
 /// (`deps_composer::parser::classify_repositories`) — achieved here by iterating restrictions
 /// in the outer loop and skipping a dependency once it is no longer `Registry`, rather than the
-/// reverse nesting, so each restriction's regex compiles at most once per parse instead of once
-/// per (dependency × restriction) pair (#1212 impl-critic S2 perf finding). An
-/// `includeGroupByRegex` pattern that fails to compile matches nothing (fails closed).
+/// reverse nesting. An `includeGroupByRegex` pattern is compiled once, when the restriction is
+/// parsed (#1212 impl-critic S2 perf finding); one it cannot evaluate degrades toward
+/// matching more (see `GroupRegex`), never less.
 pub(crate) fn apply_repository_content_restrictions(
     dependencies: &mut [GradleDependency],
     restrictions: &[RepositoryContentRestriction],
 ) {
     for restriction in restrictions {
-        let compiled_regex = restriction
-            .is_regex
-            .then(|| compile_group_regex(&restriction.pattern));
-
         for dep in dependencies.iter_mut() {
             if !matches!(dep.source, deps_core::parser::DependencySource::Registry) {
                 continue;
             }
 
-            let is_match = if let Some((group, module)) = restriction.pattern.split_once(':') {
-                dep.group_id == group && dep.artifact_id == module
-            } else if let Some(maybe_re) = &compiled_regex {
-                maybe_re
-                    .as_ref()
-                    .is_some_and(|re| re.is_match(&dep.group_id))
-            } else {
-                dep.group_id == restriction.pattern
+            let is_match = match &restriction.filter {
+                ContentFilter::Group(group) => dep.group_id == *group,
+                ContentFilter::GroupRegex(regex) => regex.is_match(&dep.group_id),
+                ContentFilter::Module { group, module } => {
+                    dep.group_id == *group && dep.artifact_id == *module
+                }
             };
 
             if is_match {
@@ -774,7 +839,6 @@ pub(crate) fn apply_repository_content_restrictions(
 pub(crate) struct SourceLine<'a> {
     table: &'a LineOffsetTable,
     content: &'a str,
-    text: &'a str,
     start: usize,
     idx: u32,
 }
@@ -797,15 +861,9 @@ impl<'a> SourceLine<'a> {
         Self {
             table,
             content,
-            text,
             start,
             idx: u32::try_from(idx).unwrap_or(u32::MAX),
         }
-    }
-
-    /// The line's text, without its terminator.
-    pub(crate) const fn text(&self) -> &'a str {
-        self.text
     }
 
     /// LSP range of `matched`, which starts `rel_start` bytes into the line.
@@ -832,64 +890,10 @@ pub(crate) fn saturating_utf16_len(s: &str) -> u32 {
     u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX)
 }
 
-/// Finds the LSP range of `"group_id:artifact_id"` within the dependency
-/// declaration's own match span (`line[match_start..]`), not the whole line.
-///
-/// Scoping to `match_start` matters when two dependencies share an identical
-/// coordinate on one line — e.g.
-/// `implementation("a:b:1.0.0"); testImplementation("a:b:1.0.0")` — so the
-/// second dependency's range isn't mis-attributed to the first's position.
-// `match_start` is a regex match start; `abs_start` derives from `find` of an ASCII
-// coordinate string. Every slice bound is always a char boundary.
-#[allow(clippy::string_slice)]
-pub(crate) fn find_name_range(
-    line: &SourceLine<'_>,
-    match_start: usize,
-    group_id: &str,
-    artifact_id: &str,
-) -> Range {
-    let scoped = &line.text()[match_start..];
-    let search = format!("{group_id}:{artifact_id}");
-    scoped.find(&search).map_or_else(Range::default, |rel| {
-        line.range_of(match_start + rel, &search)
-    })
-}
-
-/// Finds the LSP range of `version` after the second `:` within the
-/// dependency declaration's own match span (`line[match_start..]`), not the
-/// whole line.
-///
-/// Scoping to `match_start` matters when two dependencies share the same
-/// version string on one line — e.g.
-/// `implementation("a:b:1.0.0"); implementation("c:d:1.0.0")` — so the
-/// second dependency's range isn't mis-attributed to the first's position.
-// `match_start` is a regex match start; `colon_pos` comes from `char_indices()`; `abs_start`
-// derives from `find` of the version string. Every slice bound is always a char boundary.
-#[allow(clippy::string_slice)]
-pub(crate) fn find_version_range(
-    line: &SourceLine<'_>,
-    match_start: usize,
-    version: &str,
-) -> Range {
-    let scoped = &line.text()[match_start..];
-    let second_colon = scoped
-        .char_indices()
-        .filter(|(_, c)| *c == ':')
-        .nth(1)
-        .map(|(i, _)| i);
-
-    if let Some(colon_pos) = second_colon {
-        let after_colon = &scoped[colon_pos + 1..];
-        if let Some(rel) = after_colon.find(version) {
-            return line.range_of(match_start + colon_pos + 1 + rel, version);
-        }
-    }
-    Range::default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn make_uri(path: &str) -> Url {
         deps_core::test_util::test_uri(path)
@@ -1163,31 +1167,6 @@ mod tests {
     }
 
     #[test]
-    fn test_find_name_range() {
-        let content = "\n\n\n\n\n    implementation(\"com.example:lib:1.0.0\")";
-        let table = LineOffsetTable::new(content);
-        let line = SourceLine::new(&table, content, 5, content.lines().nth(5).unwrap());
-        let range = find_name_range(&line, 0, "com.example", "lib");
-        assert_eq!(range.start.line, 5);
-        assert!(range.start.character > 0);
-    }
-
-    #[test]
-    fn test_find_name_range_scoped_to_match_start() {
-        // Two dependencies with an identical coordinate on one line: scoping
-        // the search to the second dependency's match_start must not return
-        // the first dependency's name_range.
-        let content = "implementation(\"a:b:1.0.0\"); testImplementation(\"a:b:1.0.0\")";
-        let table = LineOffsetTable::new(content);
-        let line = SourceLine::new(&table, content, 0, content);
-        let second_match_start = content.rfind("testImplementation").unwrap();
-        let range = find_name_range(&line, second_match_start, "a", "b");
-        let first_range = find_name_range(&line, 0, "a", "b");
-        assert_ne!(range.start.character, first_range.start.character);
-        assert!(range.start.character > second_match_start as u32);
-    }
-
-    #[test]
     fn test_is_dependency_configuration_kapt_ksp_prefix_variants() {
         for config in [
             "kapt",
@@ -1224,32 +1203,6 @@ mod tests {
         assert!(opens_dependencies_block("dependencies{"));
         assert!(!opens_dependencies_block("dependenciesInfo {"));
         assert!(!opens_dependencies_block("dependenciesInfo{"));
-    }
-
-    #[test]
-    fn test_find_version_range() {
-        let content = "\n\n\n\n\n    implementation(\"com.example:lib:1.0.0\")";
-        let table = LineOffsetTable::new(content);
-        let line = SourceLine::new(&table, content, 5, content.lines().nth(5).unwrap());
-        let range = find_version_range(&line, 0, "1.0.0");
-        assert_eq!(range.start.line, 5);
-        // "1.0.0" is 5 chars, end = start + 5
-        assert_eq!(range.end.character - range.start.character, 5);
-    }
-
-    #[test]
-    fn test_find_version_range_scoped_to_match_start() {
-        // Two dependencies sharing the same version on one line: scoping the
-        // search to the second dependency's match_start must not return the
-        // first dependency's colon/version position.
-        let content = "implementation(\"a:b:1.0.0\"); implementation(\"c:d:1.0.0\")";
-        let table = LineOffsetTable::new(content);
-        let line = SourceLine::new(&table, content, 0, content);
-        let second_match_start = content.rfind("implementation").unwrap();
-        let range = find_version_range(&line, second_match_start, "1.0.0");
-        let first_range = find_version_range(&line, 0, "1.0.0");
-        assert_ne!(range.start.character, first_range.start.character);
-        assert!(range.start.character > second_match_start as u32);
     }
 
     /// `SourceLine::range_of` on a document mixing ASCII, non-ASCII and CRLF lines: the column
@@ -1297,8 +1250,7 @@ repositories {
 "#;
         let restrictions = parse_repository_content_restrictions(content);
         assert_eq!(restrictions.len(), 1);
-        assert_eq!(restrictions[0].pattern, "com.acme");
-        assert!(!restrictions[0].is_regex);
+        assert_matches!(&restrictions[0].filter, ContentFilter::Group(g) if g == "com.acme");
         assert_eq!(
             restrictions[0].repository_url,
             "https://repo.acme.internal/maven"
@@ -1358,12 +1310,14 @@ repositories {
     }
 }
 ";
-        // Groovy also allows bare-word method calls without parens; the restriction regexes
-        // require parens, matching Composer's own explicit-syntax-only policy (no heuristics
-        // beyond the documented DSL shape) — so `includeGroup 'com.acme'` (no parens) is not
-        // matched, only `url` without `=` is exercised here.
+        // #2363: the paren-less `includeGroup 'com.acme'` form of the Groovy DSL is read too.
         let restrictions = parse_repository_content_restrictions(content);
-        assert!(restrictions.is_empty());
+        assert_eq!(restrictions.len(), 1);
+        assert_matches!(&restrictions[0].filter, ContentFilter::Group(g) if g == "com.acme");
+        assert_eq!(
+            restrictions[0].repository_url,
+            "https://repo.acme.internal/maven"
+        );
     }
 
     /// G1 (impl-critic follow-up to #1212): the idiomatic Kotlin DSL form passes the
@@ -1463,7 +1417,7 @@ repositories {
 "#;
         let restrictions = parse_repository_content_restrictions(content);
         assert_eq!(restrictions.len(), 1);
-        assert!(restrictions[0].is_regex);
+        assert_matches!(restrictions[0].filter, ContentFilter::GroupRegex(_));
 
         let mut deps = vec![GradleDependency {
             group_id: "com.acme.internal".into(),
@@ -1501,7 +1455,10 @@ repositories {
 "#;
         let restrictions = parse_repository_content_restrictions(content);
         assert_eq!(restrictions.len(), 1);
-        assert_eq!(restrictions[0].pattern, "com.acme:secretlib");
+        assert_matches!(
+            &restrictions[0].filter,
+            ContentFilter::Module { group, module } if group == "com.acme" && module == "secretlib"
+        );
 
         let mut deps = vec![
             GradleDependency {
@@ -1955,15 +1912,17 @@ repositories {
              {restrictions:?}"
         );
         assert!(
-            restrictions
-                .iter()
-                .any(|r| r.pattern == "com.a" && r.repository_url == "https://a.internal/maven"),
+            restrictions.iter().any(
+                |r| matches!(&r.filter, ContentFilter::Group(g) if g == "com.a")
+                    && r.repository_url == "https://a.internal/maven"
+            ),
             "com.a's restriction must be present: {restrictions:?}"
         );
         assert!(
-            restrictions
-                .iter()
-                .any(|r| r.pattern == "com.b" && r.repository_url == "https://b.internal/maven"),
+            restrictions.iter().any(
+                |r| matches!(&r.filter, ContentFilter::Group(g) if g == "com.b")
+                    && r.repository_url == "https://b.internal/maven"
+            ),
             "com.b's restriction must be present: {restrictions:?}"
         );
 
@@ -2048,9 +2007,10 @@ repositories {
             ("com.c", "https://c.internal/maven"),
         ] {
             assert!(
-                restrictions
-                    .iter()
-                    .any(|r| r.pattern == group && r.repository_url == url),
+                restrictions.iter().any(
+                    |r| matches!(&r.filter, ContentFilter::Group(g) if g == group)
+                        && r.repository_url == url
+                ),
                 "{group}'s restriction must be present: {restrictions:?}"
             );
         }
@@ -2159,5 +2119,155 @@ dependencies {
             }
         );
         assert_eq!(spring.source, deps_core::parser::DependencySource::Registry);
+    }
+
+    fn registry_dep(group: &str, artifact: &str) -> GradleDependency {
+        GradleDependency {
+            group_id: group.into(),
+            artifact_id: artifact.into(),
+            name: format!("{group}:{artifact}").into(),
+            name_range: Range::default(),
+            version_req: Some("1.0".into()),
+            version_range: None,
+            configuration: "implementation".into(),
+            source: deps_core::parser::DependencySource::Registry,
+            lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
+        }
+    }
+
+    fn is_private(content: &str, group: &str, artifact: &str) -> bool {
+        let mut deps = vec![registry_dep(group, artifact)];
+        let code = deps_core::quote_scan::blank_comments(content, ScanSyntax::Groovy);
+        let restrictions = parse_repository_content_restrictions(&code);
+        apply_repository_content_restrictions(&mut deps, &restrictions);
+        matches!(
+            deps[0].source,
+            deps_core::parser::DependencySource::CustomRegistry { .. }
+        )
+    }
+
+    /// #2363: a regex containing `:` (non-capturing group) is still a group regex.
+    #[test]
+    fn test_include_group_by_regex_containing_colon_matches_group() {
+        let content = r#"
+repositories {
+    maven {
+        url "https://repo.example.com/m2"
+        content { includeGroupByRegex("com\\.(?:acmezz|corpzz).*") }
+    }
+}
+"#;
+        assert!(is_private(content, "com.acmezz", "secret-lib-zz"));
+        assert!(is_private(content, "com.corpzz", "x"));
+        assert!(!is_private(content, "org.other", "x"));
+    }
+
+    /// #2363: the paren-less Groovy forms from the Gradle docs are recognized.
+    #[test]
+    fn test_parenless_groovy_content_filters() {
+        let content = r#"
+repositories {
+    maven {
+        url "https://repo.example.com/a"
+        content {
+            includeGroup 'com.acme'
+            includeGroupByRegex "com\\.corp.*"
+            includeModule 'org.mod', 'secret'
+        }
+    }
+}
+"#;
+        assert!(is_private(content, "com.acme", "x"));
+        assert!(is_private(content, "com.corpzz", "x"));
+        assert!(is_private(content, "org.mod", "secret"));
+        assert!(!is_private(content, "org.mod", "public"));
+        assert!(!is_private(content, "org.other", "x"));
+    }
+
+    /// #2363: an `includeGroup` value containing `:` is an exact group id, never a module pair.
+    #[test]
+    fn test_include_group_with_colon_is_not_a_module() {
+        let content = r#"
+repositories {
+    maven {
+        url "https://repo.example.com/a"
+        content { includeGroup("a:b") }
+    }
+}
+"#;
+        assert!(!is_private(content, "a", "b"));
+    }
+
+    /// #2363: a lookahead (unsupported by the `regex` crate) must not make a private group
+    /// public: the pattern is evaluated with the lookaround removed, a superset of its matches.
+    #[test]
+    fn test_lookahead_group_regex_never_leaks_private_group() {
+        let content = r#"
+repositories {
+    maven {
+        url "https://repo.example.com/a"
+        content { includeGroupByRegex 'com\\.acme(?!\\.pub).*' }
+    }
+}
+"#;
+        assert!(is_private(content, "com.acme", "secret"));
+        assert!(is_private(content, "com.acme.internal", "secret"));
+        assert!(!is_private(content, "org.other", "x"));
+    }
+
+    /// #2363: a quantified lookahead still yields a superset of the original matches.
+    #[test]
+    fn test_quantified_lookahead_group_regex_never_leaks_private_group() {
+        let content = r#"
+repositories {
+    maven {
+        url "https://repo.example.com/a"
+        content { includeGroupByRegex 'com\\.acme(?!\\.pub){2}.*' }
+    }
+}
+"#;
+        assert!(is_private(content, "com.acme.secret", "x"));
+        assert!(is_private(content, "com.acme", "x"));
+        assert!(!is_private(content, "org.other", "x"));
+    }
+
+    /// #2363: a pattern that cannot be evaluated at all fails closed: it covers every group.
+    #[test]
+    fn test_unevaluable_group_regex_covers_every_group() {
+        let content = r#"
+repositories {
+    maven {
+        url "https://repo.example.com/a"
+        content { includeGroupByRegex("(a)\\1") }
+    }
+}
+"#;
+        assert!(is_private(content, "com.acme", "x"));
+    }
+
+    #[test]
+    fn test_neutralize_lookarounds_replaces_nested_groups_and_keeps_classes() {
+        assert_eq!(neutralize_lookarounds(r"a(?!b(c|d))e"), "a(?:)e");
+        assert_eq!(neutralize_lookarounds(r"x(?<=y)z(?=w)"), "x(?:)z(?:)");
+        assert_eq!(neutralize_lookarounds(r"[(?!]\(?!a"), r"[(?!]\(?!a");
+        assert_eq!(neutralize_lookarounds("com.(a|b)"), "com.(a|b)");
+    }
+
+    /// #2361: a commented-out restriction or repository block binds nothing, and a comment
+    /// brace cannot desync the scan.
+    #[test]
+    fn test_commented_content_filters_are_ignored() {
+        let content = r#"
+repositories {
+    // maven { url "https://repo.example.com/a"; content { includeGroup("com.acme") } }
+    maven {
+        url "https://repo.example.com/b" // }
+        content { includeGroup("com.corp") }
+    }
+}
+"#;
+        assert!(!is_private(content, "com.acme", "x"));
+        assert!(is_private(content, "com.corp", "x"));
     }
 }

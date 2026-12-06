@@ -33,7 +33,7 @@ use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
-use crate::catalog::ConfigDefect;
+use crate::catalog::{ConfigDefect, MisshapenScope, MisshapenSection};
 use crate::config::NpmParseContext;
 use crate::parser::NpmParseResult;
 use crate::types::{
@@ -119,10 +119,12 @@ pub(crate) struct OverrideEntry {
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceDocument {
     pub(crate) entries: Vec<WorkspaceEntry>,
-    /// Set when the file is unusable for catalog resolution (wrong-shaped section, or the
-    /// default catalog defined twice). Entries are cleared for [`ConfigDefect::Malformed`]
-    /// and kept for [`ConfigDefect::DuplicateDefaultCatalog`].
+    /// Set when the file is unusable for catalog resolution (a repeated key, or the default
+    /// catalog defined twice). Entries are cleared for [`ConfigDefect::Malformed`] and kept for
+    /// [`ConfigDefect::DuplicateDefaultCatalog`].
     pub(crate) defect: Option<ConfigDefect>,
+    /// Wrong-shaped catalog sections; each makes only its own catalogs unresolvable.
+    pub(crate) misshapen: Vec<MisshapenSection>,
     /// Range of the `catalogs.default` key, the anchor of the duplicate-default diagnostic.
     pub(crate) duplicate_default_key: Option<Range>,
     /// The parsed `packages:` entries; `None` when the section is absent or wrong-shaped, in
@@ -219,6 +221,7 @@ struct Receiver {
     overrides_bad: bool,
     packages: PackagesState,
     malformed: bool,
+    misshapen: Vec<MisshapenSection>,
     top_level_catalog: bool,
     catalog_keys: CatalogKeys,
     default_key: Option<MarkedScalar>,
@@ -237,6 +240,7 @@ impl Receiver {
             overrides_bad: false,
             packages: PackagesState::Absent,
             malformed: false,
+            misshapen: Vec::new(),
             top_level_catalog: false,
             catalog_keys: CatalogKeys::Absent,
             default_key: None,
@@ -304,7 +308,7 @@ impl Receiver {
                             irrelevant
                         }
                         PendingKey::Catalog | PendingKey::Catalogs => {
-                            self.malformed = true;
+                            self.mark_root_misshapen(pending);
                             irrelevant
                         }
                         PendingKey::None => irrelevant,
@@ -324,7 +328,7 @@ impl Receiver {
                         entries_frame(id, site)
                     }
                     (FrameRole::CatalogsSection, FrameKind::Sequence) => {
-                        self.malformed = true;
+                        self.mark_named_misshapen(name);
                         irrelevant
                     }
                     (FrameRole::CatalogEntries, _) => {
@@ -347,6 +351,37 @@ impl Receiver {
                 }
             }
         }
+    }
+
+    fn mark_root_misshapen(&mut self, pending: PendingKey) {
+        let section = match pending {
+            PendingKey::Catalog => MisshapenSection {
+                scope: MisshapenScope::Catalog(CatalogId::Default),
+                path: "catalog".to_string(),
+            },
+            PendingKey::Catalogs => MisshapenSection {
+                scope: MisshapenScope::EveryNamed,
+                path: "catalogs".to_string(),
+            },
+            PendingKey::None | PendingKey::Packages | PendingKey::Overrides => return,
+        };
+        self.misshapen.push(section);
+    }
+
+    /// A wrong-shaped value under `catalogs`: the catalog named `name`, or every named catalog
+    /// when the key has no usable name.
+    fn mark_named_misshapen(&mut self, name: Option<MarkedScalar>) {
+        let section = match name.filter(|name| !name.text().is_empty()) {
+            Some(name) => MisshapenSection {
+                path: format!("catalogs.{}", name.text()),
+                scope: MisshapenScope::Catalog(CatalogId::from_name(name.text())),
+            },
+            None => MisshapenSection {
+                scope: MisshapenScope::EveryNamed,
+                path: "catalogs".to_string(),
+            },
+        };
+        self.misshapen.push(section);
     }
 
     fn current_catalog(&self) -> Option<(CatalogId, CatalogSite)> {
@@ -440,7 +475,9 @@ impl Receiver {
                     .map_or(PendingKey::None, |frame| *frame.pending_key());
                 if !matches!(raw, Classified::Null | Classified::Empty) {
                     match pending {
-                        PendingKey::Catalog | PendingKey::Catalogs => self.malformed = true,
+                        PendingKey::Catalog | PendingKey::Catalogs => {
+                            self.mark_root_misshapen(pending);
+                        }
                         PendingKey::Packages => self.packages = PackagesState::Wrong,
                         PendingKey::Overrides => self.overrides_bad = true,
                         PendingKey::None => {}
@@ -448,11 +485,12 @@ impl Receiver {
                 }
             }
             FrameRole::CatalogsSection => {
-                if let Some(top) = self.stack.top_mut() {
-                    top.payload.pending_name = None;
-                }
+                let name = self
+                    .stack
+                    .top_mut()
+                    .and_then(|frame| frame.payload.pending_name.take());
                 if !matches!(raw, Classified::Null | Classified::Empty) {
-                    self.malformed = true;
+                    self.mark_named_misshapen(name);
                 }
             }
             FrameRole::CatalogEntries => {
@@ -512,11 +550,9 @@ impl Receiver {
                         FrameRole::CatalogEntries
                         | FrameRole::OverridesEntries
                         | FrameRole::PackagesSection
+                        | FrameRole::Root
+                        | FrameRole::CatalogsSection
                         | FrameRole::Irrelevant => Classified::Unusable,
-                        FrameRole::Root | FrameRole::CatalogsSection => {
-                            self.malformed = true;
-                            Classified::Null
-                        }
                     },
                 };
                 self.on_value(raw);
@@ -762,6 +798,7 @@ fn finalize(receiver: Receiver, content: &str, flavor: YamlCatalogFlavor) -> Wor
         return WorkspaceDocument {
             entries: Vec::new(),
             defect: Some(ConfigDefect::Malformed),
+            misshapen: Vec::new(),
             duplicate_default_key: None,
             package_globs,
             package_globs_truncated,
@@ -794,6 +831,7 @@ fn finalize(receiver: Receiver, content: &str, flavor: YamlCatalogFlavor) -> Wor
     WorkspaceDocument {
         entries,
         defect: duplicate.then_some(ConfigDefect::DuplicateDefaultCatalog),
+        misshapen: receiver.misshapen,
         duplicate_default_key,
         package_globs,
         package_globs_truncated,
@@ -1212,19 +1250,40 @@ mod tests {
     }
 
     #[test]
-    fn test_wrong_shaped_sections_are_malformed_with_no_entries() {
-        for content in [
-            "catalog: nope\n",
-            "catalog:\n  - a\n",
-            "catalogs: nope\n",
-            "catalogs:\n  - a\n",
-            "catalogs:\n  legacy: nope\n",
-            "catalog:\n  react: ^1.0.0\ncatalogs:\n  legacy:\n    - a\n",
+    fn test_wrong_shaped_sections_are_isolated_to_their_catalogs() {
+        let default = MisshapenScope::Catalog(CatalogId::Default);
+        let legacy = MisshapenScope::Catalog(CatalogId::from_name("legacy"));
+        for (content, scope, path) in [
+            ("catalog: nope\n", default.clone(), "catalog"),
+            ("catalog:\n  - a\n", default.clone(), "catalog"),
+            ("catalogs: nope\n", MisshapenScope::EveryNamed, "catalogs"),
+            ("catalogs:\n  - a\n", MisshapenScope::EveryNamed, "catalogs"),
+            (
+                "catalogs:\n  legacy: nope\n",
+                legacy.clone(),
+                "catalogs.legacy",
+            ),
+            ("catalogs:\n  legacy:\n    - a\n", legacy, "catalogs.legacy"),
+            ("catalogs:\n  default: nope\n", default, "catalogs.default"),
         ] {
             let doc = document(content);
-            assert_eq!(doc.defect, Some(ConfigDefect::Malformed), "{content}");
-            assert!(doc.entries.is_empty(), "{content}");
+            assert_eq!(doc.defect, None, "{content}");
+            assert_eq!(
+                doc.misshapen,
+                [MisshapenSection {
+                    scope,
+                    path: path.to_string()
+                }],
+                "{content}"
+            );
         }
+    }
+
+    #[test]
+    fn test_wrong_shaped_named_catalog_keeps_other_entries() {
+        let doc = document("catalog:\n  react: ^1.0.0\ncatalogs:\n  legacy:\n    - a\n");
+        assert_eq!(doc.defect, None);
+        assert_eq!(doc.entries.len(), 1);
     }
 
     #[test]
@@ -1327,9 +1386,48 @@ mod tests {
     }
 
     #[test]
-    fn test_alias_as_section_value_to_a_mapping_is_malformed() {
+    fn test_alias_as_section_value_to_a_mapping_is_misshapen() {
         let doc = document("shared: &s\n  react: ^1.0.0\ncatalog: *s\n");
-        assert_eq!(doc.defect, Some(ConfigDefect::Malformed));
+        assert_eq!(doc.defect, None);
+        assert_eq!(doc.misshapen.len(), 1);
+    }
+
+    /// #2359: an alias to a container under an unrelated top-level key is skipped content.
+    #[test]
+    fn test_container_alias_in_an_unrelated_key_keeps_catalogs_resolving() {
+        let cat = "catalog:\n  lodash: ^4.17.0\n";
+        let cases = [
+            format!("{cat}x: &a [1,2]\ny: *a\n"),
+            format!("{cat}x: &a {{k: v}}\ny: *a\n"),
+            format!("{cat}x: &a\n  k: v\ny: *a\n"),
+            format!("{cat}x: &a\n  - 1\ny: *a\n"),
+            format!("packages: &p\n  - \"p/*\"\nother: *p\n{cat}"),
+            format!("x: &a [1,2]\n{cat}y: *a\n"),
+        ];
+        for content in cases {
+            let doc = document(&content);
+            assert_eq!(doc.defect, None, "{content}");
+            assert_eq!(
+                version_text(&content, &doc, "lodash").as_deref(),
+                Some("^4.17.0"),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_container_alias_in_a_yarn_rc_settings_key_keeps_catalogs_resolving() {
+        let content = "catalog:\n  lodash: ^4.17.0\nx: &a [1,2]\ny: *a\n";
+        let doc = parse_workspace_document_as(content, YamlCatalogFlavor::Yarn).unwrap();
+        assert_eq!(doc.defect, None);
+    }
+
+    #[test]
+    fn test_container_alias_as_packages_value_drops_only_packages() {
+        let content = "x: &a [1]\npackages: *a\ncatalog:\n  lodash: ^4.17.0\n";
+        let doc = document(content);
+        assert_eq!(doc.defect, None);
+        assert_eq!(globs(content), None);
     }
 
     #[test]

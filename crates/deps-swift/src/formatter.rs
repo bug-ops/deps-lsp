@@ -992,7 +992,7 @@ mod tests {
             .version_requirement()
             .expect("from: synthesizes a version requirement")
             .as_str();
-        assert_eq!(current, ">=\\(v), <1.0.0");
+        assert_eq!(current, ">=\\(v)");
         assert_eq!(dep.version_literal(), Some("\\(v)"));
 
         let advisory = std::sync::Arc::new(

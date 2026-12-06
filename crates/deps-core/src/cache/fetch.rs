@@ -17,6 +17,7 @@ use super::auth::wire_headers;
 use super::body::BodyLimit;
 use super::body::read_body_capped;
 use super::errors::http_status_error;
+use super::errors::non_success_error;
 use super::errors::send_error;
 use super::guard::{SchemeRule, ensure_https, ensure_scheme};
 use super::persist::PersistKey;
@@ -830,11 +831,7 @@ impl HttpCache {
 
         if !response.status().is_success() {
             body_note.finished();
-            return Err(http_status_error(
-                url,
-                response.status(),
-                response.headers(),
-            ));
+            return Err(non_success_error(url, response).await);
         }
 
         let validators = ResponseValidators::from_headers(response.headers());
@@ -892,11 +889,7 @@ impl HttpCache {
 
         if !response.status().is_success() {
             body_note.finished();
-            return Err(http_status_error(
-                url,
-                response.status(),
-                response.headers(),
-            ));
+            return Err(non_success_error(url, response).await);
         }
 
         let validators = ResponseValidators::from_headers(response.headers());
@@ -1258,11 +1251,7 @@ impl HttpCache {
 
         if !response.status().is_success() {
             body_note.finished();
-            return Err(http_status_error(
-                url,
-                response.status(),
-                response.headers(),
-            ));
+            return Err(non_success_error(url, response).await);
         }
 
         let validators = ResponseValidators::from_headers(response.headers());

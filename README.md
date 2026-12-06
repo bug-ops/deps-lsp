@@ -49,7 +49,7 @@ extensions to install and keep in sync.
 - **Lock-file aware** — Reads the version you actually have installed, not just the range you
   wrote, across every ecosystem that has a lock file (including `yarn.lock` and `bun.lock`);
   other lock entries that satisfy the range are scanned too and shown as "also locked at".
-- **Unverified-registry signal** — dependencies resolved through a non-public mirror are marked as
+- **Unverified-registry signal** — dependencies resolved through a non-public mirror (including PyPI extra and named indexes, additive NuGet feeds, and Bundler and Composer mirrors) are marked as
   not checked for vulnerabilities instead of silently reported clean; `diagnostics.suppress`
   silences chosen diagnostics, and `diagnostics.ignore` all of a package's outdated, deprecated, yanked
   and license findings, for named packages or globs.

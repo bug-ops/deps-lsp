@@ -44,6 +44,8 @@ struct LockPackage {
     version: String,
     #[serde(default)]
     source: Option<LockSource>,
+    #[serde(rename = "notification-url", default)]
+    notification_url: Option<String>,
 }
 
 /// Source entry in composer.lock package.
@@ -83,6 +85,17 @@ impl LockFileProvider for ComposerLockParser {
     }
 }
 
+/// Whether a lock entry's `notification-url` is the public Packagist download endpoint.
+///
+/// Composer copies the repository's `notify-batch` URL into each lock entry. Packagist
+/// advertises `https://packagist.org/downloads/`, whereas VCS repositories advertise none,
+/// so this separates a Packagist package from a private VCS package that also carries a
+/// git `source` and a tag `dist`. Anything else (private Composer repositories, absent
+/// field) stays fail-closed as non-registry.
+fn is_packagist_notification_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("packagist.org"))
+}
+
 /// Parses `composer.lock` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`ComposerLockParser::parse_lockfile`], run inside
@@ -94,23 +107,25 @@ fn parse_composer_lock(content: String) -> Result<ResolvedPackages> {
     let mut packages = ResolvedPackages::new();
 
     for pkg in lock_data.packages.into_iter().chain(lock_data.packages_dev) {
-        let source = pkg.source.map_or(
-            ResolvedSource::Registry {
+        let has_registry_evidence = pkg
+            .notification_url
+            .as_deref()
+            .is_some_and(is_packagist_notification_url);
+        let source = match pkg.source {
+            Some(s) if s.source_type == "path" => ResolvedSource::Path { path: s.url },
+            Some(s) if s.source_type == "git" && !has_registry_evidence => ResolvedSource::Git {
+                url: s.url,
+                rev: s.reference.unwrap_or_default(),
+            },
+            Some(LockSource { url, .. }) => ResolvedSource::Registry {
+                url,
+                checksum: String::new(),
+            },
+            None => ResolvedSource::Registry {
                 url: String::new(),
                 checksum: String::new(),
             },
-            |s| match s.source_type.as_str() {
-                "git" => ResolvedSource::Git {
-                    url: s.url,
-                    rev: s.reference.unwrap_or_default(),
-                },
-                "path" => ResolvedSource::Path { path: s.url },
-                _ => ResolvedSource::Registry {
-                    url: s.url,
-                    checksum: String::new(),
-                },
-            },
-        );
+        };
 
         packages.insert(ResolvedPackage::new(
             pkg.name.to_lowercase(),
@@ -134,6 +149,7 @@ pub fn fuzz_parse_composer_lock(content: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[tokio::test]
     async fn test_parse_composer_lock() {
@@ -201,6 +217,38 @@ mod tests {
             }
             _ => panic!("Expected Git source"),
         }
+    }
+
+    #[test]
+    fn test_packagist_notification_url_marks_registry_source() {
+        let content = r#"{"packages": [
+ {"name": "monolog/monolog", "version": "3.0.0",
+  "source": {"type": "git", "url": "https://github.com/Seldaek/monolog.git", "reference": "60ad"},
+  "dist": {"type": "zip", "url": "https://api.github.com/x", "reference": "60ad"},
+  "notification-url": "https://packagist.org/downloads/"},
+ {"name": "acme/private", "version": "1.2.0",
+  "source": {"type": "git", "url": "ssh://git@git.acme.internal/private.git", "reference": "1"},
+  "dist": {"type": "zip", "url": "https://git.acme.internal/private/zipball/1", "reference": "1"}},
+ {"name": "acme/corp", "version": "1.0.0",
+  "source": {"type": "git", "url": "https://git.acme.internal/corp.git", "reference": "2"},
+  "notification-url": "https://repo.corp.example/downloads/"}
+], "packages-dev": []}"#;
+        let resolved = parse_composer_lock(content.to_string()).unwrap();
+        assert!(
+            resolved
+                .get("monolog/monolog")
+                .unwrap()
+                .source
+                .is_registry()
+        );
+        assert_matches!(
+            resolved.get("acme/private").unwrap().source,
+            ResolvedSource::Git { .. }
+        );
+        assert_matches!(
+            resolved.get("acme/corp").unwrap().source,
+            ResolvedSource::Git { .. }
+        );
     }
 
     // #758: shared `LockFileProvider` conformance, replacing test_locate_lockfile and

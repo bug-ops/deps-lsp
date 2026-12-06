@@ -562,6 +562,12 @@ impl deps_core::Dependency for NpmDependency {
     fn native_cooldown(&self) -> Option<&deps_core::native_cooldown::NativeCooldown> {
         self.native_cooldown.as_ref()
     }
+
+    fn indirect_version(&self) -> Option<deps_core::IndirectVersion> {
+        self.package
+            .is_some()
+            .then_some(deps_core::IndirectVersion::Alias)
+    }
 }
 
 /// Section in package.json where a dependency is declared.

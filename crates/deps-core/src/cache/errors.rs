@@ -84,6 +84,47 @@ pub(super) fn http_status_error(
     }
 }
 
+/// Longest prefix of a `403` body inspected for an object store's `AccessDenied` document.
+const FORBIDDEN_BODY_PROBE_LIMIT: usize = 1024;
+
+const OBJECT_STORE_ACCESS_DENIED_CODE: &[u8] = b"<Code>AccessDenied</Code>";
+
+/// Builds the `Err` for a non-2xx `response`, upgrading a plain `403` to
+/// [`DepsError::ObjectStoreAccessDenied`] when the first 1 KiB of its body is an object
+/// store's `AccessDenied` error document (#2380).
+///
+/// Only a `403` that [`http_status_error`] did not already classify as a rate limit has its
+/// body read; every other status keeps [`http_status_error`]'s result without touching the
+/// body. A body that fails to read, or whose marker lies beyond the probe limit, stays a
+/// plain [`DepsError::HttpStatus`] so callers fail closed.
+pub(super) async fn non_success_error(url: &str, mut response: reqwest::Response) -> DepsError {
+    let error = http_status_error(url, response.status(), response.headers());
+    if !matches!(error, DepsError::HttpStatus { status: 403, .. }) {
+        return error;
+    }
+    let mut probe = Vec::with_capacity(FORBIDDEN_BODY_PROBE_LIMIT);
+    while probe.len() < FORBIDDEN_BODY_PROBE_LIMIT {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = FORBIDDEN_BODY_PROBE_LIMIT - probe.len();
+                probe.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+            }
+            Ok(None) => break,
+            Err(_) => return error,
+        }
+    }
+    if probe
+        .windows(OBJECT_STORE_ACCESS_DENIED_CODE.len())
+        .any(|window| window == OBJECT_STORE_ACCESS_DENIED_CODE)
+    {
+        DepsError::ObjectStoreAccessDenied {
+            url: RedactedUrl::new(url),
+        }
+    } else {
+        error
+    }
+}
+
 /// Maps a failed `send()` to a [`DepsError`], surfacing a connect-time resolver-guard block as
 /// [`DepsError::HostBlockedByPolicy`] instead of a generic transport error.
 ///

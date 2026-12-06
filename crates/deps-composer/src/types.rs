@@ -38,6 +38,19 @@ pub struct ComposerDependency {
     /// declares a `vcs`/`path`/`artifact` repository this dependency is classified against
     /// (see `parser::classify_repositories`).
     pub source: deps_core::parser::DependencySource,
+    /// Set when `packagist.org` is disabled in `repositories` and this dependency fell through
+    /// to what remains of them (#2377).
+    pub packagist_replacement: Option<PackagistReplacement>,
+}
+
+/// What serves the packages of a `composer.json` that disables `packagist.org`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagistReplacement {
+    /// A registry-shaped repository (`composer`, `pear`, ...) that can mirror Packagist: its
+    /// content is not verified as public.
+    Mirror,
+    /// Only `vcs`/`path`/`artifact`/`package` repositories remain: private by construction.
+    RepositoriesOnly,
 }
 
 fn dependency_kind(dependency: &ComposerDependency) -> Option<deps_core::DependencyKind> {
@@ -427,11 +440,20 @@ impl deps_core::lsp_helpers::ProbeDependency for ComposerDependency {
             version_range: None,
             section: ComposerSection::Require,
             source,
+            packagist_replacement: None,
         }
     }
 
-    fn route_probes(_name: deps_core::PackageName) -> Vec<Self> {
-        Vec::new()
+    fn route_probes(name: deps_core::PackageName) -> Vec<Self> {
+        vec![Self {
+            packagist_replacement: Some(PackagistReplacement::Mirror),
+            ..Self::probe(
+                name,
+                deps_core::parser::DependencySource::CustomRegistry {
+                    url: "packagist.org".to_string(),
+                },
+            )
+        }]
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::types::ComposerDependency;
+use crate::types::{ComposerDependency, PackagistReplacement};
 use deps_core::ConcreteVersion;
 use deps_core::Dependency;
 use deps_core::InvalidPackageName;
@@ -14,7 +14,8 @@ use deps_core::lsp_helpers::{
     requirement_contains_template_placeholder,
 };
 use deps_core::normalize_operator_spacing;
-use deps_core::osv::OsvPackageName;
+use deps_core::osv::{NonPublicRoute, OsvPackageName};
+use deps_core::parser::DependencySource;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Bound;
@@ -1043,6 +1044,19 @@ impl DependencyFormatter for ComposerFormatter {
     /// Must stay ungated: this is plain OSV-classification logic reachable from `deps-cli`, not LSP-response code (#1545).
     fn osv_package_name(&self, dep: &ComposerDependency) -> Option<OsvPackageName> {
         OsvPackageName::new_or_skip(self.normalize_package_name(dep.name()).into_string())
+    }
+
+    /// A package left without `packagist.org` (disabled in `repositories`) while a registry-shaped
+    /// (`composer`) repository remains is served by an unverified mirror, so the skipped OSV scan
+    /// is reported (#2377). A `vcs`/`path`/`package`-only setup stays silent.
+    fn non_public_route(&self, dep: &ComposerDependency) -> NonPublicRoute {
+        let is_mirror = matches!(dep.source, DependencySource::CustomRegistry { .. })
+            && dep.packagist_replacement == Some(PackagistReplacement::Mirror);
+        if is_mirror {
+            NonPublicRoute::UnverifiedMirror
+        } else {
+            NonPublicRoute::Private
+        }
     }
 }
 
@@ -3135,6 +3149,7 @@ mod tests {
             version_range: None,
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         assert_eq!(
@@ -3623,6 +3638,7 @@ mod tests {
             version_range: None,
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         }
     }
 
@@ -3783,6 +3799,7 @@ mod tests {
             version_range: Some(version_range),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         let dv = vuln_fix_dv("3.12.0");
@@ -3815,6 +3832,7 @@ mod tests {
             version_range: Some(version_range),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         let dv = vuln_fix_dv("1.0.0");
@@ -3849,6 +3867,7 @@ mod tests {
             version_range: Some(version_range),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         let dv = vuln_fix_dv("3.0.2");
@@ -3884,6 +3903,7 @@ mod tests {
             version_range: Some(version_range),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         let dv = vuln_fix_dv("6.5.0");
@@ -3918,6 +3938,7 @@ mod tests {
             version_range: Some(version_range),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
         let available: Arc<[ConcreteVersion]> = Arc::from(vec![
             ConcreteVersion::new("6.5.1"),
@@ -3989,6 +4010,7 @@ mod tests {
             )),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         let f = ComposerFormatter;
@@ -4014,6 +4036,7 @@ mod tests {
             )),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
 
         let f = ComposerFormatter;
@@ -4098,6 +4121,7 @@ mod tests {
             )),
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
         let corrupted_result = crate::parser::ComposerParseResult {
             dependencies: vec![corrupted_dep],
@@ -4248,8 +4272,49 @@ mod tests {
             version_range: None,
             section: ComposerSection::Require,
             source: deps_core::parser::DependencySource::Registry,
+            packagist_replacement: None,
         };
         assert_eq!(f.osv_package_name(&dep), None);
+    }
+
+    /// #2377: only a `CustomRegistry` dependency whose Packagist replacement is a mirror is
+    /// reported; a reclassified (git) dependency keeps the mirror flag but stays silent.
+    #[test]
+    fn test_non_public_route_requires_custom_registry_and_mirror() {
+        let dep = |source, packagist_replacement| ComposerDependency {
+            name: "acme/pkg".into(),
+            name_range: Range::default(),
+            version_req: None,
+            version_range: None,
+            section: ComposerSection::Require,
+            source,
+            packagist_replacement,
+        };
+        let custom = || DependencySource::CustomRegistry {
+            url: "packagist.org".into(),
+        };
+        let git = DependencySource::Git {
+            url: "https://repo.corp.example/acme/pkg".into(),
+            rev: None,
+        };
+        let f = ComposerFormatter;
+        for (dependency, expected) in [
+            (
+                dep(custom(), Some(PackagistReplacement::Mirror)),
+                NonPublicRoute::UnverifiedMirror,
+            ),
+            (
+                dep(custom(), Some(PackagistReplacement::RepositoriesOnly)),
+                NonPublicRoute::Private,
+            ),
+            (dep(custom(), None), NonPublicRoute::Private),
+            (
+                dep(git, Some(PackagistReplacement::Mirror)),
+                NonPublicRoute::Private,
+            ),
+        ] {
+            assert_eq!(f.non_public_route(&dependency), expected);
+        }
     }
 
     #[test]
