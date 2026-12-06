@@ -2649,7 +2649,9 @@ mod tests {
     }
 
     #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
-    use deps_core::test_util::{hold_blocking_pool, run_with_one_blocking_thread};
+    use deps_core::test_util::hold_blocking_pool;
+    #[cfg(all(not(windows), feature = "github-actions"))]
+    use deps_core::test_util::run_with_one_blocking_thread;
 
     /// Runs `command` on the committed version 1, again while a `didChange` to version 2 has
     /// been dispatched (polled once) but not committed, and again after a close and a reload.
