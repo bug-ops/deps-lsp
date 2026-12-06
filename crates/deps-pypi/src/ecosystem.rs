@@ -2486,6 +2486,84 @@ dependencies = []
             }
         }
 
+        /// Spec 033 FR-009: an `AlternateRegistry` dependency renders hover and
+        /// diagnostics with the same shape as a `Registry` one — same sections and the same
+        /// outdated finding — differing only in the heading, whose `pypi.org` package link is suppressed.
+        #[tokio::test]
+        async fn test_alternate_registry_hover_and_diagnostics_match_registry_shape() {
+            use deps_core::lsp_helpers::{PackageVersions, VersionData};
+            use deps_core::test_util::{MockRegistry, MockVersion};
+
+            let registry = MockRegistry::new()
+                .with_versions(vec![MockVersion::new("2.0.0"), MockVersion::new("1.0.0")]);
+            let mut cached = deps_core::CachedVersionsMap::new();
+            cached.insert(
+                deps_core::NormalizedName::for_test("mypkg"),
+                PackageVersions::latest_only("2.0.0"),
+            );
+            let resolved = deps_core::lsp_helpers::ResolvedVersionsMap::new();
+            let versions = VersionData::new(&cached, &resolved);
+
+            let render = |source: DependencySource| {
+                let mut parse_result = parse_result_with_dependency("mypkg", source);
+                parse_result.dependencies[0].version_req =
+                    Some(deps_core::VersionReq::new("==1.0.0"));
+                let registry = &registry;
+                async move {
+                    let hover = deps_core::lsp_helpers::generate_hover(
+                        &parse_result,
+                        DEP_POSITION,
+                        versions,
+                        registry,
+                        &PypiFormatter,
+                        deps_core::FreshnessSettings::default(),
+                        deps_core::PublishTime::now(),
+                    )
+                    .await
+                    .expect("hover must render for a resolvable source")
+                    .markdown()
+                    .to_owned();
+                    let diagnostics = deps_core::lsp_helpers::generate_diagnostics_from_cache(
+                        &parse_result,
+                        versions,
+                        &PypiFormatter,
+                        parse_result.uri(),
+                        deps_core::FreshnessSettings::default(),
+                        deps_core::DiagnosticSeverities::default(),
+                        deps_core::PublishTime::now(),
+                    )
+                    .iter()
+                    .map(|d| d.message().to_owned())
+                    .collect::<Vec<_>>();
+                    (hover, diagnostics)
+                }
+            };
+
+            let (public_hover, public_diags) = render(DependencySource::Registry).await;
+            let (alt_hover, alt_diags) = render(DependencySource::AlternateRegistry {
+                index: "pypi-chain:rendering".to_string(),
+                mirrors_public_registry: false,
+            })
+            .await;
+
+            assert!(
+                alt_hover.contains("2.0.0") && alt_hover.contains("1.0.0"),
+                "{alt_hover}"
+            );
+            assert!(public_hover.contains("pypi.org"), "{public_hover}");
+            assert!(!alt_hover.contains("pypi.org"), "{alt_hover}");
+            let without_link = |hover: &str| {
+                hover
+                    .lines()
+                    .filter(|line| !line.starts_with("# "))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(without_link(&public_hover), without_link(&alt_hover));
+            assert!(!alt_diags.is_empty(), "outdated finding expected");
+            assert_eq!(public_diags, alt_diags);
+        }
+
         /// Validator finding #1 (security H1 + impl-critic C1): a version-completion request for
         /// an `AlternateRegistry`-sourced dependency must route through the resolved chain, never
         /// through the root `Public`-tier client — fetching from the root would send the

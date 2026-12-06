@@ -685,6 +685,7 @@ pub async fn assert_non_registry_source_yields_no_fetch(
     manifest_name: &str,
     content: &str,
 ) {
+    let _guard = crate::fs_probe::snapshot_guard_async().await;
     let uri = crate::test_util::test_uri(&format!("/test/{manifest_name}"));
     let parse_result = Arc::clone(&eco)
         .parse_manifest(content, &uri)
@@ -806,6 +807,7 @@ pub async fn assert_unresolved_requirements_never_rewritten(
         Advisory, Capped, DependencyVulnerabilities, OsvVersion, UpgradeStatus, VulnSeverity,
     };
 
+    let _guard = crate::fs_probe::snapshot_guard_async().await;
     let uri = crate::test_util::test_uri(&format!("/test/{manifest_name}"));
     let parse_result = Arc::clone(&eco)
         .parse_manifest(content, &uri)

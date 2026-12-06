@@ -37,9 +37,10 @@ related:
 > Ticked criteria were checked against main (`deps-core/src/position.rs`, `Dependency`/`ParseResult`
 > signatures, `lsp_types_interop.rs`, `cargo tree -p deps-engine -e features,no-dev` has no
 > `tower-lsp-server`, CHANGELOG #1087). `from_lsp_range`/`to_lsp_position`/`from_lsp_position` wrappers
-> were replaced by `From` impls on `position::{Position, Range}`. Left open: the transitional
-> "workspace does not compile after T000" statement (T000, moot), the single-conversion-place module doc
-> (T003, the doc no longer says that and `deps_core::to_ls_uri` is a second implementation), and `LockFileCache` is now keyed on `PathBuf`, not `url::Url` (T002, superseded), and claims
+> were replaced by `From` impls on `position::{Position, Range}`. Superseded and reworded (#2345), then ticked:
+> the single-conversion-place module doc (T003, `deps_core::to_ls_uri` is a second implementation) and
+> `LockFileCache` keyed on `PathBuf`, not `url::Url` (T002). Left open: the transitional
+> "workspace does not compile after T000" statement (T000, moot), and claims
 > with no retained evidence: unmodified test assertions (T002, T004, per-crate T006-T019), the pre-change
 > JSON baseline live test (T004) and its journal note (T021). T021 itself stays open for that reason.
 
@@ -111,7 +112,8 @@ on these types and signatures existing.
 **Context**: `lockfile.rs`'s `LockFileCache` and `LockFileProvider::locate_lockfile` are keyed/parameterized on `ls_types::Uri` today.
 **Spec reference**: [[spec#FR-002]]
 **Acceptance criteria**:
-- [ ] `LockFileCache`'s internal map keyed on `url::Url`
+- [x] `LockFileCache`'s internal map keyed on a path (superseded, #2345: keyed on `PathBuf`,
+      `crates/deps-core/src/lockfile.rs:1502`, not `url::Url`)
 - [x] `LockFileProvider::locate_lockfile(&self, manifest_uri: &url::Url)`
 - [x] All doctests in `lockfile.rs` (currently `Uri::from_file_path(...)`) updated to `Url::from_file_path(...)`
 - [ ] Existing `lockfile.rs` unit tests pass unmodified in assertions (only construction syntax changes)
@@ -127,7 +129,8 @@ on these types and signatures existing.
 **Spec reference**: [[spec#FR-003]]
 **Acceptance criteria**:
 - [x] New `crates/deps-lsp/src/lsp_types_interop.rs` with `to_lsp_uri`/`from_lsp_uri` (`url::Url` ⇄ `ls_types::Uri`), `to_lsp_range`/`from_lsp_range`, `to_lsp_position`/`from_lsp_position`
-- [ ] Module doc states this is the single place these conversions are allowed to live (plan.md risk mitigation)
+- [x] Module doc states the boundary role of these conversions (superseded, #2345: it is no longer
+      the single conversion place; `deps_core::to_ls_uri` also exists)
 - [x] Unit tests round-tripping each conversion pair
 **Dependencies**: T000, T002
 **Files**: `crates/deps-lsp/src/lsp_types_interop.rs` (new), `crates/deps-lsp/src/lib.rs` (module registration)

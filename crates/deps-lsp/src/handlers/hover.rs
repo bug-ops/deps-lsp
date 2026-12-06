@@ -117,24 +117,26 @@ mod tests {
         Position, TextDocumentIdentifier, TextDocumentPositionParams,
     };
 
-    #[tokio::test]
-    async fn test_handle_hover_missing_document() {
-        let state = Arc::new(ServerState::new());
-        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-            "/test/Cargo.toml",
-        ));
-        let (client, config) = create_test_client_and_config();
+    #[test]
+    fn test_handle_hover_missing_document() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let (client, config) = create_test_client_and_config();
 
-        let params = HoverParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri },
-                position: Position::new(0, 0),
-            },
-            work_done_progress_params: Default::default(),
-        };
+            let params = HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position: Position::new(0, 0),
+                },
+                work_done_progress_params: Default::default(),
+            };
 
-        let result = handle_hover(state, params, client, config).await;
-        assert!(result.is_none());
+            let result = handle_hover(state, params, client, config).await;
+            assert!(result.is_none());
+        });
     }
 
     /// Issue #1819: the advisory section follows `vulnerabilities_enabled` at runtime, and
@@ -233,28 +235,30 @@ serde = "1.0.0"
             });
         }
 
-        #[tokio::test]
-        async fn test_handle_hover_no_parse_result() {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+        #[test]
+        fn test_handle_hover_no_parse_result() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/test/Cargo.toml",
+                ));
 
-            let doc_state =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+                state.update_document(uri.clone(), doc_state);
 
-            let params = HoverParams {
-                text_document_position_params: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(0, 0),
-                },
-                work_done_progress_params: Default::default(),
-            };
+                let params = HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(0, 0),
+                    },
+                    work_done_progress_params: Default::default(),
+                };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_hover(state, params, client, config).await;
-            assert!(result.is_none());
+                let (client, config) = create_test_client_and_config();
+                let result = handle_hover(state, params, client, config).await;
+                assert!(result.is_none());
+            });
         }
     }
 

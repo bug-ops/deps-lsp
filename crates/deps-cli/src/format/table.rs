@@ -272,6 +272,19 @@ mod tests {
     }
 
     #[test]
+    fn test_render_no_findings_snapshot() {
+        insta::assert_snapshot!(render(&CheckReport::default()));
+    }
+
+    #[test]
+    fn test_render_one_finding_snapshot() {
+        let report = CheckReport {
+            findings: vec![finding("Cargo.toml", Category::Outdated, Severity::Hint)],
+        };
+        insta::assert_snapshot!(render(&report));
+    }
+
+    #[test]
     fn test_render_empty_report() {
         assert_eq!(render(&CheckReport::default()), "No findings.\n");
     }

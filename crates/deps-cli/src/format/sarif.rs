@@ -729,6 +729,23 @@ mod tests {
         assert_eq!(parsed.version, to_sarif(&report).version);
     }
 
+    #[test]
+    fn test_to_sarif_no_findings_snapshot() {
+        insta::assert_json_snapshot!(to_sarif(&CheckReport::default()), {
+            ".runs[0].automationDetails.id" => "[automation_id]",
+        });
+    }
+
+    #[test]
+    fn test_to_sarif_one_finding_snapshot() {
+        let report = CheckReport {
+            findings: vec![finding(Category::Outdated, Severity::Hint)],
+        };
+        insta::assert_json_snapshot!(to_sarif(&report), {
+            ".runs[0].automationDetails.id" => "[automation_id]",
+        });
+    }
+
     /// Snapshot test (mirrors T022/T023's own coverage) pinning the exact SARIF document
     /// shape so a field rename or nesting change shows up as a snapshot diff.
     ///

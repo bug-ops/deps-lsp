@@ -477,92 +477,99 @@ mod tests {
     /// operator (#1885), so a caret or tilde requirement rewritten to the fallback still admits
     /// the withheld newer version and is rejected, while a bare exact requirement stays
     /// writable. Fixture: `^1.0.0` with 2.0.0 cooled/fallback, 2.1.0 fresh.
-    #[tokio::test]
-    async fn test_fallback_edit_excludes_newer_pins_writable_bare_exact_rendering() {
-        let ecosystem: Arc<dyn deps_core::Ecosystem> =
-            Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
-        let uri = deps_core::test_util::test_uri("/test/package.json");
-        for (requirement, expected) in [
-            (
-                "1.0.0",
-                deps_core::lsp_helpers::FallbackEditVerdict::Writable,
-            ),
-            // #1885: the caret is kept, so the rewritten `^2.0.0` admits the withheld 2.1.0.
-            (
-                "^1.0.0",
-                deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
-                    deps_core::lsp_helpers::FallbackEditRejection::EditedAdmitsNewer,
+    #[test]
+    fn test_fallback_edit_excludes_newer_pins_writable_bare_exact_rendering() {
+        deps_core::test_util::block_on_guarded(async {
+            let ecosystem: Arc<dyn deps_core::Ecosystem> =
+                Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+            let uri = deps_core::test_util::test_uri("/test/package.json");
+            for (requirement, expected) in [
+                (
+                    "1.0.0",
+                    deps_core::lsp_helpers::FallbackEditVerdict::Writable,
                 ),
-            ),
-        ] {
-            let content = format!(r#"{{"dependencies": {{"pkg": "{requirement}"}}}}"#);
-            let verdict = deps_core::test_util::fallback_edit_outcome(
-                &ecosystem,
-                &NpmFormatter,
-                &uri,
-                &content,
-                "pkg",
-                "2.0.0",
-                &["2.1.0", "2.0.0", "1.0.0"],
-            )
-            .await;
-            assert_eq!(verdict, expected, "{requirement}");
-        }
+                // #1885: the caret is kept, so the rewritten `^2.0.0` admits the withheld 2.1.0.
+                (
+                    "^1.0.0",
+                    deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                        deps_core::lsp_helpers::FallbackEditRejection::EditedAdmitsNewer,
+                    ),
+                ),
+            ] {
+                let content = format!(r#"{{"dependencies": {{"pkg": "{requirement}"}}}}"#);
+                let verdict = deps_core::test_util::fallback_edit_outcome(
+                    &ecosystem,
+                    &NpmFormatter,
+                    &uri,
+                    &content,
+                    "pkg",
+                    "2.0.0",
+                    &["2.1.0", "2.0.0", "1.0.0"],
+                )
+                .await;
+                assert_eq!(verdict, expected, "{requirement}");
+            }
+        });
     }
 
     /// #1601: `fallback` sits in the gap between two `||`-branches (`>=1.0.0 <1.5.0` and
     /// `>1.5.0 <2.0.0`) — neither branch covers it, and `2.0.0` also fails both branches'
     /// ceilings, so the extensional "something newer also matches" scan is vacuous. Only
     /// `NodeSemverGrammar::explicitly_excludes`'s OR-gap probe catches this.
-    #[tokio::test]
-    async fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_vacuous_case() {
-        let ecosystem: Arc<dyn deps_core::Ecosystem> =
-            Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
-        let content = r#"{"dependencies": {"pkg": ">=1.0.0 <1.5.0 || >1.5.0 <2.0.0"}}"#.to_string();
-        let uri = deps_core::test_util::test_uri("/test/package.json");
-        let verdict = deps_core::test_util::fallback_edit_outcome(
-            &ecosystem,
-            &NpmFormatter,
-            &uri,
-            &content,
-            "pkg",
-            "1.5.0",
-            &["2.0.0", "1.5.0", "1.0.0"],
-        )
-        .await;
-        assert_eq!(
-            verdict,
-            deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
-                deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
+    #[test]
+    fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_vacuous_case() {
+        deps_core::test_util::block_on_guarded(async {
+            let ecosystem: Arc<dyn deps_core::Ecosystem> =
+                Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+            let content =
+                r#"{"dependencies": {"pkg": ">=1.0.0 <1.5.0 || >1.5.0 <2.0.0"}}"#.to_string();
+            let uri = deps_core::test_util::test_uri("/test/package.json");
+            let verdict = deps_core::test_util::fallback_edit_outcome(
+                &ecosystem,
+                &NpmFormatter,
+                &uri,
+                &content,
+                "pkg",
+                "1.5.0",
+                &["2.0.0", "1.5.0", "1.0.0"],
             )
-        );
+            .await;
+            assert_eq!(
+                verdict,
+                deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                    deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
+                )
+            );
+        });
     }
 
     /// #1601: the same gap shape with caret alternatives — `deps-composer` cannot model this
     /// (a caret clause has no literal bound it can derive), but npm's probe-based approach
     /// (via `Range::allows_any`) needs no literal bound and catches it regardless.
-    #[tokio::test]
-    async fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_caret_branches() {
-        let ecosystem: Arc<dyn deps_core::Ecosystem> =
-            Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
-        let content = r#"{"dependencies": {"pkg": "^1.0.0 || ^3.0.0"}}"#.to_string();
-        let uri = deps_core::test_util::test_uri("/test/package.json");
-        let verdict = deps_core::test_util::fallback_edit_outcome(
-            &ecosystem,
-            &NpmFormatter,
-            &uri,
-            &content,
-            "pkg",
-            "2.5.0",
-            &["2.5.0", "1.0.0"],
-        )
-        .await;
-        assert_eq!(
-            verdict,
-            deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
-                deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
+    #[test]
+    fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_caret_branches() {
+        deps_core::test_util::block_on_guarded(async {
+            let ecosystem: Arc<dyn deps_core::Ecosystem> =
+                Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+            let content = r#"{"dependencies": {"pkg": "^1.0.0 || ^3.0.0"}}"#.to_string();
+            let uri = deps_core::test_util::test_uri("/test/package.json");
+            let verdict = deps_core::test_util::fallback_edit_outcome(
+                &ecosystem,
+                &NpmFormatter,
+                &uri,
+                &content,
+                "pkg",
+                "2.5.0",
+                &["2.5.0", "1.0.0"],
             )
-        );
+            .await;
+            assert_eq!(
+                verdict,
+                deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                    deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
+                )
+            );
+        });
     }
 
     // #758: exact-value `Ecosystem` conformance, replacing several hand-written tests.

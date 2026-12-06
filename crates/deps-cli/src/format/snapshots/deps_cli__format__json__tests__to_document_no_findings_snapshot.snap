@@ -1,0 +1,9 @@
+---
+source: crates/deps-cli/src/format/json.rs
+expression: "to_document(&CheckReport::default())"
+---
+{
+  "schema_version": 1,
+  "findings": [],
+  "summary": {}
+}

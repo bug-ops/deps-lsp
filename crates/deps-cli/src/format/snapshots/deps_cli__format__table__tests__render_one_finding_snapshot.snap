@@ -1,0 +1,8 @@
+---
+source: crates/deps-cli/src/format/table.rs
+expression: render(&report)
+---
+Cargo.toml
+  [hint] 5:1 serde (outdated) — Newer version available: 1.1.0
+
+Summary: outdated=1

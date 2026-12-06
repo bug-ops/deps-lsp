@@ -1173,6 +1173,18 @@ mod tests {
         assert!(rendered.contains("\"schema_version\": 1"));
     }
 
+    #[test]
+    fn test_to_document_no_findings_snapshot() {
+        insta::assert_json_snapshot!(to_document(&CheckReport::default()));
+    }
+
+    #[test]
+    fn test_to_document_one_finding_snapshot() {
+        insta::assert_json_snapshot!(to_document(&CheckReport {
+            findings: vec![finding()],
+        }));
+    }
+
     /// Snapshot test (S5, spec 062 review): pins the exact JSON document shape so a field
     /// rename, key reordering, or nesting change shows up as a snapshot diff — this
     /// document is a stable, versioned public schema (`SCHEMA_VERSION`), not an

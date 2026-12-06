@@ -88,144 +88,160 @@ fn content_of(race: &Race) -> String {
     race.state.get_document(&race.uri).unwrap().content.clone()
 }
 
-#[tokio::test]
-async fn same_open_guard_skips_a_commit_from_a_previous_open() {
-    let (race, stale_epoch) = closed_and_reopened!();
+#[test]
+fn same_open_guard_skips_a_commit_from_a_previous_open() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, stale_epoch) = closed_and_reopened!();
 
-    let task = guarded_change(
-        &race,
-        STALE_CONTENT,
-        Some(2),
-        CommitGuard::SameOpen(stale_epoch),
-    )
-    .await;
+        let task = guarded_change(
+            &race,
+            STALE_CONTENT,
+            Some(2),
+            CommitGuard::SameOpen(stale_epoch),
+        )
+        .await;
 
-    assert!(task.is_none(), "a stale open's change must return no task");
-    assert_eq!(content_of(&race), REOPEN_CONTENT);
+        assert!(task.is_none(), "a stale open's change must return no task");
+        assert_eq!(content_of(&race), REOPEN_CONTENT);
+    });
 }
 
-#[tokio::test]
-async fn same_open_and_version_guard_skips_a_previous_open_even_at_the_same_version() {
-    let (race, stale_epoch) = closed_and_reopened!();
-    let version = race.state.get_document(&race.uri).unwrap().version;
-    assert_eq!(
-        version,
-        Some(1),
-        "the reopen restarts at the stale reparse's version"
-    );
-
-    let task = guarded_change(
-        &race,
-        STALE_CONTENT,
-        version,
-        CommitGuard::SameOpenAndVersion {
-            epoch: stale_epoch,
+#[test]
+fn same_open_and_version_guard_skips_a_previous_open_even_at_the_same_version() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, stale_epoch) = closed_and_reopened!();
+        let version = race.state.get_document(&race.uri).unwrap().version;
+        assert_eq!(
             version,
-        },
-    )
-    .await;
+            Some(1),
+            "the reopen restarts at the stale reparse's version"
+        );
 
-    assert!(task.is_none());
-    assert_eq!(content_of(&race), REOPEN_CONTENT);
+        let task = guarded_change(
+            &race,
+            STALE_CONTENT,
+            version,
+            CommitGuard::SameOpenAndVersion {
+                epoch: stale_epoch,
+                version,
+            },
+        )
+        .await;
+
+        assert!(task.is_none());
+        assert_eq!(content_of(&race), REOPEN_CONTENT);
+    });
 }
 
-#[tokio::test]
-async fn same_open_guard_commits_for_the_current_open() {
-    let (race, _stale_epoch) = closed_and_reopened!();
-    let current = race
-        .state
-        .with_document(&race.uri, |d| d.open_epoch())
-        .unwrap();
+#[test]
+fn same_open_guard_commits_for_the_current_open() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, _stale_epoch) = closed_and_reopened!();
+        let current = race
+            .state
+            .with_document(&race.uri, |d| d.open_epoch())
+            .unwrap();
 
-    let task = guarded_change(&race, NEXT_CONTENT, Some(2), CommitGuard::SameOpen(current)).await;
+        let task =
+            guarded_change(&race, NEXT_CONTENT, Some(2), CommitGuard::SameOpen(current)).await;
 
-    task.expect("the current open commits").await.unwrap();
-    assert_eq!(content_of(&race), NEXT_CONTENT);
+        task.expect("the current open commits").await.unwrap();
+        assert_eq!(content_of(&race), NEXT_CONTENT);
+    });
 }
 
-#[tokio::test]
-async fn commit_preserves_the_open_epoch_of_the_entry_it_replaces() {
-    let (race, _stale_epoch) = closed_and_reopened!();
-    let current = race
-        .state
-        .with_document(&race.uri, |d| d.open_epoch())
-        .unwrap();
+#[test]
+fn commit_preserves_the_open_epoch_of_the_entry_it_replaces() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, _stale_epoch) = closed_and_reopened!();
+        let current = race
+            .state
+            .with_document(&race.uri, |d| d.open_epoch())
+            .unwrap();
 
-    let task = guarded_change(&race, NEXT_CONTENT, Some(2), CommitGuard::SameOpen(current)).await;
-    task.expect("commits").await.unwrap();
+        let task =
+            guarded_change(&race, NEXT_CONTENT, Some(2), CommitGuard::SameOpen(current)).await;
+        task.expect("commits").await.unwrap();
 
-    let after = race
-        .state
-        .with_document(&race.uri, |d| d.open_epoch())
-        .unwrap();
-    assert_eq!(after, current, "an edit is the same open, not a new one");
+        let after = race
+            .state
+            .with_document(&race.uri, |d| d.open_epoch())
+            .unwrap();
+        assert_eq!(after, current, "an edit is the same open, not a new one");
+    });
 }
 
-#[tokio::test]
-async fn same_open_and_version_guard_still_skips_a_version_mismatch_within_one_open() {
-    let (race, _stale_epoch) = closed_and_reopened!();
-    let current = race
-        .state
-        .with_document(&race.uri, |d| d.open_epoch())
-        .unwrap();
+#[test]
+fn same_open_and_version_guard_still_skips_a_version_mismatch_within_one_open() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, _stale_epoch) = closed_and_reopened!();
+        let current = race
+            .state
+            .with_document(&race.uri, |d| d.open_epoch())
+            .unwrap();
 
-    let task = guarded_change(
-        &race,
-        STALE_CONTENT,
-        Some(3),
-        CommitGuard::SameOpenAndVersion {
-            epoch: current,
-            version: Some(999),
-        },
-    )
-    .await;
+        let task = guarded_change(
+            &race,
+            STALE_CONTENT,
+            Some(3),
+            CommitGuard::SameOpenAndVersion {
+                epoch: current,
+                version: Some(999),
+            },
+        )
+        .await;
 
-    assert!(task.is_none());
-    assert_eq!(content_of(&race), REOPEN_CONTENT);
+        assert!(task.is_none());
+        assert_eq!(content_of(&race), REOPEN_CONTENT);
+    });
 }
 
-#[tokio::test]
-async fn same_open_and_version_guard_commits_when_open_and_version_match() {
-    let (race, _stale_epoch) = closed_and_reopened!();
-    let current = race
-        .state
-        .with_document(&race.uri, |d| d.open_epoch())
-        .unwrap();
+#[test]
+fn same_open_and_version_guard_commits_when_open_and_version_match() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, _stale_epoch) = closed_and_reopened!();
+        let current = race
+            .state
+            .with_document(&race.uri, |d| d.open_epoch())
+            .unwrap();
 
-    let task = guarded_change(
-        &race,
-        NEXT_CONTENT,
-        Some(1),
-        CommitGuard::SameOpenAndVersion {
-            epoch: current,
-            version: Some(1),
-        },
-    )
-    .await;
+        let task = guarded_change(
+            &race,
+            NEXT_CONTENT,
+            Some(1),
+            CommitGuard::SameOpenAndVersion {
+                epoch: current,
+                version: Some(1),
+            },
+        )
+        .await;
 
-    task.expect("matching open and version commit")
+        task.expect("matching open and version commit")
+            .await
+            .unwrap();
+        assert_eq!(content_of(&race), NEXT_CONTENT);
+    });
+}
+
+#[test]
+fn public_handle_document_change_keeps_its_signature_and_commits_for_an_open_document() {
+    deps_core::test_util::block_on_guarded(async {
+        let (race, _stale_epoch) = closed_and_reopened!();
+
+        let task: Option<JoinHandle<()>> = handle_document_change(
+            race.uri.clone(),
+            NEXT_CONTENT.to_owned(),
+            Some(2),
+            Arc::clone(&race.state),
+            race.client.clone(),
+            Arc::clone(&race.config),
+        )
         .await
         .unwrap();
-    assert_eq!(content_of(&race), NEXT_CONTENT);
-}
 
-#[tokio::test]
-async fn public_handle_document_change_keeps_its_signature_and_commits_for_an_open_document() {
-    let (race, _stale_epoch) = closed_and_reopened!();
-
-    let task: Option<JoinHandle<()>> = handle_document_change(
-        race.uri.clone(),
-        NEXT_CONTENT.to_owned(),
-        Some(2),
-        Arc::clone(&race.state),
-        race.client.clone(),
-        Arc::clone(&race.config),
-    )
-    .await
-    .unwrap();
-
-    task.expect("an open document commits").await.unwrap();
-    assert_eq!(content_of(&race), NEXT_CONTENT);
+        task.expect("an open document commits").await.unwrap();
+        assert_eq!(content_of(&race), NEXT_CONTENT);
+    });
 }
 
 fn npm_state() -> DocumentState {

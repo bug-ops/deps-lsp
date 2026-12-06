@@ -202,51 +202,55 @@ mod tests {
 
     /// #1830: a routing change empties the interactive failure memo; a requirements-only
     /// (`Diff`) reparse keeps it.
-    #[tokio::test]
-    async fn test_reparse_empties_failure_memo_only_for_routing_changes() {
-        let state = Arc::new(ServerState::new());
-        let (client, config) = create_test_client_and_config();
-        assert_eq!(seeded_gate_entries(&state).await, 1);
+    #[test]
+    fn test_reparse_empties_failure_memo_only_for_routing_changes() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
+            assert_eq!(seeded_gate_entries(&state).await, 1);
 
-        reparse_open_documents(
-            ReparseScope::All,
-            RefetchPolicy::Diff,
-            "test",
-            Arc::clone(&state),
-            client.clone(),
-            Arc::clone(&config),
-        )
-        .await;
-        assert_eq!(state.interactive_fetch.len(), 1);
+            reparse_open_documents(
+                ReparseScope::All,
+                RefetchPolicy::Diff,
+                "test",
+                Arc::clone(&state),
+                client.clone(),
+                Arc::clone(&config),
+            )
+            .await;
+            assert_eq!(state.interactive_fetch.len(), 1);
 
-        reparse_open_documents(
-            ReparseScope::All,
-            RefetchPolicy::AllDependencies,
-            "test",
-            Arc::clone(&state),
-            client,
-            config,
-        )
-        .await;
-        assert!(state.interactive_fetch.is_empty());
+            reparse_open_documents(
+                ReparseScope::All,
+                RefetchPolicy::AllDependencies,
+                "test",
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await;
+            assert!(state.interactive_fetch.is_empty());
+        });
     }
 
     /// A `scope` that matches no open document must be a quiet no-op.
-    #[tokio::test]
-    async fn test_reparse_open_documents_with_no_matching_documents_is_noop() {
-        let state = Arc::new(ServerState::new());
-        let (client, config) = create_test_client_and_config();
+    #[test]
+    fn test_reparse_open_documents_with_no_matching_documents_is_noop() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
 
-        // Empty `state.documents` — nothing to match regardless of scope.
-        reparse_open_documents(
-            ReparseScope::All,
-            RefetchPolicy::Diff,
-            "test",
-            state,
-            client,
-            config,
-        )
-        .await;
+            // Empty `state.documents` — nothing to match regardless of scope.
+            reparse_open_documents(
+                ReparseScope::All,
+                RefetchPolicy::Diff,
+                "test",
+                state,
+                client,
+                config,
+            )
+            .await;
+        });
     }
 
     /// A scope that matches no open document's ecosystem is also a no-op, even when

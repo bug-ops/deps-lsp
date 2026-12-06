@@ -1,0 +1,5 @@
+---
+source: crates/deps-cli/src/format/table.rs
+expression: "render(&CheckReport::default())"
+---
+No findings.
