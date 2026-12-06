@@ -8,15 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-core**: `PinSubject` gains variant `GithubReusableWorkflow`
-- **deps-core**: `ResolvedSource::Registry` loses `checksum`, `ResolvedSource::Git.rev` is `Option<GitRev>`, and `TypedEcosystem::complete_package_name` now searches `registry()` by default
-- **deps-core** (`test-util`): `fs_probe::{snapshot, snapshot_guard, snapshot_guard_async}` and `test_util::{block_on_guarded, block_on_guarded_with}` are replaced by `fs_probe::measure` (`ProbeHandle`, `ProbeCounts`) and `test_util::block_on_probed`
-- **deps-bundler**: `BundlerDependency.require` is `Option<GemRequire>`; `BundlerParser` and unused fields of `BundlerParseResult`, `GemInfo` and `BundlerVersion` are removed
-- **deps-cargo, deps-engine**: `CargoParser` is removed
-- **deps-swift**: `SwiftDependency.url` is `Option<RepositoryUrl>`; `parse_package_swift` and `parse_package_swift_with_context` no longer return `Result`
-- **deps-go, deps-gradle**: `parse_go_mod`, `parse_go_mod_with_context`, `parse_groovy_dsl`, `parse_kotlin_dsl` and `parse_settings` no longer return `Result`
-- **deps-gradle**: `GradleDependency::{group_id, artifact_id}` are methods and `configuration` is `GradleConfiguration`; `provided` is a normal and `*AnnotationProcessor` a build dependency
-- **deps-cli**: `--fail-on unchecked` exits 1 on an unreadable declaration, and `update` exits 1 (was 0) for a cooldown-held XML-entity or alias row
+- **deps-core**: `PinSubject` gains variant `GithubReusableWorkflow` (#2404)
+- **deps-core**: `ResolvedSource::Registry` loses `checksum`, `ResolvedSource::Git.rev` is `Option<GitRev>`, and `TypedEcosystem::complete_package_name` now searches `registry()` by default (#2404)
+- **deps-core** (`test-util`): `fs_probe::{snapshot, snapshot_guard, snapshot_guard_async}` and `test_util::{block_on_guarded, block_on_guarded_with}` are replaced by `fs_probe::measure` (`ProbeHandle`, `ProbeCounts`) and `test_util::block_on_probed` (#2404)
+- **deps-bundler**: `BundlerDependency.require` is `Option<GemRequire>`; `BundlerParser` and unused fields of `BundlerParseResult`, `GemInfo` and `BundlerVersion` are removed (#2404)
+- **deps-cargo, deps-engine**: `CargoParser` is removed (#2404)
+- **deps-swift**: `SwiftDependency.url` is `Option<RepositoryUrl>`; `parse_package_swift` and `parse_package_swift_with_context` no longer return `Result` (#2404)
+- **deps-go, deps-gradle**: `parse_go_mod`, `parse_go_mod_with_context`, `parse_groovy_dsl`, `parse_kotlin_dsl` and `parse_settings` no longer return `Result` (#2404)
+- **deps-gradle**: `GradleDependency::{group_id, artifact_id}` are methods and `configuration` is `GradleConfiguration`; `provided` is a normal and `*AnnotationProcessor` a build dependency (#2404)
+- **deps-cli**: `--fail-on unchecked` exits 1 on an unreadable declaration, and `update` exits 1 (was 0) for a cooldown-held XML-entity or alias row (#2404)
 - **deps-core**: `DepsError` gains `ObjectStoreAccessDenied`; an S3 `AccessDenied` 403 on `HttpCache` GET paths is no longer `HttpStatus { status: 403 }` (#2390)
 - **deps-core, deps-npm**: `IndirectVersion` gains `Alias`, `UnplannableReason` gains `AliasedSpecifier`, `CatalogOutcome` gains `MisshapenSection` (#2390)
 - **deps-npm**: a misshapen catalog section no longer yields `MalformedWorkspaceFile` (it yields `MisshapenSection` for that catalog only), and a dist-tag specifier now reports `"*"` as its version requirement (#2390)
@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **deps-github-actions**: `mutable-ref` diagnostic for reusable-workflow `uses:` refs (manual fix only) (#2382)
-- **deps-core**: `lockfile::read_and_parse_packages`, `completion::PACKAGE_NAME_COMPLETION_LIMIT` and `cache_policy::evict_arbitrary_from_hash_map_if_full`
+- **deps-core**: `lockfile::read_and_parse_packages`, `completion::PACKAGE_NAME_COMPLETION_LIMIT` and `cache_policy::evict_arbitrary_from_hash_map_if_full` (#2404)
 - **deps-pypi**: alternate indexes that serve only PEP 503 HTML are read through an HTML fallback; a non-index HTML page halts the chain instead of falling through to pypi.org (#2353)
 - **deps-npm**: resolve `catalog:` references in top-level `overrides` and `resolutions` of any `package.json` (#2341)
 - **deps-lsp**: outdated diagnostics on Maven property and NuGet entity versions say why the version cannot be rewritten (#2341)
@@ -54,12 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
-- **deps-gradle**: `includeGroupAndSubgroups` content filters are honored, and an unevaluable regex filter no longer overrides a literal one
-- **deps-gradle**: flatDir `name:`/`ext:` declarations without a group are no longer reported as unsupported
-- **deps-gradle**: braces in strings, a `{` on the next line and declarations on the closing-brace line no longer drop dependencies
-- **deps-cli**: `update` rows for report-only and restricted declarations show the restriction instead of the cooldown hold, and Maven `${property}` rows show the current version
-- **deps-composer**: `-pre`, `-snapshot` and `-canary` versions are no longer treated as pre-releases
-- **deps-core**: URLs in registry errors are redacted, and full bounded memos evict one entry instead of clearing
+- **deps-gradle**: `includeGroupAndSubgroups` content filters are honored, and an unevaluable regex filter no longer overrides a literal one (#2404)
+- **deps-gradle**: flatDir `name:`/`ext:` declarations without a group are no longer reported as unsupported (#2404)
+- **deps-gradle**: braces in strings, a `{` on the next line and declarations on the closing-brace line no longer drop dependencies (#2404)
+- **deps-cli**: `update` rows for report-only and restricted declarations show the restriction instead of the cooldown hold, and Maven `${property}` rows show the current version (#2404)
+- **deps-composer**: `-pre`, `-snapshot` and `-canary` versions are no longer treated as pre-releases (#2404)
+- **deps-core**: URLs in registry errors are redacted, and full bounded memos evict one entry instead of clearing (#2404)
 - **deps-gradle**: comments are ignored by the Groovy, Kotlin and settings parsers, and map, named-argument, positional, multi-line and multi-coordinate notations are parsed; unreadable calls are reported (#2390)
 - **deps-gradle**: repository content filters accept the paren-less form, and a regex filter that cannot be evaluated no longer sends private coordinates to Maven Central (#2390)
 - **deps-bundler**: `Gemfile.lock` platform suffixes are stripped from versions and dotted gem names are kept, so vulnerability scans run for them (#2390)
