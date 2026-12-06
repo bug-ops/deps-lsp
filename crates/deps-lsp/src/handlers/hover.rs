@@ -167,24 +167,26 @@ mod tests {
             hover.is_some_and(|hover| format!("{:?}", hover.contents).contains(ADVISORY_ID))
         }
 
-        #[tokio::test]
-        async fn hover_follows_the_vulnerability_toggle() {
-            let (state, uri) = advisory_state().await;
-            let (client, config) = create_test_client_and_config();
-            for (enabled, offline, shown) in [
-                (true, false, true),
-                (false, false, false),
-                (true, false, true),
-                (true, true, true),
-                (false, true, false),
-            ] {
-                set_advisory_gates(&config, enabled, offline).await;
-                assert_eq!(
-                    advisory_shown(&state, &uri, &client, &config).await,
-                    shown,
-                    "vulnerabilities_enabled={enabled}, offline={offline}"
-                );
-            }
+        #[test]
+        fn hover_follows_the_vulnerability_toggle() {
+            deps_core::test_util::block_on_guarded(async {
+                let (state, uri) = advisory_state().await;
+                let (client, config) = create_test_client_and_config();
+                for (enabled, offline, shown) in [
+                    (true, false, true),
+                    (false, false, false),
+                    (true, false, true),
+                    (true, true, true),
+                    (false, true, false),
+                ] {
+                    set_advisory_gates(&config, enabled, offline).await;
+                    assert_eq!(
+                        advisory_shown(&state, &uri, &client, &config).await,
+                        shown,
+                        "vulnerabilities_enabled={enabled}, offline={offline}"
+                    );
+                }
+            });
         }
     }
 
@@ -193,43 +195,42 @@ mod tests {
         use super::*;
         use crate::document::DocumentState;
 
-        #[tokio::test]
-        async fn test_handle_hover() {
-            // Held per fs_probe::snapshot_guard's doc: parse_manifest touches fs_probe and
-            // this test shares a binary with document/loader.rs's diffing test.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[test]
+        fn test_handle_hover() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let content = r#"[dependencies]
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-            .to_string();
+                .to_string();
 
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
 
-            let params = HoverParams {
-                text_document_position_params: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(1, 0),
-                },
-                work_done_progress_params: Default::default(),
-            };
+                let params = HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(1, 0),
+                    },
+                    work_done_progress_params: Default::default(),
+                };
 
-            let (client, config) = create_test_client_and_config();
-            let _result = handle_hover(state, params, client, config).await;
+                let (client, config) = create_test_client_and_config();
+                let _result = handle_hover(state, params, client, config).await;
+            });
         }
 
         #[tokio::test]
@@ -262,39 +263,39 @@ serde = "1.0.0"
         use super::*;
         use crate::document::DocumentState;
 
-        #[tokio::test]
-        async fn test_handle_hover() {
-            // See the comment in `test_handle_hover` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/package.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[test]
+        fn test_handle_hover() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/package.json");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Npm)
-                .unwrap();
-            let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Npm)
+                    .unwrap();
+                let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
 
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
 
-            let params = HoverParams {
-                text_document_position_params: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(0, 20),
-                },
-                work_done_progress_params: Default::default(),
-            };
+                let params = HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(0, 20),
+                    },
+                    work_done_progress_params: Default::default(),
+                };
 
-            let (client, config) = create_test_client_and_config();
-            let _result = handle_hover(state, params, client, config).await;
+                let (client, config) = create_test_client_and_config();
+                let _result = handle_hover(state, params, client, config).await;
+            });
         }
     }
 }

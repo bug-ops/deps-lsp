@@ -78,6 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-go**: `+incompatible` pre-releases are hidden from stable pins and Go versions sort pre-release-aware (#2333)
 - **deps-npm**: bulk update only reports `peerDependencies` instead of rewriting them (#2333)
 - **deps-lsp**: completion right after `didOpen` returns an empty incomplete list without a misleading warning (#2333)
+- **deps-core, deps-lsp**: guarded tests hold the `fs_probe` snapshot guard until their runtime is dropped through `test_util::block_on_guarded` (#2347)
+- **docs**: acceptance criteria of shipped specs 031, 033 and 062-066 are verified and ticked (#2347)
 
 ### Changed
 - **deps-core, deps-cli**: fetch timeouts and the cooldown clamp share `Duration` constants (#2333)

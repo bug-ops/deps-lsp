@@ -33,6 +33,16 @@ related:
 - [x] T022: `policy_config`'s 7 structs → `#[non_exhaustive]` + `new()`/`with_*` constructors
 - [x] T023: `PolicyConfig::diff`/`PolicyConfigDiff` + `reparse_scope` rewrite + compile-fail test + `CHANGELOG.md` "Breaking" entry for PR B
 
+> [!note] Criteria verification (#2287)
+> Ticked criteria were checked against main (`deps-core/src/position.rs`, `Dependency`/`ParseResult`
+> signatures, `lsp_types_interop.rs`, `cargo tree -p deps-engine -e features,no-dev` has no
+> `tower-lsp-server`, CHANGELOG #1087). `from_lsp_range`/`to_lsp_position`/`from_lsp_position` wrappers
+> were replaced by `From` impls on `position::{Position, Range}`. Left open: the transitional
+> "workspace does not compile after T000" statement (T000, moot), the single-conversion-place module doc
+> (T003, the doc no longer says that and `deps_core::to_ls_uri` is a second implementation), and `LockFileCache` is now keyed on `PathBuf`, not `url::Url` (T002, superseded), and claims
+> with no retained evidence: unmodified test assertions (T002, T004, per-crate T006-T019), the pre-change
+> JSON baseline live test (T004) and its journal note (T021). T021 itself stays open for that reason.
+
 ---
 
 ## Dependency Graph
@@ -68,13 +78,13 @@ across PR A's mechanical churn.
 on these types and signatures existing.
 **Spec reference**: [[spec#FR-001]], [[spec#FR-002]]
 **Acceptance criteria**:
-- [ ] New `crates/deps-core/src/position.rs` with `Position`/`Range` structs exactly as specified in [[plan#3-data-model]]
-- [ ] Exported from `deps-core`'s crate root (`pub use position::{Position, Range};` or `pub mod position;`, matching this project's existing re-export convention — check `lib.rs`)
-- [ ] `Dependency` trait's `name_range`/`version_range`/`features_range`/`markers_range` retyped to `deps_core::position::Range`
-- [ ] `ParseResult::uri()` retyped to `&url::Url`
-- [ ] `Ecosystem::parse_manifest`'s `uri` parameter retyped to `&url::Url`
-- [ ] `impl_parse_result!` macro (`macros.rs`) updated to generate the new signatures
-- [ ] Both new structs have `///` doc comments + a runnable `# Examples` doctest per this project's Rust API doc convention
+- [x] New `crates/deps-core/src/position.rs` with `Position`/`Range` structs exactly as specified in [[plan#3-data-model]]
+- [x] Exported from `deps-core`'s crate root (`pub use position::{Position, Range};` or `pub mod position;`, matching this project's existing re-export convention — check `lib.rs`)
+- [x] `Dependency` trait's `name_range`/`version_range`/`features_range`/`markers_range` retyped to `deps_core::position::Range`
+- [x] `ParseResult::uri()` retyped to `&url::Url`
+- [x] `Ecosystem::parse_manifest`'s `uri` parameter retyped to `&url::Url`
+- [x] `impl_parse_result!` macro (`macros.rs`) updated to generate the new signatures
+- [x] Both new structs have `///` doc comments + a runnable `# Examples` doctest per this project's Rust API doc convention
 - [ ] Workspace does not yet compile after this task alone (expected — every ecosystem crate implementing these traits needs T006-T019) — this is fine as an intermediate commit within the same PR/branch, not a mergeable state on its own
 **Dependencies**: none
 **Files**: `crates/deps-core/src/position.rs` (new), `crates/deps-core/src/ecosystem.rs`, `crates/deps-core/src/macros.rs`, `crates/deps-core/src/lib.rs`
@@ -87,9 +97,9 @@ on these types and signatures existing.
 **Context**: `deps-core` itself has ~15 files referencing `ls_types::{Uri,Position,Range}` beyond the trait definitions (found via `grep -rln "ls_types::\(Uri\|Position\|Range\)" crates/deps-core/src`) — `lsp_helpers/hover.rs`, `diagnostics.rs`, `code_actions.rs`, `code_lenses.rs`, `inlay_hints.rs`, `formatter.rs`, `git_ref.rs`, `in_use_version.rs`, `test_support.rs`, plus `completion.rs`, `dependency_cap.rs`, `ecosystem_registry.rs`, `conformance.rs`, `test_util.rs`.
 **Spec reference**: [[spec#FR-001]], [[spec#FR-002]], [[spec#NFR-005]]
 **Acceptance criteria**:
-- [ ] Every listed file's production code and doctests use `deps_core::position::{Position,Range}`/`url::Url` instead of `ls_types` equivalents
-- [ ] `deps-core/src/lib.rs`'s "API stability (issue #769)" section doc updated to mention the new types where it previously implied LSP-type coupling (NFR-005)
-- [ ] `cargo test --workspace --doc -p deps-core --all-features` passes (every updated doctest compiles)
+- [x] Every listed file's production code and doctests use `deps_core::position::{Position,Range}`/`url::Url` instead of `ls_types` equivalents
+- [x] `deps-core/src/lib.rs`'s "API stability (issue #769)" section doc updated to mention the new types where it previously implied LSP-type coupling (NFR-005)
+- [x] `cargo test --workspace --doc -p deps-core --all-features` passes (every updated doctest compiles)
 **Dependencies**: T000
 **Files**: see file list above under crates/deps-core/src/
 **Complexity**: medium
@@ -102,8 +112,8 @@ on these types and signatures existing.
 **Spec reference**: [[spec#FR-002]]
 **Acceptance criteria**:
 - [ ] `LockFileCache`'s internal map keyed on `url::Url`
-- [ ] `LockFileProvider::locate_lockfile(&self, manifest_uri: &url::Url)`
-- [ ] All doctests in `lockfile.rs` (currently `Uri::from_file_path(...)`) updated to `Url::from_file_path(...)`
+- [x] `LockFileProvider::locate_lockfile(&self, manifest_uri: &url::Url)`
+- [x] All doctests in `lockfile.rs` (currently `Uri::from_file_path(...)`) updated to `Url::from_file_path(...)`
 - [ ] Existing `lockfile.rs` unit tests pass unmodified in assertions (only construction syntax changes)
 **Dependencies**: T000
 **Files**: `crates/deps-core/src/lockfile.rs`
@@ -116,9 +126,9 @@ on these types and signatures existing.
 **Context**: `deps-lsp` is now the only crate allowed to construct/consume `tower_lsp_server::ls_types` types when talking to `deps-core`/`deps-engine`. Per plan.md's orphan-rule analysis, these must be free functions, not `From`/`Into` impls.
 **Spec reference**: [[spec#FR-003]]
 **Acceptance criteria**:
-- [ ] New `crates/deps-lsp/src/lsp_types_interop.rs` with `to_lsp_uri`/`from_lsp_uri` (`url::Url` ⇄ `ls_types::Uri`), `to_lsp_range`/`from_lsp_range`, `to_lsp_position`/`from_lsp_position`
+- [x] New `crates/deps-lsp/src/lsp_types_interop.rs` with `to_lsp_uri`/`from_lsp_uri` (`url::Url` ⇄ `ls_types::Uri`), `to_lsp_range`/`from_lsp_range`, `to_lsp_position`/`from_lsp_position`
 - [ ] Module doc states this is the single place these conversions are allowed to live (plan.md risk mitigation)
-- [ ] Unit tests round-tripping each conversion pair
+- [x] Unit tests round-tripping each conversion pair
 **Dependencies**: T000, T002
 **Files**: `crates/deps-lsp/src/lsp_types_interop.rs` (new), `crates/deps-lsp/src/lib.rs` (module registration)
 **Complexity**: low
@@ -130,7 +140,7 @@ on these types and signatures existing.
 **Context**: Every LSP handler (`handlers/hover.rs`, `completion.rs`, `diagnostics.rs`, `code_actions.rs`, `code_lens.rs`, `inlay_hints.rs`, `document_link.rs`) and `document/*.rs` currently pass `ls_types` values straight through to/from `deps-core`/`deps-engine`. They must now convert via T003's functions at the boundary.
 **Spec reference**: [[spec#FR-003]], [[spec#SC-005]]
 **Acceptance criteria**:
-- [ ] Every handler converts incoming `ls_types::Uri`/`Position`/`Range` to the new types before calling into `deps-core`/`deps-engine`, and converts results back before returning to the LSP client
+- [x] Every handler converts incoming `ls_types::Uri`/`Position`/`Range` to the new types before calling into `deps-core`/`deps-engine`, and converts results back before returning to the LSP client
 - [ ] No behavior change: existing `deps-lsp` integration/unit tests pass unmodified in their assertions
 - [ ] Manual live test (SC-005): `RUST_LOG=debug cargo run -p deps-lsp`, hover + diagnostics against a real `Cargo.toml` and a real `package.json`, confirm byte-identical LSP JSON responses to a pre-change baseline
 **Dependencies**: T003, T006-T019 (needs at least the ecosystem crates that are exercised in the live test — Cargo and npm — migrated; full completion of T006-T019 not required to start this task, but required before PR A merges)
@@ -144,9 +154,9 @@ on these types and signatures existing.
 **Context**: The direct trigger for #1071 — `classify/{resolved,fetch,osv}.rs` import `tower_lsp_server::ls_types::{Uri,Position,Range}` directly, forcing `deps-engine`'s `Cargo.toml` to declare `tower-lsp-server` as a required (non-optional) dependency.
 **Spec reference**: [[spec#FR-004]]
 **Acceptance criteria**:
-- [ ] `classify/resolved.rs`, `fetch.rs`, `osv.rs` use `url::Url`/`deps_core::position::{Position,Range}` instead of `ls_types`
-- [ ] `crates/deps-engine/Cargo.toml`'s `tower-lsp-server` dependency line removed entirely
-- [ ] `cargo tree -p deps-engine -e features,no-dev | grep tower-lsp-server` has no match
+- [x] `classify/resolved.rs`, `fetch.rs`, `osv.rs` use `url::Url`/`deps_core::position::{Position,Range}` instead of `ls_types`
+- [x] `crates/deps-engine/Cargo.toml`'s `tower-lsp-server` dependency line removed entirely
+- [x] `cargo tree -p deps-engine -e features,no-dev | grep tower-lsp-server` has no match
 **Dependencies**: T000
 **Files**: `crates/deps-engine/src/classify/resolved.rs`, `fetch.rs`, `osv.rs`, `crates/deps-engine/Cargo.toml`
 **Complexity**: medium
@@ -176,9 +186,9 @@ on these types and signatures existing.
 
 **Spec reference**: [[spec#FR-002]], [[spec#NFR-003]] (cross-ecosystem consistency — no partial migration)
 **Acceptance criteria** (per crate):
-- [ ] `Dependency`/`ParseResult` impl(s) retyped to `deps_core::position::{Position,Range}`/`url::Url` — parsing logic itself unchanged
+- [x] `Dependency`/`ParseResult` impl(s) retyped to `deps_core::position::{Position,Range}`/`url::Url` — parsing logic itself unchanged
 - [ ] `cargo nextest run -p deps-<ecosystem> --all-features` passes with zero test assertions changed (only construction-site type syntax)
-- [ ] `cargo test --doc -p deps-<ecosystem> --all-features` passes
+- [x] `cargo test --doc -p deps-<ecosystem> --all-features` passes
 **Dependencies**: T000
 **Files**: `crates/deps-<ecosystem>/src/**` (wherever `ParseResult`/`Dependency` is implemented and constructed — locate via `grep -rl "ls_types::\(Uri\|Position\|Range\)" crates/deps-<ecosystem>/src`)
 **Complexity**: low (per crate) — mechanical type substitution, no logic change
@@ -203,13 +213,13 @@ on these types and signatures existing.
 **Context**: Final gate before PR A merges.
 **Spec reference**: [[spec#SC-002]], [[spec#SC-003]], [[spec#SC-005]]
 **Acceptance criteria**:
-- [ ] `cargo +nightly fmt --all -- --check` clean
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` clean
-- [ ] `cargo nextest run --workspace --all-features --no-fail-fast` all green
-- [ ] `cargo test --workspace --doc --all-features` all green
-- [ ] `RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` clean
+- [x] `cargo +nightly fmt --all -- --check` clean
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings` clean
+- [x] `cargo nextest run --workspace --all-features --no-fail-fast` all green
+- [x] `cargo test --workspace --doc --all-features` all green
+- [x] `RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` clean
 - [ ] Manual live test per T004 documented in `.local/testing/journal/` per this project's continuous-improvement convention (not required to be a formal CI cycle — a session note is enough)
-- [ ] `CHANGELOG.md` `[Unreleased]` gets a **Breaking** entry: `deps-core`'s `Dependency`/`ParseResult`/`Ecosystem`/`LockFileProvider` APIs no longer use `tower_lsp_server::ls_types` types (resolves #1071)
+- [x] `CHANGELOG.md` `[Unreleased]` gets a **Breaking** entry: `deps-core`'s `Dependency`/`ParseResult`/`Ecosystem`/`LockFileProvider` APIs no longer use `tower_lsp_server::ls_types` types (resolves #1071)
 **Dependencies**: T004, T005, T006-T019, T020
 **Files**: `CHANGELOG.md`
 **Complexity**: low

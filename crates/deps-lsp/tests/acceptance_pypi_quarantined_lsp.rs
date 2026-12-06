@@ -77,11 +77,11 @@ fn hover_markdown(hover: tower_lsp_server::ls_types::Hover) -> String {
     }
 }
 
-#[tokio::test]
-async fn empty_versions_quarantined_emits_error_and_hover_even_when_suppressed() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let mut server = mockito::Server::new_async().await;
-    let _mock = server
+#[test]
+fn empty_versions_quarantined_emits_error_and_hover_even_when_suppressed() {
+    deps_core::test_util::block_on_guarded(async {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
         .mock("GET", "/simple/evil-pkg/")
         .with_status(200)
         .with_header("content-type", "application/vnd.pypi.simple.v1+json")
@@ -92,84 +92,87 @@ async fn empty_versions_quarantined_emits_error_and_hover_even_when_suppressed()
         .create_async()
         .await;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().canonicalize().expect("canonical");
-    let content = manifest_with_uv(&server.url(), "evil-pkg>=1.0");
-    let path = root.join("pyproject.toml");
-    std::fs::write(&path, &content).expect("write");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let content = manifest_with_uv(&server.url(), "evil-pkg>=1.0");
+        let path = root.join("pyproject.toml");
+        std::fs::write(&path, &content).expect("write");
 
-    let host = server.host_with_port();
-    let env = MapEnv::new().with_var(
-        PRIVATE_REGISTRY_HOSTS_ENV,
-        host.split(':').next().expect("host"),
-    );
-    let state = Arc::new(ServerState::from_env_source(&env));
-    state
-        .cache
-        .set_registry_policy(WorkspaceRegistriesSetting::All.to_policy());
-    let config = Arc::new(RwLock::new(settings_with_suppress(true)));
+        let host = server.host_with_port();
+        let env = MapEnv::new().with_var(
+            PRIVATE_REGISTRY_HOSTS_ENV,
+            host.split(':').next().expect("host"),
+        );
+        let state = Arc::new(ServerState::from_env_source(&env));
+        state
+            .cache
+            .set_registry_policy(WorkspaceRegistriesSetting::All.to_policy());
+        let config = Arc::new(RwLock::new(settings_with_suppress(true)));
 
-    let slot = std::sync::Mutex::new(None);
-    let (_service, _socket) = LspService::new(|client| {
-        *slot.lock().expect("slot") = Some(client.clone());
-        Backend::with_state(client, isolated::isolated_state())
+        let slot = std::sync::Mutex::new(None);
+        let (_service, _socket) = LspService::new(|client| {
+            *slot.lock().expect("slot") = Some(client.clone());
+            Backend::with_state(client, isolated::isolated_state())
+        });
+        let client = slot.into_inner().expect("slot").expect("client");
+
+        let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("url"));
+        handle_document_open(
+            uri.clone(),
+            content.clone(),
+            Some(1),
+            Arc::clone(&state),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await
+        .expect("open");
+        wait_settled(&state, &uri).await;
+
+        let diagnostics = handle_diagnostics(
+            Arc::clone(&state),
+            &uri,
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await;
+        let q_diag = diagnostics
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned())))
+            .unwrap_or_else(|| {
+                panic!("expected quarantined-package diagnostic, got {diagnostics:?}")
+            });
+        assert_eq!(q_diag.severity, Some(DiagnosticSeverity::ERROR));
+        assert!(q_diag.message.contains("Contains credential stealer"));
+
+        let hover = handle_hover(
+            Arc::clone(&state),
+            serde_json::from_value(json!({
+                "textDocument": {"uri": uri.as_str()},
+                "position": Position::new(3, 18),
+            }))
+            .expect("hover params"),
+            client,
+            config,
+        )
+        .await
+        .expect("hover");
+        let md = hover_markdown(hover);
+        assert!(
+            md.contains("### Quarantined"),
+            "expected ### Quarantined section:\n{md}"
+        );
+        assert!(md.contains("Contains credential stealer"));
+        assert!(!md.contains("### Deprecated"));
+        assert!(!md.contains("Suggested replacement"));
     });
-    let client = slot.into_inner().expect("slot").expect("client");
-
-    let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("url"));
-    handle_document_open(
-        uri.clone(),
-        content.clone(),
-        Some(1),
-        Arc::clone(&state),
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await
-    .expect("open");
-    wait_settled(&state, &uri).await;
-
-    let diagnostics = handle_diagnostics(
-        Arc::clone(&state),
-        &uri,
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await;
-    let q_diag = diagnostics
-        .iter()
-        .find(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned())))
-        .unwrap_or_else(|| panic!("expected quarantined-package diagnostic, got {diagnostics:?}"));
-    assert_eq!(q_diag.severity, Some(DiagnosticSeverity::ERROR));
-    assert!(q_diag.message.contains("Contains credential stealer"));
-
-    let hover = handle_hover(
-        Arc::clone(&state),
-        serde_json::from_value(json!({
-            "textDocument": {"uri": uri.as_str()},
-            "position": Position::new(3, 18),
-        }))
-        .expect("hover params"),
-        client,
-        config,
-    )
-    .await
-    .expect("hover");
-    let md = hover_markdown(hover);
-    assert!(
-        md.contains("### Quarantined"),
-        "expected ### Quarantined section:\n{md}"
-    );
-    assert!(md.contains("Contains credential stealer"));
-    assert!(!md.contains("### Deprecated"));
-    assert!(!md.contains("Suggested replacement"));
 }
 
-#[tokio::test]
-async fn quarantine_persists_across_version_change_and_fetch_failure_and_clears_on_active() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let mut quarantined_srv = mockito::Server::new_async().await;
-    let _q = quarantined_srv
+#[test]
+fn quarantine_persists_across_version_change_and_fetch_failure_and_clears_on_active() {
+    deps_core::test_util::block_on_guarded(async {
+        let mut quarantined_srv = mockito::Server::new_async().await;
+        let _q = quarantined_srv
         .mock("GET", "/simple/evil-pkg/")
         .with_status(200)
         .with_header("content-type", "application/vnd.pypi.simple.v1+json")
@@ -180,17 +183,17 @@ async fn quarantine_persists_across_version_change_and_fetch_failure_and_clears_
         .create_async()
         .await;
 
-    let mut failing_srv = mockito::Server::new_async().await;
-    let _f = failing_srv
-        .mock("GET", "/simple/evil-pkg/")
-        .with_status(500)
-        .with_body("upstream error")
-        .expect_at_least(1)
-        .create_async()
-        .await;
+        let mut failing_srv = mockito::Server::new_async().await;
+        let _f = failing_srv
+            .mock("GET", "/simple/evil-pkg/")
+            .with_status(500)
+            .with_body("upstream error")
+            .expect_at_least(1)
+            .create_async()
+            .await;
 
-    let mut active_srv = mockito::Server::new_async().await;
-    let _a = active_srv
+        let mut active_srv = mockito::Server::new_async().await;
+        let _a = active_srv
         .mock("GET", "/simple/evil-pkg/")
         .with_status(200)
         .with_header("content-type", "application/vnd.pypi.simple.v1+json")
@@ -201,123 +204,124 @@ async fn quarantine_persists_across_version_change_and_fetch_failure_and_clears_
         .create_async()
         .await;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().canonicalize().expect("canonical");
-    let initial = manifest_with_uv(&quarantined_srv.url(), "evil-pkg>=1.0");
-    let path = root.join("pyproject.toml");
-    std::fs::write(&path, &initial).expect("write");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let initial = manifest_with_uv(&quarantined_srv.url(), "evil-pkg>=1.0");
+        let path = root.join("pyproject.toml");
+        std::fs::write(&path, &initial).expect("write");
 
-    let allowed = [
-        quarantined_srv.host_with_port(),
-        failing_srv.host_with_port(),
-        active_srv.host_with_port(),
-    ]
-    .into_iter()
-    .map(|h| h.split(':').next().expect("host").to_owned())
-    .collect::<Vec<_>>()
-    .join(",");
-    let env = MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, &allowed);
-    let state = Arc::new(ServerState::from_env_source(&env));
-    state
-        .cache
-        .set_registry_policy(WorkspaceRegistriesSetting::All.to_policy());
-    let config = Arc::new(RwLock::new(settings_with_suppress(false)));
+        let allowed = [
+            quarantined_srv.host_with_port(),
+            failing_srv.host_with_port(),
+            active_srv.host_with_port(),
+        ]
+        .into_iter()
+        .map(|h| h.split(':').next().expect("host").to_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+        let env = MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, &allowed);
+        let state = Arc::new(ServerState::from_env_source(&env));
+        state
+            .cache
+            .set_registry_policy(WorkspaceRegistriesSetting::All.to_policy());
+        let config = Arc::new(RwLock::new(settings_with_suppress(false)));
 
-    let slot = std::sync::Mutex::new(None);
-    let (_service, _socket) = LspService::new(|client| {
-        *slot.lock().expect("slot") = Some(client.clone());
-        Backend::with_state(client, isolated::isolated_state())
+        let slot = std::sync::Mutex::new(None);
+        let (_service, _socket) = LspService::new(|client| {
+            *slot.lock().expect("slot") = Some(client.clone());
+            Backend::with_state(client, isolated::isolated_state())
+        });
+        let client = slot.into_inner().expect("slot").expect("client");
+        let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("url"));
+
+        handle_document_open(
+            uri.clone(),
+            initial,
+            Some(1),
+            Arc::clone(&state),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await
+        .expect("open");
+        wait_settled(&state, &uri).await;
+
+        let d1 = handle_diagnostics(
+            Arc::clone(&state),
+            &uri,
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await;
+        assert!(
+            d1.iter()
+                .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
+            "initial open must report quarantine: {d1:?}"
+        );
+
+        // Version change + transient 500 fetch_failed must preserve prior quarantine.
+        let failing_manifest = manifest_with_uv(&failing_srv.url(), "evil-pkg>=1.0.0");
+        if let Some(task) = handle_document_change(
+            uri.clone(),
+            failing_manifest,
+            Some(2),
+            Arc::clone(&state),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await
+        .expect("change to failing")
+        {
+            task.await.expect("join failing change");
+        }
+        wait_settled(&state, &uri).await;
+
+        let d_failed = handle_diagnostics(
+            Arc::clone(&state),
+            &uri,
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await;
+        assert!(
+            d_failed
+                .iter()
+                .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
+            "transient fetch_failed + version_changed must preserve quarantine: {d_failed:?}"
+        );
+
+        // Active re-fetch clears quarantine.
+        let active_manifest = manifest_with_uv(&active_srv.url(), "evil-pkg>=1.0.1");
+        if let Some(task) = handle_document_change(
+            uri.clone(),
+            active_manifest,
+            Some(3),
+            Arc::clone(&state),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await
+        .expect("change to active")
+        {
+            task.await.expect("join active change");
+        }
+        wait_settled(&state, &uri).await;
+
+        let d2 = handle_diagnostics(Arc::clone(&state), &uri, client, config).await;
+        assert!(
+            !d2.iter()
+                .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
+            "active re-fetch must clear prior quarantine: {d2:?}"
+        );
     });
-    let client = slot.into_inner().expect("slot").expect("client");
-    let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("url"));
-
-    handle_document_open(
-        uri.clone(),
-        initial,
-        Some(1),
-        Arc::clone(&state),
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await
-    .expect("open");
-    wait_settled(&state, &uri).await;
-
-    let d1 = handle_diagnostics(
-        Arc::clone(&state),
-        &uri,
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await;
-    assert!(
-        d1.iter()
-            .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
-        "initial open must report quarantine: {d1:?}"
-    );
-
-    // Version change + transient 500 fetch_failed must preserve prior quarantine.
-    let failing_manifest = manifest_with_uv(&failing_srv.url(), "evil-pkg>=1.0.0");
-    if let Some(task) = handle_document_change(
-        uri.clone(),
-        failing_manifest,
-        Some(2),
-        Arc::clone(&state),
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await
-    .expect("change to failing")
-    {
-        task.await.expect("join failing change");
-    }
-    wait_settled(&state, &uri).await;
-
-    let d_failed = handle_diagnostics(
-        Arc::clone(&state),
-        &uri,
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await;
-    assert!(
-        d_failed
-            .iter()
-            .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
-        "transient fetch_failed + version_changed must preserve quarantine: {d_failed:?}"
-    );
-
-    // Active re-fetch clears quarantine.
-    let active_manifest = manifest_with_uv(&active_srv.url(), "evil-pkg>=1.0.1");
-    if let Some(task) = handle_document_change(
-        uri.clone(),
-        active_manifest,
-        Some(3),
-        Arc::clone(&state),
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await
-    .expect("change to active")
-    {
-        task.await.expect("join active change");
-    }
-    wait_settled(&state, &uri).await;
-
-    let d2 = handle_diagnostics(Arc::clone(&state), &uri, client, config).await;
-    assert!(
-        !d2.iter()
-            .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
-        "active re-fetch must clear prior quarantine: {d2:?}"
-    );
 }
 
-#[tokio::test]
-async fn chained_pypi_index_does_not_mask_first_hop_empty_quarantined_response() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let mut primary = mockito::Server::new_async().await;
-    let mut extra = mockito::Server::new_async().await;
-    let _m1 = primary
+#[test]
+fn chained_pypi_index_does_not_mask_first_hop_empty_quarantined_response() {
+    deps_core::test_util::block_on_guarded(async {
+        let mut primary = mockito::Server::new_async().await;
+        let mut extra = mockito::Server::new_async().await;
+        let _m1 = primary
         .mock("GET", "/simple/evil-pkg/")
         .with_status(200)
         .with_header("content-type", "application/vnd.pypi.simple.v1+json")
@@ -327,7 +331,7 @@ async fn chained_pypi_index_does_not_mask_first_hop_empty_quarantined_response()
         .expect_at_least(1)
         .create_async()
         .await;
-    let _m2 = extra
+        let _m2 = extra
         .mock("GET", "/simple/evil-pkg/")
         .with_status(200)
         .with_header("content-type", "application/vnd.pypi.simple.v1+json")
@@ -338,55 +342,56 @@ async fn chained_pypi_index_does_not_mask_first_hop_empty_quarantined_response()
         .create_async()
         .await;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().canonicalize().expect("canonical");
-    let reqs = format!(
-        "--index-url {}/simple\n--extra-index-url {}/simple\nevil-pkg==1.0.0\n",
-        primary.url(),
-        extra.url()
-    );
-    let path = root.join("requirements.txt");
-    std::fs::write(&path, &reqs).expect("write");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let reqs = format!(
+            "--index-url {}/simple\n--extra-index-url {}/simple\nevil-pkg==1.0.0\n",
+            primary.url(),
+            extra.url()
+        );
+        let path = root.join("requirements.txt");
+        std::fs::write(&path, &reqs).expect("write");
 
-    let host1 = primary.host_with_port();
-    let host2 = extra.host_with_port();
-    let allowed = format!(
-        "{},{}",
-        host1.split(':').next().expect("h1"),
-        host2.split(':').next().expect("h2")
-    );
-    let env = MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, &allowed);
-    let state = Arc::new(ServerState::from_env_source(&env));
-    state
-        .cache
-        .set_registry_policy(WorkspaceRegistriesSetting::All.to_policy());
-    let config = Arc::new(RwLock::new(settings_with_suppress(false)));
+        let host1 = primary.host_with_port();
+        let host2 = extra.host_with_port();
+        let allowed = format!(
+            "{},{}",
+            host1.split(':').next().expect("h1"),
+            host2.split(':').next().expect("h2")
+        );
+        let env = MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, &allowed);
+        let state = Arc::new(ServerState::from_env_source(&env));
+        state
+            .cache
+            .set_registry_policy(WorkspaceRegistriesSetting::All.to_policy());
+        let config = Arc::new(RwLock::new(settings_with_suppress(false)));
 
-    let slot = std::sync::Mutex::new(None);
-    let (_service, _socket) = LspService::new(|client| {
-        *slot.lock().expect("slot") = Some(client.clone());
-        Backend::with_state(client, isolated::isolated_state())
+        let slot = std::sync::Mutex::new(None);
+        let (_service, _socket) = LspService::new(|client| {
+            *slot.lock().expect("slot") = Some(client.clone());
+            Backend::with_state(client, isolated::isolated_state())
+        });
+        let client = slot.into_inner().expect("slot").expect("client");
+        let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("url"));
+
+        handle_document_open(
+            uri.clone(),
+            reqs,
+            Some(1),
+            Arc::clone(&state),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await
+        .expect("open");
+        wait_settled(&state, &uri).await;
+
+        let diagnostics = handle_diagnostics(state, &uri, client, config).await;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
+            "fallback index hop must not mask primary hop's quarantined status: {diagnostics:?}"
+        );
     });
-    let client = slot.into_inner().expect("slot").expect("client");
-    let uri = to_lsp_uri(&url::Url::from_file_path(&path).expect("url"));
-
-    handle_document_open(
-        uri.clone(),
-        reqs,
-        Some(1),
-        Arc::clone(&state),
-        client.clone(),
-        Arc::clone(&config),
-    )
-    .await
-    .expect("open");
-    wait_settled(&state, &uri).await;
-
-    let diagnostics = handle_diagnostics(state, &uri, client, config).await;
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == Some(NumberOrString::String("quarantined-package".to_owned()))),
-        "fallback index hop must not mask primary hop's quarantined status: {diagnostics:?}"
-    );
 }

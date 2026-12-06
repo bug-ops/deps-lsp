@@ -61,12 +61,12 @@ graph TD
 Must be added before anything can depend on it.
 **Spec reference**: [[spec#FR-005]], [[spec#FR-007]]
 **Acceptance criteria**:
-- [ ] `canonicalize_uri(&ls_types::Uri) -> ls_types::Uri` added to
+- [x] `canonicalize_uri(&ls_types::Uri) -> ls_types::Uri` added to
       `crates/deps-lsp/src/lsp_types_interop.rs`, composing `from_lsp_uri` +
       `to_lsp_uri` per [[plan#1-architecture]]
-- [ ] Doc comment explains the round-trip and the rejected-URI passthrough
+- [x] Doc comment explains the round-trip and the rejected-URI passthrough
       (why `unwrap_or_else(|| uri.clone())` is correct, referencing FR-005)
-- [ ] Unit tests: identity for already-canonical `file:///x.toml`;
+- [x] Unit tests: identity for already-canonical `file:///x.toml`;
       normalization for `file://localhost/x`, `FILE:///x`, a `.`/`..`-bearing
       path, and a UNC `file:////server/share/x` form; unchanged passthrough
       for a `from_lsp_uri`-rejected input (reuse the #1090 Windows-drive-host
@@ -84,7 +84,7 @@ lookup use the canonical form without touching the ~60 internal call sites
 in `document/*` and `handlers/*`.
 **Spec reference**: [[spec#FR-001]], [[spec#FR-002]], [[spec#FR-007]]
 **Acceptance criteria**:
-- [ ] Every `LanguageServer` trait method in `crates/deps-lsp/src/server.rs`
+- [x] Every `LanguageServer` trait method in `crates/deps-lsp/src/server.rs`
       that extracts a `textDocument.uri` (or
       `text_document_position*.text_document.uri`) calls `canonicalize_uri`
       immediately after extraction, before passing it to any
@@ -93,14 +93,14 @@ in `document/*` and `handlers/*`.
       `code_lens`, `diagnostic`, plus any other trait method reading a
       document URI found by grepping `params.text_document` /
       `text_document_position` in `server.rs`
-- [ ] `did_change_watched_files` reviewed separately (it iterates multiple
+- [x] `did_change_watched_files` reviewed separately (it iterates multiple
       file events, not a single `textDocument.uri` — confirm whether it also
       needs canonicalization for consistency with `ServerState::documents`
       keys, or document why not)
-- [ ] No internal call site signature changes required in `document/*` or
+- [x] No internal call site signature changes required in `document/*` or
       `handlers/*` — they keep receiving `uri: Uri`/`&Uri`, now already
       canonical
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
       clean
 **Dependencies**: T001
 **Files**: `crates/deps-lsp/src/server.rs`
@@ -115,19 +115,19 @@ these per-call-site fixups are now redundant — the exact fragility issue
 #1086 was filed to remove.
 **Spec reference**: [[spec#FR-006]], [[spec#US-002]]
 **Acceptance criteria**:
-- [ ] Delete `rekey_edits_to_original_uri` and its call site in
+- [x] Delete `rekey_edits_to_original_uri` and its call site in
       `crates/deps-lsp/src/handlers/code_actions.rs`; delete or rewrite its
       existing unit tests (`test_rekey_edits_to_original_uri_*`) to instead
       assert the code action's `WorkspaceEdit.changes` key equals the
       canonical `Uri` already produced by T002
-- [ ] Delete the equivalent code-lens command-argument fixup in
+- [x] Delete the equivalent code-lens command-argument fixup in
       `crates/deps-lsp/src/handlers/code_lens.rs`; same test treatment
-- [ ] Delete the `related_information` original-`Uri` rekey helper in
+- [x] Delete the `related_information` original-`Uri` rekey helper in
       `crates/deps-core/src/lsp_helpers/diagnostics.rs`; same test treatment
-- [ ] `test_handle_code_actions_rekeys_edit_to_original_non_canonical_uri`
+- [x] `test_handle_code_actions_rekeys_edit_to_original_non_canonical_uri`
       (or its replacement) still exercises a non-canonical input URI, but now
       asserts the *canonical* output, not the original spelling
-- [ ] Full `cargo nextest run --workspace --all-features --no-fail-fast`
+- [x] Full `cargo nextest run --workspace --all-features --no-fail-fast`
       green
 **Dependencies**: T002
 **Files**: `crates/deps-lsp/src/handlers/code_actions.rs`,
@@ -144,16 +144,16 @@ requests for the same file resolve to the same document — needs direct
 coverage beyond the per-helper unit tests in T001/T003.
 **Spec reference**: [[spec#US-001]], [[spec#FR-004]]
 **Acceptance criteria**:
-- [ ] New integration test (in `document/lifecycle.rs`'s or `server.rs`'s
+- [x] New integration test (in `document/lifecycle.rs`'s or `server.rs`'s
       existing test module, following existing patterns) that: opens a
       document via `didOpen` with a non-canonical URI spelling, then issues
       a `hover` (or `codeAction`/`codeLens`/`diagnostic`) request for the
       same physical file using a *different* non-canonical spelling, and
       asserts both resolve to the same `DocumentState` (e.g. via a marker
       set on first load, observed on the second request)
-- [ ] Test covers at least two of the four documented spelling-variant
+- [x] Test covers at least two of the four documented spelling-variant
       classes (e.g. `file://localhost/x` vs `FILE:///x`)
-- [ ] Add the minimal repro manifest/URI pair to
+- [x] Add the minimal repro manifest/URI pair to
       `.local/testing/regressions.md` per
       `.claude/rules/branching.md`'s PR checklist
 **Dependencies**: T002
@@ -176,15 +176,19 @@ tests.
       real editor client (VS Code, Zed, or Neovim); open a manifest file,
       trigger a code action/hover, confirm no client-side "unknown document"
       or duplicate-diagnostic behavior
-- [ ] If feasible, trigger the non-canonical-spelling scenario directly
+  > [!question] Unverified (#2287)
+  > Only the LSP test harness (`lsp_test_uri_canon.py`) was exercised; no real
+  > editor client (VS Code, Zed, Neovim) session is recorded in
+  > `uri-canonicalization-live-verification.md`. Left open.
+- [x] If feasible, trigger the non-canonical-spelling scenario directly
       (e.g. via a client extension/test harness sending a raw
       `file://localhost/...` URI) — document if the specific client under
       test normalizes URIs before sending, making this untestable from that
       client alone, and note which client(s) were actually exercised
-- [ ] Document the session per `.claude/rules/continuous-improvement.md`
+- [x] Document the session per `.claude/rules/continuous-improvement.md`
       (playbook update if this becomes a reusable check, or a note in the
       PR description if one-off)
-- [ ] Update `CHANGELOG.md`'s `[Unreleased]` section with a one-line entry
+- [x] Update `CHANGELOG.md`'s `[Unreleased]` section with a one-line entry
       once the PR number is known
 **Dependencies**: T003, T004
 **Files**: `.local/testing/` (session notes), `CHANGELOG.md`

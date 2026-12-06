@@ -864,85 +864,88 @@ mod tests {
 
     /// End to end: an event for a repository whose index warmed through some other document
     /// makes the listener rescan this cold peer, replacing its stale skip with a real result.
-    #[tokio::test]
-    async fn listener_rescans_cold_peer_after_refresh_event() {
+    #[test]
+    fn listener_rescans_cold_peer_after_refresh_event() {
         use deps_core::lsp_helpers::{CommitSha, ResolvedPin, TagIndex};
         use deps_core::osv::{OsvClient, ScanOutcome, SkipReason};
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut server = mockito::Server::new_async().await;
-        let batch = server
-            .mock("POST", "/v1/querybatch")
-            .with_status(200)
-            .with_body(r#"{"results":[{}]}"#)
-            .expect(1)
-            .create_async()
-            .await;
+        deps_core::test_util::block_on_guarded(async {
+            let mut server = mockito::Server::new_async().await;
+            let batch = server
+                .mock("POST", "/v1/querybatch")
+                .with_status(200)
+                .with_body(r#"{"results":[{}]}"#)
+                .expect(1)
+                .create_async()
+                .await;
 
-        let mut state = ServerState::new();
-        state.osv = Arc::new(OsvClient::for_test(
-            Arc::new(deps_core::HttpCache::new()),
-            server.url(),
-        ));
-        let state = Arc::new(state);
-        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
-        let ecosystem: Arc<dyn Ecosystem> = Arc::new(
-            deps_github_actions::GithubActionsEcosystem::new(Arc::new(deps_core::HttpCache::new())),
-        );
-
-        let sha = "f".repeat(40);
-        let uri = open_document_with(
-            &state,
-            &ecosystem,
-            "/repo/.github/workflows/ci.yml",
-            &format!("steps:\n  - uses: actions/checkout@{sha} # v1\n"),
-        )
-        .await;
-        let cold = run_osv_scan_phase_a_for_test(&state, &uri, &ecosystem).await;
-        assert_matches!(
-            cold,
-            Some(ScanOutcome::Skipped(SkipReason::NoConcreteVersion))
-        );
-
-        let mut index = TagIndex::default();
-        index.insert_sha_pin(
-            CommitSha::parse(&sha).unwrap(),
-            ResolvedPin::most_specific(deps_core::ConcreteVersion::new("v1.3.0")),
-        );
-        let index =
-            index.with_canonical_repo_name(deps_core::github::CanonicalRepoName::from_commit_url(
-                "https://api.github.com/repos/actions/checkout/commits/abc",
+            let mut state = ServerState::new();
+            state.osv = Arc::new(OsvClient::for_test(
+                Arc::new(deps_core::HttpCache::new()),
+                server.url(),
             ));
-        let registry = ecosystem.registry();
-        registry
-            .as_any()
-            .downcast_ref::<deps_github_actions::GithubActionsRegistry>()
-            .unwrap()
-            .tag_index()
-            .insert(PackageName::new("actions/checkout"), Arc::new(index));
+            let state = Arc::new(state);
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+            let ecosystem: Arc<dyn Ecosystem> =
+                Arc::new(deps_github_actions::GithubActionsEcosystem::new(Arc::new(
+                    deps_core::HttpCache::new(),
+                )));
 
-        let (tx, rx) = tokio::sync::broadcast::channel(16);
-        let listener = tokio::spawn(run_listener(
-            Arc::clone(&state),
-            client,
-            config,
-            Arc::clone(&ecosystem),
-            rx,
-        ));
-        tx.send(tag_event("actions/checkout")).unwrap();
-        drop(tx);
-        tokio::time::timeout(Duration::from_secs(10), listener)
-            .await
-            .expect("listener must finish once the channel closes")
-            .unwrap();
+            let sha = "f".repeat(40);
+            let uri = open_document_with(
+                &state,
+                &ecosystem,
+                "/repo/.github/workflows/ci.yml",
+                &format!("steps:\n  - uses: actions/checkout@{sha} # v1\n"),
+            )
+            .await;
+            let cold = run_osv_scan_phase_a_for_test(&state, &uri, &ecosystem).await;
+            assert_matches!(
+                cold,
+                Some(ScanOutcome::Skipped(SkipReason::NoConcreteVersion))
+            );
 
-        batch.assert_async().await;
-        let key = deps_core::test_util::vuln_key("actions/checkout");
-        let doc = state.get_document(&uri).unwrap();
-        assert_matches!(
-            doc.signals.vulnerabilities.get(&key),
-            Some(ScanOutcome::Clean)
-        );
+            let mut index = TagIndex::default();
+            index.insert_sha_pin(
+                CommitSha::parse(&sha).unwrap(),
+                ResolvedPin::most_specific(deps_core::ConcreteVersion::new("v1.3.0")),
+            );
+            let index = index.with_canonical_repo_name(
+                deps_core::github::CanonicalRepoName::from_commit_url(
+                    "https://api.github.com/repos/actions/checkout/commits/abc",
+                ),
+            );
+            let registry = ecosystem.registry();
+            registry
+                .as_any()
+                .downcast_ref::<deps_github_actions::GithubActionsRegistry>()
+                .unwrap()
+                .tag_index()
+                .insert(PackageName::new("actions/checkout"), Arc::new(index));
+
+            let (tx, rx) = tokio::sync::broadcast::channel(16);
+            let listener = tokio::spawn(run_listener(
+                Arc::clone(&state),
+                client,
+                config,
+                Arc::clone(&ecosystem),
+                rx,
+            ));
+            tx.send(tag_event("actions/checkout")).unwrap();
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(10), listener)
+                .await
+                .expect("listener must finish once the channel closes")
+                .unwrap();
+
+            batch.assert_async().await;
+            let key = deps_core::test_util::vuln_key("actions/checkout");
+            let doc = state.get_document(&uri).unwrap();
+            assert_matches!(
+                doc.signals.vulnerabilities.get(&key),
+                Some(ScanOutcome::Clean)
+            );
+        });
     }
 
     /// Runs the cold OSV pipeline for `uri` and returns its `actions/checkout` outcome.

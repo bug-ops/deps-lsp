@@ -2145,6 +2145,41 @@ mod tests {
         );
     }
 
+    // MSBuild reserved item attributes (Include/Update/Remove/Condition) are matched
+    // case-sensitively and a mis-cased one is a project error (dotnet/msbuild
+    // ProjectParser.CheckMetadataAsAttributeName), so they must stay unrecognised here.
+    #[test]
+    fn test_lowercase_include_attribute_is_not_a_package_name() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference include="Newtonsoft.Json" Version="12.0.1"/>
+</ItemGroup></Project>"#;
+        assert_eq!(parse_names(xml), vec![]);
+    }
+
+    #[test]
+    fn test_lowercase_remove_attribute_does_not_drop_earlier_include() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="Serilog" Version="2.10.0" />
+<PackageReference remove="Serilog" />
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Serilog".to_string(), Some("2.10.0".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_lowercase_update_attribute_does_not_override_version() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="Serilog" Version="2.10.0" />
+<PackageReference update="Serilog" Version="3.0.0" />
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Serilog".to_string(), Some("2.10.0".to_string()))]
+        );
+    }
+
     #[test]
     fn test_lowercase_version_attribute_is_parsed() {
         let xml = r#"<Project><ItemGroup>

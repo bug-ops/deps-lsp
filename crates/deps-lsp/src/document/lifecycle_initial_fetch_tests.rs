@@ -291,14 +291,18 @@ mod npm_cases {
         })
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rt_002_npm_edit_during_initial_fetch_keeps_registry_data() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut registry = mockito::Server::new_async().await;
-        let (_mock, gate) =
-            gated_mock(&mut registry, "/@acme-corp/widget", false, PACKUMENT.into());
-        let fixture = npm_fixture(&registry.url(), None);
-        assert_edit_during_initial_fetch_keeps_registry_data(fixture, gate).await;
+    #[test]
+    fn rt_002_npm_edit_during_initial_fetch_keeps_registry_data() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let mut registry = mockito::Server::new_async().await;
+                let (_mock, gate) =
+                    gated_mock(&mut registry, "/@acme-corp/widget", false, PACKUMENT.into());
+                let fixture = npm_fixture(&registry.url(), None);
+                assert_edit_during_initial_fetch_keeps_registry_data(fixture, gate).await;
+            },
+        );
     }
 
     const TWO_DEPENDENCIES: &str =
@@ -306,88 +310,96 @@ mod npm_cases {
 
     /// RT-003: a dependency with a committed outcome is not fetched again when an edit adds
     /// another one; only the new name is requested, and a later edit requests nothing.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rt_003_edit_fetches_only_uncommitted_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut registry = mockito::Server::new_async().await;
-        let widget = registry
-            .mock("GET", "/@acme-corp/widget")
-            .with_status(200)
-            .with_body(PACKUMENT)
-            .expect(1)
-            .create_async()
-            .await;
-        let gadget = registry
-            .mock("GET", "/@acme-corp/gadget")
-            .with_status(200)
-            .with_body(PACKUMENT)
-            .expect(1)
-            .create_async()
-            .await;
-        let fixture = npm_fixture(&registry.url(), None);
+    #[test]
+    fn rt_003_edit_fetches_only_uncommitted_dependencies() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let mut registry = mockito::Server::new_async().await;
+                let widget = registry
+                    .mock("GET", "/@acme-corp/widget")
+                    .with_status(200)
+                    .with_body(PACKUMENT)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let gadget = registry
+                    .mock("GET", "/@acme-corp/gadget")
+                    .with_status(200)
+                    .with_body(PACKUMENT)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let fixture = npm_fixture(&registry.url(), None);
 
-        fixture.open().await.await.unwrap();
-        assert_eq!(fixture.cached_count(), 1);
+                fixture.open().await.await.unwrap();
+                assert_eq!(fixture.cached_count(), 1);
 
-        fixture
-            .change(TWO_DEPENDENCIES.to_owned(), 2)
-            .await
-            .await
-            .unwrap();
-        assert_eq!(fixture.cached_count(), 2);
+                fixture
+                    .change(TWO_DEPENDENCIES.to_owned(), 2)
+                    .await
+                    .await
+                    .unwrap();
+                assert_eq!(fixture.cached_count(), 2);
 
-        fixture
-            .change(format!("{TWO_DEPENDENCIES}\n"), 3)
-            .await
-            .await
-            .unwrap();
+                fixture
+                    .change(format!("{TWO_DEPENDENCIES}\n"), 3)
+                    .await
+                    .await
+                    .unwrap();
 
-        assert_eq!(fixture.cached_count(), 2);
-        widget.assert_async().await;
-        gadget.assert_async().await;
+                assert_eq!(fixture.cached_count(), 2);
+                widget.assert_async().await;
+                gadget.assert_async().await;
+            },
+        );
     }
 
     /// RT-003 (abort): a change task aborted mid-fetch commits nothing; the next edit fetches
     /// the added dependency once more, caches it, and leaves the committed one alone.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rt_003_aborted_change_fetch_is_retried_by_the_next_edit() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut registry = mockito::Server::new_async().await;
-        let widget = registry
-            .mock("GET", "/@acme-corp/widget")
-            .with_status(200)
-            .with_body(PACKUMENT)
-            .expect(1)
-            .create_async()
-            .await;
-        let (_gadget, mut gate) =
-            gated_mock(&mut registry, "/@acme-corp/gadget", false, PACKUMENT.into());
-        let fixture = npm_fixture(&registry.url(), None);
+    #[test]
+    fn rt_003_aborted_change_fetch_is_retried_by_the_next_edit() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let mut registry = mockito::Server::new_async().await;
+                let widget = registry
+                    .mock("GET", "/@acme-corp/widget")
+                    .with_status(200)
+                    .with_body(PACKUMENT)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let (_gadget, mut gate) =
+                    gated_mock(&mut registry, "/@acme-corp/gadget", false, PACKUMENT.into());
+                let fixture = npm_fixture(&registry.url(), None);
 
-        fixture.open().await.await.unwrap();
-        assert_eq!(fixture.cached_count(), 1);
+                fixture.open().await.await.unwrap();
+                assert_eq!(fixture.cached_count(), 1);
 
-        let change = fixture.change(TWO_DEPENDENCIES.to_owned(), 2).await;
-        fixture
-            .state
-            .spawn_background_task(fixture.uri.clone(), change)
-            .await;
-        gate.wait_started().await;
+                let change = fixture.change(TWO_DEPENDENCIES.to_owned(), 2).await;
+                fixture
+                    .state
+                    .spawn_background_task(fixture.uri.clone(), change)
+                    .await;
+                gate.wait_started().await;
 
-        let retry = fixture.change(format!("{TWO_DEPENDENCIES}\n"), 3).await;
-        fixture
-            .state
-            .spawn_background_task(fixture.uri.clone(), retry)
-            .await;
-        gate.release();
-        fixture.wait_for_cached_count(2).await;
+                let retry = fixture.change(format!("{TWO_DEPENDENCIES}\n"), 3).await;
+                fixture
+                    .state
+                    .spawn_background_task(fixture.uri.clone(), retry)
+                    .await;
+                gate.release();
+                fixture.wait_for_cached_count(2).await;
 
-        assert_eq!(
-            gate.further_requests(),
-            1,
-            "gadget fetched more than once again"
+                assert_eq!(
+                    gate.further_requests(),
+                    1,
+                    "gadget fetched more than once again"
+                );
+                widget.assert_async().await;
+            },
         );
-        widget.assert_async().await;
     }
 
     /// Catch-all OSV mock that fails `assert_async` on any request: the fixture's `.npmrc`
@@ -419,127 +431,141 @@ mod npm_cases {
     /// RT-004: a whitespace edit on a fully loaded document performs no registry request and
     /// leaves the OSV scan plan current. The `.npmrc` registry is a non-public route, so the OSV
     /// scan records a `NonRegistrySource` skip for the dependency instead of querying osv.dev.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rt_004_whitespace_edit_on_loaded_document_requests_nothing() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut registry = mockito::Server::new_async().await;
-        let widget = registry
-            .mock("GET", "/@acme-corp/widget")
-            .with_status(200)
-            .with_body(PACKUMENT)
-            .expect(1)
-            .create_async()
-            .await;
-        let mut osv = mockito::Server::new_async().await;
-        let osv_requests = no_osv_requests(&mut osv).await;
-        let fixture = npm_fixture(&registry.url(), Some(osv.url()));
+    #[test]
+    fn rt_004_whitespace_edit_on_loaded_document_requests_nothing() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let mut registry = mockito::Server::new_async().await;
+                let widget = registry
+                    .mock("GET", "/@acme-corp/widget")
+                    .with_status(200)
+                    .with_body(PACKUMENT)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let mut osv = mockito::Server::new_async().await;
+                let osv_requests = no_osv_requests(&mut osv).await;
+                let fixture = npm_fixture(&registry.url(), Some(osv.url()));
 
-        fixture.open().await.await.unwrap();
-        fixture
-            .change(fixture.whitespace_edit(), 2)
-            .await
-            .await
-            .unwrap();
+                fixture.open().await.await.unwrap();
+                fixture
+                    .change(fixture.whitespace_edit(), 2)
+                    .await
+                    .await
+                    .unwrap();
 
-        widget.assert_async().await;
-        osv_requests.assert_async().await;
-        assert_every_osv_outcome_is_a_private_route_skip(&fixture);
-        let stale = fixture
-            .state
-            .with_document(&fixture.uri, osv_scan_plan_is_stale)
-            .unwrap();
-        assert!(
-            !stale,
-            "an unchanged, fully scanned document has a current plan"
+                widget.assert_async().await;
+                osv_requests.assert_async().await;
+                assert_every_osv_outcome_is_a_private_route_skip(&fixture);
+                let stale = fixture
+                    .state
+                    .with_document(&fixture.uri, osv_scan_plan_is_stale)
+                    .unwrap();
+                assert!(
+                    !stale,
+                    "an unchanged, fully scanned document has a current plan"
+                );
+            },
         );
     }
 
     /// RT-005: the OSV outcome of an aborted task is rebuilt by the next edit even though no
     /// registry fetch is due.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rt_005_edit_rescans_osv_outcome_lost_to_an_aborted_task() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut registry = mockito::Server::new_async().await;
-        let widget = registry
-            .mock("GET", "/@acme-corp/widget")
-            .with_status(200)
-            .with_body(PACKUMENT)
-            .expect(1)
-            .create_async()
-            .await;
-        let mut osv = mockito::Server::new_async().await;
-        let osv_requests = no_osv_requests(&mut osv).await;
-        let fixture = npm_fixture(&registry.url(), Some(osv.url()));
+    #[test]
+    fn rt_005_edit_rescans_osv_outcome_lost_to_an_aborted_task() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let mut registry = mockito::Server::new_async().await;
+                let widget = registry
+                    .mock("GET", "/@acme-corp/widget")
+                    .with_status(200)
+                    .with_body(PACKUMENT)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let mut osv = mockito::Server::new_async().await;
+                let osv_requests = no_osv_requests(&mut osv).await;
+                let fixture = npm_fixture(&registry.url(), Some(osv.url()));
 
-        fixture.open().await.await.unwrap();
-        fixture
-            .state
-            .documents
-            .get_mut(&fixture.uri)
-            .unwrap()
-            .signals
-            .osv_scan_plan = crate::document::osv_scan::OsvScanPlan::default();
-        fixture
-            .state
-            .documents
-            .get_mut(&fixture.uri)
-            .unwrap()
-            .signals
-            .vulnerabilities
-            .clear();
+                fixture.open().await.await.unwrap();
+                fixture
+                    .state
+                    .documents
+                    .get_mut(&fixture.uri)
+                    .unwrap()
+                    .signals
+                    .osv_scan_plan = crate::document::osv_scan::OsvScanPlan::default();
+                fixture
+                    .state
+                    .documents
+                    .get_mut(&fixture.uri)
+                    .unwrap()
+                    .signals
+                    .vulnerabilities
+                    .clear();
 
-        fixture
-            .change(fixture.whitespace_edit(), 2)
-            .await
-            .await
-            .unwrap();
+                fixture
+                    .change(fixture.whitespace_edit(), 2)
+                    .await
+                    .await
+                    .unwrap();
 
-        widget.assert_async().await;
-        osv_requests.assert_async().await;
-        assert_every_osv_outcome_is_a_private_route_skip(&fixture);
-        let restored = fixture
-            .state
-            .with_document(&fixture.uri, |doc| !doc.signals.vulnerabilities.is_empty())
-            .unwrap();
-        assert!(restored, "the OSV outcome was not rebuilt");
+                widget.assert_async().await;
+                osv_requests.assert_async().await;
+                assert_every_osv_outcome_is_a_private_route_skip(&fixture);
+                let restored = fixture
+                    .state
+                    .with_document(&fixture.uri, |doc| !doc.signals.vulnerabilities.is_empty())
+                    .unwrap();
+                assert!(restored, "the OSV outcome was not rebuilt");
+            },
+        );
     }
 
     /// RT-006: a committed lookup miss is not requested again on a later edit and keeps
     /// reporting the unknown package.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rt_006_committed_miss_is_not_refetched() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let mut registry = mockito::Server::new_async().await;
-        let widget = registry
-            .mock("GET", "/@acme-corp/widget")
-            .with_status(404)
-            .expect(1)
-            .create_async()
-            .await;
-        let fixture = npm_fixture(&registry.url(), None);
+    #[test]
+    fn rt_006_committed_miss_is_not_refetched() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let mut registry = mockito::Server::new_async().await;
+                let widget = registry
+                    .mock("GET", "/@acme-corp/widget")
+                    .with_status(404)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let fixture = npm_fixture(&registry.url(), None);
 
-        fixture.open().await.await.unwrap();
-        fixture
-            .change(fixture.whitespace_edit(), 2)
-            .await
-            .await
-            .unwrap();
+                fixture.open().await.await.unwrap();
+                fixture
+                    .change(fixture.whitespace_edit(), 2)
+                    .await
+                    .await
+                    .unwrap();
 
-        widget.assert_async().await;
-        let diagnostics = fixture.diagnostics().await;
-        assert!(
-            diagnostics.iter().any(|m| m.contains("Unknown package")),
-            "{diagnostics:?}"
+                widget.assert_async().await;
+                let diagnostics = fixture.diagnostics().await;
+                assert!(
+                    diagnostics.iter().any(|m| m.contains("Unknown package")),
+                    "{diagnostics:?}"
+                );
+            },
         );
     }
 }
 
 #[cfg(feature = "cargo")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rt_002_cargo_edit_during_initial_fetch_keeps_registry_data() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let mut index = mockito::Server::new_async().await;
-    let (_mock, gate) = gated_mock(
+#[test]
+fn rt_002_cargo_edit_during_initial_fetch_keeps_registry_data() {
+    deps_core::test_util::block_on_guarded_with(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+        async {
+            let mut index = mockito::Server::new_async().await;
+            let (_mock, gate) = gated_mock(
         &mut index,
         "/mo/ck/mockdep",
         false,
@@ -547,52 +573,56 @@ async fn rt_002_cargo_edit_during_initial_fetch_keeps_registry_data() {
          {\"name\":\"mockdep\",\"vers\":\"2.0.0\",\"deps\":[],\"cksum\":\"0\",\"features\":{},\"yanked\":false}\n"
             .to_owned(),
     );
-    let alias = format!(
-        "deps-lsp-initial-fetch-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let cargo_config = format!(
-        "[registries.{alias}]\nindex = \"sparse+{}/\"\n",
-        index.url()
-    );
-    let manifest = format!(
-        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+            let alias = format!(
+                "deps-lsp-initial-fetch-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let cargo_config = format!(
+                "[registries.{alias}]\nindex = \"sparse+{}/\"\n",
+                index.url()
+            );
+            let manifest = format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
          mockdep = {{ version = \"1.0\", registry = \"{alias}\" }}\n"
+            );
+            let fixture = fixture(FixtureSpec {
+                files: &[(".cargo/config.toml", cargo_config.as_str())],
+                manifest_path: "Cargo.toml",
+                manifest,
+                ecosystem: None,
+                osv_url: None,
+            });
+            assert_edit_during_initial_fetch_keeps_registry_data(fixture, gate).await;
+        },
     );
-    let fixture = fixture(FixtureSpec {
-        files: &[(".cargo/config.toml", cargo_config.as_str())],
-        manifest_path: "Cargo.toml",
-        manifest,
-        ecosystem: None,
-        osv_url: None,
-    });
-    assert_edit_during_initial_fetch_keeps_registry_data(fixture, gate).await;
 }
 
 #[cfg(feature = "github-actions")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rt_002_github_actions_edit_during_initial_fetch_keeps_registry_data() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let mut api = mockito::Server::new_async().await;
-    let (_mock, gate) = gated_mock(
-        &mut api,
-        "/repos/acme/widget/tags",
-        true,
-        format!(
-            r#"[{{"name": "v1.2.0", "commit": {{"sha": "{}"}}}}]"#,
-            "a".repeat(40)
-        ),
-    );
-    let ecosystem: Arc<dyn Ecosystem> =
-        Arc::new(deps_github_actions::GithubActionsEcosystem::for_test(
-            Arc::new(deps_core::HttpCache::new()),
-            api.url(),
-        ));
-    let fixture = fixture(FixtureSpec {
+#[test]
+fn rt_002_github_actions_edit_during_initial_fetch_keeps_registry_data() {
+    deps_core::test_util::block_on_guarded_with(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+        async {
+            let mut api = mockito::Server::new_async().await;
+            let (_mock, gate) = gated_mock(
+                &mut api,
+                "/repos/acme/widget/tags",
+                true,
+                format!(
+                    r#"[{{"name": "v1.2.0", "commit": {{"sha": "{}"}}}}]"#,
+                    "a".repeat(40)
+                ),
+            );
+            let ecosystem: Arc<dyn Ecosystem> =
+                Arc::new(deps_github_actions::GithubActionsEcosystem::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    api.url(),
+                ));
+            let fixture = fixture(FixtureSpec {
         files: &[],
         manifest_path: ".github/workflows/ci.yml",
         manifest: "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: acme/widget@v1\n"
@@ -600,7 +630,9 @@ async fn rt_002_github_actions_edit_during_initial_fetch_keeps_registry_data() {
         ecosystem: Some(ecosystem),
         osv_url: None,
     });
-    assert_edit_during_initial_fetch_keeps_registry_data(fixture, gate).await;
+            assert_edit_during_initial_fetch_keeps_registry_data(fixture, gate).await;
+        },
+    );
 }
 
 /// #1988: through the real handlers, the hover footer is present exactly when `codeAction`
@@ -679,15 +711,20 @@ mod footer_parity {
         registry
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn footer_matches_code_actions_when_every_version_is_deprecated_at_latest() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let registry = registry_serving(PACKUMENT_ALL_DEPRECATED).await;
-        let osv = mockito::Server::new_async().await;
-        let fixture = npm_fixture_for(MANIFEST.to_owned(), &registry.url(), Some(osv.url()));
-        fixture.open().await.await.unwrap();
+    #[test]
+    fn footer_matches_code_actions_when_every_version_is_deprecated_at_latest() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let registry = registry_serving(PACKUMENT_ALL_DEPRECATED).await;
+                let osv = mockito::Server::new_async().await;
+                let fixture =
+                    npm_fixture_for(MANIFEST.to_owned(), &registry.url(), Some(osv.url()));
+                fixture.open().await.await.unwrap();
 
-        assert_eq!(fixture.footer_and_actions().await, (false, 0));
+                assert_eq!(fixture.footer_and_actions().await, (false, 0));
+            },
+        );
     }
 
     impl Fixture {
@@ -710,40 +747,50 @@ mod footer_parity {
     /// The hover handler must hand the footer the same candidate OSV verdicts `codeAction`
     /// reads: with every candidate unverified, the older versions are not offered, so no
     /// footer may promise them.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn footer_matches_code_actions_when_candidates_are_not_osv_verified() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let registry = registry_serving(PACKUMENT_CURRENT).await;
-        let osv = mockito::Server::new_async().await;
-        let fixture = npm_fixture_for(MANIFEST.to_owned(), &registry.url(), Some(osv.url()));
-        fixture.open().await.await.unwrap();
-        fixture.leave_candidates_unverified();
+    #[test]
+    fn footer_matches_code_actions_when_candidates_are_not_osv_verified() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let registry = registry_serving(PACKUMENT_CURRENT).await;
+                let osv = mockito::Server::new_async().await;
+                let fixture =
+                    npm_fixture_for(MANIFEST.to_owned(), &registry.url(), Some(osv.url()));
+                fixture.open().await.await.unwrap();
+                fixture.leave_candidates_unverified();
 
-        assert_eq!(fixture.footer_and_actions().await, (false, 0));
+                assert_eq!(fixture.footer_and_actions().await, (false, 0));
+            },
+        );
     }
 
     /// The same state inside the loading window of a freshly opened document (live-tester
     /// F3): the phase is `Loading` when the request lands, and neither surface offers the
     /// versions that are not yet verified.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn footer_matches_code_actions_while_the_document_is_still_loading() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-        let registry = registry_serving(PACKUMENT_CURRENT).await;
-        let osv = mockito::Server::new_async().await;
-        let fixture = npm_fixture_for(MANIFEST.to_owned(), &registry.url(), Some(osv.url()));
-        fixture.open().await.await.unwrap();
-        fixture.leave_candidates_unverified();
-        let phase = fixture
-            .state
-            .documents
-            .get_mut(&fixture.uri)
-            .map(|mut doc| {
-                doc.set_loading();
-                doc.loading_state()
-            })
-            .unwrap();
-        assert_eq!(phase, LoadingState::Loading);
+    #[test]
+    fn footer_matches_code_actions_while_the_document_is_still_loading() {
+        deps_core::test_util::block_on_guarded_with(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+            async {
+                let registry = registry_serving(PACKUMENT_CURRENT).await;
+                let osv = mockito::Server::new_async().await;
+                let fixture =
+                    npm_fixture_for(MANIFEST.to_owned(), &registry.url(), Some(osv.url()));
+                fixture.open().await.await.unwrap();
+                fixture.leave_candidates_unverified();
+                let phase = fixture
+                    .state
+                    .documents
+                    .get_mut(&fixture.uri)
+                    .map(|mut doc| {
+                        doc.set_loading();
+                        doc.loading_state()
+                    })
+                    .unwrap();
+                assert_eq!(phase, LoadingState::Loading);
 
-        assert_eq!(fixture.footer_and_actions().await, (false, 0));
+                assert_eq!(fixture.footer_and_actions().await, (false, 0));
+            },
+        );
     }
 }

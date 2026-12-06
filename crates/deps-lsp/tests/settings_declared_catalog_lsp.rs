@@ -54,57 +54,59 @@ fn harness() -> Harness {
     }
 }
 
-#[tokio::test]
-async fn open_of_a_declared_catalog_is_tracked_as_gradle_and_a_following_change_commits() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let h = harness();
+#[test]
+fn open_of_a_declared_catalog_is_tracked_as_gradle_and_a_following_change_commits() {
+    deps_core::test_util::block_on_guarded(async {
+        let h = harness();
 
-    handle_document_open(
-        h.declared.clone(),
-        CATALOG.to_owned(),
-        Some(1),
-        Arc::clone(&h.state),
-        h.client.clone(),
-        Arc::clone(&h.config),
-    )
-    .await
-    .unwrap();
+        handle_document_open(
+            h.declared.clone(),
+            CATALOG.to_owned(),
+            Some(1),
+            Arc::clone(&h.state),
+            h.client.clone(),
+            Arc::clone(&h.config),
+        )
+        .await
+        .unwrap();
 
-    let ecosystem = h.state.get_document(&h.declared).unwrap().ecosystem;
-    assert_eq!(ecosystem, EcosystemId::Gradle);
+        let ecosystem = h.state.get_document(&h.declared).unwrap().ecosystem;
+        assert_eq!(ecosystem, EcosystemId::Gradle);
 
-    let task = handle_document_change(
-        h.declared.clone(),
-        CHANGED.to_owned(),
-        Some(2),
-        Arc::clone(&h.state),
-        h.client.clone(),
-        Arc::clone(&h.config),
-    )
-    .await
-    .unwrap();
-    if let Some(task) = task {
-        task.await.unwrap();
-    }
+        let task = handle_document_change(
+            h.declared.clone(),
+            CHANGED.to_owned(),
+            Some(2),
+            Arc::clone(&h.state),
+            h.client.clone(),
+            Arc::clone(&h.config),
+        )
+        .await
+        .unwrap();
+        if let Some(task) = task {
+            task.await.unwrap();
+        }
 
-    assert_eq!(h.state.get_document(&h.declared).unwrap().content, CHANGED);
+        assert_eq!(h.state.get_document(&h.declared).unwrap().content, CHANGED);
+    });
 }
 
-#[tokio::test]
-async fn open_of_an_undeclared_toml_is_rejected_as_unsupported() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-    let h = harness();
+#[test]
+fn open_of_an_undeclared_toml_is_rejected_as_unsupported() {
+    deps_core::test_util::block_on_guarded(async {
+        let h = harness();
 
-    let result = handle_document_open(
-        h.undeclared.clone(),
-        CATALOG.to_owned(),
-        Some(1),
-        Arc::clone(&h.state),
-        h.client.clone(),
-        Arc::clone(&h.config),
-    )
-    .await;
+        let result = handle_document_open(
+            h.undeclared.clone(),
+            CATALOG.to_owned(),
+            Some(1),
+            Arc::clone(&h.state),
+            h.client.clone(),
+            Arc::clone(&h.config),
+        )
+        .await;
 
-    assert_matches!(result, Err(DepsError::UnsupportedEcosystem(_)));
-    assert!(h.state.get_document(&h.undeclared).is_none());
+        assert_matches!(result, Err(DepsError::UnsupportedEcosystem(_)));
+        assert!(h.state.get_document(&h.undeclared).is_none());
+    });
 }

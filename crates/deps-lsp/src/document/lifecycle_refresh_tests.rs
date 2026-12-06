@@ -75,7 +75,6 @@ fn npm_scenario(npmrc: &str) -> Scenario<'_> {
 async fn labels_served_at_refresh(scenario: &Scenario<'_>) -> Vec<String> {
     use tower::Service as _;
     use tower_lsp_server::LanguageServer as _;
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().unwrap();
     for (name, content) in &scenario.files {
         let path = dir.path().join(name);
@@ -148,60 +147,67 @@ async fn labels_served_at_refresh(scenario: &Scenario<'_>) -> Vec<String> {
     last
 }
 
-#[tokio::test]
-async fn test_registry_http_failure_is_visible_at_inlay_refresh() {
-    let mut registry = mockito::Server::new_async().await;
-    let _mock = registry
-        .mock("GET", "/@acme-corp/secretpkg")
-        .with_status(500)
-        .expect_at_least(1)
-        .create_async()
-        .await;
-    assert_eq!(
-        labels_served_at_refresh(&npm_scenario(&format!(
-            "@acme-corp:registry={}\n",
-            registry.url()
-        )))
-        .await,
-        vec!["⚠ 1.0.0"]
-    );
+#[test]
+fn test_registry_http_failure_is_visible_at_inlay_refresh() {
+    deps_core::test_util::block_on_guarded(async {
+        let mut registry = mockito::Server::new_async().await;
+        let _mock = registry
+            .mock("GET", "/@acme-corp/secretpkg")
+            .with_status(500)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        assert_eq!(
+            labels_served_at_refresh(&npm_scenario(&format!(
+                "@acme-corp:registry={}\n",
+                registry.url()
+            )))
+            .await,
+            vec!["⚠ 1.0.0"]
+        );
+    });
 }
 
-#[tokio::test]
-async fn test_registry_transport_failure_is_visible_at_inlay_refresh() {
-    assert_eq!(
-        labels_served_at_refresh(&npm_scenario("@acme-corp:registry=http://127.0.0.1:9\n")).await,
-        vec!["⚠ 1.0.0"]
-    );
+#[test]
+fn test_registry_transport_failure_is_visible_at_inlay_refresh() {
+    deps_core::test_util::block_on_guarded(async {
+        assert_eq!(
+            labels_served_at_refresh(&npm_scenario("@acme-corp:registry=http://127.0.0.1:9\n"))
+                .await,
+            vec!["⚠ 1.0.0"]
+        );
+    });
 }
 
 /// A Cargo alternate registry records the 404 as a lookup miss (unlike npm's `.npmrc` route),
 /// rendered as the neutral `ℹ` marker.
 #[cfg(feature = "cargo")]
-#[tokio::test]
-async fn test_registry_lookup_miss_is_visible_at_inlay_refresh() {
-    let mut index = mockito::Server::new_async().await;
-    let _mock = index
-        .mock("GET", "/mo/ck/mockdep")
-        .with_status(404)
-        .expect_at_least(1)
-        .create_async()
-        .await;
-    let cargo_config = format!("[registries.corp]\nindex = \"sparse+{}/\"\n", index.url());
-    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+#[test]
+fn test_registry_lookup_miss_is_visible_at_inlay_refresh() {
+    deps_core::test_util::block_on_guarded(async {
+        let mut index = mockito::Server::new_async().await;
+        let _mock = index
+            .mock("GET", "/mo/ck/mockdep")
+            .with_status(404)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let cargo_config = format!("[registries.corp]\nindex = \"sparse+{}/\"\n", index.url());
+        let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
                     mockdep = { version = \"1.0\", registry = \"corp\" }\n";
-    let lockfile = format!(
-        "version = 3\n\n[[package]]\nname = \"mockdep\"\nversion = \"1.0.0\"\nsource = \"sparse+{}/\"\n",
-        index.url()
-    );
-    let scenario = Scenario {
-        files: vec![
-            (".cargo/config.toml", cargo_config.as_str()),
-            ("Cargo.lock", lockfile.as_str()),
-        ],
-        manifest_name: "Cargo.toml",
-        manifest,
-        language_id: "toml",
-    };
-    assert_eq!(labels_served_at_refresh(&scenario).await, vec!["ℹ 1.0.0"]);
+        let lockfile = format!(
+            "version = 3\n\n[[package]]\nname = \"mockdep\"\nversion = \"1.0.0\"\nsource = \"sparse+{}/\"\n",
+            index.url()
+        );
+        let scenario = Scenario {
+            files: vec![
+                (".cargo/config.toml", cargo_config.as_str()),
+                ("Cargo.lock", lockfile.as_str()),
+            ],
+            manifest_name: "Cargo.toml",
+            manifest,
+            language_id: "toml",
+        };
+        assert_eq!(labels_served_at_refresh(&scenario).await, vec!["ℹ 1.0.0"]);
+    });
 }

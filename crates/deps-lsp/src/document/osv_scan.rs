@@ -1081,59 +1081,56 @@ mod tests {
         /// dependency, routed through the real `EcosystemRegistry`, fetching
         /// `com.squareup.okhttp3:okhttp`'s license from the real Maven Central POM.
         #[cfg(feature = "gradle")]
-        #[tokio::test]
+        #[test]
         #[ignore = "hits the real Maven Central API"]
-        async fn run_license_prefetch_live_gradle_populates_document_licenses() {
-            // Held per `deps_core::fs_probe::snapshot_guard`'s doc: gradle's `parse_manifest`
-            // transitively touches fs_probe, and this test runs in the same binary as
-            // `document/loader.rs`'s diffing test.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            state.set_license_policy(non_empty_license_policy());
-            let url = deps_core::test_util::test_uri("/test/build.gradle.kts");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content =
-                "dependencies {\n    implementation(\"com.squareup.okhttp3:okhttp:4.12.0\")\n}\n";
+        fn run_license_prefetch_live_gradle_populates_document_licenses() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                state.set_license_policy(non_empty_license_policy());
+                let url = deps_core::test_util::test_uri("/test/build.gradle.kts");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "dependencies {\n    implementation(\"com.squareup.okhttp3:okhttp:4.12.0\")\n}\n";
 
-            let ecosystem = state
-                .ecosystem_registry
-                .for_uri(&url)
-                .expect("Gradle ecosystem not found");
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(content, &url)
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Gradle,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.update_resolved_versions(
-                HashMap::from([(
-                    NormalizedName::for_test("com.squareup.okhttp3:okhttp"),
-                    "4.12.0".into(),
-                )]),
-                HashMap::new(),
-                state.next_resolved_versions_generation(),
-            );
-            state.update_document(uri.clone(), doc_state);
+                let ecosystem = state
+                    .ecosystem_registry
+                    .for_uri(&url)
+                    .expect("Gradle ecosystem not found");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(content, &url)
+                    .await
+                    .unwrap();
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::Gradle,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.update_resolved_versions(
+                    HashMap::from([(
+                        NormalizedName::for_test("com.squareup.okhttp3:okhttp"),
+                        "4.12.0".into(),
+                    )]),
+                    HashMap::new(),
+                    state.next_resolved_versions_generation(),
+                );
+                state.update_document(uri.clone(), doc_state);
 
-            run_license_prefetch(
-                uri.clone(),
-                Arc::clone(&state),
-                ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+                run_license_prefetch(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            assert!(
-                doc.signals
-                    .licenses
-                    .contains_key(&NormalizedName::for_test("com.squareup.okhttp3:okhttp")),
-                "expected a pre-fetched license for 'com.squareup.okhttp3:okhttp', got: {:?}",
-                doc.signals.licenses
-            );
+                let doc = state.get_document(&uri).unwrap();
+                assert!(
+                    doc.signals
+                        .licenses
+                        .contains_key(&NormalizedName::for_test("com.squareup.okhttp3:okhttp")),
+                    "expected a pre-fetched license for 'com.squareup.okhttp3:okhttp', got: {:?}",
+                    doc.signals.licenses
+                );
+            });
         }
 
         /// Live end-to-end, issue #692: Guava's own leaf POM
@@ -1142,61 +1139,59 @@ mod tests {
         /// own leaf POM already carries `<licenses>`), this specifically exercises
         /// `fetch_license_from`'s `<parent>`-following path against real Maven Central.
         #[cfg(feature = "gradle")]
-        #[tokio::test]
+        #[test]
         #[ignore = "hits the real Maven Central API"]
-        async fn run_license_prefetch_live_gradle_follows_parent_pom_for_guava() {
-            // See the comment in `run_license_prefetch_live_gradle_populates_document_licenses`
-            // on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            state.set_license_policy(non_empty_license_policy());
-            let url = deps_core::test_util::test_uri("/test/build.gradle.kts");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content =
-                "dependencies {\n    implementation(\"com.google.guava:guava:32.0.1-jre\")\n}\n";
+        fn run_license_prefetch_live_gradle_follows_parent_pom_for_guava() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                state.set_license_policy(non_empty_license_policy());
+                let url = deps_core::test_util::test_uri("/test/build.gradle.kts");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "dependencies {\n    implementation(\"com.google.guava:guava:32.0.1-jre\")\n}\n";
 
-            let ecosystem = state
-                .ecosystem_registry
-                .for_uri(&url)
-                .expect("Gradle ecosystem not found");
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(content, &url)
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Gradle,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.update_resolved_versions(
-                HashMap::from([(
-                    NormalizedName::for_test("com.google.guava:guava"),
-                    "32.0.1-jre".into(),
-                )]),
-                HashMap::new(),
-                state.next_resolved_versions_generation(),
-            );
-            state.update_document(uri.clone(), doc_state);
+                let ecosystem = state
+                    .ecosystem_registry
+                    .for_uri(&url)
+                    .expect("Gradle ecosystem not found");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(content, &url)
+                    .await
+                    .unwrap();
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::Gradle,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.update_resolved_versions(
+                    HashMap::from([(
+                        NormalizedName::for_test("com.google.guava:guava"),
+                        "32.0.1-jre".into(),
+                    )]),
+                    HashMap::new(),
+                    state.next_resolved_versions_generation(),
+                );
+                state.update_document(uri.clone(), doc_state);
 
-            run_license_prefetch(
-                uri.clone(),
-                Arc::clone(&state),
-                ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+                run_license_prefetch(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            let license = doc
-                .signals
-                .licenses
-                .get(&NormalizedName::for_test("com.google.guava:guava"));
-            assert!(
-                license.is_some_and(|l| !l.is_empty()),
-                "expected a pre-fetched license for 'com.google.guava:guava' via its \
+                let doc = state.get_document(&uri).unwrap();
+                let license = doc
+                    .signals
+                    .licenses
+                    .get(&NormalizedName::for_test("com.google.guava:guava"));
+                assert!(
+                    license.is_some_and(|l| !l.is_empty()),
+                    "expected a pre-fetched license for 'com.google.guava:guava' via its \
                  parent POM, got: {:?}",
-                doc.signals.licenses
-            );
+                    doc.signals.licenses
+                );
+            });
         }
 
         /// Live end-to-end, mirroring the Dart test above: a real `deno.json`
@@ -1560,110 +1555,111 @@ mod tests {
         /// `latest_status` with a `CandidateClean` entry for the *latest* version — the map
         /// entry every renderer's `latest_verdict` gate depends on to ever render the update
         /// as `Verified` rather than fail closed.
-        #[tokio::test]
-        async fn phase_b_populates_latest_status_for_a_phase_a_clean_dependency() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            // Phase A's (pinned "1.0.0"), B.1's (latest "1.2.0"), and B.1b's round-0
-            // candidate-check (the sole cached version, "1.2.0", is also this dependency's
-            // only round-0 candidate — #1624 tester gap 2) batch queries all hit this same
-            // endpoint; mocked to report every queried version clean, so this one mock covers
-            // all three calls (`.expect(3)`).
-            let _batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(3)
-                .create_async()
+        #[test]
+        fn phase_b_populates_latest_status_for_a_phase_a_clean_dependency() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                // Phase A's (pinned "1.0.0"), B.1's (latest "1.2.0"), and B.1b's round-0
+                // candidate-check (the sole cached version, "1.2.0", is also this dependency's
+                // only round-0 candidate — #1624 tester gap 2) batch queries all hit this same
+                // endpoint; mocked to report every queried version clean, so this one mock covers
+                // all three calls (`.expect(3)`).
+                let _batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(3)
+                    .create_async()
+                    .await;
+
+                let mut state = ServerState::new();
+                state.osv = Arc::new(OsvClient::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    server.url(),
+                ));
+                let state = Arc::new(state);
+
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+                let ecosystem = state
+                    .ecosystem_registry
+                    .for_uri(&url)
+                    .expect("Cargo ecosystem not found");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let mut doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                doc_state.update_resolved_versions(
+                    HashMap::from([(NormalizedName::for_test("serde"), "1.0.0".into())]),
+                    HashMap::new(),
+                    state.next_resolved_versions_generation(),
+                );
+                doc_state.update_cached_versions(HashMap::from([(
+                    NormalizedName::for_test("serde"),
+                    deps_core::lsp_helpers::PackageVersions::latest_only("1.2.0"),
+                )]));
+                state.update_document(uri.clone(), doc_state);
+
+                let phase_a_result = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect("a registry dependency must produce a phase-A result");
+
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    phase_a_result,
+                )
                 .await;
 
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let state = Arc::new(state);
-
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .for_uri(&url)
-                .expect("Cargo ecosystem not found");
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            doc_state.update_resolved_versions(
-                HashMap::from([(NormalizedName::for_test("serde"), "1.0.0".into())]),
-                HashMap::new(),
-                state.next_resolved_versions_generation(),
-            );
-            doc_state.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("serde"),
-                deps_core::lsp_helpers::PackageVersions::latest_only("1.2.0"),
-            )]));
-            state.update_document(uri.clone(), doc_state);
-
-            let phase_a_result = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("a registry dependency must produce a phase-A result");
-
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                phase_a_result,
-            )
-            .await;
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("serde")),
-                Some(deps_core::osv::ScanOutcome::Clean),
-                "phase A must find the pinned version clean: {:?}",
-                doc.signals.vulnerabilities
-            );
-            assert_matches!(
-                doc.signals
-                    .latest_status
-                    .get(&deps_core::test_util::vuln_key("serde")),
-                Some(UpgradeStatus::CandidateClean { version }) if version == "1.2.0",
-                "phase B must populate latest_status for a phase-A-clean dependency too \
-                 (issue #1517) — got: {:?}",
-                doc.signals.latest_status
-            );
-            // #1624 tester gap 2: the B.1b round-merge (rewritten for this issue) must land in
-            // `candidate_status` too, keyed by the exact `ConcreteVersion` the round checked —
-            // not silently dropped by the `entry().or_insert_with(..)` merge, and not left as a
-            // fresh empty `PerVersion` map.
-            let candidate_statuses = doc
-                .signals
-                .candidate_status
-                .get(&deps_core::test_util::vuln_key("serde"));
-            let Some(CandidateStatuses::PerVersion(per_version)) = candidate_statuses else {
-                panic!(
-                    "phase B's B.1b round-check must populate candidate_status with a \
-                     PerVersion entry for serde — got: {candidate_statuses:?}"
+                let doc = state.get_document(&uri).unwrap();
+                assert_matches!(
+                    doc.signals
+                        .vulnerabilities
+                        .get(&deps_core::test_util::vuln_key("serde")),
+                    Some(deps_core::osv::ScanOutcome::Clean),
+                    "phase A must find the pinned version clean: {:?}",
+                    doc.signals.vulnerabilities
                 );
-            };
-            assert_matches!(
-                per_version.get(&deps_core::ConcreteVersion::new("1.2.0")),
-                Some(UpgradeStatus::CandidateClean { version }) if version == "1.2.0",
-                "round 0's sole candidate (\"1.2.0\") must resolve clean — got: {per_version:?}"
-            );
+                assert_matches!(
+                    doc.signals
+                        .latest_status
+                        .get(&deps_core::test_util::vuln_key("serde")),
+                    Some(UpgradeStatus::CandidateClean { version }) if version == "1.2.0",
+                    "phase B must populate latest_status for a phase-A-clean dependency too \
+                     (issue #1517) — got: {:?}",
+                    doc.signals.latest_status
+                );
+                // #1624 tester gap 2: the B.1b round-merge (rewritten for this issue) must land in
+                // `candidate_status` too, keyed by the exact `ConcreteVersion` the round checked —
+                // not silently dropped by the `entry().or_insert_with(..)` merge, and not left as a
+                // fresh empty `PerVersion` map.
+                let candidate_statuses = doc
+                    .signals
+                    .candidate_status
+                    .get(&deps_core::test_util::vuln_key("serde"));
+                let Some(CandidateStatuses::PerVersion(per_version)) = candidate_statuses else {
+                    panic!(
+                        "phase B's B.1b round-check must populate candidate_status with a \
+                     PerVersion entry for serde — got: {candidate_statuses:?}"
+                    );
+                };
+                assert_matches!(
+                    per_version.get(&deps_core::ConcreteVersion::new("1.2.0")),
+                    Some(UpgradeStatus::CandidateClean { version }) if version == "1.2.0",
+                    "round 0's sole candidate (\"1.2.0\") must resolve clean — got: {per_version:?}"
+                );
+            });
         }
     }
 
@@ -1704,101 +1700,107 @@ mod tests {
         /// edit with `needs_osv_rescan == false`, and `server::handle_lockfile_change` does
         /// for a document whose own dependencies are unaffected) must NOT cause a
         /// concurrently in-flight, still-correct phase-A/B pair to be dropped.
-        #[tokio::test]
-        async fn test_unrelated_no_bump_update_does_not_drop_concurrent_scan_commit() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem = setup(&state, &uri, &url).await;
+        #[test]
+        fn test_unrelated_no_bump_update_does_not_drop_concurrent_scan_commit() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let ecosystem = setup(&state, &uri, &url).await;
 
-            // Phase A of some concurrent scan (e.g. a lock-file-triggered rescan) snapshots
-            // the document here, capturing the current generation.
-            let phase_a_result = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("git-sourced dependency must still produce a NonRegistrySource skip result");
+                // Phase A of some concurrent scan (e.g. a lock-file-triggered rescan) snapshots
+                // the document here, capturing the current generation.
+                let phase_a_result = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect(
+                    "git-sourced dependency must still produce a NonRegistrySource skip result",
+                );
 
-            // An unrelated event (e.g. a debounced edit that touches no dependency, or a
-            // lock-file reload for a document whose own dependencies are unaffected) races
-            // in between phase A and phase B. It updates the maps (even to the same values)
-            // but — per the fix — must not bump the generation, since it schedules no scan
-            // of its own to produce a fresh replacement commit.
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                doc.set_resolved_versions_without_bump(HashMap::new(), HashMap::new());
-            }
+                // An unrelated event (e.g. a debounced edit that touches no dependency, or a
+                // lock-file reload for a document whose own dependencies are unaffected) races
+                // in between phase A and phase B. It updates the maps (even to the same values)
+                // but — per the fix — must not bump the generation, since it schedules no scan
+                // of its own to produce a fresh replacement commit.
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    doc.set_resolved_versions_without_bump(HashMap::new(), HashMap::new());
+                }
 
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                phase_a_result,
-            )
-            .await;
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    phase_a_result,
+                )
+                .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("alpha-dep")),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::NonRegistrySource
-                )),
-                "an intervening update that correctly does not bump the generation must not \
+                let doc = state.get_document(&uri).unwrap();
+                assert_matches!(
+                    doc.signals
+                        .vulnerabilities
+                        .get(&deps_core::test_util::vuln_key("alpha-dep")),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::NonRegistrySource
+                    )),
+                    "an intervening update that correctly does not bump the generation must not \
                  cause this scan's own, still-correct commit to be dropped"
-            );
+                );
+            });
         }
 
         /// Negative control, proving the guard above is not vacuously passing: a genuine
         /// bump between phase A and phase B (the case the guard exists to catch) must still
         /// drop the now-stale commit.
-        #[tokio::test]
-        async fn test_concurrent_bump_still_drops_stale_scan_commit() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem = setup(&state, &uri, &url).await;
+        #[test]
+        fn test_concurrent_bump_still_drops_stale_scan_commit() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let ecosystem = setup(&state, &uri, &url).await;
 
-            let phase_a_result = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("git-sourced dependency must still produce a NonRegistrySource skip result");
+                let phase_a_result = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect(
+                    "git-sourced dependency must still produce a NonRegistrySource skip result",
+                );
 
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                doc.set_resolved_versions_without_bump(HashMap::new(), HashMap::new());
-                doc.bump_resolved_generation(state.next_resolved_versions_generation());
-            }
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    doc.set_resolved_versions_without_bump(HashMap::new(), HashMap::new());
+                    doc.bump_resolved_generation(state.next_resolved_versions_generation());
+                }
 
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                phase_a_result,
-            )
-            .await;
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    phase_a_result,
+                )
+                .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            assert!(
-                doc.signals.vulnerabilities.is_empty(),
-                "a genuine concurrent generation bump must still cause the now-stale scan's \
+                let doc = state.get_document(&uri).unwrap();
+                assert!(
+                    doc.signals.vulnerabilities.is_empty(),
+                    "a genuine concurrent generation bump must still cause the now-stale scan's \
                  commit to be dropped, proving the guard itself still functions: {:?}",
-                doc.signals.vulnerabilities
-            );
+                    doc.signals.vulnerabilities
+                );
+            });
         }
 
         /// Regression guard for issue #1395 critic M10: a close/reopen ABA on the
@@ -1809,80 +1811,83 @@ mod tests {
         /// `ServerState::next_resolved_versions_generation`'s server-global, ever-increasing
         /// source closes this by construction: two different `DocumentState` instances can
         /// never draw the same value.
-        #[tokio::test]
-        async fn test_close_reopen_does_not_let_a_stale_rescan_commit_over_a_fresh_instance() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
+        #[test]
+        fn test_close_reopen_does_not_let_a_stale_rescan_commit_over_a_fresh_instance() {
+            deps_core::test_util::block_on_guarded(async {
+                use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            // First document instance, resolved at v1 — a rescan (R1) snapshots it here.
-            let ecosystem = setup(&state, &uri, &url).await;
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                doc.update_resolved_versions(
-                    HashMap::from([(NormalizedName::for_test("alpha-dep"), "0.1.0".into())]),
-                    HashMap::new(),
-                    state.next_resolved_versions_generation(),
+                // First document instance, resolved at v1 — a rescan (R1) snapshots it here.
+                let ecosystem = setup(&state, &uri, &url).await;
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    doc.update_resolved_versions(
+                        HashMap::from([(NormalizedName::for_test("alpha-dep"), "0.1.0".into())]),
+                        HashMap::new(),
+                        state.next_resolved_versions_generation(),
+                    );
+                }
+                let r1_phase_a = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect(
+                    "git-sourced dependency must still produce a NonRegistrySource skip result",
                 );
-            }
-            let r1_phase_a = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("git-sourced dependency must still produce a NonRegistrySource skip result");
 
-            // Document closed, then reopened — a brand new `DocumentState` instance for the
-            // same URI, resolved at a different version (v2) by a rescan (S2) that already
-            // committed its own, correct result before R1's phase B below returns.
-            state.remove_document(&uri);
-            let ecosystem = setup(&state, &uri, &url).await;
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                doc.update_resolved_versions(
-                    HashMap::from([(NormalizedName::for_test("alpha-dep"), "0.2.0".into())]),
-                    HashMap::new(),
-                    state.next_resolved_versions_generation(),
+                // Document closed, then reopened — a brand new `DocumentState` instance for the
+                // same URI, resolved at a different version (v2) by a rescan (S2) that already
+                // committed its own, correct result before R1's phase B below returns.
+                state.remove_document(&uri);
+                let ecosystem = setup(&state, &uri, &url).await;
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    doc.update_resolved_versions(
+                        HashMap::from([(NormalizedName::for_test("alpha-dep"), "0.2.0".into())]),
+                        HashMap::new(),
+                        state.next_resolved_versions_generation(),
+                    );
+                }
+                let mut s2_result = VulnerabilityMap::new();
+                s2_result.insert(
+                    deps_core::test_util::vuln_key("alpha-dep"),
+                    ScanOutcome::Skipped(SkipReason::UnmappableName),
                 );
-            }
-            let mut s2_result = VulnerabilityMap::new();
-            s2_result.insert(
-                deps_core::test_util::vuln_key("alpha-dep"),
-                ScanOutcome::Skipped(SkipReason::UnmappableName),
-            );
-            state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .update_vulnerabilities(s2_result);
+                state
+                    .documents
+                    .get_mut(&uri)
+                    .unwrap()
+                    .update_vulnerabilities(s2_result);
 
-            // R1's phase B, snapshotted against the FIRST (now-closed) document instance,
-            // finally returns.
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                r1_phase_a,
-            )
-            .await;
+                // R1's phase B, snapshotted against the FIRST (now-closed) document instance,
+                // finally returns.
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    r1_phase_a,
+                )
+                .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("alpha-dep")),
-                Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
-                "R1's stale commit (snapshotted against the closed document instance) must \
+                let doc = state.get_document(&uri).unwrap();
+                assert_matches!(
+                    doc.signals
+                        .vulnerabilities
+                        .get(&deps_core::test_util::vuln_key("alpha-dep")),
+                    Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
+                    "R1's stale commit (snapshotted against the closed document instance) must \
                  not overwrite the freshly-reopened instance's own result — got: {:?}",
-                doc.signals.vulnerabilities
-            );
+                    doc.signals.vulnerabilities
+                );
+            });
         }
     }
 
@@ -1903,341 +1908,352 @@ mod tests {
         /// replace the stale `Skipped(NoConcreteVersion)` with a real result — and (S3) do
         /// so under the exact same `VulnKey`, proving no cold-keyed entry is left orphaned
         /// behind by the warm commit's full-replace (`DocumentState::update_vulnerabilities`).
-        #[tokio::test]
-        async fn rescan_replaces_cold_skip_with_warm_result_under_the_same_key() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _mock = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(1)
-                .create_async()
+        #[test]
+        fn rescan_replaces_cold_skip_with_warm_result_under_the_same_key() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _mock = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(1)
+                    .create_async()
+                    .await;
+
+                let mut state = ServerState::new();
+                state.osv = Arc::new(OsvClient::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    server.url(),
+                ));
+                let state = Arc::new(state);
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+
+                let sha = "f".repeat(40);
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = format!("steps:\n  - uses: actions/checkout@{sha} # v1\n");
+
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(
+                    Arc::new(deps_core::HttpCache::new()),
+                ));
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content,
+                    parse_result,
+                );
+                state.update_document(uri.clone(), doc_state);
+
+                // Cold: `TagIndex` is empty, exactly as it is before this ecosystem's own tags
+                // fetch has ever run.
+                let cold_phase_a = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect("a SHA-pinned step must still produce a phase-A result");
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    cold_phase_a,
+                )
                 .await;
 
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let state = Arc::new(state);
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                {
+                    let doc = state.get_document(&uri).unwrap();
+                    assert_matches!(
+                        doc.signals.vulnerabilities.get(&key),
+                        Some(deps_core::osv::ScanOutcome::Skipped(
+                            deps_core::osv::SkipReason::NoConcreteVersion
+                        )),
+                        "cold TagIndex: expected the SHA pin to be skipped, got: {:?}",
+                        doc.signals.vulnerabilities
+                    );
+                }
 
-            let sha = "f".repeat(40);
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = format!("steps:\n  - uses: actions/checkout@{sha} # v1\n");
+                // Warm: the tags fetch that would normally populate `TagIndex` lands now.
+                let registry = ecosystem.registry();
+                let gha_registry = registry
+                    .as_any()
+                    .downcast_ref::<GithubActionsRegistry>()
+                    .expect(
+                        "GithubActionsEcosystem::registry() must return a GithubActionsRegistry",
+                    );
+                let mut index = TagIndex::default();
+                index.insert_sha_pin(
+                    CommitSha::parse(&sha).unwrap(),
+                    deps_core::lsp_helpers::ResolvedPin::most_specific(
+                        deps_core::ConcreteVersion::new("v1.3.0"),
+                    ),
+                );
+                let index = index.with_canonical_repo_name(
+                    deps_core::github::CanonicalRepoName::from_commit_url(
+                        "https://api.github.com/repos/actions/checkout/commits/abc",
+                    ),
+                );
+                gha_registry
+                    .tag_index()
+                    .insert(PackageName::new("actions/checkout"), Arc::new(index));
 
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(Arc::new(
-                deps_core::HttpCache::new(),
-            )));
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content,
-                parse_result,
-            );
-            state.update_document(uri.clone(), doc_state);
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            // Cold: `TagIndex` is empty, exactly as it is before this ecosystem's own tags
-            // fetch has ever run.
-            let cold_phase_a = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("a SHA-pinned step must still produce a phase-A result");
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                cold_phase_a,
-            )
-            .await;
-
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            {
                 let doc = state.get_document(&uri).unwrap();
                 assert_matches!(
                     doc.signals.vulnerabilities.get(&key),
-                    Some(deps_core::osv::ScanOutcome::Skipped(
-                        deps_core::osv::SkipReason::NoConcreteVersion
-                    )),
-                    "cold TagIndex: expected the SHA pin to be skipped, got: {:?}",
+                    Some(deps_core::osv::ScanOutcome::Clean),
+                    "warm rescan must replace the stale skip under the SAME key with a real \
+                 result: {:?}",
                     doc.signals.vulnerabilities
                 );
-            }
-
-            // Warm: the tags fetch that would normally populate `TagIndex` lands now.
-            let registry = ecosystem.registry();
-            let gha_registry = registry
-                .as_any()
-                .downcast_ref::<GithubActionsRegistry>()
-                .expect("GithubActionsEcosystem::registry() must return a GithubActionsRegistry");
-            let mut index = TagIndex::default();
-            index.insert_sha_pin(
-                CommitSha::parse(&sha).unwrap(),
-                deps_core::lsp_helpers::ResolvedPin::most_specific(
-                    deps_core::ConcreteVersion::new("v1.3.0"),
-                ),
-            );
-            let index = index.with_canonical_repo_name(
-                deps_core::github::CanonicalRepoName::from_commit_url(
-                    "https://api.github.com/repos/actions/checkout/commits/abc",
-                ),
-            );
-            gha_registry
-                .tag_index()
-                .insert(PackageName::new("actions/checkout"), Arc::new(index));
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals.vulnerabilities.get(&key),
-                Some(deps_core::osv::ScanOutcome::Clean),
-                "warm rescan must replace the stale skip under the SAME key with a real \
-                 result: {:?}",
-                doc.signals.vulnerabilities
-            );
-            assert_eq!(
-                doc.signals.vulnerabilities.len(),
-                1,
-                "the rescan's full-replace commit must leave no leftover stale entry \
+                assert_eq!(
+                    doc.signals.vulnerabilities.len(),
+                    1,
+                    "the rescan's full-replace commit must leave no leftover stale entry \
                  behind: {:?}",
-                doc.signals.vulnerabilities
-            );
+                    doc.signals.vulnerabilities
+                );
+            });
         }
 
         /// #1704: with vulnerabilities disabled or the server offline (both fold into
         /// `osv_checks`, see the `did_change_configuration` tests in
         /// `server.rs`) a warm `TagIndex` must not trigger an OSV request or replace the stale
         /// skip.
-        #[tokio::test]
-        async fn rescan_is_noop_when_vulnerabilities_disabled_or_offline() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(0)
-                .create_async()
+        #[test]
+        fn rescan_is_noop_when_vulnerabilities_disabled_or_offline() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(0)
+                    .create_async()
+                    .await;
+
+                let mut state = ServerState::new();
+                state.osv = Arc::new(OsvClient::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    server.url(),
+                ));
+                state.set_osv_checks(deps_core::policy_config::OsvChecks::resolve(
+                    false,
+                    deps_core::NetworkMode::Online,
+                ));
+                let state = Arc::new(state);
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+
+                let sha = "f".repeat(40);
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = format!("steps:\n  - uses: actions/checkout@{sha} # v1\n");
+
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(
+                    Arc::new(deps_core::HttpCache::new()),
+                ));
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content,
+                    parse_result,
+                );
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                doc_state.signals.vulnerabilities.insert(
+                    key.clone(),
+                    deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::NoConcreteVersion,
+                    ),
+                );
+                state.update_document(uri.clone(), doc_state);
+
+                let registry = ecosystem.registry();
+                let gha_registry = registry
+                    .as_any()
+                    .downcast_ref::<GithubActionsRegistry>()
+                    .expect(
+                        "GithubActionsEcosystem::registry() must return a GithubActionsRegistry",
+                    );
+                let mut index = TagIndex::default();
+                index.insert_sha_pin(
+                    CommitSha::parse(&sha).unwrap(),
+                    deps_core::lsp_helpers::ResolvedPin::most_specific(
+                        deps_core::ConcreteVersion::new("v1.3.0"),
+                    ),
+                );
+                gha_registry
+                    .tag_index()
+                    .insert(PackageName::new("actions/checkout"), Arc::new(index));
+
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
                 .await;
 
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            state.set_osv_checks(deps_core::policy_config::OsvChecks::resolve(
-                false,
-                deps_core::NetworkMode::Online,
-            ));
-            let state = Arc::new(state);
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-
-            let sha = "f".repeat(40);
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = format!("steps:\n  - uses: actions/checkout@{sha} # v1\n");
-
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(Arc::new(
-                deps_core::HttpCache::new(),
-            )));
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content,
-                parse_result,
-            );
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            doc_state.signals.vulnerabilities.insert(
-                key.clone(),
-                deps_core::osv::ScanOutcome::Skipped(deps_core::osv::SkipReason::NoConcreteVersion),
-            );
-            state.update_document(uri.clone(), doc_state);
-
-            let registry = ecosystem.registry();
-            let gha_registry = registry
-                .as_any()
-                .downcast_ref::<GithubActionsRegistry>()
-                .expect("GithubActionsEcosystem::registry() must return a GithubActionsRegistry");
-            let mut index = TagIndex::default();
-            index.insert_sha_pin(
-                CommitSha::parse(&sha).unwrap(),
-                deps_core::lsp_helpers::ResolvedPin::most_specific(
-                    deps_core::ConcreteVersion::new("v1.3.0"),
-                ),
-            );
-            gha_registry
-                .tag_index()
-                .insert(PackageName::new("actions/checkout"), Arc::new(index));
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            batch.assert_async().await;
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals.vulnerabilities.get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::NoConcreteVersion
-                ))
-            );
+                batch.assert_async().await;
+                let doc = state.get_document(&uri).unwrap();
+                assert_matches!(
+                    doc.signals.vulnerabilities.get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::NoConcreteVersion
+                    ))
+                );
+            });
         }
 
         /// #1683: a non-SHA pin (`@v4.1.2`) needs no tag lookup to resolve its version, but its
         /// OSV name needs the canonical casing from the tags fetch. On a cold open the scan
         /// must skip transiently (never as an unmappable name), and the rescan must run once
         /// the index lands and replace it with a real result.
-        #[tokio::test]
-        async fn rescan_replaces_cold_canonical_name_skip_for_non_sha_pin() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let batch = server
-                .mock("POST", "/v1/querybatch")
-                .match_body(mockito::Matcher::Regex("actions/checkout".into()))
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(1)
-                .create_async()
+        #[test]
+        fn rescan_replaces_cold_canonical_name_skip_for_non_sha_pin() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .match_body(mockito::Matcher::Regex("actions/checkout".into()))
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(1)
+                    .create_async()
+                    .await;
+
+                let mut state = ServerState::new();
+                state.osv = Arc::new(OsvClient::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    server.url(),
+                ));
+                let state = Arc::new(state);
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "steps:\n  - uses: actions/checkout@v4.1.2\n".to_string();
+
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(
+                    Arc::new(deps_core::HttpCache::new()),
+                ));
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                state.update_document(
+                    uri.clone(),
+                    DocumentState::new_from_parse_result(
+                        EcosystemId::GithubActions,
+                        content,
+                        parse_result,
+                    ),
+                );
+
+                let cold_phase_a = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect("a tag-pinned step must produce a phase-A result");
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    cold_phase_a,
+                )
                 .await;
 
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let state = Arc::new(state);
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::CanonicalNameUnconfirmed
+                    ))
+                );
 
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "steps:\n  - uses: actions/checkout@v4.1.2\n".to_string();
+                let registry = ecosystem.registry();
+                let gha_registry = registry
+                    .as_any()
+                    .downcast_ref::<GithubActionsRegistry>()
+                    .expect(
+                        "GithubActionsEcosystem::registry() must return a GithubActionsRegistry",
+                    );
+                gha_registry.tag_index().insert(
+                    PackageName::new("actions/checkout"),
+                    Arc::new(TagIndex::default().with_canonical_repo_name(
+                        deps_core::github::CanonicalRepoName::from_commit_url(
+                            "https://api.github.com/repos/actions/checkout/commits/abc",
+                        ),
+                    )),
+                );
 
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(Arc::new(
-                deps_core::HttpCache::new(),
-            )));
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            state.update_document(
-                uri.clone(),
-                DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content,
-                    parse_result,
-                ),
-            );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            let cold_phase_a = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("a tag-pinned step must produce a phase-A result");
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                cold_phase_a,
-            )
-            .await;
-
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::CanonicalNameUnconfirmed
-                ))
-            );
-
-            let registry = ecosystem.registry();
-            let gha_registry = registry
-                .as_any()
-                .downcast_ref::<GithubActionsRegistry>()
-                .expect("GithubActionsEcosystem::registry() must return a GithubActionsRegistry");
-            gha_registry.tag_index().insert(
-                PackageName::new("actions/checkout"),
-                Arc::new(TagIndex::default().with_canonical_repo_name(
-                    deps_core::github::CanonicalRepoName::from_commit_url(
-                        "https://api.github.com/repos/actions/checkout/commits/abc",
-                    ),
-                )),
-            );
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Clean)
-            );
-            batch.assert_async().await;
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Clean)
+                );
+                batch.assert_async().await;
+            });
         }
 
         /// #1709: an exact tag pin used to be independent of the `TagIndex`; now a cold scan
         /// checks only the written tag, and the warm index adding a sibling release tag must
         /// change the scan plan so the rescan flags an advisory introduced in that sibling.
-        #[tokio::test]
-        async fn rescan_flags_sibling_release_tag_advisory_for_exact_tag_pin_once_index_warm() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
+        #[test]
+        fn rescan_flags_sibling_release_tag_advisory_for_exact_tag_pin_once_index_warm() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _batch = server
                 .mock("POST", "/v1/querybatch")
                 .with_status(200)
                 .with_body(r#"{"results":[{"vulns":[{"id":"GHSA-aaaa-bbbb-cccc","modified":"2025-01-01T00:00:00Z"}]}]}"#)
                 .create_async()
                 .await;
-            let _record = server
+                let _record = server
                 .mock("GET", "/v1/vulns/GHSA-aaaa-bbbb-cccc")
                 .with_status(200)
                 .with_body(
@@ -2248,104 +2264,107 @@ mod tests {
                 .create_async()
                 .await;
 
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let state = Arc::new(state);
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
+                let mut state = ServerState::new();
+                state.osv = Arc::new(OsvClient::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    server.url(),
+                ));
+                let state = Arc::new(state);
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
 
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "steps:\n  - uses: actions/checkout@v4.8.0\n".to_string();
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(Arc::new(
-                deps_core::HttpCache::new(),
-            )));
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            state.update_document(
-                uri.clone(),
-                DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content,
-                    parse_result,
-                ),
-            );
-            let canonical = || {
-                deps_core::github::CanonicalRepoName::from_commit_url(
-                    "https://api.github.com/repos/actions/checkout/commits/abc",
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "steps:\n  - uses: actions/checkout@v4.8.0\n".to_string();
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(
+                    Arc::new(deps_core::HttpCache::new()),
+                ));
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                state.update_document(
+                    uri.clone(),
+                    DocumentState::new_from_parse_result(
+                        EcosystemId::GithubActions,
+                        content,
+                        parse_result,
+                    ),
+                );
+                let canonical = || {
+                    deps_core::github::CanonicalRepoName::from_commit_url(
+                        "https://api.github.com/repos/actions/checkout/commits/abc",
+                    )
+                };
+                let registry = ecosystem.registry();
+                let tag_index = registry
+                    .as_any()
+                    .downcast_ref::<GithubActionsRegistry>()
+                    .expect(
+                        "GithubActionsEcosystem::registry() must return a GithubActionsRegistry",
+                    )
+                    .tag_index();
+                tag_index.insert(
+                    PackageName::new("actions/checkout"),
+                    Arc::new(TagIndex::default().with_canonical_repo_name(canonical())),
+                );
+
+                let cold_phase_a = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
                 )
-            };
-            let registry = ecosystem.registry();
-            let tag_index = registry
-                .as_any()
-                .downcast_ref::<GithubActionsRegistry>()
-                .expect("GithubActionsEcosystem::registry() must return a GithubActionsRegistry")
-                .tag_index();
-            tag_index.insert(
-                PackageName::new("actions/checkout"),
-                Arc::new(TagIndex::default().with_canonical_repo_name(canonical())),
-            );
+                .await
+                .expect("a tag-pinned step must produce a phase-A result");
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    cold_phase_a,
+                )
+                .await;
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Clean)
+                );
 
-            let cold_phase_a = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("a tag-pinned step must produce a phase-A result");
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                cold_phase_a,
-            )
-            .await;
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Clean)
-            );
+                let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
+                tag_index.insert(
+                    PackageName::new("actions/checkout"),
+                    Arc::new(
+                        TagIndex::from_tags([("v4.8.0", &commit), ("v4.9.0", &commit)])
+                            .with_canonical_repo_name(canonical()),
+                    ),
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
-            tag_index.insert(
-                PackageName::new("actions/checkout"),
-                Arc::new(
-                    TagIndex::from_tags([("v4.8.0", &commit), ("v4.9.0", &commit)])
-                        .with_canonical_repo_name(canonical()),
-                ),
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            let doc = state.get_document(&uri).unwrap();
-            let Some(deps_core::osv::ScanOutcome::Vulnerable(dv)) =
-                doc.signals.vulnerabilities.get(&key)
-            else {
-                panic!("warm rescan must flag the sibling-only advisory");
-            };
-            assert!(
-                dv.sibling_match(&deps_core::osv::OsvId::parse("GHSA-aaaa-bbbb-cccc").unwrap())
-                    .is_some()
-            );
+                let doc = state.get_document(&uri).unwrap();
+                let Some(deps_core::osv::ScanOutcome::Vulnerable(dv)) =
+                    doc.signals.vulnerabilities.get(&key)
+                else {
+                    panic!("warm rescan must flag the sibling-only advisory");
+                };
+                assert!(
+                    dv.sibling_match(&deps_core::osv::OsvId::parse("GHSA-aaaa-bbbb-cccc").unwrap())
+                        .is_some()
+                );
+            });
         }
 
         /// #1709: two plans that differ only by a target's sibling tags are not equal, so a
@@ -2419,346 +2438,355 @@ mod tests {
         /// #1668: a skip because the resolved tag was only a moving alias (`v2`) is just as
         /// `TagIndex`-dependent as a cold-cache skip — once a refreshed index knows a more
         /// specific tag for the SHA, the rescan must replace it with a real result.
-        #[tokio::test]
-        async fn rescan_replaces_resolved_tag_not_full_version_skip_after_index_refresh() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _mock = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(1)
-                .create_async()
-                .await;
+        #[test]
+        fn rescan_replaces_resolved_tag_not_full_version_skip_after_index_refresh() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _mock = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(1)
+                    .create_async()
+                    .await;
 
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let state = Arc::new(state);
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
+                let mut state = ServerState::new();
+                state.osv = Arc::new(OsvClient::for_test(
+                    Arc::new(deps_core::HttpCache::new()),
+                    server.url(),
+                ));
+                let state = Arc::new(state);
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
 
-            let sha = "e".repeat(40);
-            let commit = CommitSha::parse(&sha).unwrap();
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = format!("steps:\n  - uses: actions/checkout@{sha} # v2\n");
+                let sha = "e".repeat(40);
+                let commit = CommitSha::parse(&sha).unwrap();
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = format!("steps:\n  - uses: actions/checkout@{sha} # v2\n");
 
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(Arc::new(
-                deps_core::HttpCache::new(),
-            )));
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            state.update_document(
-                uri.clone(),
-                DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content,
-                    parse_result,
-                ),
-            );
-
-            let registry = ecosystem.registry();
-            let tag_index = registry
-                .as_any()
-                .downcast_ref::<GithubActionsRegistry>()
-                .expect("GithubActionsEcosystem::registry() must return a GithubActionsRegistry")
-                .tag_index();
-            tag_index.insert(
-                PackageName::new("actions/checkout"),
-                Arc::new(
-                    TagIndex::from_tags([("v2", &commit)]).with_canonical_repo_name(
-                        deps_core::github::CanonicalRepoName::from_commit_url(
-                            "https://api.github.com/repos/actions/checkout/commits/abc",
-                        ),
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(GithubActionsEcosystem::new(
+                    Arc::new(deps_core::HttpCache::new()),
+                ));
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                state.update_document(
+                    uri.clone(),
+                    DocumentState::new_from_parse_result(
+                        EcosystemId::GithubActions,
+                        content,
+                        parse_result,
                     ),
-                ),
-            );
+                );
 
-            let phase_a = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("a SHA-pinned step must still produce a phase-A result");
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                phase_a,
-            )
-            .await;
-
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::ResolvedTagNotFullVersion
-                ))
-            );
-
-            tag_index.insert(
-                PackageName::new("actions/checkout"),
-                Arc::new(
-                    TagIndex::from_tags([("v2", &commit), ("v2.9.1", &commit)])
-                        .with_canonical_repo_name(
+                let registry = ecosystem.registry();
+                let tag_index = registry
+                    .as_any()
+                    .downcast_ref::<GithubActionsRegistry>()
+                    .expect(
+                        "GithubActionsEcosystem::registry() must return a GithubActionsRegistry",
+                    )
+                    .tag_index();
+                tag_index.insert(
+                    PackageName::new("actions/checkout"),
+                    Arc::new(
+                        TagIndex::from_tags([("v2", &commit)]).with_canonical_repo_name(
                             deps_core::github::CanonicalRepoName::from_commit_url(
                                 "https://api.github.com/repos/actions/checkout/commits/abc",
                             ),
                         ),
-                ),
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+                    ),
+                );
 
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Clean)
-            );
+                let phase_a = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
+                .await
+                .expect("a SHA-pinned step must still produce a phase-A result");
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    phase_a,
+                )
+                .await;
+
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::ResolvedTagNotFullVersion
+                    ))
+                );
+
+                tag_index.insert(
+                    PackageName::new("actions/checkout"),
+                    Arc::new(
+                        TagIndex::from_tags([("v2", &commit), ("v2.9.1", &commit)])
+                            .with_canonical_repo_name(
+                                deps_core::github::CanonicalRepoName::from_commit_url(
+                                    "https://api.github.com/repos/actions/checkout/commits/abc",
+                                ),
+                            ),
+                    ),
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Clean)
+                );
+            });
         }
 
         /// #1705: branch, bare-major and alias-only pins stay skipped for the same reason across
         /// a warm index, so a rescan must never run — a sentinel entry survives only if the
         /// full-replace commit never happened.
-        #[tokio::test]
-        async fn unchanged_skipped_pins_do_not_rescan() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let server = mockito::Server::new_async().await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) = open_gha_document(
+        #[test]
+        fn unchanged_skipped_pins_do_not_rescan() {
+            deps_core::test_util::block_on_guarded(async {
+                let server = mockito::Server::new_async().await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) = open_gha_document(
                 server.url(),
                 "steps:\n  - uses: actions/checkout@main\n  - uses: actions/setup-node@4\n  - uses: actions/cache@v4\n",
             )
             .await;
-            let commit = CommitSha::parse(&"c".repeat(40)).unwrap();
-            for name in ["actions/checkout", "actions/setup-node", "actions/cache"] {
-                land_tags(
-                    &ecosystem,
-                    name,
-                    &[("v4", &commit)],
-                    &format!("https://api.github.com/repos/{name}/commits/abc"),
-                );
-            }
+                let commit = CommitSha::parse(&"c".repeat(40)).unwrap();
+                for name in ["actions/checkout", "actions/setup-node", "actions/cache"] {
+                    land_tags(
+                        &ecosystem,
+                        name,
+                        &[("v4", &commit)],
+                        &format!("https://api.github.com/repos/{name}/commits/abc"),
+                    );
+                }
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
+                scan_and_commit(&state, &uri, &ecosystem).await;
 
-            let sentinel = deps_core::test_util::vuln_key("sentinel");
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                assert_eq!(doc.signals.osv_scan_plan.len(), 3);
-                assert!(
+                let sentinel = deps_core::test_util::vuln_key("sentinel");
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    assert_eq!(doc.signals.osv_scan_plan.len(), 3);
+                    assert!(
+                        doc.signals
+                            .osv_scan_plan
+                            .0
+                            .values()
+                            .all(|planned| matches!(planned, PlannedQuery::Skip(_))),
+                        "{:?}",
+                        doc.signals.osv_scan_plan
+                    );
                     doc.signals
-                        .osv_scan_plan
-                        .0
-                        .values()
-                        .all(|planned| matches!(planned, PlannedQuery::Skip(_))),
-                    "{:?}",
-                    doc.signals.osv_scan_plan
+                        .vulnerabilities
+                        .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
+                }
+
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
+                assert!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .contains_key(&sentinel),
+                    "skips that did not change must not rescan"
                 );
-                doc.signals
-                    .vulnerabilities
-                    .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
-            }
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .contains_key(&sentinel),
-                "skips that did not change must not rescan"
-            );
+            });
         }
 
         /// #1705: a failed tags fetch leaves the index untouched, so a cold-index skip stays
         /// equal to its stored plan and does not rescan.
-        #[tokio::test]
-        async fn unchanged_cold_index_skip_does_not_rescan() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let server = mockito::Server::new_async().await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) =
-                open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n").await;
+        #[test]
+        fn unchanged_cold_index_skip_does_not_rescan() {
+            deps_core::test_util::block_on_guarded(async {
+                let server = mockito::Server::new_async().await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) =
+                    open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n")
+                        .await;
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
+                scan_and_commit(&state, &uri, &ecosystem).await;
 
-            let sentinel = deps_core::test_util::vuln_key("sentinel");
-            state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .signals
-                .vulnerabilities
-                .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert!(
+                let sentinel = deps_core::test_util::vuln_key("sentinel");
                 state
-                    .get_document(&uri)
+                    .documents
+                    .get_mut(&uri)
                     .unwrap()
                     .signals
                     .vulnerabilities
-                    .contains_key(&sentinel),
-                "an index that stayed cold must not rescan"
-            );
+                    .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
+
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
+                assert!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .contains_key(&sentinel),
+                    "an index that stayed cold must not rescan"
+                );
+            });
         }
 
         /// #1706: a floating `@v4` whose tag moves to another release is re-queried under the
         /// new version, and a further rescan with the index unchanged does nothing.
-        #[tokio::test]
-        async fn moved_floating_tag_triggers_rescan_once() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .create_async()
-                .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) =
-                open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n").await;
-            let canonical = "https://api.github.com/repos/actions/checkout/commits/abc";
-            let old = CommitSha::parse(&"a".repeat(40)).unwrap();
-            land_tags(
-                &ecosystem,
-                "actions/checkout",
-                &[("v4", &old), ("v4.1.0", &old)],
-                canonical,
-            );
+        #[test]
+        fn moved_floating_tag_triggers_rescan_once() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .create_async()
+                    .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) =
+                    open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n")
+                        .await;
+                let canonical = "https://api.github.com/repos/actions/checkout/commits/abc";
+                let old = CommitSha::parse(&"a".repeat(40)).unwrap();
+                land_tags(
+                    &ecosystem,
+                    "actions/checkout",
+                    &[("v4", &old), ("v4.1.0", &old)],
+                    canonical,
+                );
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            let planned_version = |state: &Arc<ServerState>| match state
-                .get_document(&uri)
-                .unwrap()
-                .signals
-                .osv_scan_plan
-                .0
-                .get(&key)
-            {
-                Some(PlannedQuery::Query { version, .. }) => version.as_str().to_string(),
-                other => panic!("expected a planned query, got {other:?}"),
-            };
-            assert!(planned_version(&state).contains("4.1.0"));
-
-            let new = CommitSha::parse(&"b".repeat(40)).unwrap();
-            land_tags(
-                &ecosystem,
-                "actions/checkout",
-                &[("v4", &new), ("v4.1.0", &old), ("v4.2.0", &new)],
-                canonical,
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-            assert!(planned_version(&state).contains("4.2.0"));
-
-            let sentinel = deps_core::test_util::vuln_key("sentinel");
-            state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .signals
-                .vulnerabilities
-                .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert!(
-                state
+                scan_and_commit(&state, &uri, &ecosystem).await;
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                let planned_version = |state: &Arc<ServerState>| match state
                     .get_document(&uri)
                     .unwrap()
                     .signals
+                    .osv_scan_plan
+                    .0
+                    .get(&key)
+                {
+                    Some(PlannedQuery::Query { version, .. }) => version.as_str().to_string(),
+                    other => panic!("expected a planned query, got {other:?}"),
+                };
+                assert!(planned_version(&state).contains("4.1.0"));
+
+                let new = CommitSha::parse(&"b".repeat(40)).unwrap();
+                land_tags(
+                    &ecosystem,
+                    "actions/checkout",
+                    &[("v4", &new), ("v4.1.0", &old), ("v4.2.0", &new)],
+                    canonical,
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+                assert!(planned_version(&state).contains("4.2.0"));
+
+                let sentinel = deps_core::test_util::vuln_key("sentinel");
+                state
+                    .documents
+                    .get_mut(&uri)
+                    .unwrap()
+                    .signals
                     .vulnerabilities
-                    .contains_key(&sentinel),
-                "an unchanged plan must not rescan again"
-            );
+                    .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
+                assert!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .contains_key(&sentinel),
+                    "an unchanged plan must not rescan again"
+                );
+            });
         }
 
         /// A dependency removed from the manifest drops its plan entry with its other
         /// per-key state.
-        #[tokio::test]
-        async fn prune_removed_drops_the_plan_entry() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let server = mockito::Server::new_async().await;
-            let (state, uri, ecosystem) = open_gha_document(
-                server.url(),
-                "steps:\n  - uses: actions/checkout@main\n  - uses: actions/cache@main\n",
-            )
-            .await;
-            scan_and_commit(&state, &uri, &ecosystem).await;
+        #[test]
+        fn prune_removed_drops_the_plan_entry() {
+            deps_core::test_util::block_on_guarded(async {
+                let server = mockito::Server::new_async().await;
+                let (state, uri, ecosystem) = open_gha_document(
+                    server.url(),
+                    "steps:\n  - uses: actions/checkout@main\n  - uses: actions/cache@main\n",
+                )
+                .await;
+                scan_and_commit(&state, &uri, &ecosystem).await;
 
-            let mut doc = state.documents.get_mut(&uri).unwrap();
-            assert_eq!(doc.signals.osv_scan_plan.len(), 2);
-            doc.signals
-                .prune_removed(&crate::document::diff::orphaned_for_test(&[
-                    "actions/cache",
-                ]));
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                assert_eq!(doc.signals.osv_scan_plan.len(), 2);
+                doc.signals
+                    .prune_removed(&crate::document::diff::orphaned_for_test(&[
+                        "actions/cache",
+                    ]));
 
-            assert_eq!(doc.signals.osv_scan_plan.len(), 1);
-            assert!(
-                !doc.signals
-                    .osv_scan_plan
-                    .0
-                    .contains_key(&deps_core::test_util::vuln_key("actions/cache"))
-            );
+                assert_eq!(doc.signals.osv_scan_plan.len(), 1);
+                assert!(
+                    !doc.signals
+                        .osv_scan_plan
+                        .0
+                        .contains_key(&deps_core::test_util::vuln_key("actions/cache"))
+                );
+            });
         }
 
         /// Plan equality is decided by the query's name, trust, version, or skip reason.
@@ -2820,95 +2848,38 @@ mod tests {
 
         /// #1705: a floating `@v4` on a warm index whose tags did not move (e.g. the tags
         /// fetch failed and left the index untouched) does not rescan.
-        #[tokio::test]
-        async fn unchanged_warm_floating_tag_does_not_rescan() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .create_async()
-                .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) =
-                open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n").await;
-            let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
-            land_tags(
-                &ecosystem,
-                "actions/checkout",
-                &[("v4", &commit), ("v4.1.0", &commit)],
-                "https://api.github.com/repos/actions/checkout/commits/abc",
-            );
-            scan_and_commit(&state, &uri, &ecosystem).await;
+        #[test]
+        fn unchanged_warm_floating_tag_does_not_rescan() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .create_async()
+                    .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) =
+                    open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n")
+                        .await;
+                let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
+                land_tags(
+                    &ecosystem,
+                    "actions/checkout",
+                    &[("v4", &commit), ("v4.1.0", &commit)],
+                    "https://api.github.com/repos/actions/checkout/commits/abc",
+                );
+                scan_and_commit(&state, &uri, &ecosystem).await;
 
-            let sentinel = deps_core::test_util::vuln_key("sentinel");
-            state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .signals
-                .vulnerabilities
-                .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert!(
+                let sentinel = deps_core::test_util::vuln_key("sentinel");
                 state
-                    .get_document(&uri)
+                    .documents
+                    .get_mut(&uri)
                     .unwrap()
                     .signals
                     .vulnerabilities
-                    .contains_key(&sentinel),
-                "a warm index that did not change must not rescan"
-            );
-        }
-
-        /// A dependency added or removed between the last scan and the predicate changes the
-        /// plan's key set, so the rescan runs both times.
-        #[tokio::test]
-        async fn added_and_removed_dependency_trigger_rescan() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let server = mockito::Server::new_async().await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) =
-                open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@main\n").await;
-            scan_and_commit(&state, &uri, &ecosystem).await;
-
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let sentinel = deps_core::test_util::vuln_key("sentinel");
-            let cache_key = deps_core::test_util::vuln_key("actions/cache");
-            for (content, cache_planned) in [
-                (
-                    "steps:\n  - uses: actions/checkout@main\n  - uses: actions/cache@main\n",
-                    true,
-                ),
-                ("steps:\n  - uses: actions/checkout@main\n", false),
-            ] {
-                let mut signals = state.get_document(&uri).unwrap().signals.clone();
-                signals
-                    .vulnerabilities
                     .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let mut edited = DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content.to_string(),
-                    parse_result,
-                );
-                edited.signals = signals;
-                state.update_document(uri.clone(), edited);
 
                 rescan_osv_if_tag_index_now_warm(
                     &uri,
@@ -2919,16 +2890,77 @@ mod tests {
                 )
                 .await;
 
-                let doc = state.get_document(&uri).unwrap();
                 assert!(
-                    !doc.signals.vulnerabilities.contains_key(&sentinel),
-                    "a changed key set must rescan"
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .contains_key(&sentinel),
+                    "a warm index that did not change must not rescan"
                 );
-                assert_eq!(
-                    doc.signals.osv_scan_plan.0.contains_key(&cache_key),
-                    cache_planned
-                );
-            }
+            });
+        }
+
+        /// A dependency added or removed between the last scan and the predicate changes the
+        /// plan's key set, so the rescan runs both times.
+        #[test]
+        fn added_and_removed_dependency_trigger_rescan() {
+            deps_core::test_util::block_on_guarded(async {
+                let server = mockito::Server::new_async().await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) =
+                    open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@main\n")
+                        .await;
+                scan_and_commit(&state, &uri, &ecosystem).await;
+
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let sentinel = deps_core::test_util::vuln_key("sentinel");
+                let cache_key = deps_core::test_util::vuln_key("actions/cache");
+                for (content, cache_planned) in [
+                    (
+                        "steps:\n  - uses: actions/checkout@main\n  - uses: actions/cache@main\n",
+                        true,
+                    ),
+                    ("steps:\n  - uses: actions/checkout@main\n", false),
+                ] {
+                    let mut signals = state.get_document(&uri).unwrap().signals.clone();
+                    signals
+                        .vulnerabilities
+                        .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
+                    let parse_result = Arc::clone(&ecosystem)
+                        .parse_manifest(content, &url)
+                        .await
+                        .unwrap();
+                    let mut edited = DocumentState::new_from_parse_result(
+                        EcosystemId::GithubActions,
+                        content.to_string(),
+                        parse_result,
+                    );
+                    edited.signals = signals;
+                    state.update_document(uri.clone(), edited);
+
+                    rescan_osv_if_tag_index_now_warm(
+                        &uri,
+                        &state,
+                        &client,
+                        &ecosystem,
+                        FetchTimeout::constant::<5>(),
+                    )
+                    .await;
+
+                    let doc = state.get_document(&uri).unwrap();
+                    assert!(
+                        !doc.signals.vulnerabilities.contains_key(&sentinel),
+                        "a changed key set must rescan"
+                    );
+                    assert_eq!(
+                        doc.signals.osv_scan_plan.0.contains_key(&cache_key),
+                        cache_planned
+                    );
+                }
+            });
         }
 
         /// A version-qualified key of a duplicated dependency is pruned with its name.
@@ -3056,88 +3088,89 @@ mod tests {
         /// #1769: a refetch that only flips the tag list from complete to truncated changes the
         /// scan plan's sibling coverage, so the rescan runs and the stale clean answer is
         /// downgraded instead of surviving.
-        #[tokio::test]
-        async fn coverage_only_refresh_to_truncated_rescans_and_downgrades_clean() {
+        #[test]
+        fn coverage_only_refresh_to_truncated_rescans_and_downgrades_clean() {
             use deps_core::pagination::ListCoverage;
 
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect_at_least(1)
-                .create_async()
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect_at_least(1)
+                    .create_async()
+                    .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) = open_gha_document(
+                    server.url(),
+                    "steps:\n  - uses: azure/setup-kubectl@v4.1.2\n",
+                )
                 .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) = open_gha_document(
-                server.url(),
-                "steps:\n  - uses: azure/setup-kubectl@v4.1.2\n",
-            )
-            .await;
-            let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
-            let canonical = "https://api.github.com/repos/Azure/setup-kubectl/commits/abc";
-            land_tags(
-                &ecosystem,
-                "azure/setup-kubectl",
-                &[("v4.1.2", &commit)],
-                canonical,
-            );
+                let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
+                let canonical = "https://api.github.com/repos/Azure/setup-kubectl/commits/abc";
+                land_tags(
+                    &ecosystem,
+                    "azure/setup-kubectl",
+                    &[("v4.1.2", &commit)],
+                    canonical,
+                );
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
-            let key = deps_core::test_util::vuln_key("azure/setup-kubectl");
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Clean)
-            );
+                scan_and_commit(&state, &uri, &ecosystem).await;
+                let key = deps_core::test_util::vuln_key("azure/setup-kubectl");
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Clean)
+                );
 
-            land_tags_with_coverage(
-                &ecosystem,
-                "azure/setup-kubectl",
-                &[("v4.1.2", &commit)],
-                canonical,
-                ListCoverage::Truncated,
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+                land_tags_with_coverage(
+                    &ecosystem,
+                    "azure/setup-kubectl",
+                    &[("v4.1.2", &commit)],
+                    canonical,
+                    ListCoverage::Truncated,
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals.vulnerabilities.get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::SiblingTagsUnknown
-                )),
-                "{:?}",
-                doc.signals.vulnerabilities
-            );
-            assert_matches!(
-                doc.signals.osv_scan_plan.0.get(&key),
-                Some(PlannedQuery::Query {
-                    sibling_coverage: deps_core::osv::SiblingCoverage::Truncated,
-                    ..
-                })
-            );
+                let doc = state.get_document(&uri).unwrap();
+                assert_matches!(
+                    doc.signals.vulnerabilities.get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::SiblingTagsUnknown
+                    )),
+                    "{:?}",
+                    doc.signals.vulnerabilities
+                );
+                assert_matches!(
+                    doc.signals.osv_scan_plan.0.get(&key),
+                    Some(PlannedQuery::Query {
+                        sibling_coverage: deps_core::osv::SiblingCoverage::Truncated,
+                        ..
+                    })
+                );
+            });
         }
 
         /// #1694: a hit under the written name lands before any tags do, and is re-queried
         /// under the canonical casing once it is confirmed (clearing the provisional mark).
-        #[tokio::test]
-        async fn provisional_positive_hit_is_requeried_under_canonical_name_once_tags_land() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let written = server
+        #[test]
+        fn provisional_positive_hit_is_requeried_under_canonical_name_once_tags_land() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let written = server
                 .mock("POST", "/v1/querybatch")
                 .match_body(mockito::Matcher::Regex("azure/setup-kubectl".into()))
                 .with_status(200)
@@ -3145,7 +3178,7 @@ mod tests {
                 .expect(1)
                 .create_async()
                 .await;
-            let _record = server
+                let _record = server
                 .mock("GET", "/v1/vulns/GHSA-cxww-7g56-2vh6")
                 .with_status(200)
                 .with_body(
@@ -3155,26 +3188,148 @@ mod tests {
                 )
                 .create_async()
                 .await;
-            let canonical = server
+                let canonical = server
+                    .mock("POST", "/v1/querybatch")
+                    .match_body(mockito::Matcher::Regex("Azure/setup-kubectl".into()))
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) = open_gha_document(
+                    server.url(),
+                    "steps:\n  - uses: azure/setup-kubectl@v4.1.2\n",
+                )
+                .await;
+
+                scan_and_commit(&state, &uri, &ecosystem).await;
+
+                let key = deps_core::test_util::vuln_key("azure/setup-kubectl");
+                {
+                    let doc = state.get_document(&uri).unwrap();
+                    assert_matches!(
+                        doc.signals.vulnerabilities.get(&key),
+                        Some(deps_core::osv::ScanOutcome::Vulnerable(_)),
+                        "{:?}",
+                        doc.signals.vulnerabilities
+                    );
+                    assert_matches!(
+                        doc.signals.osv_scan_plan.0.get(&key),
+                        Some(PlannedQuery::Query {
+                            name: deps_core::osv::OsvQueryName::Provisional(_),
+                            ..
+                        })
+                    );
+                }
+                written.assert_async().await;
+
+                let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
+                land_tags(
+                    &ecosystem,
+                    "azure/setup-kubectl",
+                    &[("v4.1.2", &commit)],
+                    "https://api.github.com/repos/Azure/setup-kubectl/commits/abc",
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
+                {
+                    let doc = state.get_document(&uri).unwrap();
+                    assert_matches!(
+                        doc.signals.vulnerabilities.get(&key),
+                        Some(deps_core::osv::ScanOutcome::Clean),
+                        "{:?}",
+                        doc.signals.vulnerabilities
+                    );
+                    assert_matches!(
+                        doc.signals.osv_scan_plan.0.get(&key),
+                        Some(PlannedQuery::Query {
+                            name: deps_core::osv::OsvQueryName::Confirmed(_),
+                            ..
+                        })
+                    );
+                }
+                canonical.assert_async().await;
+            });
+        }
+
+        /// #1694: an empty answer under the written name is unconfirmed, and the rescan under the
+        /// canonical casing can still end in a real vulnerability.
+        #[test]
+        fn provisional_clean_rescan_under_canonical_name_can_end_vulnerable() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _written = server
+                    .mock("POST", "/v1/querybatch")
+                    .match_body(mockito::Matcher::Regex("azure/setup-kubectl".into()))
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .create_async()
+                    .await;
+                let _canonical = server
                 .mock("POST", "/v1/querybatch")
                 .match_body(mockito::Matcher::Regex("Azure/setup-kubectl".into()))
                 .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(1)
+                .with_body(r#"{"results":[{"vulns":[{"id":"GHSA-cxww-7g56-2vh6","modified":"2025-01-22T17:31:55Z"}]}]}"#)
                 .create_async()
                 .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) = open_gha_document(
-                server.url(),
-                "steps:\n  - uses: azure/setup-kubectl@v4.1.2\n",
-            )
-            .await;
+                let _record = server
+                .mock("GET", "/v1/vulns/GHSA-cxww-7g56-2vh6")
+                .with_status(200)
+                .with_body(
+                    r#"{"id":"GHSA-cxww-7g56-2vh6","modified":"2025-01-22T17:31:55Z",
+                    "affected":[{"package":{"name":"Azure/setup-kubectl","ecosystem":"GitHub Actions"},
+                    "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"9.0.0"}]}]}]}"#,
+                )
+                .create_async()
+                .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) = open_gha_document(
+                    server.url(),
+                    "steps:\n  - uses: azure/setup-kubectl@v4.1.2\n",
+                )
+                .await;
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
+                scan_and_commit(&state, &uri, &ecosystem).await;
 
-            let key = deps_core::test_util::vuln_key("azure/setup-kubectl");
-            {
+                let key = deps_core::test_util::vuln_key("azure/setup-kubectl");
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::CanonicalNameUnconfirmed
+                    ))
+                );
+
+                let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
+                land_tags(
+                    &ecosystem,
+                    "azure/setup-kubectl",
+                    &[("v4.1.2", &commit)],
+                    "https://api.github.com/repos/Azure/setup-kubectl/commits/abc",
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
                 let doc = state.get_document(&uri).unwrap();
                 assert_matches!(
                     doc.signals.vulnerabilities.get(&key),
@@ -3185,255 +3340,138 @@ mod tests {
                 assert_matches!(
                     doc.signals.osv_scan_plan.0.get(&key),
                     Some(PlannedQuery::Query {
-                        name: deps_core::osv::OsvQueryName::Provisional(_),
-                        ..
-                    })
-                );
-            }
-            written.assert_async().await;
-
-            let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
-            land_tags(
-                &ecosystem,
-                "azure/setup-kubectl",
-                &[("v4.1.2", &commit)],
-                "https://api.github.com/repos/Azure/setup-kubectl/commits/abc",
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            {
-                let doc = state.get_document(&uri).unwrap();
-                assert_matches!(
-                    doc.signals.vulnerabilities.get(&key),
-                    Some(deps_core::osv::ScanOutcome::Clean),
-                    "{:?}",
-                    doc.signals.vulnerabilities
-                );
-                assert_matches!(
-                    doc.signals.osv_scan_plan.0.get(&key),
-                    Some(PlannedQuery::Query {
                         name: deps_core::osv::OsvQueryName::Confirmed(_),
                         ..
                     })
                 );
-            }
-            canonical.assert_async().await;
-        }
-
-        /// #1694: an empty answer under the written name is unconfirmed, and the rescan under the
-        /// canonical casing can still end in a real vulnerability.
-        #[tokio::test]
-        async fn provisional_clean_rescan_under_canonical_name_can_end_vulnerable() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _written = server
-                .mock("POST", "/v1/querybatch")
-                .match_body(mockito::Matcher::Regex("azure/setup-kubectl".into()))
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .create_async()
-                .await;
-            let _canonical = server
-                .mock("POST", "/v1/querybatch")
-                .match_body(mockito::Matcher::Regex("Azure/setup-kubectl".into()))
-                .with_status(200)
-                .with_body(r#"{"results":[{"vulns":[{"id":"GHSA-cxww-7g56-2vh6","modified":"2025-01-22T17:31:55Z"}]}]}"#)
-                .create_async()
-                .await;
-            let _record = server
-                .mock("GET", "/v1/vulns/GHSA-cxww-7g56-2vh6")
-                .with_status(200)
-                .with_body(
-                    r#"{"id":"GHSA-cxww-7g56-2vh6","modified":"2025-01-22T17:31:55Z",
-                    "affected":[{"package":{"name":"Azure/setup-kubectl","ecosystem":"GitHub Actions"},
-                    "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"9.0.0"}]}]}]}"#,
-                )
-                .create_async()
-                .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) = open_gha_document(
-                server.url(),
-                "steps:\n  - uses: azure/setup-kubectl@v4.1.2\n",
-            )
-            .await;
-
-            scan_and_commit(&state, &uri, &ecosystem).await;
-
-            let key = deps_core::test_util::vuln_key("azure/setup-kubectl");
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::CanonicalNameUnconfirmed
-                ))
-            );
-
-            let commit = CommitSha::parse(&"a".repeat(40)).unwrap();
-            land_tags(
-                &ecosystem,
-                "azure/setup-kubectl",
-                &[("v4.1.2", &commit)],
-                "https://api.github.com/repos/Azure/setup-kubectl/commits/abc",
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals.vulnerabilities.get(&key),
-                Some(deps_core::osv::ScanOutcome::Vulnerable(_)),
-                "{:?}",
-                doc.signals.vulnerabilities
-            );
-            assert_matches!(
-                doc.signals.osv_scan_plan.0.get(&key),
-                Some(PlannedQuery::Query {
-                    name: deps_core::osv::OsvQueryName::Confirmed(_),
-                    ..
-                })
-            );
+            });
         }
 
         /// #1694 (critic N2): a dependency whose canonical name never arrives (private
         /// repository, no tags) must not re-run the pipeline on every open/edit. A sentinel
         /// entry survives only if the full-replace commit of a rescan never happened.
-        #[tokio::test]
-        async fn permanently_provisional_dependency_does_not_trigger_rescan() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .create_async()
-                .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) =
-                open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4.1.2\n")
+        #[test]
+        fn permanently_provisional_dependency_does_not_trigger_rescan() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let _batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .create_async()
                     .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) =
+                    open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4.1.2\n")
+                        .await;
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
+                scan_and_commit(&state, &uri, &ecosystem).await;
 
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            let sentinel = deps_core::test_util::vuln_key("sentinel");
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                assert_matches!(
-                    doc.signals.osv_scan_plan.0.get(&key),
-                    Some(PlannedQuery::Query {
-                        name: deps_core::osv::OsvQueryName::Provisional(_),
-                        ..
-                    })
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                let sentinel = deps_core::test_util::vuln_key("sentinel");
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    assert_matches!(
+                        doc.signals.osv_scan_plan.0.get(&key),
+                        Some(PlannedQuery::Query {
+                            name: deps_core::osv::OsvQueryName::Provisional(_),
+                            ..
+                        })
+                    );
+                    assert_matches!(
+                        doc.signals.vulnerabilities.get(&key),
+                        Some(deps_core::osv::ScanOutcome::Skipped(
+                            deps_core::osv::SkipReason::CanonicalNameUnconfirmed
+                        ))
+                    );
+                    doc.signals
+                        .vulnerabilities
+                        .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
+                }
+
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
+
+                assert!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .contains_key(&sentinel),
+                    "an unconfirmed name with no new registry data must not rescan"
                 );
-                assert_matches!(
-                    doc.signals.vulnerabilities.get(&key),
-                    Some(deps_core::osv::ScanOutcome::Skipped(
-                        deps_core::osv::SkipReason::CanonicalNameUnconfirmed
-                    ))
-                );
-                doc.signals
-                    .vulnerabilities
-                    .insert(sentinel.clone(), deps_core::osv::ScanOutcome::Clean);
-            }
-
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .contains_key(&sentinel),
-                "an unconfirmed name with no new registry data must not rescan"
-            );
+            });
         }
 
         /// #1684: a floating `@v4` is a cold skip until the tags land, then resolves to the
         /// release its commit carries and gets a real result.
-        #[tokio::test]
-        async fn rescan_resolves_floating_tag_once_index_lands() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let mut server = mockito::Server::new_async().await;
-            let batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(1)
-                .create_async()
+        #[test]
+        fn rescan_resolves_floating_tag_once_index_lands() {
+            deps_core::test_util::block_on_guarded(async {
+                let mut server = mockito::Server::new_async().await;
+                let batch = server
+                    .mock("POST", "/v1/querybatch")
+                    .with_status(200)
+                    .with_body(r#"{"results":[{}]}"#)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
+                let (state, uri, ecosystem) =
+                    open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n")
+                        .await;
+
+                scan_and_commit(&state, &uri, &ecosystem).await;
+
+                let key = deps_core::test_util::vuln_key("actions/checkout");
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::NoConcreteVersion
+                    ))
+                );
+
+                let commit = CommitSha::parse(&"b".repeat(40)).unwrap();
+                land_tags(
+                    &ecosystem,
+                    "actions/checkout",
+                    &[("v4", &commit), ("v4.2.2", &commit)],
+                    "https://api.github.com/repos/actions/checkout/commits/abc",
+                );
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
                 .await;
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
-            let (state, uri, ecosystem) =
-                open_gha_document(server.url(), "steps:\n  - uses: actions/checkout@v4\n").await;
 
-            scan_and_commit(&state, &uri, &ecosystem).await;
-
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::NoConcreteVersion
-                ))
-            );
-
-            let commit = CommitSha::parse(&"b".repeat(40)).unwrap();
-            land_tags(
-                &ecosystem,
-                "actions/checkout",
-                &[("v4", &commit), ("v4.2.2", &commit)],
-                "https://api.github.com/repos/actions/checkout/commits/abc",
-            );
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            assert_matches!(
-                state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .vulnerabilities
-                    .get(&key),
-                Some(deps_core::osv::ScanOutcome::Clean)
-            );
-            batch.assert_async().await;
+                assert_matches!(
+                    state
+                        .get_document(&uri)
+                        .unwrap()
+                        .signals
+                        .vulnerabilities
+                        .get(&key),
+                    Some(deps_core::osv::ScanOutcome::Clean)
+                );
+                batch.assert_async().await;
+            });
         }
 
         /// No-op guard: an ecosystem that doesn't override
@@ -3441,78 +3479,79 @@ mod tests {
         /// pay for a rescan, even when something was genuinely skipped for an unrelated
         /// reason.
         #[cfg(feature = "cargo")]
-        #[tokio::test]
-        async fn rescan_is_a_no_op_for_an_ecosystem_that_does_not_opt_in() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-            let state = Arc::new(ServerState::new());
-            let (client, _config) =
-                crate::test_utils::test_helpers::create_test_client_and_config();
+        #[test]
+        fn rescan_is_a_no_op_for_an_ecosystem_that_does_not_opt_in() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let (client, _config) =
+                    crate::test_utils::test_helpers::create_test_client_and_config();
 
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "[dependencies]\nserde = \"^1.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .for_uri(&url)
-                .expect("Cargo ecosystem not found");
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "[dependencies]\nserde = \"^1.0\"\n".to_string();
+                let ecosystem = state
+                    .ecosystem_registry
+                    .for_uri(&url)
+                    .expect("Cargo ecosystem not found");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
+
+                let phase_a = run_osv_scan_phase_a(
+                    uri.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&ecosystem),
+                    FetchTimeout::constant::<5>(),
+                )
                 .await
-                .unwrap();
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
+                .expect("a caret range with no lock file must still produce a phase-A result");
+                run_osv_phase_b_and_commit(
+                    &uri,
+                    &state,
+                    ecosystem.ecosystem_id(),
+                    ecosystem.formatter(),
+                    FetchTimeout::constant::<5>(),
+                    phase_a,
+                )
+                .await;
 
-            let phase_a = run_osv_scan_phase_a(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await
-            .expect("a caret range with no lock file must still produce a phase-A result");
-            run_osv_phase_b_and_commit(
-                &uri,
-                &state,
-                ecosystem.ecosystem_id(),
-                ecosystem.formatter(),
-                FetchTimeout::constant::<5>(),
-                phase_a,
-            )
-            .await;
+                let key = deps_core::test_util::vuln_key("serde");
+                let before_len = state
+                    .get_document(&uri)
+                    .unwrap()
+                    .signals
+                    .vulnerabilities
+                    .len();
 
-            let key = deps_core::test_util::vuln_key("serde");
-            let before_len = state
-                .get_document(&uri)
-                .unwrap()
-                .signals
-                .vulnerabilities
-                .len();
+                rescan_osv_if_tag_index_now_warm(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            rescan_osv_if_tag_index_now_warm(
-                &uri,
-                &state,
-                &client,
-                &ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.signals.vulnerabilities.len(),
-                before_len,
-                "an ecosystem that never overrides resolved_pin_version_depends_on_registry_fetch \
+                let doc = state.get_document(&uri).unwrap();
+                assert_eq!(
+                    doc.signals.vulnerabilities.len(),
+                    before_len,
+                    "an ecosystem that never overrides resolved_pin_version_depends_on_registry_fetch \
                  must not trigger a rescan"
-            );
-            assert_matches!(
-                doc.signals.vulnerabilities.get(&key),
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::NoConcreteVersion
-                )),
-                "the pre-existing skip must survive untouched: {:?}",
-                doc.signals.vulnerabilities
-            );
+                );
+                assert_matches!(
+                    doc.signals.vulnerabilities.get(&key),
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::NoConcreteVersion
+                    )),
+                    "the pre-existing skip must survive untouched: {:?}",
+                    doc.signals.vulnerabilities
+                );
+            });
         }
     }
 
@@ -3526,7 +3565,6 @@ mod tests {
         use std::assert_matches;
 
         async fn skip_outcome_for(npmrc: &str, name: &str) -> Option<deps_core::osv::ScanOutcome> {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(".npmrc"), npmrc).unwrap();
             let content = format!(r#"{{"dependencies": {{"{name}": "1.0.0"}}}}"#);
@@ -3556,24 +3594,29 @@ mod tests {
                 .cloned()
         }
 
-        #[tokio::test]
-        async fn top_level_registry_override_commits_an_unverified_registry_skip() {
-            assert_matches!(
-                skip_outcome_for("registry=https://registry.npmmirror.com/\n", "lodash").await,
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::UnverifiedRegistrySource
-                ))
-            );
+        #[test]
+        fn top_level_registry_override_commits_an_unverified_registry_skip() {
+            deps_core::test_util::block_on_guarded(async {
+                assert_matches!(
+                    skip_outcome_for("registry=https://registry.npmmirror.com/\n", "lodash").await,
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::UnverifiedRegistrySource
+                    ))
+                );
+            });
         }
 
-        #[tokio::test]
-        async fn scope_registry_commits_a_silent_non_registry_skip() {
-            assert_matches!(
-                skip_outcome_for("@myorg:registry=https://npm.corp.example/\n", "@myorg/lib").await,
-                Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::NonRegistrySource
-                ))
-            );
+        #[test]
+        fn scope_registry_commits_a_silent_non_registry_skip() {
+            deps_core::test_util::block_on_guarded(async {
+                assert_matches!(
+                    skip_outcome_for("@myorg:registry=https://npm.corp.example/\n", "@myorg/lib")
+                        .await,
+                    Some(deps_core::osv::ScanOutcome::Skipped(
+                        deps_core::osv::SkipReason::NonRegistrySource
+                    ))
+                );
+            });
         }
     }
 }
