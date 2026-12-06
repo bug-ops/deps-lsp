@@ -2454,6 +2454,19 @@ impl MarkedScalar {
         self.span(content, table)
             .map(|(start, end)| byte_span_to_range(content, table, start, end))
     }
+
+    /// Like [`MarkedScalar::range`], but anchors an unlocatable scalar (for example a quoted
+    /// scalar with an escape) from where it starts to the end of that line, so a notice about it
+    /// still lands on the declaration instead of at the document start.
+    #[must_use]
+    pub fn range_or_line(&self, content: &str, table: &LineOffsetTable) -> Range {
+        self.range(content, table).unwrap_or_else(|| {
+            let start = marker_byte_offset(content, table, self.line, self.col);
+            let rest = content.get(start..).unwrap_or_default();
+            let line_text = rest.split('\n').next().unwrap_or_default();
+            byte_span_to_range(content, table, start, start + line_text.trim_end().len())
+        })
+    }
 }
 
 /// A successful static "pin to commit SHA" resolution: the dependency's display name, the

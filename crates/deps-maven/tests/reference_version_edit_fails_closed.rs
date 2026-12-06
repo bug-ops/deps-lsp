@@ -52,7 +52,7 @@ fn version_written_with_a_reference_plans_no_edit() {
     assert_matches!(
         found.as_slice(),
         [UpdateCandidate::Unplannable {
-            reason: UnplannableReason::NonLiteralSpan,
+            reason: UnplannableReason::EntityEncodedLiteral,
             ..
         }]
     );

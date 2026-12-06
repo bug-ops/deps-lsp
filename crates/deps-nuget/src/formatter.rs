@@ -22,7 +22,7 @@ const MAX_PACKAGE_ID_LENGTH: usize = 100;
 /// all accepted by NuGet's real validator (confirmed live: `_` is a published package id,
 /// nuget.org id `_`, #402 critique M1) but were previously rejected here by splitting on `_`
 /// as if it were a separator too.
-fn is_valid_nuget_id(name: &str) -> bool {
+pub(crate) fn is_valid_nuget_id(name: &str) -> bool {
     name.split(['.', '-'])
         .all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
@@ -786,6 +786,7 @@ mod tests {
             feed_route: None,
             rewrite_restriction: None,
             management: crate::types::PackageManagement::Direct,
+            indirect_version: None,
         };
         assert_eq!(dep.source(), DependencySource::Registry);
 
@@ -1143,6 +1144,7 @@ mod tests {
             feed_route: None,
             rewrite_restriction: None,
             management: crate::types::PackageManagement::Direct,
+            indirect_version: None,
         };
 
         let advisory = Arc::new(
@@ -1267,6 +1269,7 @@ mod tests {
             feed_route,
             rewrite_restriction: None,
             management: crate::types::PackageManagement::Direct,
+            indirect_version: None,
         };
         let f = NuGetFormatter;
         for (route, expected) in [

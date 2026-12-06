@@ -88,9 +88,9 @@ section for how the two are deduplicated.
 | Ecosystem | Yanked diagnostic | Registry signal |
 |-----------|--------------------|------------------|
 | Cargo | Yes | crates.io sparse-index `yanked` |
-| npm | Yes | npm `deprecated` |
+| npm | Yes | npm `deprecated` (often set package-wide, so it can mirror the package-level deprecation diagnostic) |
 | PyPI | Yes | PEP 592 per-file yank status |
-| Bundler | Yes | RubyGems `yanked` |
+| Bundler | No | RubyGems' `versions.json` carries no per-version `yanked` field |
 | Dart | Yes | pub.dev `retracted` |
 | Go | No | module proxy reports no retraction data |
 | Maven | No | Maven Central has no retraction concept |
@@ -99,6 +99,9 @@ section for how the two are deduplicated.
 | NuGet | No | unlisted versions are not distinguishable from listed ones today |
 | Composer | No | Packagist's `abandoned` flag is package-level, not per-version — enabling it would fire on nearly every dependency of an abandoned package rather than the specific withdrawn release |
 | Deno | Yes | JSR `meta.json` per-version `yanked` (genuine) for `jsr:` specifiers; npm `deprecated` (same package-level caveat as the npm row above) for `npm:` specifiers |
+| GitHub Actions | No | GitHub's tags API exposes no yank signal for actions |
+| GitLab CI/CD | No | no yank signal in the source |
+| pre-commit | No | shares the tag-based registry of GitHub Actions, which has no yank signal |
 
 ## Yanked Version Diagnostic
 

@@ -639,3 +639,29 @@ fn deeply_nested_package_json_does_not_panic() {
 
     let _ = parse_package_json_with_context(&content, &uri, &NpmParseContext::default());
 }
+
+#[test]
+fn root_overrides_and_resolutions_catalog_references_resolve() {
+    let (_dir, root) = root();
+    write(&root.join("package.json"), FIXTURE_B);
+    let content = r#"{"overrides":{"left-pad":"catalog:","other":"^1.0.0","nested":{"a":"catalog:"}},"resolutions":{"lodash":"catalog:legacy"}}"#;
+    let result = parse_json(&root.join("packages/a/package.json"), content);
+
+    assert_eq!(
+        result
+            .dependencies
+            .iter()
+            .filter(|d| matches!(d.origin, NpmDependencyOrigin::Manifest { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        requirement(dep(&result, "left-pad")).as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        requirement(dep(&result, "lodash")).as_deref(),
+        Some("4.17.0")
+    );
+    assert!(messages(&result).is_empty());
+}

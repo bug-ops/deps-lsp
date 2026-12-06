@@ -1044,6 +1044,7 @@ mod tests {
                 feed_route: None,
                 rewrite_restriction: None,
                 management: PackageManagement::Direct,
+                indirect_version: None,
             }
         }
 
@@ -2446,9 +2447,8 @@ mod tests {
             let _corp_reg_mock = server
                 .mock("GET", "/corp/registrations/mycompany.internal/index.json")
                 .with_status(200)
-                // One walk for the version list (deprecation, #2308) and one for the unlisted
-                // decoration, as under default freshness.
-                .expect(2)
+                // The concurrent version fetch and unlisted decoration share one walk.
+                .expect(1)
                 .with_body(
                     r#"{"count": 1, "items": [{"@id": "x", "count": 1, "items": [
                     {"catalogEntry": {"version": "1.2.3", "listed": false}}
@@ -2619,6 +2619,7 @@ mod tests {
                 feed_route: None,
                 rewrite_restriction: None,
                 management: PackageManagement::Direct,
+                indirect_version: None,
             };
             let parse_result = NuGetParseResult {
                 dependencies: vec![dep],

@@ -43,15 +43,17 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut invalid_declarations = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut section_table = |key: &str| {
         let (found, value) = doc.as_table()?.get_key_value(key)?;
         let table = value.as_table();
-        if table.is_none() && invalid_budget.allow() {
-            invalid_declarations.push(InvalidDeclarationOccurrence {
-                range: span_to_range(content, &line_table, found.span),
-                key: key.to_owned(),
-                reason: InvalidDeclarationReason::UnsupportedValue,
+        if table.is_none() {
+            invalid_budget.record_with(&mut invalid_declarations, || {
+                InvalidDeclarationOccurrence {
+                    range: span_to_range(content, &line_table, found.span),
+                    key: key.to_owned(),
+                    reason: InvalidDeclarationReason::UnsupportedValue,
+                }
             });
         }
         table
@@ -67,19 +69,15 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
             continue;
         }
         match parse_library_entry(item, content, &line_table, &version_refs) {
-            Ok(dep) => {
-                if budget.allow() {
-                    dependencies.push(dep);
-                }
-            }
+            Ok(dep) => dependencies.extend(budget.admit(dep)),
             Err(reason) => {
-                if invalid_budget.allow() {
-                    invalid_declarations.push(InvalidDeclarationOccurrence {
+                invalid_budget.record_with(&mut invalid_declarations, || {
+                    InvalidDeclarationOccurrence {
                         range: span_to_range(content, &line_table, key.span),
                         key: key.name.to_string(),
                         reason,
-                    });
-                }
+                    }
+                });
             }
         }
     }
@@ -164,6 +162,7 @@ fn parse_short_notation_entry(
         configuration: String::new(),
         source: deps_core::parser::DependencySource::Registry,
         lock_scope: deps_core::LockScope::Project,
+        indirect_version: None,
     })
 }
 
@@ -185,7 +184,8 @@ fn parse_library_entry(
         .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
     let (group_id, artifact_id, name, name_range) =
         extract_coordinates(table, content, line_table)?;
-    let (version_req, version_range) = extract_version(table, content, line_table, version_refs);
+    let (version_req, version_range, indirect_version) =
+        extract_version(table, content, line_table, version_refs);
 
     Ok(GradleDependency {
         group_id,
@@ -197,6 +197,7 @@ fn parse_library_entry(
         configuration: String::new(),
         source: deps_core::parser::DependencySource::Registry,
         lock_scope: deps_core::LockScope::Project,
+        indirect_version,
     })
 }
 
@@ -237,14 +238,14 @@ fn extract_version(
     content: &str,
     line_table: &LineOffsetTable,
     version_refs: &HashMap<String, PropertyValue>,
-) -> (Option<String>, Option<Range>) {
+) -> VersionEntry {
     let Some(version_val) = get_table_val(table, "version") else {
-        return (None, None);
+        return (None, None, None);
     };
 
     if let Some(ver_str) = version_val.as_str() {
         let range = span_to_range(content, line_table, version_val.span);
-        return (Some(ver_str.to_string()), Some(range));
+        return (Some(ver_str.to_string()), Some(range), None);
     }
 
     // version.ref = "alias" — toml-span represents dotted keys as nested tables
@@ -260,11 +261,22 @@ fn extract_version(
             .get(ref_key)
             .map(|value| value.as_str().to_string());
         let range = span_to_range(content, line_table, ref_val.span);
-        return (resolved, Some(range));
+        return (
+            resolved,
+            Some(range),
+            Some(deps_core::IndirectVersion::Property),
+        );
     }
 
-    (None, None)
+    (None, None, None)
 }
+
+/// A catalog version's text, its range and how it is spelled.
+type VersionEntry = (
+    Option<String>,
+    Option<Range>,
+    Option<deps_core::IndirectVersion>,
+);
 
 /// Adapts a `toml_span::Span` to [`deps_core::lsp_helpers::byte_span_to_range`].
 /// toml-span string spans already exclude surrounding quotes.

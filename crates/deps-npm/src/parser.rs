@@ -155,7 +155,7 @@ pub fn parse_package_json_with_context(
     let mut dependencies = Vec::new();
     let mut invalid_declarations = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     // Shared across every section below (#796) — the ceiling is per-document, not
     // per-section.
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
@@ -178,9 +178,7 @@ pub fn parse_package_json_with_context(
             DependencySection::Absent => continue,
             DependencySection::Entries(deps) => deps,
             DependencySection::WrongType(occurrence) => {
-                if invalid_budget.allow() {
-                    invalid_declarations.push(occurrence);
-                }
+                invalid_budget.record_with(&mut invalid_declarations, || occurrence);
                 continue;
             }
         };
@@ -193,11 +191,35 @@ pub fn parse_package_json_with_context(
             &line_table,
             &mut budget,
         ));
-        invalid_declarations.extend(
+        for occurrence in
             non_string_entry_declarations(deps, positions.as_ref(), content, &line_table)
-                .into_iter()
-                .filter(|_| invalid_budget.allow()),
-        );
+        {
+            invalid_budget.record_with(&mut invalid_declarations, || occurrence);
+        }
+    }
+
+    for (key, section) in [
+        ("overrides", NpmDependencySection::Overrides),
+        ("resolutions", NpmDependencySection::Resolutions),
+    ] {
+        let Some(references) = root.get(key).and_then(Value::as_object).map(|entries| {
+            entries
+                .iter()
+                .filter(|(_, value)| value.as_str().is_some_and(|v| v.starts_with("catalog:")))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<serde_json::Map<_, _>>()
+        }) else {
+            continue;
+        };
+        let positions = ast.as_ref().and_then(|ast| ast.section(key));
+        dependencies.extend(parse_dependency_section(
+            content,
+            &references,
+            section,
+            positions.as_ref(),
+            &line_table,
+            &mut budget,
+        ));
     }
 
     // Fast path: a manifest with no `catalog:` reference pays one string check per dependency and
@@ -336,7 +358,7 @@ fn parse_dependency_section(
     // skips it rather than fabricating an entry with no `version_req` (#619); the caller reports
     // it as an invalid declaration.
     for (name, version_req) in string_valued_entries(deps) {
-        if !budget.allow() {
+        if budget.reject_if_exhausted() {
             continue;
         }
 
@@ -349,7 +371,7 @@ fn parse_dependency_section(
             None => (None, version_req.to_string()),
         };
 
-        result.push(NpmDependency {
+        result.extend(budget.admit(NpmDependency {
             name: name.into(),
             name_range,
             version_req: Some(version_req.into()),
@@ -365,7 +387,7 @@ fn parse_dependency_section(
             registry_entry: None,
             native_cooldown: None,
             package,
-        });
+        }));
     }
 
     result

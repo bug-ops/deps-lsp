@@ -511,12 +511,9 @@ impl PypiParser {
                 line_table,
             ) {
                 Ok(mut dep) => {
-                    if !budget.allow() {
-                        continue;
-                    }
                     dep.section = array.section.clone();
                     ctx.resolve(&mut dep);
-                    dependencies.push(dep);
+                    dependencies.extend(budget.admit(dep));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -647,16 +644,13 @@ impl PypiParser {
                     ctx,
                 ) {
                     Ok(mut dep) => {
-                        if !budget.allow() {
-                            continue;
-                        }
                         dep.section = section.clone();
                         if rewrite_restriction.is_some() {
                             dep.version_range =
                                 constraint_version_range(declaration, content, line_table);
                             dep.rewrite_restriction = rewrite_restriction;
                         }
-                        dependencies.push(dep);
+                        dependencies.extend(budget.admit(dep));
                     }
                     Err(e) => {
                         tracing::warn!(

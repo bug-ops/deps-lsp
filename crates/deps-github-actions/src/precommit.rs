@@ -252,9 +252,50 @@ fn trimmed_span(
     ))
 }
 
-/// A `repos[]` entry that should have been a pin but has a missing, non-string or empty
-/// `repo` or `rev`; counted for the warning and reported as an invalid declaration.
-struct MalformedEntry;
+/// Why a `repos[]` entry that should have been a pin was rejected; reported as an invalid
+/// declaration.
+enum Rejection {
+    /// A missing, non-string or empty `repo` or `rev`; counted for the warning.
+    Malformed,
+    /// A `repo` or `rev` whose value cannot be located in the document (an escaped quoted
+    /// scalar), so its span cannot be edited or checked.
+    Unlocatable(UnlocatableField),
+}
+
+/// The scalar of an entry that [`Rejection::Unlocatable`] could not locate.
+#[derive(Clone, Copy)]
+enum UnlocatableField {
+    Repo,
+    Rev,
+}
+
+fn rejection_occurrence(
+    rejection: Rejection,
+    entry: &RawEntry,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> InvalidDeclarationOccurrence {
+    match rejection {
+        Rejection::Malformed => malformed_occurrence(entry, content, line_table),
+        Rejection::Unlocatable(field) => {
+            let scalar = match field {
+                UnlocatableField::Repo => entry.repo.as_ref(),
+                UnlocatableField::Rev => entry.rev.as_ref(),
+            };
+            InvalidDeclarationOccurrence {
+                range: scalar
+                    .or(entry.first_key.as_ref())
+                    .map(|scalar| scalar.range_or_line(content, line_table))
+                    .unwrap_or_default(),
+                key: entry
+                    .repo
+                    .as_ref()
+                    .map_or_else(|| "repos".to_owned(), |repo| repo.text().trim().to_owned()),
+                reason: InvalidDeclarationReason::UnsupportedValue,
+            }
+        }
+    }
+}
 
 /// Where and under which name a malformed entry is reported: its `repo`, else its `rev`, else
 /// its first key.
@@ -285,19 +326,23 @@ fn malformed_occurrence(
 }
 
 /// `Ok(None)` for an entry that is deliberately not a GitHub pin (`local`, `meta`, another
-/// host); `Err` for a malformed one.
+/// host); `Err` for a malformed or unlocatable one.
 fn build_dependency(
     content: &str,
     line_table: &LineOffsetTable,
     entry: &RawEntry,
-) -> std::result::Result<Option<GithubActionsDependency>, MalformedEntry> {
+) -> std::result::Result<Option<GithubActionsDependency>, Rejection> {
     let repo = entry
         .repo
         .as_ref()
         .filter(|repo| !is_plain_non_string(repo) && !repo.text().trim().is_empty())
-        .ok_or(MalformedEntry)?;
+        .ok_or(Rejection::Malformed)?;
     let Some((name_start, name_end, repo_text)) = trimmed_span(repo, content, line_table) else {
-        return Ok(None);
+        return if github_repo_name(repo.text().trim()).is_some() {
+            Err(Rejection::Unlocatable(UnlocatableField::Repo))
+        } else {
+            Ok(None)
+        };
     };
     let Some(name) = github_repo_name(&repo_text) else {
         tracing::debug!("skipping a pre-commit repository that is not an https GitHub URL");
@@ -309,12 +354,12 @@ fn build_dependency(
         .rev
         .as_ref()
         .filter(|rev| !is_plain_non_string(rev))
-        .ok_or(MalformedEntry)?;
+        .ok_or(Rejection::Malformed)?;
     let Some((ref_start, _, ref_text)) = trimmed_span(rev, content, line_table) else {
-        return Ok(None);
+        return Err(Rejection::Unlocatable(UnlocatableField::Rev));
     };
     if ref_text.is_empty() {
-        return Err(MalformedEntry);
+        return Err(Rejection::Malformed);
     }
     if is_short_hex(&ref_text) {
         return Ok(Some(non_resolvable(name, name_range, rev.is_plain())));
@@ -393,17 +438,28 @@ pub fn parse_precommit_config(content: &str, uri: &Url) -> Result<GithubActionsP
     let mut dependencies = Vec::new();
     let mut malformed = 0_usize;
     let mut first_malformed = None;
-    let mut invalid_declarations = misshapen_declarations(receiver.misshapen, content, &line_table);
+    let mut invalid_budget =
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    let mut invalid_declarations = misshapen_declarations(
+        receiver.misshapen,
+        content,
+        &line_table,
+        &mut invalid_budget,
+    );
     for (index, entry) in receiver.entries.into_iter().enumerate() {
-        if entry.is_local_or_meta() || !budget.allow() {
+        if entry.is_local_or_meta() || budget.reject_if_exhausted() {
             continue;
         }
         match build_dependency(content, &line_table, &entry) {
-            Ok(dependency) => dependencies.extend(dependency),
-            Err(MalformedEntry) => {
-                malformed += 1;
-                first_malformed.get_or_insert(index);
-                invalid_declarations.push(malformed_occurrence(&entry, content, &line_table));
+            Ok(dependency) => dependencies.extend(dependency.and_then(|dep| budget.admit(dep))),
+            Err(rejection) => {
+                if matches!(rejection, Rejection::Malformed) {
+                    malformed += 1;
+                    first_malformed.get_or_insert(index);
+                }
+                invalid_budget.record_with(&mut invalid_declarations, || {
+                    rejection_occurrence(rejection, &entry, content, &line_table)
+                });
             }
         }
     }
@@ -473,6 +529,40 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "{content}");
         }
+    }
+
+    #[test]
+    fn unlocatable_repo_or_rev_is_reported_not_dropped() {
+        let uri = deps_core::test_util::test_uri("/repo/.pre-commit-config.yaml");
+        for (content, line) in [
+            (
+                "repos:\n  - repo: \"https://github.com/psf/bl\\x61ck\"\n    rev: 24.1.0\n    hooks: []\n",
+                1,
+            ),
+            (
+                "repos:\n  - repo: https://github.com/psf/black\n    rev: \"24.1.\\x30\"\n    hooks: []\n",
+                2,
+            ),
+        ] {
+            let parsed = parse_precommit_config(content, &uri).expect("valid yaml");
+
+            assert!(parsed.dependencies.is_empty(), "{content}");
+            assert_eq!(parsed.invalid_declarations.len(), 1, "{content}");
+            let notice = &parsed.invalid_declarations[0];
+            assert_eq!(notice.reason, InvalidDeclarationReason::UnsupportedValue);
+            assert_eq!(notice.range.start.line, line, "{content}");
+        }
+    }
+
+    #[test]
+    fn unlocatable_non_github_repo_is_still_skipped_silently() {
+        let uri = deps_core::test_util::test_uri("/repo/.pre-commit-config.yaml");
+        let content = "repos:\n  - repo: \"https://gitlab.com/a/b\\x63\"\n    rev: 1.0.0\n";
+
+        let parsed = parse_precommit_config(content, &uri).expect("valid yaml");
+
+        assert!(parsed.dependencies.is_empty());
+        assert!(parsed.invalid_declarations.is_empty());
     }
 
     #[test]

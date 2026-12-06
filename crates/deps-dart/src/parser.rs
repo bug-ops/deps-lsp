@@ -37,7 +37,8 @@ use deps_core::position::Range;
 use deps_core::yaml_anchor::{AnchorLimits, ScalarAnchorTable};
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
 use deps_core::{
-    DependencyBudget, DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Result,
+    DependencyBudget, DepsError, InvalidDeclarationBudget, InvalidDeclarationOccurrence,
+    InvalidDeclarationReason, Result,
 };
 use std::collections::{HashMap, HashSet};
 use url::Url;
@@ -428,25 +429,23 @@ fn report_wrong_typed_section(
 /// displaces a valid dependency (#2222, #2321).
 struct InvalidDeclarations {
     entries: Vec<InvalidEntry>,
-    budget: DependencyBudget,
+    budget: InvalidDeclarationBudget,
 }
 
 impl InvalidDeclarations {
     fn new(cap: usize) -> Self {
         Self {
             entries: Vec::new(),
-            budget: DependencyBudget::new(cap),
+            budget: InvalidDeclarationBudget::new(cap),
         }
     }
 
     fn record(&mut self, scalar: MarkedScalar, is_replay: bool, kind: InvalidDeclarationKind) {
-        if self.budget.allow() {
-            self.entries.push(InvalidEntry {
-                scalar,
-                is_replay,
-                kind,
-            });
-        }
+        self.entries.extend(self.budget.admit_with(|| InvalidEntry {
+            scalar,
+            is_replay,
+            kind,
+        }));
     }
 
     fn into_occurrences(
@@ -600,7 +599,7 @@ impl PubspecReceiver {
     /// `self.stack` (via a `Frame` reference) that a `&mut self` method would conflict with.
     ///
     /// `value` is a closure, not an already-built [`RawDependencyValue`], so construction work
-    /// (e.g. resolving a [`FieldValue`]) only happens once `budget.allow()` confirms the cap
+    /// (e.g. resolving a [`FieldValue`]) only happens once `budget.reject_if_exhausted()` confirms the cap
     /// has not been reached — preserving the "check the budget before building the entry"
     /// contract (#906 item 7) rather than reintroducing the check-after-construction shape
     /// this chokepoint is meant to prevent call sites from drifting back into.
@@ -612,14 +611,15 @@ impl PubspecReceiver {
         name_is_replay: bool,
         value: impl FnOnce() -> RawDependencyValue,
     ) {
-        if budget.allow() {
-            entries.push(RawDependency {
-                section: section.unwrap_or_default(),
-                name,
-                name_is_replay,
-                value: value(),
-            });
+        if budget.reject_if_exhausted() {
+            return;
         }
+        entries.extend(budget.admit(RawDependency {
+            section: section.unwrap_or_default(),
+            name,
+            name_is_replay,
+            value: value(),
+        }));
     }
 
     /// Appends every event to [`Self::event_log`], and finalizes the innermost open
@@ -921,7 +921,6 @@ impl PubspecReceiver {
                 }
             }
             ScalarPosition::Value => {
-                let classified = classify_scalar(value, style, tag.as_ref());
                 let Self {
                     stack,
                     sdk,
@@ -931,6 +930,11 @@ impl PubspecReceiver {
                 let Some(top) = stack.top_mut() else {
                     return;
                 };
+                if *top.role() == FrameRole::Irrelevant {
+                    stack.consume_value();
+                    return;
+                }
+                let classified = classify_scalar(value, style, tag.as_ref());
                 let mut section_entry = None;
                 match *top.role() {
                     FrameRole::DependencySectionValue => {
@@ -2830,7 +2834,7 @@ flutter:
 
     #[test]
     fn test_dependency_budget_enforced_during_parsing_not_after() {
-        // #906 / impl-critic S2: `budget.allow()` used to be checked only in a second pass
+        // #906 / impl-critic S2: `budget` used to be charged only in a second pass
         // over `receiver.entries`, after every entry (including ones beyond the cap) had
         // already been collected as a full `RawDependency`. The externally-observable
         // `dependencies.len()`/`dependency_truncation` contract (see the physical-order test

@@ -6211,12 +6211,22 @@ let package = Package(
         /// test environment expected-to-fail) fetch, so an empty map is proof the document's
         /// scope was actually reparsed, regardless of whether the fetch itself succeeds.
         #[cfg(all(feature = "cargo", feature = "nuget"))]
-        #[tokio::test]
-        async fn test_rapid_config_changes_coalesce_into_a_union_scope_reparse() {
+        #[test]
+        fn test_rapid_config_changes_coalesce_into_a_union_scope_reparse() {
             // See the comment in `test_handle_lockfile_change_computes_ceiling_per_uri` on why this
             // guard is needed here (both the cargo and nuget ecosystem's `parse_manifest` calls in this
-            // test transitively touch fs_probe).
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+            // test transitively touch fs_probe). It is held outside the runtime so it outlives the
+            // spawned reparse tasks, which only finish when the runtime is dropped.
+            let _guard = deps_core::fs_probe::snapshot_guard();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(rapid_config_changes_coalesce_into_a_union_scope_reparse());
+        }
+
+        #[cfg(all(feature = "cargo", feature = "nuget"))]
+        async fn rapid_config_changes_coalesce_into_a_union_scope_reparse() {
             use crate::document::DocumentState;
             use deps_core::{EcosystemId, PackageVersions};
 

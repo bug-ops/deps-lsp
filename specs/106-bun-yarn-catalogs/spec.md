@@ -49,7 +49,7 @@ per package manager:
 | Package manager | Definition site | Default catalog | Named catalogs | Member reference |
 |---|---|---|---|---|
 | pnpm (shipped, 046/078) | `pnpm-workspace.yaml` | `catalog:` or `catalogs.default:` | `catalogs.<name>:` | `catalog:` / `catalog:<name>` |
-| Bun ([docs](https://bun.com/docs/pm/catalogs), Bun 1.4.5) | root `package.json`, either inside the `workspaces` object or at the top level | `catalog` | `catalogs.<name>` | `catalog:` / `catalog:<name>` in dependencies, devDependencies, optionalDependencies, peerDependencies and root overrides |
+| Bun ([docs](https://bun.com/docs/pm/catalogs), Bun 1.4.5) | root `package.json`, either inside the `workspaces` object or at the top level | `catalog` | `catalogs.<name>` | `catalog:` / `catalog:<name>` in dependencies, devDependencies, optionalDependencies, peerDependencies and top-level `overrides` / `resolutions` (FR-024) |
 | Yarn >= 4.10 ([docs](https://yarnpkg.com/features/catalogs)) | `.yarnrc.yml` | `catalog:` | `catalogs.<name>:` | `catalog:` / `catalog:<name>` |
 
 deps-lsp reads only the first row. Live-verified 2026-12-02 with `deps-cli` built from HEAD `fb27d177`:
@@ -87,9 +87,9 @@ dependencies at their definition site, with no pnpm-specific message for a Bun o
 
 > [!danger] Excluded
 > - Editing anything other than catalog entry version text (Bun `workspaces.packages`, Yarn settings, scripts).
-> - `overrides` / `resolutions` as dependency sections (Bun root `overrides` referencing `catalog:` is resolved like any
->   reference, per FR-006, but override entries are not surfaced as dependencies; pnpm already does that in 078
->   follow-up F-1, Bun and Yarn equivalents are a separate spec).
+> - Surfacing `overrides` / `resolutions` entries as dependencies in general: only string values starting with `catalog:`
+>   directly under the top-level `overrides` / `resolutions` objects are read (FR-024); literal override versions, nested
+>   override objects and non-string values are not surfaced. pnpm already does the general case in 078 follow-up F-1.
 > - The `npm:<pkg>@catalog:<name>` combination form (same exclusion as 046).
 > - Resolving `workspace:`, `patch:`, or `exec:` protocol targets against the registry or rewriting them via update actions (`classify_non_registry_specifier` marks them non-registry `DependencySource::Workspace` per FR-014); Yarn `builtin:` protocol handling remains out of scope / deferred.
 > - Lockfile-based in-use version for Bun/Yarn catalog entries beyond what the existing Bun and Yarn lockfile
@@ -248,7 +248,7 @@ WHEN a reference resolves to a semver range THE SYSTEM SHALL feed that range int
 
 ### FR-006
 
-WHEN a `catalog:` specifier appears in any dependency section Bun documents (dependencies, devDependencies, optionalDependencies, peerDependencies) THE SYSTEM SHALL resolve it exactly as it does for pnpm. A `catalog:` value in a root `overrides` object is not a dependency section deps-lsp reads today and stays unchanged.
+WHEN a `catalog:` specifier appears in any dependency section Bun documents (dependencies, devDependencies, optionalDependencies, peerDependencies) THE SYSTEM SHALL resolve it exactly as it does for pnpm. A `catalog:` value in `overrides` / `resolutions` is resolved per FR-024.
 
 **Priority**: must
 
@@ -366,6 +366,12 @@ WHEN hovering a catalog entry in `pnpm-workspace.yaml`, a catalog-declaring root
 
 Change record: [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-and-patch-exec|delta, 2026-12-04]] (`#2328`).
 
+### FR-024: Catalog references in `overrides` and `resolutions` (`#2327`)
+
+WHEN a `package.json` has a top-level `overrides` or `resolutions` object whose entry value is a string starting with `catalog:` THE SYSTEM SHALL parse that entry as a dependency (`NpmDependencySection::Overrides` / `NpmDependencySection::Resolutions`, origin `Manifest`, `catalog_ref` set) and resolve it through the same catalog pass, hover and diagnostics as a `dependencies` reference (FR-005, FR-006). The pass applies to every parsed `package.json` (root or workspace member), not only the catalog-declaring root. Entries whose value is not a string starting with `catalog:` (literal versions, nested override objects, non-string values) are ignored and never reported as invalid declarations. The two sections have no `DependencyKind` (`kind()` returns `None`).
+
+**Priority**: should
+
 ## 4. Non-Functional Requirements
 
 ### NFR-SEC-001
@@ -454,6 +460,7 @@ Messages for a Bun or Yarn project SHALL name the file kind involved; no message
 | SC-009 | Both-files-open scenario for a catalog entry and its reference | exactly the FR-016 outcome, verified live |
 | SC-010 | Bun and Yarn catalog hover usage parity (`#2328`) | `"**Used by** N workspace package(s)"` / `"Not referenced by any workspace package"` matches pnpm; shadowed top-level Bun omits usage line; Yarn sibling `package.json` edit/delete invalidates cache immediately; `workspaces` array > `MAX_PACKAGE_GLOBS` truncates cleanly |
 | SC-011 | `patch:` / `exec:` protocol classification (`#2329`) | Full and empty-tail `patch:` / `exec:` classify as `DependencySource::Workspace` across `package.json`, Bun catalogs, `pnpm-workspace.yaml`, and `.yarnrc.yml`, with 0 `Outdated` diagnostics and 0 update edits |
+| SC-012 | `overrides` / `resolutions` catalog references (`#2327`) | `catalog:` / `catalog:<name>` string entries directly under top-level `overrides` / `resolutions` resolve against the catalog; literal and nested entries produce no dependency and no invalid-declaration finding (test `root_overrides_and_resolutions_catalog_references_resolve`) |
 
 Change record: [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-and-patch-exec|delta, 2026-12-04]] (`#2328`, `#2329`).
 

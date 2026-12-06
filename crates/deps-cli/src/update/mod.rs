@@ -872,6 +872,9 @@ impl PlannedUpdateItem {
             UnplannableReason::NonLiteralSpan => {
                 "the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten"
             }
+            UnplannableReason::EntityEncodedLiteral => {
+                "the declared version is written with XML character references and cannot be safely rewritten: edit it by hand"
+            }
             UnplannableReason::NoOpRewrite => {
                 "no single unambiguous rewrite exists for this dependency's requirement syntax"
             }
@@ -1733,7 +1736,9 @@ fn latest_current_target(candidate: &UpdateCandidate) -> (CurrentVersion, Option
             CurrentVersion::from_planned_current(current),
             Some(target.clone()),
         ),
-        UpdateCandidate::Unplannable { .. } => (CurrentVersion::Unknown, None),
+        UpdateCandidate::Unplannable { current, .. } => {
+            (CurrentVersion::from_planned_current(current), None)
+        }
     }
 }
 
@@ -1822,7 +1827,12 @@ fn resolve_from_latest(
                 Vec::new(),
             )
         }
-        UpdateCandidate::Unplannable { key, reason, .. } => {
+        UpdateCandidate::Unplannable {
+            key,
+            reason,
+            current,
+            ..
+        } => {
             let outcome = if let Some(rule_reason) =
                 ignore_rules.skip_reason(key.normalized(), UpdateKind::Unknown)
             {
@@ -1836,7 +1846,11 @@ fn resolve_from_latest(
                     target: None,
                 }
             };
-            (CurrentVersion::Unknown, outcome, Vec::new())
+            (
+                CurrentVersion::from_planned_current(&current),
+                outcome,
+                Vec::new(),
+            )
         }
     }
 }
@@ -3507,6 +3521,38 @@ mod tests {
                 ..
             }
         );
+    }
+
+    /// #2312: a version written with character references is skipped under its own reason, with
+    /// the decoded current version shown.
+    #[test]
+    fn test_plan_updates_entity_encoded_literal_names_reason_and_current() {
+        let content = "tokio = \"1&#46;0&#46;0\"\n";
+        let versions = cached("tokio", "2.0.0");
+        let analysis = test_analysis(
+            vec![test_dep(
+                "tokio",
+                "1.0.0",
+                Range::new(Position::new(0, 9), Position::new(0, 22)),
+            )],
+            versions,
+        );
+
+        let plan = plan_updates_no_cooldown(&analysis, content, &[], &IgnoreRules::empty());
+
+        assert_eq!(plan.items.len(), 1);
+        let item = &plan.items[0];
+        assert_matches!(
+            item.outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(
+                    deps_core::edit::UnplannableReason::EntityEncodedLiteral
+                ),
+                ..
+            }
+        );
+        assert_eq!(item.current.render_text(), "1.0.0");
+        assert!(item.reason().contains("character references"));
     }
 
     /// FR-007 edge case: with no `--config` (empty ignore rules), an `Unknown`-kind update is

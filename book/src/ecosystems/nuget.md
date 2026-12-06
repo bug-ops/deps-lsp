@@ -113,7 +113,8 @@ nuget.org lets an author mark a package version deprecated. When the latest vers
 that mark, `deps-lsp` shows the [package deprecation diagnostic](../cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
 (severity from `diagnostics.deprecated_severity`) and a `### Deprecated` hover section. The reason
 text combines the registry's `reasons` (`Legacy` reads "legacy package", `CriticalBugs` reads "critical
-bugs"; `Other` and unknown values add no text) with the author's message.
+bugs"; `Other` and unknown values add no text) with the author's message. The latest stable
+version is checked even when it sits behind many newer pre-releases.
 
 When the author names an alternate package, hover displays `Suggested replacement: <package>`, and
 a `Replace with <package>` quick fix renames the dependency in place. That quick fix is offered
@@ -122,7 +123,9 @@ Central Package Management, `packages.config`, or a project/props file that sets
 `<ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>`):
 
 - A private feed's deprecation is still reported, but its alternate package is never offered as a
-  rename target.
+  rename target. Whether a feed is nuget.org is decided by the feed's service index, so a
+  `NuGet.Config` that declares nuget.org explicitly is trusted too.
+- An alternate package whose id is not a valid NuGet package id is dropped: no hover line, no quick fix.
 - Under **Central Package Management** (`Directory.Packages.props`, or a project governed by
   `<ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>` declared locally or
   inherited from `Directory.Packages.props`), the `Replace with <package>` quick fix is suppressed
@@ -130,8 +133,8 @@ Central Package Management, `packages.config`, or a project/props file that sets
   (`NU1010`). Hover still shows `Suggested replacement: <package>`, while the `Cmd+.` footer is
   omitted when no code actions apply. The data comes from the registration hive, so a feed
 without `RegistrationsBaseUrl`, or a failed registration request, gives no finding while the version
-list stays intact. Detection does not depend on `freshness.enabled`; with freshness disabled, hover therefore walks the
-registration hive twice (once for deprecation, once for unlisted versions).
+list stays intact. Detection does not depend on `freshness.enabled`; hover and the version lookup
+share one registration walk.
 
 ## Private/Custom Feeds
 

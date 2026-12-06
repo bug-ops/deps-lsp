@@ -1680,15 +1680,16 @@ pub fn parse_gitlab_ci_yaml(
         );
     }
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut invalid_declarations: Vec<_> = receiver
         .misshapen
         .iter()
-        .filter(|_| invalid_budget.allow())
-        .map(|at| InvalidDeclarationOccurrence {
-            range: at.range(content, &line_table).unwrap_or_default(),
-            key: "include".to_owned(),
-            reason: InvalidDeclarationReason::UnsupportedValue,
+        .filter_map(|at| {
+            invalid_budget.admit_with(|| InvalidDeclarationOccurrence {
+                range: at.range(content, &line_table).unwrap_or_default(),
+                key: "include".to_owned(),
+                reason: InvalidDeclarationReason::UnsupportedValue,
+            })
         })
         .collect();
     // #796: checked before `build_dependency` (the expensive step — policy/host
@@ -1697,7 +1698,7 @@ pub fn parse_gitlab_ci_yaml(
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     for entry in receiver.entries {
-        if !budget.allow() {
+        if budget.reject_if_exhausted() {
             continue;
         }
         let (dep, route) = match build_dependency(
@@ -1708,11 +1709,12 @@ pub fn parse_gitlab_ci_yaml(
             &mut admitted_origins,
             entry,
         ) {
-            EntryOutcome::Dependency(built) => *built,
+            EntryOutcome::Dependency(built) => match budget.admit(*built) {
+                Some(admitted) => admitted,
+                None => continue,
+            },
             EntryOutcome::Invalid(occurrence) => {
-                if invalid_budget.allow() {
-                    invalid_declarations.push(occurrence);
-                }
+                invalid_budget.record_with(&mut invalid_declarations, || occurrence);
                 continue;
             }
             EntryOutcome::Skipped => continue,

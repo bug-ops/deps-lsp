@@ -256,7 +256,9 @@ pub use cache::{
     BodyLimit, CacheMode, CachedResponse, CredentialHeader, HttpCache, NetworkMode, RequestAuth,
     RequestHeader, RevalidationFailure,
 };
-pub use dependency_cap::{DependencyBudget, DependencyTruncation, MAX_DEPENDENCIES_PER_DOCUMENT};
+pub use dependency_cap::{
+    DependencyBudget, DependencyTruncation, InvalidDeclarationBudget, MAX_DEPENDENCIES_PER_DOCUMENT,
+};
 pub use deps_dev::{
     DepsDevClient, FetchCompleteness, GossipCooldown, GossipFindings, GossipLowUsage,
     GossipRiskLevel, ProvenanceStatus, ScorecardSummary, SupplyChainTrustSignal, TyposquatSignal,
@@ -265,7 +267,7 @@ pub use detached_flight::{FlightEnd, FlightHandle, SingleFlight};
 pub use diagnostic::QUARANTINED_DIAGNOSTIC_CODE;
 pub use ecosystem::{
     BlockedRegistryOccurrence, BlockedSourceClass, ConfigOwner, ConfigReach, Dependency,
-    DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
+    DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId, IndirectVersion,
     InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource, OwnerReach, ParseResult,
     ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass,
     RewriteRestriction, TypedEcosystem, UserHome, VersionOverride, WatchedConfig,

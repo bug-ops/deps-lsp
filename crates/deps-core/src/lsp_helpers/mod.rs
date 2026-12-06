@@ -72,6 +72,8 @@ pub use candidate_tags::{
 #[cfg(feature = "lsp-responses")]
 pub use code_actions::generate_code_actions;
 #[cfg(feature = "lsp-responses")]
+pub(crate) use code_lenses::count_update_all_scopes;
+#[cfg(feature = "lsp-responses")]
 pub use code_lenses::{
     PIN_ALL_TO_SHA_COMMAND_ID, PinNoun, build_pin_all_to_sha_lens, collect_update_all_edits,
     update_all_lens, update_scope_lens,

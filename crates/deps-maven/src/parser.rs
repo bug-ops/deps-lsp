@@ -209,7 +209,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
     let mut dependencies: Vec<AccumulatedDep> = Vec::new();
     let mut invalid_declarations = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut properties = HashMap::new();
 
     let mut reader = Reader::from_str(content);
@@ -393,21 +393,19 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                             if let Some(occurrence) =
                                 invalid_declaration(&dep, element, content, &line_table)
                             {
-                                if invalid_budget.allow() {
-                                    invalid_declarations.push(occurrence);
-                                }
+                                invalid_budget
+                                    .record_with(&mut invalid_declarations, || occurrence);
                             } else if let Some(maven_dep) =
                                 finalize_dep(dep, element, content, &line_table, &properties)
-                                && budget.allow()
                             {
-                                dependencies.push(AccumulatedDep {
+                                dependencies.extend(budget.admit(AccumulatedDep {
                                     dep: maven_dep,
                                     resolved_as: if open_elements.is_empty() {
                                         element
                                     } else {
                                         DeclarationElement::Plugin
                                     },
-                                });
+                                }));
                             }
                         }
                     }
@@ -686,6 +684,10 @@ fn finalize_dep(
         deps_core::parser::DependencySource::Registry
     };
 
+    let indirect_version = dep.version.as_ref().and_then(|v| {
+        let (start, end) = v.span();
+        deps_core::IndirectVersion::classify(content.get(start..end)?, v.value())
+    });
     let version_req = dep
         .version
         .map(|v| resolve_properties(v.value(), properties));
@@ -699,6 +701,7 @@ fn finalize_dep(
         version_range,
         scope,
         source,
+        indirect_version,
     })
 }
 

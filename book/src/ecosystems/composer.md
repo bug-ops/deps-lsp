@@ -107,9 +107,10 @@ this repository kind can never trigger the override).
 Composer's `abandoned` field powers two cross-ecosystem features rather than a
 Composer-specific one — see [Package Deprecation
 Diagnostics](../cross-ecosystem/version-diagnostics.md#package-deprecation-diagnostics-issue-205)
-for the diagnostic and the Composer-only "Replace with X" code action, and [Yanked Version
-Diagnostic](../cross-ecosystem/yanked-and-vulnerabilities.md#yanked-version-diagnostic) for how
-`abandoned` also feeds the yanked-version check (restricted to exact-pin requirements).
+for the diagnostic and the Composer-only "Replace with X" code action. `abandoned` does not
+feed any yanked check: it is package-level rather than per-version, so Composer produces no
+yanked diagnostic (see [Yanked-Version
+Diagnostics](../cross-ecosystem/yanked-and-vulnerabilities.md#yanked-version-diagnostics)).
 
 ## Licensing
 

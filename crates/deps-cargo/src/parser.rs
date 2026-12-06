@@ -290,7 +290,7 @@ pub fn parse_cargo_toml_with_context(
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     // Wrong-typed section notices are not dependencies, so they never displace one (#2222).
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     let root_table = doc
         .as_table()
@@ -399,12 +399,12 @@ fn section_table<'a>(
     content: &str,
     line_table: &LineOffsetTable,
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
-    invalid_budget: &mut deps_core::DependencyBudget,
+    invalid_budget: &mut deps_core::InvalidDeclarationBudget,
 ) -> Option<&'a Table<'a>> {
     let (found, value) = table.get_key_value(key)?;
     let section = value.as_table();
-    if section.is_none() && invalid_budget.allow() {
-        invalid.push(deps_core::InvalidDeclarationOccurrence {
+    if section.is_none() {
+        invalid_budget.record_with(invalid, || deps_core::InvalidDeclarationOccurrence {
             range: span_to_range(content, line_table, found.span),
             key: key.to_owned(),
             reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
@@ -671,7 +671,7 @@ fn parse_dependency_kind_tables(
     dependencies: &mut Vec<CargoDependency>,
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: &mut deps_core::DependencyBudget,
-    invalid_budget: &mut deps_core::DependencyBudget,
+    invalid_budget: &mut deps_core::InvalidDeclarationBudget,
 ) {
     for (key, section) in [
         ("dependencies", CargoDependencySection::Dependencies),
@@ -709,24 +709,22 @@ fn parse_dependencies_section(
     section: CargoDependencySection,
     invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: &mut deps_core::DependencyBudget,
-    invalid_budget: &mut deps_core::DependencyBudget,
+    invalid_budget: &mut deps_core::InvalidDeclarationBudget,
 ) -> Vec<CargoDependency> {
     let mut deps = Vec::new();
 
     for (key, value) in table {
         if value.as_str().is_none() && value.as_table().is_none() {
             // Invalid declarations are not dependencies: own cap, no dependency slot (#2283).
-            if invalid_budget.allow() {
-                invalid.push(deps_core::InvalidDeclarationOccurrence {
-                    range: span_to_range(content, line_table, key.span),
-                    key: key.name.to_string(),
-                    reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
-                });
-            }
+            invalid_budget.record_with(invalid, || deps_core::InvalidDeclarationOccurrence {
+                range: span_to_range(content, line_table, key.span),
+                key: key.name.to_string(),
+                reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+            });
             continue;
         }
 
-        if !budget.allow() {
+        if budget.reject_if_exhausted() {
             continue;
         }
 
@@ -754,7 +752,7 @@ fn parse_dependencies_section(
             parse_table_dependency(&mut dep, t, content, line_table);
         }
 
-        deps.push(dep);
+        deps.extend(budget.admit(dep));
     }
 
     deps

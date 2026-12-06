@@ -235,7 +235,7 @@ Constitution is not yet created in this project (`specs/constitution.md` is refe
 | Stale diagnostics in referencing documents after a root `package.json` catalog edit (FR-019, D-9) | low | med | decided: `package.json` is not watched; pull refresh (046 FR-007); `.yarnrc.yml` is watched |
 | `lockless_manager`/precedence disagrees with the real manager in transitional repos (D-3) | low | med | lock file decides first; document the rule in the book; message names the file kind used |
 | Walk stops at an unrelated nested package.json that declares its own `catalog` (nearest-wins) | low | low | spec edge case; same nearest-ancestor stance as pnpm; documented |
-| `catalog:` value inside Bun `overrides` unresolved (out of scope) | low | med | explicit out-of-scope item and follow-up issue |
+| `catalog:` value inside `overrides` / `resolutions` unresolved | low | med | resolved since #2327 (FR-024); other override values stay ignored |
 | Public rename of `PnpmWorkspaceConfig`/cache | low | med | keep names or record under `### Breaking`; decide in review |
 | In-use version attribution for Bun/Yarn entries is heuristic (FR-017) | low | med | show no version rather than a guessed one |
 | Bun/Yarn hover usage counts omitted | resolved (`#2328`) | n/a | resolved on `feat/2321-p2-p3-issue-batch` via `CatalogUsageCache` over `WorkspaceUsageSpec::{Direct, SiblingPackageJson}` |

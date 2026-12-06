@@ -42,6 +42,9 @@ pub struct GradleDependency {
     /// time from the block's position, never from the configuration name.
     #[raw]
     pub lock_scope: deps_core::LockScope,
+    /// How the version is spelled when the manifest text is not the version itself.
+    #[raw]
+    pub indirect_version: Option<deps_core::IndirectVersion>,
 }
 
 impl deps_core::Dependency for GradleDependency {
@@ -71,6 +74,10 @@ impl deps_core::Dependency for GradleDependency {
 
     fn kind(&self) -> Option<deps_core::DependencyKind> {
         configuration_kind(&self.configuration)
+    }
+
+    fn indirect_version(&self) -> Option<deps_core::IndirectVersion> {
+        self.indirect_version
     }
 }
 
@@ -146,6 +153,7 @@ impl deps_core::lsp_helpers::ProbeDependency for GradleDependency {
             configuration: String::from("implementation"),
             source,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }
     }
 
@@ -195,6 +203,7 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }
     }
 
@@ -236,6 +245,7 @@ mod tests {
             configuration: "api".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         };
         assert!(dep.version_requirement().is_none());
         assert!(dep.version_range().is_none());
@@ -268,6 +278,7 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         };
         let rendered = format!("{dep:?}");
         assert!(!rendered.contains("secretA"));

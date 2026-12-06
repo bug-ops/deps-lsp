@@ -332,7 +332,7 @@ fn collect_imports(
     let mut seen_aliases = HashSet::new();
     let mut collected = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     // Walk in reverse (last occurrence first) so the first alias we see for a given key
     // is the one that wins; earlier (source-order) duplicates are then skipped.
@@ -345,11 +345,11 @@ fn collect_imports(
             // A `null` import deliberately blocks resolution, so it is not a declaration.
             Value::NullKeyword(_) => continue,
             Value::StringLit(value_lit) => {
-                if !budget.allow() {
+                if budget.reject_if_exhausted() {
                     continue;
                 }
                 if let Some(dep) = build_dependency(value_lit, content, line_table) {
-                    collected.push(dep);
+                    collected.extend(budget.admit(dep));
                     continue;
                 }
                 // A URL, a path, a bare alias, or a directory mapping (`npm:/preact@10/`) is
@@ -361,14 +361,9 @@ fn collect_imports(
                 }
                 deps_core::InvalidDeclarationReason::MalformedCoordinate
             }
-            _ => {
-                if !invalid_budget.allow() {
-                    continue;
-                }
-                deps_core::InvalidDeclarationReason::UnsupportedValue
-            }
+            _ => deps_core::InvalidDeclarationReason::UnsupportedValue,
         };
-        invalid.push(deps_core::InvalidDeclarationOccurrence {
+        invalid_budget.record_with(invalid, || deps_core::InvalidDeclarationOccurrence {
             range: byte_span_to_range(content, line_table, prop.range.start, prop.range.end),
             key: alias.to_string(),
             reason,

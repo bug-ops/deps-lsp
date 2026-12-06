@@ -3165,8 +3165,14 @@ fn apply_outdated_rule<F: DependencyFormatter>(
             (DiagnosticKind::Outdated, message, ctx.severities.outdated)
         }
     };
-    diagnostics
-        .push(Diagnostic::new(kind, resolved.version_range, message).with_severity(severity));
+    let note = (kind == DiagnosticKind::Outdated)
+        .then(|| dep.indirect_version())
+        .flatten();
+    let diagnostic = Diagnostic::new(kind, resolved.version_range, message).with_severity(severity);
+    diagnostics.push(match note {
+        Some(indirect) => diagnostic.with_note(indirect.note()),
+        None => diagnostic,
+    });
 }
 
 /// R8 — fetch-failure collapse (#479, #480 S2, #478/#485).

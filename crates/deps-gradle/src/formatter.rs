@@ -447,6 +447,7 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }
     }
 
@@ -1155,6 +1156,7 @@ mod tests {
             configuration: "implementation".into(),
             source: DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         };
 
         let dv = vuln_fix_dv("1.2.0");

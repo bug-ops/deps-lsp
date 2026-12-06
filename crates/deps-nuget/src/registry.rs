@@ -113,6 +113,10 @@ enum NuGetRegistryTier {
     Declared(RegistryTrust),
 }
 
+/// One in-flight registration walk shared by concurrent callers; `None` when the index fetch
+/// failed.
+type RegistrationFlight = OnceCell<Option<Arc<RegistrationEnrichment>>>;
+
 /// The transport [`NuGetRegistry::fetch`] sends one request through, decided once per request
 /// so the request path and the breaker identity's egress cannot disagree. Trust picks the
 /// transport; the credential (when the request may carry one) rides on either.
@@ -620,7 +624,7 @@ impl CatalogDeprecation {
             .alternate_package
             .as_ref()
             .map(|package| package.id.trim().to_owned())
-            .filter(|id| !id.is_empty());
+            .filter(|id| crate::formatter::is_valid_nuget_id(id));
         deps_core::Deprecation {
             reason,
             replacement,
@@ -736,6 +740,13 @@ pub struct NuGetRegistry {
     /// instance (a fallback hop, or a not-yet-registered client); never consulted by
     /// [`Self::fetch`].
     chain_auth_digest: u64,
+    /// Unlisted versions found by the last registration walk per lowercased package id, so a
+    /// hover decoration reuses the walk `get_versions_needing` already paid for instead of
+    /// walking the hive a second time.
+    unlisted_cache: Arc<DashMap<String, HashSet<String>>>,
+    /// In-flight registration walks per lowercased package id; see
+    /// [`Self::shared_registration_enrichment`].
+    registration_walks: Arc<DashMap<String, Arc<RegistrationFlight>>>,
 }
 
 impl NuGetRegistry {
@@ -758,6 +769,8 @@ impl NuGetRegistry {
             auth: None,
             declared_origin,
             chain_auth_digest: 0,
+            unlisted_cache: Arc::new(DashMap::new()),
+            registration_walks: Arc::new(DashMap::new()),
         }
     }
 
@@ -796,6 +809,8 @@ impl NuGetRegistry {
             auth: hop.auth.clone(),
             declared_origin,
             chain_auth_digest: 0,
+            unlisted_cache: Arc::new(DashMap::new()),
+            registration_walks: Arc::new(DashMap::new()),
         }
     }
 
@@ -1106,6 +1121,13 @@ impl NuGetRegistry {
             .await
     }
 
+    /// Whether this client talks to the public registry, by tier or by its service index
+    /// identity (a `NuGet.Config` may declare nuget.org explicitly).
+    fn is_public_registry(&self) -> bool {
+        matches!(self.tier, NuGetRegistryTier::Public)
+            || is_public_registry_url(&self.service_index_url)
+    }
+
     async fn get_versions_needing(
         &self,
         name: &str,
@@ -1128,29 +1150,21 @@ impl NuGetRegistry {
         // unlisted markers) is no longer skipped for alternate feeds.
         if let Some(base) = registration_base {
             let registration_url = registration_index_url(base.base(), name_segment);
-            let (flat_result, registration_result) = tokio::join!(
+            let (flat_result, enrichment) = tokio::join!(
                 self.fetch(&flat_url, flat_prefix),
-                self.fetch(&registration_url, base.prefix()),
+                self.shared_registration_enrichment(name_segment, &registration_url, base.prefix()),
             );
             let mut versions = parse_flat_container(&flat_result?)?;
-            match registration_result {
-                Ok(registration_body) => {
-                    let enrichment = self
-                        .registration_enrichment_from_index(&registration_body, base.prefix())
-                        .await;
-                    if freshness.is_enabled() {
-                        attach_publish_times(&mut versions, &enrichment.published);
-                    }
-                    let keep_replacement = matches!(self.tier, NuGetRegistryTier::Public);
-                    attach_deprecations(&mut versions, enrichment.deprecations, keep_replacement);
+            if let Some(enrichment) = enrichment {
+                if freshness.is_enabled() {
+                    attach_publish_times(&mut versions, &enrichment.published);
                 }
-                Err(e) => {
-                    tracing::debug!(
-                        package = %deps_core::net_policy::redact_declaration_key(name),
-                        error = %e,
-                        "registration index fetch failed, publish times unavailable"
-                    );
-                }
+                let keep_replacement = self.is_public_registry();
+                attach_deprecations(
+                    &mut versions,
+                    enrichment.deprecations.clone(),
+                    keep_replacement,
+                );
             }
             Ok(versions)
         } else {
@@ -1160,15 +1174,17 @@ impl NuGetRegistry {
     }
 
     /// Walks the registration hive backwards from the last page, collecting `published`
-    /// dates and unlisted markers until at least [`HOVER_RECENT_VERSIONS`] entries have been
-    /// examined.
+    /// dates, unlisted markers and deprecations until at least [`HOVER_RECENT_VERSIONS`]
+    /// entries and one stable (non-prerelease) entry have been examined.
     ///
     /// Pages are ordered ascending by version (mirroring the flat container's descending
     /// order in reverse), so the tail of `index.items` holds the most recent versions —
-    /// exactly what hover renders. Terminates on whichever comes first: enough entries
-    /// collected, the index exhausted (packages with fewer total versions than the target),
-    /// or [`MAX_EXTERNAL_PAGE_FETCHES`] external pages fetched (a safety bound; real
-    /// packages need at most one, per the live measurements this plan is based on).
+    /// exactly what hover renders. The stable entry requirement keeps the latest stable's
+    /// deprecation reachable behind a run of trailing pre-releases. Terminates on whichever
+    /// comes first: both targets met, the index exhausted (packages with fewer total
+    /// versions than the target), or [`MAX_EXTERNAL_PAGE_FETCHES`] external pages fetched
+    /// (a safety bound; real packages need at most one, per the live measurements this
+    /// plan is based on).
     ///
     /// Never fails the caller: a malformed index, an unreachable page, or a page `@id`
     /// outside `prefix` all degrade to fewer (or zero) entries in the returned
@@ -1193,7 +1209,7 @@ impl NuGetRegistry {
         let mut external_fetches = 0usize;
 
         for page in index.items.iter().rev() {
-            if collected >= HOVER_RECENT_VERSIONS {
+            if collected >= HOVER_RECENT_VERSIONS && enrichment.stable_seen {
                 break;
             }
 
@@ -1229,9 +1245,9 @@ impl NuGetRegistry {
         enrichment
     }
 
-    /// Hover-only enrichment (D1, #451): returns the subset of `name`'s recent versions
-    /// (the same [`HOVER_RECENT_VERSIONS`]-bounded window `registration_enrichment_from_index`
-    /// walks) that the registry currently reports as unlisted.
+    /// Hover-only enrichment (D1, #451): returns the subset of `name`'s versions covered by the
+    /// registration walk (the recent window plus the latest stable) that the registry
+    /// currently reports as unlisted.
     ///
     /// Deliberately **not** wired into [`Self::get_versions_with`]/[`NuGetVersion`]:
     /// that shared path backs `get_versions_with`, which both hover *and*
@@ -1263,14 +1279,67 @@ impl NuGetRegistry {
         let Some(base) = index.registrations_base_url.as_ref() else {
             return Ok(HashSet::new());
         };
+        if let Some(cached) = self
+            .unlisted_cache
+            .get(&name_segment.as_str().to_lowercase())
+        {
+            return Ok(cached.clone());
+        }
         let registration_url = registration_index_url(base.base(), name_segment);
-        let Ok(body) = self.fetch(&registration_url, base.prefix()).await else {
-            return Ok(HashSet::new());
-        };
-        Ok(self
-            .registration_enrichment_from_index(&body, base.prefix())
+        Ok(Box::pin(self.shared_registration_enrichment(
+            name_segment,
+            &registration_url,
+            base.prefix(),
+        ))
+        .await
+        .map(|enrichment| enrichment.unlisted.clone())
+        .unwrap_or_default())
+    }
+
+    /// Fetches and walks `name`'s registration hive once for every concurrent caller: a caller
+    /// arriving while a walk for the same package is in flight awaits its result instead of
+    /// issuing its own requests. The result is not retained past the flight, so a later call
+    /// walks afresh. Records the walk's unlisted set in [`Self::unlisted_cache`].
+    ///
+    /// `None` when the registration index could not be fetched (logged at debug level).
+    async fn shared_registration_enrichment(
+        &self,
+        name_segment: SafePathSegment<'_>,
+        registration_url: &str,
+        prefix: &TrustedPrefix,
+    ) -> Option<Arc<RegistrationEnrichment>> {
+        let key = name_segment.as_str().to_lowercase();
+        let flight = Arc::clone(
+            self.registration_walks
+                .entry(key.clone())
+                .or_default()
+                .value(),
+        );
+        let enrichment = flight
+            .get_or_init(|| async {
+                match self.fetch(registration_url, prefix).await {
+                    Ok(body) => {
+                        let enrichment =
+                            self.registration_enrichment_from_index(&body, prefix).await;
+                        self.unlisted_cache
+                            .insert(key.clone(), enrichment.unlisted.clone());
+                        Some(Arc::new(enrichment))
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            package = %deps_core::net_policy::redact_declaration_key(&key),
+                            error = %e,
+                            "registration index fetch failed, publish times unavailable"
+                        );
+                        None
+                    }
+                }
+            })
             .await
-            .unlisted)
+            .clone();
+        self.registration_walks
+            .remove_if(&key, |_, current| Arc::ptr_eq(current, &flight));
+        enrichment
     }
 
     /// Finds the highest version of `name` matching `req` (exact pin, interval notation,
@@ -1369,6 +1438,9 @@ struct RegistrationEnrichment {
     published: HashMap<String, PublishTime>,
     unlisted: HashSet<String>,
     deprecations: HashMap<String, deps_core::Deprecation>,
+    /// Whether a non-prerelease entry was examined; the walk continues past
+    /// [`HOVER_RECENT_VERSIONS`] until it is, so the latest stable's deprecation is found.
+    stable_seen: bool,
 }
 
 /// Extracts publish times and unlisted markers from a page's catalog entries into
@@ -1397,6 +1469,8 @@ fn accumulate_catalog_entries(
         if unlisted {
             enrichment.unlisted.insert(ce.version.clone());
         }
+
+        enrichment.stable_seen |= !crate::version::is_prerelease(&ce.version);
 
         if let Some(found) = ce.deprecation.as_ref() {
             enrichment
@@ -3013,6 +3087,176 @@ mod tests {
 
         assert!(versions.iter().all(|v| v.published_at.is_some()));
         assert!(versions.iter().any(|v| v.deprecation.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_deprecation_of_stable_latest_found_behind_many_prereleases() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let _service = server
+            .mock("GET", "/index.json")
+            .with_status(200)
+            .with_body(service_index_body_with_registrations(
+                &format!("{base}/flatcontainer"),
+                &format!("{base}/query"),
+                &format!("{base}/registrations"),
+            ))
+            .create_async()
+            .await;
+        let mut flat: Vec<String> = (1..=9).map(|n| format!("\"2.0.0-beta.{n}\"")).collect();
+        flat.push("\"1.0.0\"".to_owned());
+        let _flat = server
+            .mock("GET", "/flatcontainer/widget/index.json")
+            .with_status(200)
+            .with_body(format!(r#"{{"versions": [{}]}}"#, flat.join(",")))
+            .create_async()
+            .await;
+        let betas: Vec<String> = (1..=9)
+            .map(|n| format!(r#"{{"catalogEntry": {{"version": "2.0.0-beta.{n}"}}}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"items": [{{"@id": "{base}/registrations/widget/page/0.json", "items": [
+                {{"catalogEntry": {{"version": "1.0.0", "deprecation": {{"reasons": ["Legacy"]}}}}}},
+                {}]}}]}}"#,
+            betas.join(",")
+        );
+        let _registration = server
+            .mock("GET", "/registrations/widget/index.json")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{base}/index.json"),
+        );
+
+        let versions = registry
+            .get_versions_with("widget", freshness(false))
+            .await
+            .unwrap();
+
+        let stable = versions
+            .iter()
+            .find(|v| v.version.as_str() == "1.0.0")
+            .unwrap();
+        assert_eq!(stable.deprecation, found(Some("legacy package"), None));
+    }
+
+    /// The old walk stopped between pages once 8 entries were collected, so a stable version on
+    /// an earlier page was never reached.
+    #[tokio::test]
+    async fn test_deprecation_of_stable_latest_found_on_earlier_page() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let _service = server
+            .mock("GET", "/index.json")
+            .with_status(200)
+            .with_body(service_index_body_with_registrations(
+                &format!("{base}/flatcontainer"),
+                &format!("{base}/query"),
+                &format!("{base}/registrations"),
+            ))
+            .create_async()
+            .await;
+        let _flat = server
+            .mock("GET", "/flatcontainer/widget/index.json")
+            .with_status(200)
+            .with_body(r#"{"versions": ["1.0.0", "2.0.0-beta.1"]}"#)
+            .create_async()
+            .await;
+        let _index = server
+            .mock("GET", "/registrations/widget/index.json")
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"count": 2, "items": [
+                    {{"@id": "{base}/registrations/widget/page/0.json", "count": 1}},
+                    {{"@id": "{base}/registrations/widget/page/1.json", "count": 9}}
+                ]}}"#
+            ))
+            .create_async()
+            .await;
+        let _page0 = server
+            .mock("GET", "/registrations/widget/page/0.json")
+            .with_status(200)
+            .with_body(
+                r#"{"items": [{"catalogEntry": {"version": "1.0.0",
+                    "deprecation": {"reasons": ["Legacy"]}}}]}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let betas: Vec<String> = (1..=9)
+            .map(|n| format!(r#"{{"catalogEntry": {{"version": "2.0.0-beta.{n}"}}}}"#))
+            .collect();
+        let _page1 = server
+            .mock("GET", "/registrations/widget/page/1.json")
+            .with_status(200)
+            .with_body(format!(r#"{{"items": [{}]}}"#, betas.join(",")))
+            .create_async()
+            .await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{base}/index.json"),
+        );
+
+        let versions = registry
+            .get_versions_with("widget", freshness(false))
+            .await
+            .unwrap();
+
+        let stable = versions
+            .iter()
+            .find(|v| v.version.as_str() == "1.0.0")
+            .unwrap();
+        assert_eq!(stable.deprecation, found(Some("legacy package"), None));
+    }
+
+    #[tokio::test]
+    async fn test_unlisted_versions_reuses_the_version_fetch_walk() {
+        let mut server = mockito::Server::new_async().await;
+        let mocks = mock_feed_with_deprecation(&mut server, 200, 1).await;
+        let registry = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            format!("{}/index.json", server.url()),
+        );
+
+        registry
+            .get_versions_with("widget", freshness(false))
+            .await
+            .unwrap();
+        let unlisted = registry.unlisted_versions("widget").await.unwrap();
+
+        assert!(unlisted.is_empty());
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_replacement_with_invalid_id_is_dropped() {
+        for id in [r"Foo$(x)><Bar", "$(Pkg)", "a..b", "a b"] {
+            let json = format!(r#", "deprecation": {{"alternatePackage": {{"id": "{id}"}}}}"#);
+            assert_eq!(
+                deprecation_from_entry(&json).await,
+                found(None, None),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_declared_tier_for_public_index_url_is_public_registry() {
+        let mut registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+        registry.tier = NuGetRegistryTier::Declared(RegistryTrust::Trusted);
+        assert!(registry.is_public_registry());
+
+        let mut private = NuGetRegistry::with_service_index_url(
+            Arc::new(HttpCache::new()),
+            "https://corp.example/v3/index.json".to_owned(),
+        );
+        private.tier = NuGetRegistryTier::Declared(RegistryTrust::Trusted);
+        assert!(!private.is_public_registry());
     }
 
     #[tokio::test]
