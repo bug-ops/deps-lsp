@@ -288,59 +288,65 @@ mod exemption_lookup_tests {
             (backend.state.advisory_exemptions().len(), messages)
         }
 
-        #[tokio::test]
-        async fn initialize_refuses_an_exemption_file_inside_the_workspace() {
-            let home = tempfile::tempdir().expect("home");
-            let workspace = home.path().join("proj");
-            let config = workspace.join(".config");
-            write_file(&config, VALID);
+        #[test]
+        fn initialize_refuses_an_exemption_file_inside_the_workspace() {
+            deps_core::test_util::block_on_guarded(async {
+                let home = tempfile::tempdir().expect("home");
+                let workspace = home.path().join("proj");
+                let config = workspace.join(".config");
+                write_file(&config, VALID);
 
-            let (count, messages) = initialize_with(&config, &workspace).await;
+                let (count, messages) = initialize_with(&config, &workspace).await;
 
-            assert_eq!(count, 0);
-            assert!(
-                messages
-                    .iter()
-                    .any(|m| m.contains("advisory exemptions ignored")
-                        && m.contains("inside the workspace")),
-                "messages: {messages:?}"
-            );
+                assert_eq!(count, 0);
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.contains("advisory exemptions ignored")
+                            && m.contains("inside the workspace")),
+                    "messages: {messages:?}"
+                );
+            });
         }
 
-        #[tokio::test]
-        async fn initialize_ignores_a_malformed_exemption_file_with_a_warning() {
-            let home = tempfile::tempdir().expect("home");
-            let workspace = home.path().join("proj");
-            std::fs::create_dir_all(&workspace).expect("workspace");
-            let config = home.path().join("cfg");
-            write_file(&config, "[[advisory]]\nid = ");
+        #[test]
+        fn initialize_ignores_a_malformed_exemption_file_with_a_warning() {
+            deps_core::test_util::block_on_guarded(async {
+                let home = tempfile::tempdir().expect("home");
+                let workspace = home.path().join("proj");
+                std::fs::create_dir_all(&workspace).expect("workspace");
+                let config = home.path().join("cfg");
+                write_file(&config, "[[advisory]]\nid = ");
 
-            let (count, messages) = initialize_with(&config, &workspace).await;
+                let (count, messages) = initialize_with(&config, &workspace).await;
 
-            assert_eq!(count, 0);
-            assert!(
-                messages
-                    .iter()
-                    .any(|m| m.starts_with("deps-lsp: advisory exemptions ignored")),
-                "messages: {messages:?}"
-            );
+                assert_eq!(count, 0);
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.starts_with("deps-lsp: advisory exemptions ignored")),
+                    "messages: {messages:?}"
+                );
+            });
         }
 
-        #[tokio::test]
-        async fn initialize_loads_a_valid_exemption_file_outside_the_workspace() {
-            let home = tempfile::tempdir().expect("home");
-            let workspace = home.path().join("proj");
-            std::fs::create_dir_all(&workspace).expect("workspace");
-            let config = home.path().join("cfg");
-            write_file(&config, VALID);
+        #[test]
+        fn initialize_loads_a_valid_exemption_file_outside_the_workspace() {
+            deps_core::test_util::block_on_guarded(async {
+                let home = tempfile::tempdir().expect("home");
+                let workspace = home.path().join("proj");
+                std::fs::create_dir_all(&workspace).expect("workspace");
+                let config = home.path().join("cfg");
+                write_file(&config, VALID);
 
-            let (count, messages) = initialize_with(&config, &workspace).await;
+                let (count, messages) = initialize_with(&config, &workspace).await;
 
-            assert_eq!(count, 1);
-            assert!(
-                messages.iter().all(|m| !m.contains("advisory exemptions")),
-                "messages: {messages:?}"
-            );
+                assert_eq!(count, 1);
+                assert!(
+                    messages.iter().all(|m| !m.contains("advisory exemptions")),
+                    "messages: {messages:?}"
+                );
+            });
         }
     }
 }
@@ -2736,9 +2742,11 @@ mod tests {
         assert!(caps.diagnostic_provider.is_some());
     }
 
-    #[tokio::test]
-    async fn test_backend_creation() {
-        let (_service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+    #[test]
+    fn test_backend_creation() {
+        deps_core::test_util::block_on_guarded(async {
+            let (_service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        });
     }
 
     #[test]
@@ -2800,21 +2808,25 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_backend_state_initialization() {
-        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-        let backend = service.inner();
+    #[test]
+    fn test_backend_state_initialization() {
+        deps_core::test_util::block_on_guarded(async {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-        assert_eq!(backend.state.documents.len(), 0);
+            assert_eq!(backend.state.documents.len(), 0);
+        });
     }
 
-    #[tokio::test]
-    async fn test_backend_config_initialization() {
-        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-        let backend = service.inner();
+    #[test]
+    fn test_backend_config_initialization() {
+        deps_core::test_util::block_on_guarded(async {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-        let config = backend.config.read().await;
-        assert!(config.inlay_hints.enabled);
+            let config = backend.config.read().await;
+            assert!(config.inlay_hints.enabled);
+        });
     }
 
     /// #1090 S2: `did_change_watched_files` used a bare `change.uri.to_file_path()` on a
@@ -3347,23 +3359,24 @@ mod tests {
     /// A reparse is observed the same way as in `test_npmrc_routing_only_change_forces_refetch_1232_s1`:
     /// swift's config is routing-affecting, so a reparse drops `cached_versions`.
     #[cfg(feature = "swift")]
-    #[tokio::test]
-    async fn test_swift_registries_json_watch_is_project_tier_only_1759() {
-        use crate::document::DocumentState;
-        use deps_core::{EcosystemId, PackageVersions};
-        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[test]
+    fn test_swift_registries_json_watch_is_project_tier_only_1759() {
+        deps_core::test_util::block_on_guarded(async {
+            use crate::document::DocumentState;
+            use deps_core::{EcosystemId, PackageVersions};
+            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-        let backend = service.inner();
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-        let manifest_url = deps_core::test_util::test_uri("/test/swiftapp/Package.swift");
-        let manifest_uri = crate::lsp_types_interop::to_lsp_uri(&manifest_url);
-        let ecosystem = backend
-            .state
-            .ecosystem_registry
-            .get(EcosystemId::Swift)
-            .unwrap();
-        let content = r#"// swift-tools-version: 5.9
+            let manifest_url = deps_core::test_util::test_uri("/test/swiftapp/Package.swift");
+            let manifest_uri = crate::lsp_types_interop::to_lsp_uri(&manifest_url);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(EcosystemId::Swift)
+                .unwrap();
+            let content = r#"// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(
     name: "App",
@@ -3372,54 +3385,56 @@ let package = Package(
     ]
 )
 "#
-        .to_string();
-        let parse = Arc::clone(&ecosystem)
-            .parse_manifest(&content, &manifest_url)
-            .await
-            .unwrap();
-        let mut doc = DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse);
-        doc.set_version(Some(1));
-        doc.update_cached_versions(HashMap::from([(
-            NormalizedName::for_test("acme/pkg"),
-            PackageVersions::latest_only("1.0.0"),
-        )]));
-        backend.state.update_document(manifest_uri.clone(), doc);
+            .to_string();
+            let parse = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &manifest_url)
+                .await
+                .unwrap();
+            let mut doc = DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse);
+            doc.set_version(Some(1));
+            doc.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("acme/pkg"),
+                PackageVersions::latest_only("1.0.0"),
+            )]));
+            backend.state.update_document(manifest_uri.clone(), doc);
 
-        let fire = |path: &'static str| {
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
-            backend.did_change_watched_files(DidChangeWatchedFilesParams {
-                changes: vec![FileEvent {
-                    uri,
-                    typ: FileChangeType::CHANGED,
-                }],
+            let fire = |path: &'static str| {
+                let uri =
+                    crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
+                backend.did_change_watched_files(DidChangeWatchedFilesParams {
+                    changes: vec![FileEvent {
+                        uri,
+                        typ: FileChangeType::CHANGED,
+                    }],
+                })
+            };
+            let cached_is_empty = || {
+                backend
+                    .state
+                    .get_document(&manifest_uri)
+                    .is_some_and(|d| d.signals.cached_versions.is_empty())
+            };
+
+            fire("/test/swiftapp/docs/registries.json").await;
+            // Four times the reparse debounce: a wrongly-triggered reparse would have landed by now.
+            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+            assert!(
+                !cached_is_empty(),
+                "an unrelated registries.json must not trigger a reparse"
+            );
+
+            fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
+            let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !cached_is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
             })
-        };
-        let cached_is_empty = || {
-            backend
-                .state
-                .get_document(&manifest_uri)
-                .is_some_and(|d| d.signals.cached_versions.is_empty())
-        };
-
-        fire("/test/swiftapp/docs/registries.json").await;
-        // Four times the reparse debounce: a wrongly-triggered reparse would have landed by now.
-        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-        assert!(
-            !cached_is_empty(),
-            "an unrelated registries.json must not trigger a reparse"
-        );
-
-        fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
-        let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !cached_is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        assert!(
-            cleared.is_ok(),
-            "the project-tier registries.json change must force a refetch"
-        );
+            .await;
+            assert!(
+                cleared.is_ok(),
+                "the project-tier registries.json change must force a refetch"
+            );
+        });
     }
 
     /// Issue #1793: a nested package's project-tier `registries.json` governs only that
@@ -3427,20 +3442,21 @@ let package = Package(
     /// package alone, while the root-level one reparses the root (and not the nested package,
     /// whose own project tier has no ancestor walk).
     #[cfg(feature = "swift")]
-    #[tokio::test]
-    async fn test_swift_nested_registries_json_reparses_only_its_own_package_1793() {
-        use crate::document::DocumentState;
-        use deps_core::{EcosystemId, PackageVersions};
-        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[test]
+    fn test_swift_nested_registries_json_reparses_only_its_own_package_1793() {
+        deps_core::test_util::block_on_guarded(async {
+            use crate::document::DocumentState;
+            use deps_core::{EcosystemId, PackageVersions};
+            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-        let backend = service.inner();
-        let ecosystem = backend
-            .state
-            .ecosystem_registry
-            .get(EcosystemId::Swift)
-            .unwrap();
-        let content = r#"// swift-tools-version: 5.9
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(EcosystemId::Swift)
+                .unwrap();
+            let content = r#"// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(
     name: "App",
@@ -3449,84 +3465,89 @@ let package = Package(
     ]
 )
 "#
-        .to_string();
+            .to_string();
 
-        let open = async |path: &str| {
-            let url = deps_core::test_util::test_uri(path);
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let parse = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Swift, content.clone(), parse);
-            doc.set_version(Some(1));
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("acme/pkg"),
-                PackageVersions::latest_only("1.0.0"),
-            )]));
-            backend.state.update_document(uri.clone(), doc);
-            uri
-        };
-        let root = open("/test/swiftapp/Package.swift").await;
-        let nested = open("/test/swiftapp/other/Package.swift").await;
+            let open = async |path: &str| {
+                let url = deps_core::test_util::test_uri(path);
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let parse = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let mut doc = DocumentState::new_from_parse_result(
+                    EcosystemId::Swift,
+                    content.clone(),
+                    parse,
+                );
+                doc.set_version(Some(1));
+                doc.update_cached_versions(HashMap::from([(
+                    NormalizedName::for_test("acme/pkg"),
+                    PackageVersions::latest_only("1.0.0"),
+                )]));
+                backend.state.update_document(uri.clone(), doc);
+                uri
+            };
+            let root = open("/test/swiftapp/Package.swift").await;
+            let nested = open("/test/swiftapp/other/Package.swift").await;
 
-        let fire = |path: &'static str| {
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
-            backend.did_change_watched_files(DidChangeWatchedFilesParams {
-                changes: vec![FileEvent {
-                    uri,
-                    typ: FileChangeType::CHANGED,
-                }],
-            })
-        };
-        let cached_is_empty = |uri: &Uri| {
-            backend
-                .state
-                .get_document(uri)
-                .is_some_and(|d| d.signals.cached_versions.is_empty())
-        };
-        let wait_cleared = |uri: &Uri| {
-            let uri = uri.clone();
-            async move {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while !cached_is_empty(&uri) {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
+            let fire = |path: &'static str| {
+                let uri =
+                    crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
+                backend.did_change_watched_files(DidChangeWatchedFilesParams {
+                    changes: vec![FileEvent {
+                        uri,
+                        typ: FileChangeType::CHANGED,
+                    }],
                 })
-                .await
-            }
-        };
+            };
+            let cached_is_empty = |uri: &Uri| {
+                backend
+                    .state
+                    .get_document(uri)
+                    .is_some_and(|d| d.signals.cached_versions.is_empty())
+            };
+            let wait_cleared = |uri: &Uri| {
+                let uri = uri.clone();
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while !cached_is_empty(&uri) {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                }
+            };
 
-        fire("/test/swiftapp/other/.swiftpm/configuration/registries.json").await;
-        assert!(
-            wait_cleared(&nested).await.is_ok(),
-            "the nested package must be reparsed by its own registries.json"
-        );
-        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-        assert!(
-            !cached_is_empty(&root),
-            "the root package must not be reparsed by a nested package's registries.json"
-        );
+            fire("/test/swiftapp/other/.swiftpm/configuration/registries.json").await;
+            assert!(
+                wait_cleared(&nested).await.is_ok(),
+                "the nested package must be reparsed by its own registries.json"
+            );
+            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+            assert!(
+                !cached_is_empty(&root),
+                "the root package must not be reparsed by a nested package's registries.json"
+            );
 
-        backend.state.update_document(nested.clone(), {
-            let mut doc = backend.state.get_document_clone(&nested).unwrap();
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("acme/pkg"),
-                PackageVersions::latest_only("1.0.0"),
-            )]));
-            doc
+            backend.state.update_document(nested.clone(), {
+                let mut doc = backend.state.get_document_clone(&nested).unwrap();
+                doc.update_cached_versions(HashMap::from([(
+                    NormalizedName::for_test("acme/pkg"),
+                    PackageVersions::latest_only("1.0.0"),
+                )]));
+                doc
+            });
+            fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
+            assert!(
+                wait_cleared(&root).await.is_ok(),
+                "the root package must be reparsed by the root registries.json"
+            );
+            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+            assert!(
+                !cached_is_empty(&nested),
+                "the root registries.json must not reparse the nested package"
+            );
         });
-        fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
-        assert!(
-            wait_cleared(&root).await.is_ok(),
-            "the root package must be reparsed by the root registries.json"
-        );
-        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-        assert!(
-            !cached_is_empty(&nested),
-            "the root registries.json must not reparse the nested package"
-        );
     }
 
     /// Cross-handler dedup regression (issue #1086, US-001/FR-004): a client opening a
@@ -4985,147 +5006,163 @@ let package = Package(
             InlayHintWorkspaceClientCapabilities, WorkspaceClientCapabilities,
         };
 
-        #[tokio::test]
-        async fn test_did_change_configuration_dynamic_registration_supported_true_branch() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_dynamic_registration_supported_true_branch() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                workspace: Some(WorkspaceClientCapabilities {
-                    did_change_configuration: Some(DynamicRegistrationClientCapabilities {
-                        dynamic_registration: Some(true),
+                *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                    workspace: Some(WorkspaceClientCapabilities {
+                        did_change_configuration: Some(DynamicRegistrationClientCapabilities {
+                            dynamic_registration: Some(true),
+                        }),
+                        ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            });
+                });
 
-            assert!(
-                backend
-                    .did_change_configuration_dynamic_registration_supported()
-                    .await
-            );
+                assert!(
+                    backend
+                        .did_change_configuration_dynamic_registration_supported()
+                        .await
+                );
+            });
         }
 
-        #[tokio::test]
-        async fn test_diagnostic_refresh_supported_true_branch() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_diagnostic_refresh_supported_true_branch() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                workspace: Some(WorkspaceClientCapabilities {
-                    diagnostics: Some(DiagnosticWorkspaceClientCapabilities {
-                        refresh_support: Some(true),
+                *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                    workspace: Some(WorkspaceClientCapabilities {
+                        diagnostics: Some(DiagnosticWorkspaceClientCapabilities {
+                            refresh_support: Some(true),
+                        }),
+                        ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            });
+                });
 
-            assert!(backend.diagnostic_refresh_supported().await);
+                assert!(backend.diagnostic_refresh_supported().await);
+            });
         }
 
         /// Issue #493: `inlay_hint_refresh`/`code_lens_refresh` are now capability-gated
         /// before being fired off, so a wrong reading here would either silently drop a
         /// refresh a client actually wants, or (pre-fix) let a client that never
         /// declared support hang the caller. Pin both branches for each helper.
-        #[tokio::test]
-        async fn test_inlay_hint_refresh_supported_true_branch() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_inlay_hint_refresh_supported_true_branch() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                workspace: Some(WorkspaceClientCapabilities {
-                    inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
-                        refresh_support: Some(true),
+                *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                    workspace: Some(WorkspaceClientCapabilities {
+                        inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+                            refresh_support: Some(true),
+                        }),
+                        ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
+                });
+
+                assert!(backend.inlay_hint_refresh_supported().await);
             });
-
-            assert!(backend.inlay_hint_refresh_supported().await);
         }
 
-        #[tokio::test]
-        async fn test_inlay_hint_refresh_supported_false_when_absent() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_inlay_hint_refresh_supported_false_when_absent() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            assert!(!backend.inlay_hint_refresh_supported().await);
+                assert!(!backend.inlay_hint_refresh_supported().await);
+            });
         }
 
-        #[tokio::test]
-        async fn test_code_lens_refresh_supported_true_branch() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_code_lens_refresh_supported_true_branch() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                workspace: Some(WorkspaceClientCapabilities {
-                    code_lens: Some(CodeLensWorkspaceClientCapabilities {
-                        refresh_support: Some(true),
+                *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                    workspace: Some(WorkspaceClientCapabilities {
+                        code_lens: Some(CodeLensWorkspaceClientCapabilities {
+                            refresh_support: Some(true),
+                        }),
+                        ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            });
+                });
 
-            assert!(backend.code_lens_refresh_supported().await);
+                assert!(backend.code_lens_refresh_supported().await);
+            });
         }
 
-        #[tokio::test]
-        async fn test_code_lens_refresh_supported_false_when_absent() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_code_lens_refresh_supported_false_when_absent() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            assert!(!backend.code_lens_refresh_supported().await);
+                assert!(!backend.code_lens_refresh_supported().await);
+            });
         }
 
         /// `initialize` must snapshot both flags into `ServerState` (mirroring
         /// `progress_supported`) so the fire-and-forget call sites in
         /// `document::lifecycle` can read them without an async `ClientCapabilities`
         /// lock (issue #493).
-        #[tokio::test]
-        async fn test_initialize_propagates_refresh_support_flags_into_state() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_propagates_refresh_support_flags_into_state() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            assert!(!backend.state.inlay_hint_refresh_supported());
-            assert!(!backend.state.code_lens_refresh_supported());
+                assert!(!backend.state.inlay_hint_refresh_supported());
+                assert!(!backend.state.code_lens_refresh_supported());
 
-            let result = backend
-                .initialize(InitializeParams {
-                    capabilities: ClientCapabilities {
-                        workspace: Some(WorkspaceClientCapabilities {
-                            inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
-                                refresh_support: Some(true),
-                            }),
-                            code_lens: Some(CodeLensWorkspaceClientCapabilities {
-                                refresh_support: Some(true),
+                let result = backend
+                    .initialize(InitializeParams {
+                        capabilities: ClientCapabilities {
+                            workspace: Some(WorkspaceClientCapabilities {
+                                inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+                                    refresh_support: Some(true),
+                                }),
+                                code_lens: Some(CodeLensWorkspaceClientCapabilities {
+                                    refresh_support: Some(true),
+                                }),
+                                ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .await;
+                    })
+                    .await;
 
-            assert!(result.is_ok());
-            assert!(backend.state.inlay_hint_refresh_supported());
-            assert!(backend.state.code_lens_refresh_supported());
+                assert!(result.is_ok());
+                assert!(backend.state.inlay_hint_refresh_supported());
+                assert!(backend.state.code_lens_refresh_supported());
+            });
         }
 
-        #[tokio::test]
-        async fn test_initialize_without_refresh_capabilities_keeps_state_flags_false() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_without_refresh_capabilities_keeps_state_flags_false() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let result = backend.initialize(InitializeParams::default()).await;
+                let result = backend.initialize(InitializeParams::default()).await;
 
-            assert!(result.is_ok());
-            assert!(!backend.state.inlay_hint_refresh_supported());
-            assert!(!backend.state.code_lens_refresh_supported());
+                assert!(result.is_ok());
+                assert!(!backend.state.inlay_hint_refresh_supported());
+                assert!(!backend.state.code_lens_refresh_supported());
+            });
         }
     }
 
@@ -5137,37 +5174,40 @@ let package = Package(
         /// `deny_unknown_fields` positive-signal path through `Backend::initialize` itself
         /// — a section-wrapped `initializationOptions` payload must not silently reset the
         /// user's config to defaults.
-        #[tokio::test]
-        async fn test_initialize_applies_valid_initialization_options() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_applies_valid_initialization_options() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let result = backend
-                .initialize(InitializeParams {
-                    initialization_options: Some(
-                        serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                    ),
-                    ..Default::default()
-                })
-                .await;
+                let result = backend
+                    .initialize(InitializeParams {
+                        initialization_options: Some(
+                            serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                        ),
+                        ..Default::default()
+                    })
+                    .await;
 
-            assert!(result.is_ok());
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                60
-            );
+                assert!(result.is_ok());
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    60
+                );
+            });
         }
 
         /// C2 through `initialize`: a section-wrapped payload (`deny_unknown_fields`
         /// rejects `deps-lsp` as an unrecognized top-level key) must leave the
         /// already-`Default`-constructed config untouched, not reset it to some other
         /// all-defaults value silently.
-        #[tokio::test]
-        async fn test_initialize_keeps_default_config_on_malformed_initialization_options() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_keeps_default_config_on_malformed_initialization_options() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let result = backend
+                let result = backend
                 .initialize(InitializeParams {
                     initialization_options: Some(
                         serde_json::json!({ "deps-lsp": { "freshness": { "cooldown_secs": 60 } } }),
@@ -5176,23 +5216,26 @@ let package = Package(
                 })
                 .await;
 
-            assert!(result.is_ok());
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                deps_core::DEFAULT_COOLDOWN_SECS,
-                "malformed initializationOptions must not silently change the config"
-            );
+                assert!(result.is_ok());
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    deps_core::DEFAULT_COOLDOWN_SECS,
+                    "malformed initializationOptions must not silently change the config"
+                );
+            });
         }
 
-        #[tokio::test]
-        async fn test_initialize_without_initialization_options_keeps_defaults() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_without_initialization_options_keeps_defaults() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let result = backend.initialize(InitializeParams::default()).await;
+                let result = backend.initialize(InitializeParams::default()).await;
 
-            assert!(result.is_ok());
-            assert!(backend.config.read().await.policy.freshness.enabled);
+                assert!(result.is_ok());
+                assert!(backend.config.read().await.policy.freshness.enabled);
+            });
         }
 
         /// Tester gap (issue #660/#661): `initializationOptions.license_policy` had no
@@ -5200,12 +5243,13 @@ let package = Package(
         /// deserializer path — existing tests only constructed `LicensePolicyConfig` as a
         /// Rust struct literal. Also proves `initialize` mirrors the parsed policy onto
         /// `ServerState` (critic C1), not just `Backend::config`.
-        #[tokio::test]
-        async fn test_initialize_applies_valid_license_policy() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_applies_valid_license_policy() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let result = backend
+                let result = backend
                 .initialize(InitializeParams {
                     initialization_options: Some(serde_json::json!({
                         "license_policy": { "allow": ["MIT", "Apache-2.0"], "deny": ["GPL-3.0"] }
@@ -5214,107 +5258,114 @@ let package = Package(
                 })
                 .await;
 
-            assert!(result.is_ok());
-            let config = backend.config.read().await;
-            assert_eq!(
-                config.policy.license_policy.allow,
-                vec!["MIT".to_string(), "Apache-2.0".to_string()]
-            );
-            assert_eq!(
-                config.policy.license_policy.deny,
-                vec!["GPL-3.0".to_string()]
-            );
-            drop(config);
+                assert!(result.is_ok());
+                let config = backend.config.read().await;
+                assert_eq!(
+                    config.policy.license_policy.allow,
+                    vec!["MIT".to_string(), "Apache-2.0".to_string()]
+                );
+                assert_eq!(
+                    config.policy.license_policy.deny,
+                    vec!["GPL-3.0".to_string()]
+                );
+                drop(config);
 
-            let mirrored = backend.state.license_policy();
-            assert_eq!(
-                mirrored.allow,
-                vec!["MIT".to_string(), "Apache-2.0".to_string()]
-            );
-            assert_eq!(mirrored.deny, vec!["GPL-3.0".to_string()]);
+                let mirrored = backend.state.license_policy();
+                assert_eq!(
+                    mirrored.allow,
+                    vec!["MIT".to_string(), "Apache-2.0".to_string()]
+                );
+                assert_eq!(mirrored.deny, vec!["GPL-3.0".to_string()]);
+            });
         }
 
         /// Issue #1437, mirroring `test_initialize_applies_valid_license_policy`: proves the
         /// real JSON -> `parse_config` -> `TyposquatConfig` deserializer path, and that
         /// `initialize` mirrors the parsed flag onto `ServerState` (not just `Backend::config`).
-        #[tokio::test]
-        async fn test_initialize_applies_valid_typosquat_config() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_applies_valid_typosquat_config() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            assert!(
-                !backend.state.typosquat_checks().is_active(),
-                "must default to disabled before any config is applied"
-            );
+                assert!(
+                    !backend.state.typosquat_checks().is_active(),
+                    "must default to disabled before any config is applied"
+                );
 
-            let result = backend
-                .initialize(InitializeParams {
-                    initialization_options: Some(serde_json::json!({
-                        "typosquat": { "enabled": true }
-                    })),
-                    ..Default::default()
-                })
-                .await;
+                let result = backend
+                    .initialize(InitializeParams {
+                        initialization_options: Some(serde_json::json!({
+                            "typosquat": { "enabled": true }
+                        })),
+                        ..Default::default()
+                    })
+                    .await;
 
-            assert!(result.is_ok());
-            assert!(backend.config.read().await.policy.typosquat.enabled);
-            assert!(backend.state.typosquat_checks().is_active());
+                assert!(result.is_ok());
+                assert!(backend.config.read().await.policy.typosquat.enabled);
+                assert!(backend.state.typosquat_checks().is_active());
+            });
         }
 
         /// Issue #1456, spec 072, mirroring `test_initialize_applies_valid_typosquat_config`.
-        #[tokio::test]
-        async fn test_initialize_applies_valid_gossip_config() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_applies_valid_gossip_config() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            assert!(
-                !backend.state.gossip_checks().is_active(),
-                "must default to disabled before any config is applied"
-            );
+                assert!(
+                    !backend.state.gossip_checks().is_active(),
+                    "must default to disabled before any config is applied"
+                );
 
-            let result = backend
-                .initialize(InitializeParams {
-                    initialization_options: Some(serde_json::json!({
-                        "gossip": { "enabled": true }
-                    })),
-                    ..Default::default()
-                })
-                .await;
+                let result = backend
+                    .initialize(InitializeParams {
+                        initialization_options: Some(serde_json::json!({
+                            "gossip": { "enabled": true }
+                        })),
+                        ..Default::default()
+                    })
+                    .await;
 
-            assert!(result.is_ok());
-            assert!(backend.config.read().await.policy.gossip.enabled);
-            assert!(backend.state.gossip_checks().is_active());
+                assert!(result.is_ok());
+                assert!(backend.config.read().await.policy.gossip.enabled);
+                assert!(backend.state.gossip_checks().is_active());
+            });
         }
 
         /// Tester gap: an invalid SPDX entry must be dropped (with a warning) rather than
         /// rejecting the whole `initializationOptions` payload — `deserialize_spdx_list`
         /// filters at deserialize time, not `deny_unknown_fields`-style hard rejection.
-        #[tokio::test]
-        async fn test_initialize_drops_invalid_spdx_entry_keeps_rest_of_config() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_initialize_drops_invalid_spdx_entry_keeps_rest_of_config() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let result = backend
-                .initialize(InitializeParams {
-                    initialization_options: Some(serde_json::json!({
-                        "license_policy": { "allow": ["MIT", "not a valid spdx expression"] },
-                        "freshness": { "cooldown_secs": 60 }
-                    })),
-                    ..Default::default()
-                })
-                .await;
+                let result = backend
+                    .initialize(InitializeParams {
+                        initialization_options: Some(serde_json::json!({
+                            "license_policy": { "allow": ["MIT", "not a valid spdx expression"] },
+                            "freshness": { "cooldown_secs": 60 }
+                        })),
+                        ..Default::default()
+                    })
+                    .await;
 
-            assert!(result.is_ok());
-            let config = backend.config.read().await;
-            assert_eq!(
-                config.policy.license_policy.allow,
-                vec!["MIT".to_string()],
-                "the invalid entry must be dropped, not reject the whole payload"
-            );
-            assert_eq!(
-                config.policy.freshness.cooldown_secs, 60,
-                "the rest of the config must still apply"
-            );
+                assert!(result.is_ok());
+                let config = backend.config.read().await;
+                assert_eq!(
+                    config.policy.license_policy.allow,
+                    vec!["MIT".to_string()],
+                    "the invalid entry must be dropped, not reject the whole payload"
+                );
+                assert_eq!(
+                    config.policy.freshness.cooldown_secs, 60,
+                    "the rest of the config must still apply"
+                );
+            });
         }
     }
 
@@ -5346,54 +5397,59 @@ let package = Package(
         }
 
         /// #1798: the repository-controllable setting alone must never reach a private host.
-        #[tokio::test]
-        async fn test_all_setting_without_allowlist_cannot_reach_private_hosts() {
-            let (service, _socket) = unset_allowlist_service();
-            let backend = service.inner();
+        #[test]
+        fn test_all_setting_without_allowlist_cannot_reach_private_hosts() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = unset_allowlist_service();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(all_registries_settings())
-                .await;
+                backend
+                    .did_change_configuration(all_registries_settings())
+                    .await;
 
-            let policy = &backend.state.registry_policy;
-            assert_eq!(
-                policy.get(),
-                deps_core::net_policy::WorkspaceRegistryAccess::All
-            );
-            assert!(!policy.permits_url(&private_url("10.0.0.1")));
-            assert!(policy.permits_url(&private_url("index.crates.io")));
+                let policy = &backend.state.registry_policy;
+                assert_eq!(
+                    policy.get(),
+                    deps_core::net_policy::WorkspaceRegistryAccess::All
+                );
+                assert!(!policy.permits_url(&private_url("10.0.0.1")));
+                assert!(policy.permits_url(&private_url("index.crates.io")));
+            });
         }
 
         /// #1798: with the environment allowlist, `"all"` reaches exactly the listed hosts, and a
         /// later settings change cannot widen or narrow the allowlist itself.
-        #[tokio::test]
-        async fn test_all_setting_reaches_only_allowlisted_hosts() {
-            let state = ServerState::from_env_source(
-                &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
-            );
-            let (service, _socket) =
-                tower_lsp_server::LspService::build(|client| Backend::with_state(client, state))
-                    .finish();
-            let backend = service.inner();
+        #[test]
+        fn test_all_setting_reaches_only_allowlisted_hosts() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = ServerState::from_env_source(
+                    &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
+                );
+                let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                    Backend::with_state(client, state)
+                })
+                .finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(all_registries_settings())
-                .await;
-            let policy = &backend.state.registry_policy;
-            assert!(policy.permits_url(&private_url("10.1.2.3")));
-            assert!(!policy.permits_url(&private_url("192.168.0.1")));
+                backend
+                    .did_change_configuration(all_registries_settings())
+                    .await;
+                let policy = &backend.state.registry_policy;
+                assert!(policy.permits_url(&private_url("10.1.2.3")));
+                assert!(!policy.permits_url(&private_url("192.168.0.1")));
 
-            backend
+                backend
                 .did_change_configuration(DidChangeConfigurationParams {
                     settings: serde_json::json!({ "registries": { "workspace_registries": "off" } }),
                 })
                 .await;
-            assert!(!policy.permits_url(&private_url("10.1.2.3")));
-            backend
-                .did_change_configuration(all_registries_settings())
-                .await;
-            assert!(policy.permits_url(&private_url("10.1.2.3")));
-            assert!(!policy.permits_url(&private_url("192.168.0.1")));
+                assert!(!policy.permits_url(&private_url("10.1.2.3")));
+                backend
+                    .did_change_configuration(all_registries_settings())
+                    .await;
+                assert!(policy.permits_url(&private_url("10.1.2.3")));
+                assert!(!policy.permits_url(&private_url("192.168.0.1")));
+            });
         }
 
         /// #1811: the allowlist and the egress opt-in read from the environment source reach the
@@ -5422,286 +5478,303 @@ let package = Package(
         /// `initialize` is silent, an operator-owned-only setup never connects directly, and
         /// opting in silences it.
         #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
-        #[tokio::test]
-        async fn test_bypassed_system_proxy_is_announced_after_guarded_traffic() {
-            use deps_core::HttpCache;
-            use deps_core::net_policy::{SystemProxy, WORKSPACE_REGISTRY_PROXY_ENV};
-            use futures::StreamExt as _;
+        #[test]
+        fn test_bypassed_system_proxy_is_announced_after_guarded_traffic() {
+            deps_core::test_util::block_on_guarded(async {
+                use deps_core::HttpCache;
+                use deps_core::net_policy::{SystemProxy, WORKSPACE_REGISTRY_PROXY_ENV};
+                use futures::StreamExt as _;
 
-            let proxied = || {
-                MapEnv::new()
-                    .with_proxy(SystemProxy::for_test(Some("http://proxy.corp:3128"), None))
-            };
-            let mut server = mockito::Server::new_async().await;
-            let _mock = server
-                .mock("GET", "/pkg")
-                .with_status(200)
-                .with_body("ok")
-                .expect_at_least(1)
-                .create_async()
-                .await;
-            let url = format!("{}/pkg", server.url());
+                let proxied = || {
+                    MapEnv::new()
+                        .with_proxy(SystemProxy::for_test(Some("http://proxy.corp:3128"), None))
+                };
+                let mut server = mockito::Server::new_async().await;
+                let _mock = server
+                    .mock("GET", "/pkg")
+                    .with_status(200)
+                    .with_body("ok")
+                    .expect_at_least(1)
+                    .create_async()
+                    .await;
+                let url = format!("{}/pkg", server.url());
 
-            let source = proxied();
-            let (service, mut socket) = tower_lsp_server::LspService::build(move |client| {
-                Backend::with_state(client, ServerState::from_env_source(&source))
-            })
-            .finish();
-            service
-                .inner()
-                .initialize(InitializeParams::default())
-                .await
-                .unwrap();
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
+                let source = proxied();
+                let (service, mut socket) = tower_lsp_server::LspService::build(move |client| {
+                    Backend::with_state(client, ServerState::from_env_source(&source))
+                })
+                .finish();
+                service
+                    .inner()
+                    .initialize(InitializeParams::default())
                     .await
-                    .is_err(),
-                "initialize must not announce a proxy nothing has bypassed yet"
-            );
+                    .unwrap();
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
+                        .await
+                        .is_err(),
+                    "initialize must not announce a proxy nothing has bypassed yet"
+                );
 
-            let state = ServerState::from_env_source(&proxied());
-            assert!(state.take_egress_notice().is_none());
-            let cache = HttpCache::with_policy(Arc::clone(&state.registry_policy));
-            cache.get_cached(&url).await.unwrap();
-            assert!(
-                state.take_egress_notice().is_none(),
-                "an operator-owned or public request does not connect directly"
-            );
-            cache.get_cached_workspace(&url).await.unwrap();
-            let notice = state
-                .take_egress_notice()
-                .expect("a guarded request went out");
-            assert!(notice.message().contains(WORKSPACE_REGISTRY_PROXY_ENV));
-            assert!(state.take_egress_notice().is_none(), "announced once");
+                let state = ServerState::from_env_source(&proxied());
+                assert!(state.take_egress_notice().is_none());
+                let cache = HttpCache::with_policy(Arc::clone(&state.registry_policy));
+                cache.get_cached(&url).await.unwrap();
+                assert!(
+                    state.take_egress_notice().is_none(),
+                    "an operator-owned or public request does not connect directly"
+                );
+                cache.get_cached_workspace(&url).await.unwrap();
+                let notice = state
+                    .take_egress_notice()
+                    .expect("a guarded request went out");
+                assert!(notice.message().contains(WORKSPACE_REGISTRY_PROXY_ENV));
+                assert!(state.take_egress_notice().is_none(), "announced once");
 
-            let opted_in = ServerState::from_env_source(
-                &proxied().with_var(WORKSPACE_REGISTRY_PROXY_ENV, "proxy"),
-            );
-            let cache = HttpCache::with_policy(Arc::clone(&opted_in.registry_policy));
-            cache.get_cached_workspace(&url).await.unwrap();
-            assert!(
-                opted_in.take_egress_notice().is_none(),
-                "an opted-in proxy must not warn"
-            );
+                let opted_in = ServerState::from_env_source(
+                    &proxied().with_var(WORKSPACE_REGISTRY_PROXY_ENV, "proxy"),
+                );
+                let cache = HttpCache::with_policy(Arc::clone(&opted_in.registry_policy));
+                cache.get_cached_workspace(&url).await.unwrap();
+                assert!(
+                    opted_in.take_egress_notice().is_none(),
+                    "an opted-in proxy must not warn"
+                );
+            });
         }
 
         /// #1798: the user is warned once on the transition into an ineffective `"all"`, not on
         /// every later change that leaves it ineffective, and again after it was left and re-entered.
         #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
-        #[tokio::test]
-        async fn test_ineffective_all_setting_warns_once_per_transition() {
-            use futures::StreamExt as _;
+        #[test]
+        fn test_ineffective_all_setting_warns_once_per_transition() {
+            deps_core::test_util::block_on_guarded(async {
+                use futures::StreamExt as _;
 
-            let (service, mut socket) = unset_allowlist_service();
-            let backend = service.inner();
+                let (service, mut socket) = unset_allowlist_service();
+                let backend = service.inner();
 
-            for _ in 0..2 {
+                for _ in 0..2 {
+                    backend
+                        .did_change_configuration(all_registries_settings())
+                        .await;
+                }
+                let first = next_client_message(&mut socket).await;
+                assert!(show_message_text(&first).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
+                        .await
+                        .is_err(),
+                    "an unchanged ineffective setting must not warn again"
+                );
+
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({}),
+                    })
+                    .await;
                 backend
                     .did_change_configuration(all_registries_settings())
                     .await;
-            }
-            let first = next_client_message(&mut socket).await;
-            assert!(show_message_text(&first).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
-                    .await
-                    .is_err(),
-                "an unchanged ineffective setting must not warn again"
-            );
-
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({}),
-                })
-                .await;
-            backend
-                .did_change_configuration(all_registries_settings())
-                .await;
-            let again = next_client_message(&mut socket).await;
-            assert!(show_message_text(&again).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
+                let again = next_client_message(&mut socket).await;
+                assert!(show_message_text(&again).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
+            });
         }
 
         /// #1798: an effective `"all"` (non-empty allowlist) shows no warning.
         #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
-        #[tokio::test]
-        async fn test_effective_all_setting_does_not_warn() {
-            use futures::StreamExt as _;
+        #[test]
+        fn test_effective_all_setting_does_not_warn() {
+            deps_core::test_util::block_on_guarded(async {
+                use futures::StreamExt as _;
 
-            let state = ServerState::from_env_source(
-                &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
-            );
-            let (service, mut socket) =
-                tower_lsp_server::LspService::build(|client| Backend::with_state(client, state))
-                    .finish();
-            service
-                .inner()
-                .did_change_configuration(all_registries_settings())
-                .await;
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
-                    .await
-                    .is_err()
-            );
+                let state = ServerState::from_env_source(
+                    &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
+                );
+                let (service, mut socket) = tower_lsp_server::LspService::build(|client| {
+                    Backend::with_state(client, state)
+                })
+                .finish();
+                service
+                    .inner()
+                    .did_change_configuration(all_registries_settings())
+                    .await;
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
+                        .await
+                        .is_err()
+                );
+            });
         }
 
         /// A render-time-only config change (here `diagnostics.ignore`) must make the client
         /// re-request inlay hints, which now depend on package suppression.
-        #[tokio::test]
-        async fn test_did_change_configuration_without_reparse_refreshes_inlay_hints() {
-            use futures::StreamExt as _;
-            use tower::Service as _;
+        #[test]
+        fn test_did_change_configuration_without_reparse_refreshes_inlay_hints() {
+            deps_core::test_util::block_on_guarded(async {
+                use futures::StreamExt as _;
+                use tower::Service as _;
 
-            let (mut service, mut socket) =
-                tower_lsp_server::LspService::build(Backend::new).finish();
-            let init = tower_lsp_server::jsonrpc::Request::build("initialize")
-                .id(1_i64)
-                .params(serde_json::to_value(InitializeParams::default()).unwrap())
-                .finish();
-            assert!(service.call(init).await.unwrap().is_some_and(|r| r.is_ok()));
-            let backend = service.inner();
-            backend.state.set_inlay_hint_refresh_supported(true);
+                let (mut service, mut socket) =
+                    tower_lsp_server::LspService::build(Backend::new).finish();
+                let init = tower_lsp_server::jsonrpc::Request::build("initialize")
+                    .id(1_i64)
+                    .params(serde_json::to_value(InitializeParams::default()).unwrap())
+                    .finish();
+                assert!(service.call(init).await.unwrap().is_some_and(|r| r.is_ok()));
+                let backend = service.inner();
+                backend.state.set_inlay_hint_refresh_supported(true);
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "diagnostics": { "ignore": ["serde"] } }),
-                })
-                .await;
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "diagnostics": { "ignore": ["serde"] } }),
+                    })
+                    .await;
 
-            let methods = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let mut methods = Vec::new();
-                while let Some(message) = socket.next().await {
-                    methods.push(message.method().to_owned());
-                    if message.method() == "workspace/inlayHint/refresh" {
-                        break;
+                let methods = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let mut methods = Vec::new();
+                    while let Some(message) = socket.next().await {
+                        methods.push(message.method().to_owned());
+                        if message.method() == "workspace/inlayHint/refresh" {
+                            break;
+                        }
                     }
-                }
-                methods
-            })
-            .await
-            .expect("no inlay hint refresh request within the timeout");
-            let request = methods.last().map(String::as_str);
-            assert_eq!(request, Some("workspace/inlayHint/refresh"), "{methods:?}");
+                    methods
+                })
+                .await
+                .expect("no inlay hint refresh request within the timeout");
+                let request = methods.last().map(String::as_str);
+                assert_eq!(request, Some("workspace/inlayHint/refresh"), "{methods:?}");
+            });
         }
 
-        #[tokio::test]
-        async fn test_did_change_configuration_applies_valid_payload() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_applies_valid_payload() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                })
-                .await;
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                    })
+                    .await;
 
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                60
-            );
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    60
+                );
+            });
         }
 
         /// #1830: a configuration change (fixed proxy, token, network mode) empties the
         /// interactive-fetch failure memo instead of waiting out its TTL.
-        #[tokio::test]
-        async fn test_did_change_configuration_empties_interactive_fetch_gate() {
-            use deps_core::lsp_helpers::{
-                FetchContext, InteractiveFetchRequest, await_interactive_fetch,
-            };
-            use deps_core::{DependencySource, PackageName, VersionData};
-            use std::collections::HashMap;
+        #[test]
+        fn test_did_change_configuration_empties_interactive_fetch_gate() {
+            deps_core::test_util::block_on_guarded(async {
+                use deps_core::lsp_helpers::{
+                    FetchContext, InteractiveFetchRequest, await_interactive_fetch,
+                };
+                use deps_core::{DependencySource, PackageName, VersionData};
+                use std::collections::HashMap;
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let gate = &backend.state.interactive_fetch;
-            let (cached, resolved) = (HashMap::new(), HashMap::new());
-            let package = PackageName::new("serde");
-            let source = DependencySource::Registry;
-            let manifest = url::Url::parse("file:///project/Cargo.toml").unwrap();
-            let request = InteractiveFetchRequest::from_parts(
-                VersionData::new(&cached, &resolved)
-                    .with_ecosystem(deps_core::EcosystemId::Cargo)
-                    .with_interactive_fetch_gate(gate),
-                &manifest,
-                deps_core::test_util::package_key(package.as_str()),
-                source,
-                FetchContext::Hover,
-            );
-            await_interactive_fetch(
-                &deps_core::test_util::MockRegistry::new(),
-                async { Err::<(), _>(deps_core::DepsError::Io(std::io::Error::other("down"))) },
-                request,
-                deps_core::lsp_helpers::AuxiliaryLookup::PinResolution,
-            )
-            .await;
-            assert_eq!(gate.len(), 1);
-
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                })
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let gate = &backend.state.interactive_fetch;
+                let (cached, resolved) = (HashMap::new(), HashMap::new());
+                let package = PackageName::new("serde");
+                let source = DependencySource::Registry;
+                let manifest = url::Url::parse("file:///project/Cargo.toml").unwrap();
+                let request = InteractiveFetchRequest::from_parts(
+                    VersionData::new(&cached, &resolved)
+                        .with_ecosystem(deps_core::EcosystemId::Cargo)
+                        .with_interactive_fetch_gate(gate),
+                    &manifest,
+                    deps_core::test_util::package_key(package.as_str()),
+                    source,
+                    FetchContext::Hover,
+                );
+                await_interactive_fetch(
+                    &deps_core::test_util::MockRegistry::new(),
+                    async { Err::<(), _>(deps_core::DepsError::Io(std::io::Error::other("down"))) },
+                    request,
+                    deps_core::lsp_helpers::AuxiliaryLookup::PinResolution,
+                )
                 .await;
+                assert_eq!(gate.len(), 1);
 
-            assert!(gate.is_empty());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                    })
+                    .await;
+
+                assert!(gate.is_empty());
+            });
         }
 
         /// C2 end-to-end: a section-wrapped payload must never wipe the previously
         /// stored configuration back to defaults.
-        #[tokio::test]
-        async fn test_did_change_configuration_keeps_previous_on_malformed_payload() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_keeps_previous_on_malformed_payload() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                })
-                .await;
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                60
-            );
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                    })
+                    .await;
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    60
+                );
 
-            backend
+                backend
                 .did_change_configuration(DidChangeConfigurationParams {
                     settings: serde_json::json!({ "deps-lsp": { "freshness": { "cooldown_secs": 999 } } }),
                 })
                 .await;
 
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                60,
-                "a malformed/unrecognized payload must not overwrite the previous configuration"
-            );
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    60,
+                    "a malformed/unrecognized payload must not overwrite the previous configuration"
+                );
+            });
         }
 
         /// §2.1 point 4: `null` settings mean the client expects the pull form
         /// (`workspace/configuration`), which v1 does not implement — must be a no-op,
         /// not a reset to defaults.
-        #[tokio::test]
-        async fn test_did_change_configuration_null_settings_is_noop() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_null_settings_is_noop() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                })
-                .await;
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                60
-            );
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                    })
+                    .await;
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    60
+                );
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::Value::Null,
-                })
-                .await;
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::Value::Null,
+                    })
+                    .await;
 
-            assert_eq!(
-                backend.config.read().await.policy.freshness.cooldown_secs,
-                60
-            );
+                assert_eq!(
+                    backend.config.read().await.policy.freshness.cooldown_secs,
+                    60
+                );
+            });
         }
 
         /// Tester gap (issue #660/#661): mirrors `initialize_tests::
@@ -5710,33 +5783,35 @@ let package = Package(
         /// reach the same `parse_config`/`LicensePolicyConfig` deserializer and both
         /// mirror the result onto `ServerState` (critic C1) — not just one of the two
         /// entry points.
-        #[tokio::test]
-        async fn test_did_change_configuration_applies_valid_license_policy() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_applies_valid_license_policy() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({
-                        "license_policy": { "allow": ["MIT"], "deny": ["GPL-3.0", "AGPL-3.0"] }
-                    }),
-                })
-                .await;
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({
+                            "license_policy": { "allow": ["MIT"], "deny": ["GPL-3.0", "AGPL-3.0"] }
+                        }),
+                    })
+                    .await;
 
-            let config = backend.config.read().await;
-            assert_eq!(config.policy.license_policy.allow, vec!["MIT".to_string()]);
-            assert_eq!(
-                config.policy.license_policy.deny,
-                vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
-            );
-            drop(config);
+                let config = backend.config.read().await;
+                assert_eq!(config.policy.license_policy.allow, vec!["MIT".to_string()]);
+                assert_eq!(
+                    config.policy.license_policy.deny,
+                    vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
+                );
+                drop(config);
 
-            let mirrored = backend.state.license_policy();
-            assert_eq!(mirrored.allow, vec!["MIT".to_string()]);
-            assert_eq!(
-                mirrored.deny,
-                vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
-            );
+                let mirrored = backend.state.license_policy();
+                assert_eq!(mirrored.allow, vec!["MIT".to_string()]);
+                assert_eq!(
+                    mirrored.deny,
+                    vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
+                );
+            });
         }
 
         /// Issue #1517 critique S5: `osv_checks` must start `Active` (the
@@ -5744,252 +5819,273 @@ let package = Package(
         /// disable, and track a re-enable — the transition
         /// `did_change_configuration` actually watches for before triggering
         /// `trigger_osv_rescan_for_open_documents`.
-        #[tokio::test]
-        async fn test_did_change_configuration_tracks_osv_checks_transitions() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_tracks_osv_checks_transitions() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            assert!(
-                backend.state.osv_checks().is_active(),
-                "must start true, matching DepsConfig::default()'s own \
+                assert!(
+                    backend.state.osv_checks().is_active(),
+                    "must start true, matching DepsConfig::default()'s own \
                  vulnerabilities_enabled: true / offline: false"
-            );
+                );
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({
-                        "diagnostics": { "vulnerabilities_enabled": false }
-                    }),
-                })
-                .await;
-            assert!(!backend.state.osv_checks().is_active());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({
+                            "diagnostics": { "vulnerabilities_enabled": false }
+                        }),
+                    })
+                    .await;
+                assert!(!backend.state.osv_checks().is_active());
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({
-                        "diagnostics": { "vulnerabilities_enabled": true }
-                    }),
-                })
-                .await;
-            assert!(backend.state.osv_checks().is_active());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({
+                            "diagnostics": { "vulnerabilities_enabled": true }
+                        }),
+                    })
+                    .await;
+                assert!(backend.state.osv_checks().is_active());
+            });
         }
 
         /// Same transition, driven by `network.offline` instead of `vulnerabilities_enabled` —
         /// both flags must degrade the effective state identically (issue #1517 critique S3).
-        #[tokio::test]
-        async fn test_did_change_configuration_tracks_osv_checks_via_offline() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_tracks_osv_checks_via_offline() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "network": { "offline": true } }),
-                })
-                .await;
-            assert!(!backend.state.osv_checks().is_active());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "network": { "offline": true } }),
+                    })
+                    .await;
+                assert!(!backend.state.osv_checks().is_active());
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "network": { "offline": false } }),
-                })
-                .await;
-            assert!(backend.state.osv_checks().is_active());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "network": { "offline": false } }),
+                    })
+                    .await;
+                assert!(backend.state.osv_checks().is_active());
+            });
         }
 
         /// Typosquat and GOSSIP gates fold in network reachability, so an enabled feature goes
         /// `Inactive` while offline and its offline -> online edge is observable — the edge
         /// `did_change_configuration` uses to trigger the catch-up prefetch.
-        #[tokio::test]
-        async fn test_did_change_configuration_typosquat_gossip_gates_follow_network() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_typosquat_gossip_gates_follow_network() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({
-                        "typosquat": { "enabled": true },
-                        "gossip": { "enabled": true },
-                        "network": { "offline": true }
-                    }),
-                })
-                .await;
-            let offline_typosquat = backend.state.typosquat_checks();
-            let offline_gossip = backend.state.gossip_checks();
-            assert!(!offline_typosquat.is_active());
-            assert!(!offline_gossip.is_active());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({
+                            "typosquat": { "enabled": true },
+                            "gossip": { "enabled": true },
+                            "network": { "offline": true }
+                        }),
+                    })
+                    .await;
+                let offline_typosquat = backend.state.typosquat_checks();
+                let offline_gossip = backend.state.gossip_checks();
+                assert!(!offline_typosquat.is_active());
+                assert!(!offline_gossip.is_active());
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({
-                        "typosquat": { "enabled": true },
-                        "gossip": { "enabled": true },
-                        "network": { "offline": false }
-                    }),
-                })
-                .await;
-            assert!(
                 backend
-                    .state
-                    .typosquat_checks()
-                    .activated_since(offline_typosquat)
-            );
-            assert!(
-                backend
-                    .state
-                    .gossip_checks()
-                    .activated_since(offline_gossip)
-            );
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({
+                            "typosquat": { "enabled": true },
+                            "gossip": { "enabled": true },
+                            "network": { "offline": false }
+                        }),
+                    })
+                    .await;
+                assert!(
+                    backend
+                        .state
+                        .typosquat_checks()
+                        .activated_since(offline_typosquat)
+                );
+                assert!(
+                    backend
+                        .state
+                        .gossip_checks()
+                        .activated_since(offline_gossip)
+                );
+            });
         }
 
         /// Issue #1437, mirroring `initialize_tests::test_initialize_applies_valid_typosquat_config`:
         /// proves `workspace/didChangeConfiguration` reaches the same `parse_config` ->
         /// `TyposquatConfig` deserializer path and mirrors the result onto `ServerState`.
-        #[tokio::test]
-        async fn test_did_change_configuration_applies_valid_typosquat_config() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_applies_valid_typosquat_config() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "typosquat": { "enabled": true } }),
-                })
-                .await;
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "typosquat": { "enabled": true } }),
+                    })
+                    .await;
 
-            assert!(backend.config.read().await.policy.typosquat.enabled);
-            assert!(backend.state.typosquat_checks().is_active());
+                assert!(backend.config.read().await.policy.typosquat.enabled);
+                assert!(backend.state.typosquat_checks().is_active());
+            });
         }
 
         /// #1799: notifications run concurrently, so two overlapping applies must never leave
         /// one config's mirrored `ServerState` flags next to the other's `DepsConfig`.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn test_concurrent_did_change_configuration_keeps_mirrors_consistent() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_concurrent_did_change_configuration_keeps_mirrors_consistent() {
+            deps_core::test_util::block_on_guarded_with(
+                tokio::runtime::Builder::new_multi_thread().worker_threads(4),
+                async {
+                    let (service, _socket) =
+                        tower_lsp_server::LspService::build(Backend::new).finish();
+                    let backend = service.inner();
 
-            for round in 0..20 {
-                let changes = (0..16).map(|i| {
-                    let on = i % 2 == 0;
-                    backend.did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({
-                            "typosquat": { "enabled": on },
-                            "network": { "offline": on },
-                        }),
-                    })
-                });
-                futures::future::join_all(changes).await;
+                    for round in 0..20 {
+                        let changes = (0..16).map(|i| {
+                            let on = i % 2 == 0;
+                            backend.did_change_configuration(DidChangeConfigurationParams {
+                                settings: serde_json::json!({
+                                    "typosquat": { "enabled": on },
+                                    "network": { "offline": on },
+                                }),
+                            })
+                        });
+                        futures::future::join_all(changes).await;
 
-                let config = backend.config.read().await;
-                assert_eq!(
-                    backend.state.typosquat_checks(),
-                    config.policy.typosquat_checks(),
-                    "round {round}: typosquat mirror diverged from the final config"
-                );
-                assert_eq!(
-                    backend.state.cache.is_offline(),
-                    config.policy.network.offline,
-                    "round {round}: offline mirror diverged from the final config"
-                );
-                assert!(backend.state.config_epoch().is_settled());
-            }
+                        let config = backend.config.read().await;
+                        assert_eq!(
+                            backend.state.typosquat_checks(),
+                            config.policy.typosquat_checks(),
+                            "round {round}: typosquat mirror diverged from the final config"
+                        );
+                        assert_eq!(
+                            backend.state.cache.is_offline(),
+                            config.policy.network.offline,
+                            "round {round}: offline mirror diverged from the final config"
+                        );
+                        assert!(backend.state.config_epoch().is_settled());
+                    }
+                },
+            );
         }
 
         /// Issue #1456, spec 072, mirroring
         /// `test_did_change_configuration_applies_valid_typosquat_config`.
-        #[tokio::test]
-        async fn test_did_change_configuration_applies_valid_gossip_config() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_applies_valid_gossip_config() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "gossip": { "enabled": true } }),
-                })
-                .await;
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "gossip": { "enabled": true } }),
+                    })
+                    .await;
 
-            assert!(backend.config.read().await.policy.gossip.enabled);
-            assert!(backend.state.gossip_checks().is_active());
+                assert!(backend.config.read().await.policy.gossip.enabled);
+                assert!(backend.state.gossip_checks().is_active());
+            });
         }
 
         /// Issue #483 (critic M6a): the primary UX of the flag — a live
         /// `workspace/didChangeConfiguration` toggle must both block fetches immediately
         /// when turned on and let them resume immediately when turned back off, with no
         /// editor restart.
-        #[tokio::test]
-        async fn test_did_change_configuration_offline_to_online_transition_resumes_fetching() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        #[test]
+        fn test_did_change_configuration_offline_to_online_transition_resumes_fetching() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let mut server = mockito::Server::new_async().await;
-            let url = format!("{}/api/data", server.url());
+                let mut server = mockito::Server::new_async().await;
+                let url = format!("{}/api/data", server.url());
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "network": { "offline": true } }),
-                })
-                .await;
-            assert!(backend.state.cache.is_offline());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "network": { "offline": true } }),
+                    })
+                    .await;
+                assert!(backend.state.cache.is_offline());
 
-            let blocked_mock = server
-                .mock("GET", "/api/data")
-                .with_status(200)
-                .with_body("must not be fetched")
-                .expect(0)
-                .create_async()
-                .await;
-            let result = backend.state.cache.get_cached(&url).await;
-            assert_matches!(result, Err(deps_core::DepsError::Offline { .. }));
-            blocked_mock.assert_async().await;
+                let blocked_mock = server
+                    .mock("GET", "/api/data")
+                    .with_status(200)
+                    .with_body("must not be fetched")
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let result = backend.state.cache.get_cached(&url).await;
+                assert_matches!(result, Err(deps_core::DepsError::Offline { .. }));
+                blocked_mock.assert_async().await;
 
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "network": { "offline": false } }),
-                })
-                .await;
-            assert!(!backend.state.cache.is_offline());
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "network": { "offline": false } }),
+                    })
+                    .await;
+                assert!(!backend.state.cache.is_offline());
 
-            let resumed_mock = server
-                .mock("GET", "/api/data")
-                .with_status(200)
-                .with_body("fetched after returning online")
-                .expect(1)
-                .create_async()
-                .await;
-            let result = backend.state.cache.get_cached(&url).await.unwrap();
-            assert_eq!(result.as_ref(), b"fetched after returning online");
-            resumed_mock.assert_async().await;
+                let resumed_mock = server
+                    .mock("GET", "/api/data")
+                    .with_status(200)
+                    .with_body("fetched after returning online")
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let result = backend.state.cache.get_cached(&url).await.unwrap();
+                assert_eq!(result.as_ref(), b"fetched after returning online");
+                resumed_mock.assert_async().await;
+            });
         }
 
         /// Issue #499: `cold_start.rate_limit_ms` was parsed into `DepsConfig` but
         /// never reached the live `ColdStartLimiter`, which always used the
         /// hardcoded 100ms interval it was constructed with. A live-reloaded,
         /// shorter interval must actually change rate-limiting behavior.
-        #[tokio::test]
-        async fn test_did_change_configuration_updates_cold_start_rate_limit() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+        #[test]
+        fn test_did_change_configuration_updates_cold_start_rate_limit() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/test.toml",
+                ));
 
-            assert!(backend.state.cold_start_limiter.allow_cold_start(&uri));
-            assert!(
-                !backend.state.cold_start_limiter.allow_cold_start(&uri),
-                "second immediate request blocked under the default 100ms interval"
-            );
+                assert!(backend.state.cold_start_limiter.allow_cold_start(&uri));
+                assert!(
+                    !backend.state.cold_start_limiter.allow_cold_start(&uri),
+                    "second immediate request blocked under the default 100ms interval"
+                );
 
-            // `rate_limit_ms: 0` disables rate limiting entirely (`elapsed < ZERO` is
-            // never true), so the assertion below is deterministic regardless of
-            // scheduling jitter — no sleep, unlike a short nonzero interval would need.
-            backend
-                .did_change_configuration(DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "cold_start": { "rate_limit_ms": 0 } }),
-                })
-                .await;
-            assert_eq!(backend.config.read().await.cold_start.rate_limit_ms, 0);
+                // `rate_limit_ms: 0` disables rate limiting entirely (`elapsed < ZERO` is
+                // never true), so the assertion below is deterministic regardless of
+                // scheduling jitter — no sleep, unlike a short nonzero interval would need.
+                backend
+                    .did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({ "cold_start": { "rate_limit_ms": 0 } }),
+                    })
+                    .await;
+                assert_eq!(backend.config.read().await.cold_start.rate_limit_ms, 0);
 
-            assert!(
-                backend.state.cold_start_limiter.allow_cold_start(&uri),
-                "rate_limit_ms: 0 should allow a cold start immediately, with no wait"
-            );
+                assert!(
+                    backend.state.cold_start_limiter.allow_cold_start(&uri),
+                    "rate_limit_ms: 0 should allow a cold start immediately, with no wait"
+                );
+            });
         }
 
         /// C1 regression: `did_change_configuration` makes a concurrent `config.write()`
@@ -6111,100 +6207,106 @@ let package = Package(
         /// the same value leaves the generation alone, and a payload without a `registries`
         /// section (replace-whole-config semantics) resets the setting to `Disabled`, which is a
         /// real change that bumps the generation and so drops memoized credentials.
-        #[tokio::test]
-        async fn test_apply_resolved_config_drives_the_keychain_handle_and_generation() {
-            use deps_core::policy_config::KeychainCredentials;
+        #[test]
+        fn test_apply_resolved_config_drives_the_keychain_handle_and_generation() {
+            deps_core::test_util::block_on_guarded(async {
+                use deps_core::policy_config::KeychainCredentials;
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let handle = Arc::clone(&backend.state.keychain_credentials);
-            let mut enabled = DepsConfig::default();
-            enabled.policy.registries.swift_keychain_credentials = KeychainCredentials::Enabled;
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let handle = Arc::clone(&backend.state.keychain_credentials);
+                let mut enabled = DepsConfig::default();
+                enabled.policy.registries.swift_keychain_credentials = KeychainCredentials::Enabled;
 
-            assert_eq!(handle.get(), KeychainCredentials::Disabled);
-            let initial = handle.generation();
-            backend.apply_resolved_config(ConfigSideEffects::from_config(
-                &enabled,
-                backend.state.private_registries(),
-            ));
-            assert_eq!(handle.get(), KeychainCredentials::Enabled);
-            let after_enable = handle.generation();
-            assert_ne!(after_enable, initial);
+                assert_eq!(handle.get(), KeychainCredentials::Disabled);
+                let initial = handle.generation();
+                backend.apply_resolved_config(ConfigSideEffects::from_config(
+                    &enabled,
+                    backend.state.private_registries(),
+                ));
+                assert_eq!(handle.get(), KeychainCredentials::Enabled);
+                let after_enable = handle.generation();
+                assert_ne!(after_enable, initial);
 
-            backend.apply_resolved_config(ConfigSideEffects::from_config(
-                &enabled,
-                backend.state.private_registries(),
-            ));
-            assert_eq!(handle.generation(), after_enable);
+                backend.apply_resolved_config(ConfigSideEffects::from_config(
+                    &enabled,
+                    backend.state.private_registries(),
+                ));
+                assert_eq!(handle.generation(), after_enable);
 
-            backend.apply_resolved_config(ConfigSideEffects::from_config(
-                &DepsConfig::default(),
-                backend.state.private_registries(),
-            ));
-            assert_eq!(handle.get(), KeychainCredentials::Disabled);
-            assert_ne!(handle.generation(), after_enable);
+                backend.apply_resolved_config(ConfigSideEffects::from_config(
+                    &DepsConfig::default(),
+                    backend.state.private_registries(),
+                ));
+                assert_eq!(handle.get(), KeychainCredentials::Disabled);
+                assert_ne!(handle.generation(), after_enable);
+            });
         }
 
         /// #2208: `cache.persistence` is applied live, and returning to the default restores the
         /// directory resolved at construction.
-        #[tokio::test]
-        async fn cache_persistence_setting_toggles_the_disk_tier() {
-            use deps_core::cache::PersistenceTarget;
-            use deps_core::net_policy::MapEnv;
-            use deps_core::policy_config::CachePersistence;
+        #[test]
+        fn cache_persistence_setting_toggles_the_disk_tier() {
+            deps_core::test_util::block_on_guarded(async {
+                use deps_core::cache::PersistenceTarget;
+                use deps_core::net_policy::MapEnv;
+                use deps_core::policy_config::CachePersistence;
 
-            let home = tempfile::tempdir().expect("temp home");
-            let path = home.path().display().to_string();
-            let env = MapEnv::new()
-                .with_var("HOME", &path)
-                .with_var("LOCALAPPDATA", &path);
-            let (service, _socket) = tower_lsp_server::LspService::build(|client| {
-                Backend::with_state(client, ServerState::from_env_source(&env))
-            })
-            .finish();
-            let backend = service.inner();
-            let disk = PersistenceTarget::from_config(CachePersistence::Disk, &env);
-            assert_eq!(backend.state.cache.persistence_target(), disk);
+                let home = tempfile::tempdir().expect("temp home");
+                let path = home.path().display().to_string();
+                let env = MapEnv::new()
+                    .with_var("HOME", &path)
+                    .with_var("LOCALAPPDATA", &path);
+                let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                    Backend::with_state(client, ServerState::from_env_source(&env))
+                })
+                .finish();
+                let backend = service.inner();
+                let disk = PersistenceTarget::from_config(CachePersistence::Disk, &env);
+                assert_eq!(backend.state.cache.persistence_target(), disk);
 
-            let mut memory = DepsConfig::default();
-            memory.policy.cache.persistence = CachePersistence::Memory;
-            for (config, expected) in [
-                (memory, PersistenceTarget::Memory),
-                (DepsConfig::default(), disk),
-            ] {
-                backend.apply_resolved_config(ConfigSideEffects::from_config(
-                    &config,
-                    backend.state.private_registries(),
-                ));
-                assert_eq!(backend.state.cache.persistence_target(), expected);
-            }
+                let mut memory = DepsConfig::default();
+                memory.policy.cache.persistence = CachePersistence::Memory;
+                for (config, expected) in [
+                    (memory, PersistenceTarget::Memory),
+                    (DepsConfig::default(), disk),
+                ] {
+                    backend.apply_resolved_config(ConfigSideEffects::from_config(
+                        &config,
+                        backend.state.private_registries(),
+                    ));
+                    assert_eq!(backend.state.cache.persistence_target(), expected);
+                }
+            });
         }
 
         /// #2208: `shutdown` waits for queued disk cache writes.
-        #[tokio::test]
-        async fn shutdown_flushes_the_disk_cache() {
-            use deps_core::net_policy::MapEnv;
+        #[test]
+        fn shutdown_flushes_the_disk_cache() {
+            deps_core::test_util::block_on_guarded(async {
+                use deps_core::net_policy::MapEnv;
 
-            let home = tempfile::tempdir().expect("temp home");
-            let path = home.path().display().to_string();
-            let env = MapEnv::new()
-                .with_var("HOME", &path)
-                .with_var("LOCALAPPDATA", &path);
-            let (service, _socket) = tower_lsp_server::LspService::build(|client| {
-                Backend::with_state(client, ServerState::from_env_source(&env))
-            })
-            .finish();
+                let home = tempfile::tempdir().expect("temp home");
+                let path = home.path().display().to_string();
+                let env = MapEnv::new()
+                    .with_var("HOME", &path)
+                    .with_var("LOCALAPPDATA", &path);
+                let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                    Backend::with_state(client, ServerState::from_env_source(&env))
+                })
+                .finish();
 
-            let output = deps_core::test_util::capture_tracing_output_async_at(
-                tracing::Level::DEBUG,
-                async {
-                    service.inner().shutdown().await.expect("shutdown");
-                },
-            )
-            .await;
+                let output = deps_core::test_util::capture_tracing_output_async_at(
+                    tracing::Level::DEBUG,
+                    async {
+                        service.inner().shutdown().await.expect("shutdown");
+                    },
+                )
+                .await;
 
-            assert!(output.contains("flushed the disk cache"), "{output}");
-            assert!(output.contains("Drained"), "{output}");
+                assert!(output.contains("flushed the disk cache"), "{output}");
+                assert!(output.contains("Drained"), "{output}");
+            });
         }
 
         /// Issue #592 S1 regression: two rapid `didChangeConfiguration` notifications, each
@@ -6371,23 +6473,25 @@ let package = Package(
             );
         }
 
-        #[tokio::test]
-        async fn test_execute_command_update_all_outdated_closed_document_no_op() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+        #[test]
+        fn test_execute_command_update_all_outdated_closed_document_no_op() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/test/Cargo.toml",
+                ));
 
-            // Pin the precondition the refusal actually depends on: no document at all.
-            assert!(backend.state.get_document(&uri).is_none());
+                // Pin the precondition the refusal actually depends on: no document at all.
+                assert!(backend.state.get_document(&uri).is_none());
 
-            let result = backend.execute_command(command_params(&uri)).await;
-            assert!(result.is_ok());
-            assert!(
-                backend.state.get_document(&uri).is_none(),
-                "a refused command must not create a document"
-            );
+                let result = backend.execute_command(command_params(&uri)).await;
+                assert!(result.is_ok());
+                assert!(
+                    backend.state.get_document(&uri).is_none(),
+                    "a refused command must not create a document"
+                );
+            });
         }
 
         #[test]
@@ -6534,143 +6638,148 @@ let package = Package(
         /// Unix-only: `deps_core::test_util::test_uri` prefixes a `C:` drive letter on
         /// Windows, which the `FILE://{path}` non-canonical spelling below does not
         /// account for — matches the adjacent chokepoint test's own platform gate.
-        #[tokio::test]
+        #[test]
         #[cfg(not(windows))]
-        async fn test_execute_command_update_all_outdated_canonicalizes_uri_before_lookup() {
-            let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
-            let non_canonical_uri: Uri =
-                format!("FILE://{}", canonical_url.path()).parse().unwrap();
-            assert_eq!(
-                crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
-                canonical_uri,
-                "test premise: both spellings must canonicalize to the same Uri"
-            );
-            assert_ne!(
-                canonical_uri, non_canonical_uri,
-                "test premise: the command-argument spelling must be non-canonical"
-            );
+        fn test_execute_command_update_all_outdated_canonicalizes_uri_before_lookup() {
+            deps_core::test_util::block_on_guarded(async {
+                let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
+                let non_canonical_uri: Uri =
+                    format!("FILE://{}", canonical_url.path()).parse().unwrap();
+                assert_eq!(
+                    crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
+                    canonical_uri,
+                    "test premise: both spellings must canonicalize to the same Uri"
+                );
+                assert_ne!(
+                    canonical_uri, non_canonical_uri,
+                    "test premise: the command-argument spelling must be non-canonical"
+                );
 
-            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+                let (service, mut socket) =
+                    tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &canonical_url)
-                .await
-                .unwrap();
-            let mut cached = HashMap::new();
-            cached.insert(
-                NormalizedName::for_test("serde"),
-                deps_core::PackageVersions::latest_only("1.2.0"),
-            );
-            // Pin the precondition this test actually exercises (impl-critic M2): without
-            // this, the test below cannot distinguish "applied a non-empty edit batch"
-            // from "refused for an unrelated reason" (both would fail the same
-            // `assert_eq!` on the message text, just with a less informative diff).
-            let empty_resolved = HashMap::new();
-            assert_eq!(
-                parse_result
-                    .collect_update_all_edits(
-                        &content,
-                        deps_core::VersionData::new(&cached, &empty_resolved),
-                        deps_core::FreshnessSettings::Disabled,
-                        deps_core::edit::UpdateScope::All,
-                    )
-                    .len(),
-                1,
-                "fixture must have exactly one outdated, safely-editable dependency for \
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &canonical_url)
+                    .await
+                    .unwrap();
+                let mut cached = HashMap::new();
+                cached.insert(
+                    NormalizedName::for_test("serde"),
+                    deps_core::PackageVersions::latest_only("1.2.0"),
+                );
+                // Pin the precondition this test actually exercises (impl-critic M2): without
+                // this, the test below cannot distinguish "applied a non-empty edit batch"
+                // from "refused for an unrelated reason" (both would fail the same
+                // `assert_eq!` on the message text, just with a less informative diff).
+                let empty_resolved = HashMap::new();
+                assert_eq!(
+                    parse_result
+                        .collect_update_all_edits(
+                            &content,
+                            deps_core::VersionData::new(&cached, &empty_resolved),
+                            deps_core::FreshnessSettings::Disabled,
+                            deps_core::edit::UpdateScope::All,
+                        )
+                        .len(),
+                    1,
+                    "fixture must have exactly one outdated, safely-editable dependency for \
                  this to test the apply-edit path, not the no-outdated-dependencies refusal"
-            );
+                );
 
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
-            doc_state.update_cached_versions(cached);
-            verify_latest(&mut doc_state, "serde", "1.2.0");
-            assert!(doc_state.is_ready_for_batch_update());
-            backend.state.update_document(canonical_uri, doc_state);
+                let mut doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                doc_state.set_version(Some(1));
+                doc_state.set_loaded();
+                doc_state.update_cached_versions(cached);
+                verify_latest(&mut doc_state, "serde", "1.2.0");
+                assert!(doc_state.is_ready_for_batch_update());
+                backend.state.update_document(canonical_uri, doc_state);
 
-            let result = backend
-                .execute_command(ExecuteCommandParams {
-                    command: commands::UPDATE_ALL_OUTDATED.to_string(),
-                    arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
-                    work_done_progress_params: Default::default(),
-                })
-                .await;
-            assert_eq!(
-                result,
-                Ok(None),
-                "execute_command must succeed and return no LSP response for this command"
-            );
+                let result = backend
+                    .execute_command(ExecuteCommandParams {
+                        command: commands::UPDATE_ALL_OUTDATED.to_string(),
+                        arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await;
+                assert_eq!(
+                    result,
+                    Ok(None),
+                    "execute_command must succeed and return no LSP response for this command"
+                );
 
-            let message = next_client_message(&mut socket).await;
-            assert_eq!(
-                show_message_text(&message),
-                "deps-lsp: failed to apply dependency updates",
-                "a non-canonical uri argument must resolve the document stored under its \
+                let message = next_client_message(&mut socket).await;
+                assert_eq!(
+                    show_message_text(&message),
+                    "deps-lsp: failed to apply dependency updates",
+                    "a non-canonical uri argument must resolve the document stored under its \
                  canonical form and reach the apply-edit path — the 'not ready' refusal \
                  would instead mean canonicalize_uri was skipped before the \
                  ServerState::documents lookup"
-            );
+                );
+            });
         }
 
         /// #2013: `did_close` sends its clearing `publishDiagnostics` to the canonical `Uri`
         /// the document was published under, not to the raw spelling the client closed it with.
         /// Reads the notification off `LspService`'s loopback `ClientSocket`.
-        #[tokio::test]
+        #[test]
         #[cfg(not(windows))]
-        async fn test_did_close_clears_diagnostics_on_the_canonical_uri() {
-            let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
-            let non_canonical_uri: Uri =
-                format!("FILE://{}", canonical_url.path()).parse().unwrap();
-            assert_eq!(
-                crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
-                canonical_uri,
-                "test premise: both spellings must canonicalize to the same Uri"
-            );
-            assert_ne!(
-                canonical_uri, non_canonical_uri,
-                "test premise: the close spelling must be non-canonical"
-            );
+        fn test_did_close_clears_diagnostics_on_the_canonical_uri() {
+            deps_core::test_util::block_on_guarded(async {
+                let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
+                let non_canonical_uri: Uri =
+                    format!("FILE://{}", canonical_url.path()).parse().unwrap();
+                assert_eq!(
+                    crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
+                    canonical_uri,
+                    "test premise: both spellings must canonicalize to the same Uri"
+                );
+                assert_ne!(
+                    canonical_uri, non_canonical_uri,
+                    "test premise: the close spelling must be non-canonical"
+                );
 
-            // `Client::publish_diagnostics` is gated on `State::Initialized`.
-            use tower::Service as _;
-            let (mut service, mut socket) =
-                tower_lsp_server::LspService::build(Backend::new).finish();
-            let init_request = tower_lsp_server::jsonrpc::Request::build("initialize")
-                .id(1_i64)
-                .params(serde_json::to_value(InitializeParams::default()).unwrap())
-                .finish();
-            let init_response = service.call(init_request).await.unwrap();
-            assert!(init_response.is_some_and(|response| response.is_ok()));
-            let backend = service.inner();
-            backend.state.update_document(
-                canonical_uri.clone(),
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new()),
-            );
+                // `Client::publish_diagnostics` is gated on `State::Initialized`.
+                use tower::Service as _;
+                let (mut service, mut socket) =
+                    tower_lsp_server::LspService::build(Backend::new).finish();
+                let init_request = tower_lsp_server::jsonrpc::Request::build("initialize")
+                    .id(1_i64)
+                    .params(serde_json::to_value(InitializeParams::default()).unwrap())
+                    .finish();
+                let init_response = service.call(init_request).await.unwrap();
+                assert!(init_response.is_some_and(|response| response.is_ok()));
+                let backend = service.inner();
+                backend.state.update_document(
+                    canonical_uri.clone(),
+                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new()),
+                );
 
-            backend
-                .did_close(tower_lsp_server::ls_types::DidCloseTextDocumentParams {
-                    text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
-                        uri: non_canonical_uri,
-                    },
-                })
-                .await;
+                backend
+                    .did_close(tower_lsp_server::ls_types::DidCloseTextDocumentParams {
+                        text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
+                            uri: non_canonical_uri,
+                        },
+                    })
+                    .await;
 
-            let message = next_client_message(&mut socket).await;
-            assert_eq!(message.method(), "textDocument/publishDiagnostics");
-            let params: tower_lsp_server::ls_types::PublishDiagnosticsParams =
-                serde_json::from_value(message.params().expect("params").clone()).unwrap();
-            assert_eq!(params.uri, canonical_uri);
-            assert!(params.diagnostics.is_empty());
+                let message = next_client_message(&mut socket).await;
+                assert_eq!(message.method(), "textDocument/publishDiagnostics");
+                let params: tower_lsp_server::ls_types::PublishDiagnosticsParams =
+                    serde_json::from_value(message.params().expect("params").clone()).unwrap();
+                assert_eq!(params.uri, canonical_uri);
+                assert!(params.diagnostics.is_empty());
+            });
         }
 
         /// A `didChange` landing while the edits are planned must abort the command: the plain
@@ -7071,214 +7180,225 @@ let package = Package(
                 .len()
         }
 
-        #[tokio::test]
-        async fn test_execute_command_pin_all_to_sha_closed_document_no_op() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.github/workflows/ci.yml",
-            ));
+        #[test]
+        fn test_execute_command_pin_all_to_sha_closed_document_no_op() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/repo/.github/workflows/ci.yml",
+                ));
 
-            assert!(backend.state.get_document(&uri).is_none());
+                assert!(backend.state.get_document(&uri).is_none());
 
-            let result = backend.execute_command(command_params(&uri)).await;
-            assert!(result.is_ok());
-            assert!(
-                backend.state.get_document(&uri).is_none(),
-                "a refused command must not create a document"
-            );
+                let result = backend.execute_command(command_params(&uri)).await;
+                assert!(result.is_ok());
+                assert!(
+                    backend.state.get_document(&uri).is_none(),
+                    "a refused command must not create a document"
+                );
+            });
         }
 
         /// Mirrors `execute_update_all_outdated`'s own
         /// `test_execute_command_update_all_outdated_loading_document_no_op`: the
         /// readiness-gate refusal branch (`!doc.is_ready_for_batch_update()`) had zero
         /// test coverage for this command before this test (tester finding).
-        #[tokio::test]
+        #[test]
         #[cfg(not(windows))]
-        async fn test_execute_command_pin_all_to_sha_loading_document_no_op() {
-            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.github/workflows/ci.yml",
-            ));
+        fn test_execute_command_pin_all_to_sha_loading_document_no_op() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, mut socket) =
+                    tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/repo/.github/workflows/ci.yml",
+                ));
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content.clone(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loading();
-            // Pin the precondition directly: this fixture must actually be "not ready"
-            // per the same predicate `execute_command` consults, not just assumed to be.
-            assert!(!doc_state.is_ready_for_batch_update());
-            backend.state.update_document(uri.clone(), doc_state);
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(
+                        &content,
+                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content.clone(),
+                    parse_result,
+                );
+                doc_state.set_version(Some(1));
+                doc_state.set_loading();
+                // Pin the precondition directly: this fixture must actually be "not ready"
+                // per the same predicate `execute_command` consults, not just assumed to be.
+                assert!(!doc_state.is_ready_for_batch_update());
+                backend.state.update_document(uri.clone(), doc_state);
 
-            let result = backend.execute_command(command_params(&uri)).await;
-            assert!(result.is_ok());
-            assert_eq!(
-                show_message_text(&next_client_message(&mut socket).await),
-                "deps-lsp: this document is not ready for SHA pinning"
-            );
-            assert_eq!(
-                backend.state.get_document(&uri).unwrap().content,
-                content,
-                "a refused command must not touch document content"
-            );
+                let result = backend.execute_command(command_params(&uri)).await;
+                assert!(result.is_ok());
+                assert_eq!(
+                    show_message_text(&next_client_message(&mut socket).await),
+                    "deps-lsp: this document is not ready for SHA pinning"
+                );
+                assert_eq!(
+                    backend.state.get_document(&uri).unwrap().content,
+                    content,
+                    "a refused command must not touch document content"
+                );
+            });
         }
 
         /// Mirrors `execute_update_all_outdated`'s own
         /// `test_execute_command_update_all_outdated_no_version_no_op` (tester finding).
-        #[tokio::test]
-        async fn test_execute_command_pin_all_to_sha_no_version_no_op() {
-            // `version: None` mirrors a document populated from disk after a missed
-            // didOpen (server restart/crash) — must be refused even though loaded and
-            // not `Loading`.
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.github/workflows/ci.yml",
-            ));
+        #[test]
+        fn test_execute_command_pin_all_to_sha_no_version_no_op() {
+            deps_core::test_util::block_on_guarded(async {
+                // `version: None` mirrors a document populated from disk after a missed
+                // didOpen (server restart/crash) — must be refused even though loaded and
+                // not `Loading`.
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/repo/.github/workflows/ci.yml",
+                ));
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            let content = "steps:\n  - uses: actions/checkout@v4\n";
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.set_loaded();
-            // `version` deliberately left as `None`.
-            assert!(!doc_state.is_ready_for_batch_update());
-            backend.state.update_document(uri.clone(), doc_state);
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                let content = "steps:\n  - uses: actions/checkout@v4\n";
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(
+                        content,
+                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.set_loaded();
+                // `version` deliberately left as `None`.
+                assert!(!doc_state.is_ready_for_batch_update());
+                backend.state.update_document(uri.clone(), doc_state);
 
-            let result = backend.execute_command(command_params(&uri)).await;
-            assert!(result.is_ok());
+                let result = backend.execute_command(command_params(&uri)).await;
+                assert!(result.is_ok());
+            });
         }
 
-        #[tokio::test]
-        async fn test_execute_command_pin_all_to_sha_no_resolvable_step_shows_info_message() {
-            // No `TagIndex` seeded: the one Tag-pinned step is a cache miss, so
-            // `collect_pin_all_to_sha_edits` returns empty and the command must be a
-            // no-op (informational message, not a warning/panic).
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.github/workflows/ci.yml",
-            ));
-            let content = "steps:\n  - uses: actions/checkout@v4\n";
+        #[test]
+        fn test_execute_command_pin_all_to_sha_no_resolvable_step_shows_info_message() {
+            deps_core::test_util::block_on_guarded(async {
+                // No `TagIndex` seeded: the one Tag-pinned step is a cache miss, so
+                // `collect_pin_all_to_sha_edits` returns empty and the command must be a
+                // no-op (informational message, not a warning/panic).
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/repo/.github/workflows/ci.yml",
+                ));
+                let content = "steps:\n  - uses: actions/checkout@v4\n";
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            // Pin the precondition the refusal actually depends on: a genuine `TagIndex`
-            // cache miss, not e.g. a wrong downcast or an empty method body.
-            assert_eq!(
-                gha_edit_count(parse_result.as_ref()),
-                0,
-                "fixture must have zero resolvable edits for this to test the no-op path"
-            );
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
-            backend.state.update_document(uri.clone(), doc_state);
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(
+                        content,
+                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                // Pin the precondition the refusal actually depends on: a genuine `TagIndex`
+                // cache miss, not e.g. a wrong downcast or an empty method body.
+                assert_eq!(
+                    gha_edit_count(parse_result.as_ref()),
+                    0,
+                    "fixture must have zero resolvable edits for this to test the no-op path"
+                );
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.set_version(Some(1));
+                doc_state.set_loaded();
+                backend.state.update_document(uri.clone(), doc_state);
 
-            let result = backend.execute_command(command_params(&uri)).await;
-            assert!(result.is_ok());
+                let result = backend.execute_command(command_params(&uri)).await;
+                assert!(result.is_ok());
+            });
         }
 
-        #[tokio::test]
-        async fn test_execute_command_pin_all_to_sha_applies_edit_for_resolvable_steps() {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.github/workflows/ci.yml",
-            ));
-            let content = "steps:\n\
+        #[test]
+        fn test_execute_command_pin_all_to_sha_applies_edit_for_resolvable_steps() {
+            deps_core::test_util::block_on_guarded(async {
+                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/repo/.github/workflows/ci.yml",
+                ));
+                let content = "steps:\n\
                  \x20 - uses: actions/checkout@v4\n\
                  \x20 - uses: actions/setup-node@v3\n";
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            seed_gha_tag_index(
-                ecosystem.as_ref(),
-                "actions/checkout",
-                "v4",
-                &"a".repeat(40),
-            );
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            // Pin the precondition this test actually exercises: exactly one of the two
-            // steps is resolvable (the other has no seeded `TagIndex` entry) — without
-            // this, the test below cannot distinguish "applied 1 edit" from "refused,
-            // showed an info message" (both return `Ok(None)`, critic S2).
-            assert_eq!(
-                gha_edit_count(parse_result.as_ref()),
-                1,
-                "fixture must have exactly one resolvable edit for this to test the \
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                seed_gha_tag_index(
+                    ecosystem.as_ref(),
+                    "actions/checkout",
+                    "v4",
+                    &"a".repeat(40),
+                );
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(
+                        content,
+                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                // Pin the precondition this test actually exercises: exactly one of the two
+                // steps is resolvable (the other has no seeded `TagIndex` entry) — without
+                // this, the test below cannot distinguish "applied 1 edit" from "refused,
+                // showed an info message" (both return `Ok(None)`, critic S2).
+                assert_eq!(
+                    gha_edit_count(parse_result.as_ref()),
+                    1,
+                    "fixture must have exactly one resolvable edit for this to test the \
                  apply-edit path, not the no-resolvable-step refusal"
-            );
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
-            backend.state.update_document(uri.clone(), doc_state);
+                );
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.set_version(Some(1));
+                doc_state.set_loaded();
+                backend.state.update_document(uri.clone(), doc_state);
 
-            // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
-            // (documented `apply_edit` behavior) — exercises the same not-a-panic
-            // apply-failure path `execute_update_all_outdated`'s own test covers,
-            // proving the command reaches (and survives) the apply step rather than
-            // being refused earlier.
-            let result = backend.execute_command(command_params(&uri)).await;
-            assert!(result.is_ok());
+                // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
+                // (documented `apply_edit` behavior) — exercises the same not-a-panic
+                // apply-failure path `execute_update_all_outdated`'s own test covers,
+                // proving the command reaches (and survives) the apply step rather than
+                // being refused earlier.
+                let result = backend.execute_command(command_params(&uri)).await;
+                assert!(result.is_ok());
+            });
         }
 
         /// #2211: same as the update-all case, for the command that had no re-check at all.
@@ -7349,79 +7469,83 @@ let package = Package(
         /// Unix-only: `deps_core::test_util::test_uri` prefixes a `C:` drive letter on
         /// Windows, which the `FILE://{path}` non-canonical spelling below does not
         /// account for — matches the adjacent chokepoint test's own platform gate.
-        #[tokio::test]
+        #[test]
         #[cfg(not(windows))]
-        async fn test_execute_command_pin_all_to_sha_canonicalizes_uri_before_lookup() {
-            let canonical_url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
-            let non_canonical_uri: Uri =
-                format!("FILE://{}", canonical_url.path()).parse().unwrap();
-            assert_eq!(
-                crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
-                canonical_uri,
-                "test premise: both spellings must canonicalize to the same Uri"
-            );
-            assert_ne!(
-                canonical_uri, non_canonical_uri,
-                "test premise: the command-argument spelling must be non-canonical"
-            );
+        fn test_execute_command_pin_all_to_sha_canonicalizes_uri_before_lookup() {
+            deps_core::test_util::block_on_guarded(async {
+                let canonical_url =
+                    deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
+                let non_canonical_uri: Uri =
+                    format!("FILE://{}", canonical_url.path()).parse().unwrap();
+                assert_eq!(
+                    crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
+                    canonical_uri,
+                    "test premise: both spellings must canonicalize to the same Uri"
+                );
+                assert_ne!(
+                    canonical_uri, non_canonical_uri,
+                    "test premise: the command-argument spelling must be non-canonical"
+                );
 
-            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let content = "steps:\n  - uses: actions/checkout@v4\n";
+                let (service, mut socket) =
+                    tower_lsp_server::LspService::build(Backend::new).finish();
+                let backend = service.inner();
+                let content = "steps:\n  - uses: actions/checkout@v4\n";
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            seed_gha_tag_index(
-                ecosystem.as_ref(),
-                "actions/checkout",
-                "v4",
-                &"a".repeat(40),
-            );
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(content, &canonical_url)
-                .await
-                .unwrap();
-            assert_eq!(
-                gha_edit_count(parse_result.as_ref()),
-                1,
-                "fixture must have exactly one resolvable edit for this to test the \
+                let ecosystem = backend
+                    .state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                seed_gha_tag_index(
+                    ecosystem.as_ref(),
+                    "actions/checkout",
+                    "v4",
+                    &"a".repeat(40),
+                );
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(content, &canonical_url)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    gha_edit_count(parse_result.as_ref()),
+                    1,
+                    "fixture must have exactly one resolvable edit for this to test the \
                  apply-edit path, not the no-resolvable-step refusal"
-            );
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GithubActions,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
-            backend.state.update_document(canonical_uri, doc_state);
+                );
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::GithubActions,
+                    content.to_string(),
+                    parse_result,
+                );
+                doc_state.set_version(Some(1));
+                doc_state.set_loaded();
+                backend.state.update_document(canonical_uri, doc_state);
 
-            let result = backend
-                .execute_command(ExecuteCommandParams {
-                    command: commands::PIN_ALL_TO_SHA.to_string(),
-                    arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
-                    work_done_progress_params: Default::default(),
-                })
-                .await;
-            assert_eq!(
-                result,
-                Ok(None),
-                "execute_command must succeed and return no LSP response for this command"
-            );
+                let result = backend
+                    .execute_command(ExecuteCommandParams {
+                        command: commands::PIN_ALL_TO_SHA.to_string(),
+                        arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await;
+                assert_eq!(
+                    result,
+                    Ok(None),
+                    "execute_command must succeed and return no LSP response for this command"
+                );
 
-            let message = next_client_message(&mut socket).await;
-            assert_eq!(
-                show_message_text(&message),
-                "deps-lsp: failed to apply SHA pins",
-                "a non-canonical uri argument must resolve the document stored under its \
+                let message = next_client_message(&mut socket).await;
+                assert_eq!(
+                    show_message_text(&message),
+                    "deps-lsp: failed to apply SHA pins",
+                    "a non-canonical uri argument must resolve the document stored under its \
                  canonical form and reach the apply-edit path — the 'not ready' refusal \
                  would instead mean canonicalize_uri was skipped before the \
                  ServerState::documents lookup"
-            );
+                );
+            });
         }
     }
 
@@ -7506,82 +7630,84 @@ let package = Package(
     /// downcast) reaches a non-GitHub-Actions ecosystem's own
     /// `collect_pin_all_to_sha_edits` override.
     #[cfg(feature = "gitlab-ci")]
-    #[tokio::test]
-    async fn test_execute_command_pin_all_to_sha_gitlab_ci_applies_edit_for_resolvable_tag_pin() {
-        use crate::document::DocumentState;
-        use deps_core::EcosystemId;
-        use std::sync::Arc;
+    #[test]
+    fn test_execute_command_pin_all_to_sha_gitlab_ci_applies_edit_for_resolvable_tag_pin() {
+        deps_core::test_util::block_on_guarded(async {
+            use crate::document::DocumentState;
+            use deps_core::EcosystemId;
+            use std::sync::Arc;
 
-        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-        let backend = service.inner();
-        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-            "/repo/.gitlab-ci.yml",
-        ));
-        let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.gitlab-ci.yml",
+            ));
+            let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
 
-        let ecosystem = backend
-            .state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::GitlabCi)
-            .unwrap();
-        let registry = ecosystem.registry();
-        let gitlab_registry = registry
-            .as_any()
-            .downcast_ref::<deps_gitlab_ci::GitlabCiRegistry>()
-            .expect("gitlab-ci ecosystem must back onto a GitlabCiRegistry");
-        let parse_result = Arc::clone(&ecosystem)
-            .parse_manifest(
-                content,
-                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-            )
-            .await
-            .unwrap();
-        let name = deps_core::ParseResult::dependencies(parse_result.as_ref())[0]
-            .name()
-            .clone();
-        let index = deps_core::lsp_helpers::TagIndex::from_tags([(
-            "v1.0.0",
-            &deps_core::lsp_helpers::CommitSha::parse(&"a".repeat(40)).unwrap(),
-        )]);
-        gitlab_registry
-            .tag_index()
-            .insert((deps_gitlab_ci::EndpointKind::Tags, name), Arc::new(index));
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GitlabCi)
+                .unwrap();
+            let registry = ecosystem.registry();
+            let gitlab_registry = registry
+                .as_any()
+                .downcast_ref::<deps_gitlab_ci::GitlabCiRegistry>()
+                .expect("gitlab-ci ecosystem must back onto a GitlabCiRegistry");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            let name = deps_core::ParseResult::dependencies(parse_result.as_ref())[0]
+                .name()
+                .clone();
+            let index = deps_core::lsp_helpers::TagIndex::from_tags([(
+                "v1.0.0",
+                &deps_core::lsp_helpers::CommitSha::parse(&"a".repeat(40)).unwrap(),
+            )]);
+            gitlab_registry
+                .tag_index()
+                .insert((deps_gitlab_ci::EndpointKind::Tags, name), Arc::new(index));
 
-        // S4 (impl-critic re-review): pin the precondition this test actually depends on —
-        // an empty-edit run also returns `Ok`, so without this the test cannot prove the
-        // generic dispatch actually reached GitLab CI's `collect_pin_all_to_sha_edits`
-        // override, only that *some* no-op-or-not path completed without erroring.
-        let empty_cached = std::collections::HashMap::new();
-        let empty_resolved = std::collections::HashMap::new();
-        let versions = deps_core::VersionData::new(&empty_cached, &empty_resolved);
-        assert_eq!(
-            parse_result.collect_pin_all_to_sha_edits(versions).len(),
-            1,
-            "fixture must have exactly one resolvable edit for this to test the \
+            // S4 (impl-critic re-review): pin the precondition this test actually depends on —
+            // an empty-edit run also returns `Ok`, so without this the test cannot prove the
+            // generic dispatch actually reached GitLab CI's `collect_pin_all_to_sha_edits`
+            // override, only that *some* no-op-or-not path completed without erroring.
+            let empty_cached = std::collections::HashMap::new();
+            let empty_resolved = std::collections::HashMap::new();
+            let versions = deps_core::VersionData::new(&empty_cached, &empty_resolved);
+            assert_eq!(
+                parse_result.collect_pin_all_to_sha_edits(versions).len(),
+                1,
+                "fixture must have exactly one resolvable edit for this to test the \
              apply-edit path, not an empty-edits no-op"
-        );
+            );
 
-        let mut doc_state = DocumentState::new_from_parse_result(
-            EcosystemId::GitlabCi,
-            content.to_string(),
-            parse_result,
-        );
-        doc_state.set_version(Some(1));
-        doc_state.set_loaded();
-        backend.state.update_document(uri.clone(), doc_state);
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GitlabCi,
+                content.to_string(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            backend.state.update_document(uri.clone(), doc_state);
 
-        // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
-        // (documented `apply_edit` behavior) — exercises the same not-a-panic
-        // apply-failure path the GitHub Actions equivalent covers, proving the command
-        // reaches (and survives) the apply step for a non-GitHub-Actions ecosystem too.
-        let result = backend
-            .execute_command(ExecuteCommandParams {
-                command: commands::PIN_ALL_TO_SHA.to_string(),
-                arguments: vec![serde_json::json!({ "uri": uri.as_str() })],
-                work_done_progress_params: Default::default(),
-            })
-            .await;
-        assert!(result.is_ok());
+            // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
+            // (documented `apply_edit` behavior) — exercises the same not-a-panic
+            // apply-failure path the GitHub Actions equivalent covers, proving the command
+            // reaches (and survives) the apply step for a non-GitHub-Actions ecosystem too.
+            let result = backend
+                .execute_command(ExecuteCommandParams {
+                    command: commands::PIN_ALL_TO_SHA.to_string(),
+                    arguments: vec![serde_json::json!({ "uri": uri.as_str() })],
+                    work_done_progress_params: Default::default(),
+                })
+                .await;
+            assert!(result.is_ok());
+        });
     }
 
     /// Issue #808 (critic S1 follow-up): the `window/showMessage` warning for a rejected

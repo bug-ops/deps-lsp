@@ -151,6 +151,49 @@ fn flag_overrides_the_configured_persistence() {
     }
 }
 
+/// Spec 062 FR-013 / SC-004: against a partially-warm cache, `--offline` answers the warm
+/// entry from disk and makes no request for the cold dependency, which gets no per-dependency
+/// finding (#1884) while the run-wide offline notice is reported. The registry is unreachable
+/// by construction: the cold crate has no cache entry and offline mode blocks the send.
+#[test]
+fn offline_check_with_a_partially_warm_cache_answers_warm_and_leaves_cold_without_a_finding() {
+    let root = seeded_project();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.0\"\nanyhow = \"1.0.0\"\n",
+    )
+    .expect("manifest");
+
+    let output = check(root.path(), &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(read_the_disk_cache(&output), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json report");
+    let findings = report["findings"].as_array().expect("findings array");
+    let for_dependency = |name: &str| {
+        findings
+            .iter()
+            .filter(|f| f["dependency_name"] == name)
+            .map(|f| f["message"].as_str().expect("message").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        for_dependency("serde").iter().any(|m| m.contains("7.7.7")),
+        "{stdout}"
+    );
+    assert!(
+        for_dependency("anyhow").is_empty(),
+        "an offline cache miss is not a per-dependency finding (#1884): {stdout}"
+    );
+    assert!(
+        findings.iter().any(|f| f["category"] == "other"
+            && f["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("is offline"))),
+        "the run-wide offline notice must be present: {stdout}"
+    );
+}
+
 /// Both commands wait for queued cache writes before the process ends.
 #[test]
 fn check_and_update_flush_the_disk_cache_before_exit() {

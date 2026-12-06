@@ -20,9 +20,10 @@ related:
 > `deps_core::net_policy` and the unit tests by name; CHANGELOG #516; playbook `pypi.md` records the
 > cycle-026 live run). Evolved without changing intent: `PypiIndexUrl`/`IndexUrlError`/`InvalidEntry`
 > live in `deps-core::net_policy`, `register_chain` is now `register_alternate`, `test-util` forwards
-> `deps-core/test-util`. Left open: the PEP 503 HTML fallback itself is missing (T007/T010: `deps-pypi` only parses the PEP 691 JSON response via `parse_simple_api_catalog`; FR-004's HTML negotiation is not implemented, not merely untested), the hover/diagnostic render test for `AlternateRegistry` (T008), the case-(b) second-dependency cross-check (T010),
-> `ECOSYSTEM_GUIDE.md` (T014, file no longer exists; docs moved to `book/`), `coverage.md` row and
-> `regressions.md` manifest (T014, not found), and claims with no retained evidence: unchanged
+> `deps-core/test-util`. Since resolved (#2343/#2344): the PEP 503 HTML fallback for the alternate tier (T007/T010), the
+> `AlternateRegistry` hover/diagnostic render test (T008) and the case-(b) cross-check (T010). Left open:
+> `coverage.md` row and `regressions.md` manifest (T014, `.local/` knowledge base, out of repo scope),
+> and claims with no retained evidence: unchanged
 > existing tests/pass-count (T003, T004, T012), manual hover baseline (T012), session log review (T015).
 
 > [!info] References
@@ -395,8 +396,11 @@ work, including the corrected failure taxonomy (S5) that distinguishes
       terminal (`Ok(None)`), not a trigger to search further hops
 - [x] `AlternateRegistry` with no registered `alternate_client` returns
       `PackageNotFound { registry: "alternate registry (not registered)" }`
-- [ ] Every hop reuses FR-004's existing PEP 691-then-PEP 503 content
-      negotiation unchanged
+- [x] Every hop applies FR-004's PEP 691-then-PEP 503 content negotiation: the alternate tier
+      sends `Accept: application/vnd.pypi.simple.v1+json, text/html;q=0.1` and builds the catalog
+      from the body format; the public tier stays JSON-only
+      (`registry::tests::test_alternate_index_html_fallback_resolves_versions_and_yank`,
+      `test_public_index_html_body_is_not_parsed`)
 **Dependencies**: T006
 **Files**: `crates/deps-pypi/src/registry.rs`
 **Complexity**: high
@@ -443,8 +447,10 @@ successfully-routed private-index dependency.
       `Registry | AlternateRegistry { .. }`, mirroring `NpmFormatter` exactly
 - [x] `CustomRegistry` continues to fall through to the default
       (`is_version_resolvable() == false`) — no separate override needed
-- [ ] Hover/diagnostics/completion tests confirm an `AlternateRegistry`
+- [x] Hover/diagnostics/completion tests confirm an `AlternateRegistry`
       dependency renders identically in shape to a `Registry` one
+      (`ecosystem::tests::lsp_tests::test_alternate_registry_hover_and_diagnostics_match_registry_shape`,
+      `test_complete_versions_alternate_registry_routes_through_chain`)
 - [x] Document the M1 cosmetic limitation (a plain dependency in an
       extras-only file loses its pypi.org hover link even when it actually
       resolves via the implicit public fallback) as a code comment near the
@@ -548,7 +554,7 @@ failure taxonomy, and the S6 gating fix, per the Registry Integration Gate.
       that error, extras/public are **not** queried; primary returns 404 →
       falls through; primary returns 200+empty listing → falls through
       identically to 404 (S5)
-- [ ] **Case (b) transport failure (N4, second critic pass)**: no explicit
+- [x] **Case (b) transport failure (N4, second critic pass)**: no explicit
       primary, sole declared extra times out/errors → chain terminates with
       a *distinguishable* diagnostic (not a generic fetch error), the
       implicit public fallback is **not** queried, and — cross-checked
@@ -556,8 +562,11 @@ failure taxonomy, and the S6 gating fix, per the Registry Integration Gate.
       the private feed — that ordinary dependency **also** fails to resolve
       in this scenario (confirming N4's confirmed trade-off is real, not
       accidentally scoped to only the affected package)
-- [ ] Alternate index returning PEP 503 HTML (not PEP 691 JSON) parses
-      correctly via the existing HTML-fallback path (FR-004)
+      (`registry::tests::test_case_b_transport_failure_halts_every_dependency_without_public_fallback`)
+- [x] Alternate index returning PEP 503 HTML (not PEP 691 JSON) parses
+      correctly via the HTML-fallback path (FR-004): `registry::tests::test_alternate_index_html_fallback_resolves_versions_and_yank`
+      (mockito, versions and `data-yanked`), `test_alternate_index_non_index_html_halts_without_public_fallback` (HTML with no matching release file and no PEP 629 `repository-version` meta tag halts the chain, FR-005(c); with the meta tag an empty listing continues, covered by `simple_html::tests`),
+      `simple_html::tests`, and end to end `crates/deps-cli/tests/pypi_alternate_html_cli.rs`
 - [x] `search`/`warm_search_index`/`get_package_metadata` issue zero requests
       on a `WorkspaceDeclared`-tier client (cross-check with T008's unit test
       — this is the integration-level confirmation)
@@ -601,13 +610,14 @@ user-visible/security-relevant behaviors a reader would otherwise not expect.
 **Acceptance criteria**:
 - [x] `CHANGELOG.md` `[Unreleased]` entry added (one line, PR link added once
       known)
-- [ ] `ECOSYSTEM_GUIDE.md` updated to describe PyPI private-index support,
-      including the FR-005(a)/(b) ordering rule in plain language and the M1
-      hover-link limitation
-- [ ] `.local/testing/coverage.md` PyPI row updated
+- [x] PyPI private-index support is documented, including the FR-005(a)/(b) ordering rule in
+      plain language and the M1 hover-link limitation (superseded, #2345: `ECOSYSTEM_GUIDE.md` no
+      longer exists; the content lives in `book/src/ecosystems/pypi.md`, "Custom/Private Indexes")
+- [ ] `.local/testing/coverage.md` PyPI row updated (out of repo scope: `.local/` is gitignored and
+      maintained outside the repo by the lead, #2345)
 - [x] `.local/testing/playbooks/pypi.md` created (if absent) or updated with
       private-index test positions
-- [ ] `.local/testing/regressions.md` gets the minimal reproduction manifest
+- [ ] `.local/testing/regressions.md` (out of repo scope, see above) gets the minimal reproduction manifest
       for the #248-class regression this feature must not reintroduce, plus
       a manifest reproducing the C3 name-disclosure scenario this revision
       fixed (extras-only file, package present on both extra and public)

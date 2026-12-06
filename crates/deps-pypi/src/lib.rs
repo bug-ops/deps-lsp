@@ -121,6 +121,7 @@ pub mod parser;
 pub mod registry;
 mod requirement;
 mod search;
+mod simple_html;
 /// Domain types for PyPI dependencies (parsed manifest entries, PyPI JSON API versions).
 pub mod types;
 

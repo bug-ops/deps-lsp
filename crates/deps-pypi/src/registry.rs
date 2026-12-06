@@ -11,6 +11,7 @@
 
 use crate::config::{PypiIndexUrl, ResolvedChain};
 use crate::requirement::parse_requirement;
+use crate::simple_html::{self, SimpleFormat};
 use crate::types::{Pep792Status, PypiPackage, PypiVersion};
 use dashmap::DashMap;
 use deps_core::parser::DependencySource;
@@ -53,6 +54,9 @@ pub(crate) fn is_public_registry_url(url: &crate::config::PypiIndexUrl) -> bool 
 /// Shared with `crate::search`, which requests the same representation for the
 /// full project index.
 pub(crate) const SIMPLE_API_ACCEPT: &str = "application/vnd.pypi.simple.v1+json";
+
+/// `Accept` for alternate indexes: PEP 691 JSON preferred, PEP 503 HTML tolerated (FR-004).
+const ALTERNATE_SIMPLE_API_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, text/html;q=0.1";
 
 /// Display name for PyPI used in not-found and API-response error messages.
 pub const REGISTRY: &str = "PyPI";
@@ -492,7 +496,10 @@ impl PypiRegistry {
             return Err(DepsError::not_found_locally(name, REGISTRY));
         }
         let url = simple_api_url(&self.simple_base, &normalized);
-        let headers = [RequestHeader::Accept(SIMPLE_API_ACCEPT)];
+        let headers = [RequestHeader::Accept(match self.tier {
+            PypiRegistryTier::Public => SIMPLE_API_ACCEPT,
+            PypiRegistryTier::WorkspaceDeclared => ALTERNATE_SIMPLE_API_ACCEPT,
+        })];
         let data = match self.tier {
             PypiRegistryTier::Public => self.cache.get_cached_with_headers(&url, &headers).await,
             PypiRegistryTier::WorkspaceDeclared => {
@@ -503,7 +510,13 @@ impl PypiRegistry {
         }
         .map_err(|e| not_found_or(e, name))?;
 
-        parse_simple_api_catalog(name, &data)
+        match (self.tier, SimpleFormat::sniff(&data)) {
+            (PypiRegistryTier::WorkspaceDeclared, SimpleFormat::Html) => {
+                parse_simple_html_catalog(name, &data)
+                    .map_or_else(|| parse_simple_api_catalog(name, &data), Ok)
+            }
+            _ => parse_simple_api_catalog(name, &data),
+        }
     }
 
     /// Fetches all versions for a package from PyPI's Simple API (PEP 691).
@@ -1254,7 +1267,49 @@ fn parse_simple_api_catalog(package_name: &str, data: &[u8]) -> Result<ParsedSim
             registry: REGISTRY,
             source: e.into_serde_json(),
         })?;
+    Ok(catalog_from_response(package_name, response))
+}
 
+/// Builds the catalog from a PEP 503 HTML project page served by an alternate index.
+///
+/// The page carries no version list, so versions are derived from the release filenames.
+/// The page counts as an index listing only on a positive signal: at least one anchor whose
+/// filename is a release of `package_name`, or the PEP 629 `pypi:repository-version` meta tag
+/// (a genuinely empty listing). Otherwise (an SSO sign-in page, an unauthenticated 203, a
+/// landing page) this returns `None` and the caller treats the body as the terminal parse
+/// failure a non-JSON body always was, so the chain halts instead of falling through to a
+/// less-trusted index (spec 033 FR-005(c), NFR-003(2)).
+fn parse_simple_html_catalog(package_name: &str, data: &[u8]) -> Option<ParsedSimpleApi> {
+    let normalized_name = crate::name::normalize(package_name);
+    let files = simple_html::parse_anchors(data);
+    let mut seen = std::collections::HashSet::new();
+    let versions = files
+        .iter()
+        .filter_map(|f| parse_version_from_filename(&f.filename, &normalized_name))
+        .filter(|v| seen.insert(*v))
+        .map(str::to_owned)
+        .collect();
+    let files = files
+        .into_iter()
+        .map(|f| SimpleFile {
+            filename: f.filename,
+            yanked: Yanked::Flag(f.yanked),
+            upload_time: None,
+        })
+        .collect();
+    let catalog = catalog_from_response(
+        package_name,
+        SimpleApiResponse {
+            versions,
+            files,
+            project_status: None,
+        },
+    );
+    (!catalog.versions.is_empty() || simple_html::declares_repository_version(data))
+        .then_some(catalog)
+}
+
+fn catalog_from_response(package_name: &str, response: SimpleApiResponse) -> ParsedSimpleApi {
     let normalized_name = crate::name::normalize(package_name);
     let metadata_map =
         build_version_metadata(&response.files, &response.versions, &normalized_name);
@@ -1286,11 +1341,11 @@ fn parse_simple_api_catalog(package_name: &str, data: &[u8]) -> Result<ParsedSim
 
     versions_with_parsed.sort_by(|a, b| b.1.cmp(&a.1));
 
-    Ok(ParsedSimpleApi {
+    ParsedSimpleApi {
         versions: versions_with_parsed.into_iter().map(|(v, _)| v).collect(),
         quarantine,
         deprecation,
-    })
+    }
 }
 
 /// Parse the version list from a PyPI Simple API (PEP 691) JSON response.
@@ -2884,6 +2939,76 @@ mod tests {
         hop0_mock.assert_async().await;
     }
 
+    /// Spec 033 case (b) (N4, second critic pass): a sole declared extra that errors halts the
+    /// chain with the distinguishable halted diagnostic, the implicit public fallback is never
+    /// queried, and a second, unrelated dependency in the same file fails to resolve too —
+    /// the confirmed trade-off applies file-wide, not only to the private package.
+    #[tokio::test]
+    async fn test_case_b_transport_failure_halts_every_dependency_without_public_fallback() {
+        use deps_core::PackageName;
+
+        let mut extra_server = mockito::Server::new_async().await;
+        let extra_mock = extra_server
+            .mock("GET", mockito::Matcher::Regex("^/simple/.+/$".into()))
+            .with_status(503)
+            .expect(2)
+            .create_async()
+            .await;
+        let mut public_server = mockito::Server::new_async().await;
+        let public_mock = public_server
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let root = Arc::new(PypiRegistry::with_public_base_for_test(
+            Arc::clone(&cache),
+            format!("{}/simple", public_server.url()),
+        ));
+        let chain = crate::config::ResolvedChain {
+            key: "case-b-transport".to_string(),
+            key_shape: deps_core::registry::KeyShape::Opaque,
+            hops: vec![index_url(&format!("{}/simple", extra_server.url()))],
+            implicit_public_fallback: true,
+        };
+        PypiRegistry::register_alternate(&root, &chain);
+        let source = DependencySource::AlternateRegistry {
+            index: chain.key.clone(),
+            mirrors_public_registry: false,
+        };
+
+        for name in ["private-pkg", "requests"] {
+            let err = deps_core::Registry::fetch_versions(
+                root.as_ref(),
+                deps_core::VersionQuery {
+                    name: &PackageName::new(name),
+                    source: &source,
+                    freshness: deps_core::FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                },
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+            assert_matches!(err, DepsError::ChainResolutionHalted, "{name}: {err:?}");
+            assert_eq!(
+                err.fetch_failure(),
+                deps_core::error::FetchFailure::Actionable(
+                    "index unreachable — resolution halted, not falling back to a less-trusted \
+                     index"
+                        .to_string()
+                ),
+                "{name}"
+            );
+        }
+
+        extra_mock.assert_async().await;
+        public_mock.assert_async().await;
+    }
+
     /// Zero-hop `ResolvedChain::hops` (defensive — `PypiIndexConfig` never actually produces
     /// one) is a no-op registration, not a panic.
     #[test]
@@ -3488,5 +3613,192 @@ mod tests {
         let err = client.get_package_metadata("flask").await.unwrap_err();
         assert_matches!(err, DepsError::PackageNotFound { .. });
         mock.assert_async().await;
+    }
+
+    const HTML_LISTING: &str = r#"<!DOCTYPE html><html><body>
+<a href="../../packages/mypkg-1.0.0.tar.gz#sha256=aa" data-requires-python="&gt;=3.8">mypkg-1.0.0.tar.gz</a>
+<a href="../../packages/mypkg-1.1.0-py3-none-any.whl" data-yanked="broken">mypkg-1.1.0-py3-none-any.whl</a>
+<a href="../../packages/mypkg-1.1.0.tar.gz">mypkg-1.1.0.tar.gz</a>
+<a href="../../packages/mypkg-weird.txt">mypkg-weird.txt</a>
+</body></html>"#;
+
+    async fn fetch_alternate(
+        server: &mockito::ServerGuard,
+        key: &str,
+    ) -> deps_core::Result<Vec<Box<dyn deps_core::Version>>> {
+        use deps_core::PackageName;
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let root = Arc::new(PypiRegistry::new(Arc::clone(&cache)));
+        let chain = crate::config::ResolvedChain {
+            key: key.to_string(),
+            key_shape: deps_core::registry::KeyShape::Opaque,
+            hops: vec![index_url(&format!("{}/simple", server.url()))],
+            implicit_public_fallback: false,
+        };
+        PypiRegistry::register_alternate(&root, &chain);
+        let source = DependencySource::AlternateRegistry {
+            index: chain.key.clone(),
+            mirrors_public_registry: false,
+        };
+        deps_core::Registry::fetch_versions(
+            root.as_ref(),
+            deps_core::VersionQuery {
+                name: &PackageName::new("mypkg"),
+                source: &source,
+                freshness: deps_core::FreshnessSettings::default(),
+                demand: deps_core::PublishTimeDemand::NotRequired,
+                deadline: None,
+            },
+        )
+        .await
+    }
+
+    /// T010 (spec 033 FR-004): an alternate index answering only PEP 503 HTML resolves.
+    #[tokio::test]
+    async fn test_alternate_index_html_fallback_resolves_versions_and_yank() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/simple/mypkg/")
+            .match_header("accept", mockito::Matcher::Regex("text/html".into()))
+            .with_status(200)
+            .with_header("content-type", "text/html")
+            .with_body(HTML_LISTING)
+            .create_async()
+            .await;
+
+        let versions = fetch_alternate(&server, "html-fallback").await.unwrap();
+        mock.assert_async().await;
+
+        let seen: Vec<(String, bool)> = versions
+            .iter()
+            .map(|v| {
+                (
+                    v.version_string().to_string(),
+                    v.removal_status() == deps_core::RemovalStatus::Yanked,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![("1.1.0".to_owned(), true), ("1.0.0".to_owned(), false)]
+        );
+    }
+
+    const SIGN_IN_PAGE: &str = r#"<!DOCTYPE html><html><body>
+<form action="/login"><input name="user"></form>
+<a href="/forgot-password">Forgot password?</a> <a href="https://example.com/help">Help</a>
+</body></html>"#;
+    const SIGN_IN_PAGE_MARKER_IN_CONTENT: &str = r#"<html><head><meta name="description" content="pypi:repository-version"></head><body>Sign in</body></html>"#;
+    const SIGN_IN_PAGE_MARKER_IN_ATTRIBUTE: &str = r#"<html><body><a title='<meta name="pypi:repository-version">' href="/login">Sign in</a></body></html>"#;
+
+    /// FR-005(c)/NFR-003(2): a 200 or 203 HTML page that is not an index listing (SSO sign-in,
+    /// unauthenticated landing page) halts the chain; the implicit public hop is never queried.
+    #[tokio::test]
+    async fn test_alternate_index_non_index_html_halts_without_public_fallback() {
+        use deps_core::PackageName;
+
+        for (status, page) in [
+            (200, SIGN_IN_PAGE),
+            (203, SIGN_IN_PAGE),
+            (200, SIGN_IN_PAGE_MARKER_IN_CONTENT),
+            (200, SIGN_IN_PAGE_MARKER_IN_ATTRIBUTE),
+        ] {
+            let mut extra_server = mockito::Server::new_async().await;
+            let extra_mock = extra_server
+                .mock("GET", "/simple/corp-secret-pkg/")
+                .with_status(status)
+                .with_header("content-type", "text/html; charset=utf-8")
+                .with_body(page)
+                .create_async()
+                .await;
+            let mut public_server = mockito::Server::new_async().await;
+            let public_mock = public_server
+                .mock("GET", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+
+            let cache = Arc::new(HttpCache::new());
+            cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+            let root = Arc::new(PypiRegistry::with_public_base_for_test(
+                Arc::clone(&cache),
+                format!("{}/simple", public_server.url()),
+            ));
+            let chain = crate::config::ResolvedChain {
+                key: format!("signin-{status}-{}", page.len()),
+                key_shape: deps_core::registry::KeyShape::Opaque,
+                hops: vec![index_url(&format!("{}/simple", extra_server.url()))],
+                implicit_public_fallback: true,
+            };
+            PypiRegistry::register_alternate(&root, &chain);
+            let source = DependencySource::AlternateRegistry {
+                index: chain.key.clone(),
+                mirrors_public_registry: false,
+            };
+
+            let err = deps_core::Registry::fetch_versions(
+                root.as_ref(),
+                deps_core::VersionQuery {
+                    name: &PackageName::new("corp-secret-pkg"),
+                    source: &source,
+                    freshness: deps_core::FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline: None,
+                },
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+
+            assert_matches!(err, DepsError::ChainResolutionHalted, "{status}: {err:?}");
+            extra_mock.assert_async().await;
+            public_mock.assert_async().await;
+        }
+    }
+
+    /// A page that declares itself a Simple Repository page (PEP 629 meta) but lists no files
+    /// is a valid empty listing: the chain falls through as for an empty JSON listing.
+    #[test]
+    fn test_parse_simple_html_catalog_meta_tag_without_anchors_is_empty_listing() {
+        let page = br#"<!DOCTYPE html><html><head><meta name="pypi:repository-version" content="1.0"></head><body><h1>Links for mypkg</h1></body></html>"#;
+        let catalog = parse_simple_html_catalog("mypkg", page).expect("positive signal");
+        assert!(catalog.versions.is_empty());
+        assert!(parse_simple_html_catalog("mypkg", b"<html><body>Sign in</body></html>").is_none());
+    }
+
+    /// The public-PyPI path stays JSON-only: an HTML body is an API-response error there.
+    #[tokio::test]
+    async fn test_public_index_html_body_is_not_parsed() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/simple/mypkg/")
+            .with_status(200)
+            .with_header("content-type", "text/html")
+            .with_body(HTML_LISTING)
+            .create_async()
+            .await;
+        let registry = PypiRegistry::with_public_base_for_test(
+            Arc::new(HttpCache::new()),
+            format!("{}/simple", server.url()),
+        );
+        let err = registry.get_versions("mypkg").await.unwrap_err();
+        assert_matches!(err, DepsError::ApiResponse { .. });
+    }
+
+    /// Wire-to-catalog check of the HTML path without a server: filename-derived versions are
+    /// deduplicated and odd filenames are skipped.
+    #[test]
+    fn test_parse_simple_html_catalog_dedupes_and_skips_odd_filenames() {
+        let catalog = parse_simple_html_catalog("MyPkg", HTML_LISTING.as_bytes()).expect("listing");
+        let seen: Vec<(String, bool)> = catalog
+            .versions
+            .iter()
+            .map(|v| (v.version.to_string(), v.yanked))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![("1.1.0".to_owned(), true), ("1.0.0".to_owned(), false)]
+        );
     }
 }

@@ -1344,6 +1344,7 @@ mod tests {
 
     #[test]
     fn test_manifest_entries_become_catalog_entry_dependencies() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "catalog:\n  react: ^16.0.0\ncatalogs:\n  legacy:\n    left-pad: ^1.0.0\n";
         let result = manifest(content);
         assert_eq!(result.dependencies.len(), 2);
@@ -1370,6 +1371,7 @@ mod tests {
 
     #[test]
     fn test_manifest_non_registry_specifiers_are_classified_not_treated_as_registry() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content =
             "catalog:\n  a: npm:preact@^10\n  b: file:../b\n  c: github:o/r\n  d: ^1.0.0\n";
         let result = manifest(content);
@@ -1394,6 +1396,7 @@ mod tests {
 
     #[test]
     fn test_manifest_duplicate_default_reports_key_range() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "catalog:\n  react: ^18.0.0\ncatalogs:\n  default:\n    vue: ^3.0.0\n";
         let result = manifest(content);
         assert_eq!(result.dependencies.len(), 2);
@@ -1422,6 +1425,7 @@ mod tests {
 
     #[test]
     fn test_manifest_dependency_cap_truncates_with_notice() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let mut content = String::from("catalog:\n");
         for i in 0..=deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
             content.push_str(&format!("  p{i}: ^1.0.0\n"));
@@ -1468,6 +1472,7 @@ mod tests {
 
     #[test]
     fn test_empty_entry_is_a_dependency_with_no_requirement_and_a_completion_range() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "catalog:\n  lodash: \n";
         let result = manifest(content);
         assert_eq!(result.dependencies.len(), 1);
@@ -1551,6 +1556,7 @@ mod tests {
 
     #[test]
     fn test_seven_megabyte_file_of_padding_still_parses() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let mut content = String::from("catalog:\n  react: ^18.0.0\n");
         while content.len() < 7 * 1024 * 1024 {
             content.push_str("# padding padding padding padding padding padding padding\n");
@@ -1582,6 +1588,7 @@ mod tests {
 
     #[test]
     fn test_override_entries_become_dependencies_positioned_on_the_value() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "overrides:\n  lodash: ^4.17.0\n  \"foo@<2\": 2.0.0\n  \"@s/pkg\": 'npm:other@^1.2.0'\n";
         let result = manifest(content);
         let deps = override_deps(&result);
@@ -1603,6 +1610,7 @@ mod tests {
 
     #[test]
     fn test_override_values_without_a_range_are_skipped() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "overrides:\n  a: \"-\"\n  b: $b\n  c: \"catalog:\"\n  d: ^1.0.0\n  e: ~\n  f:\n    nested: 1\n";
         let result = manifest(content);
         let names: Vec<_> = override_deps(&result)
@@ -1614,6 +1622,7 @@ mod tests {
 
     #[test]
     fn test_override_key_with_parent_chain_targets_the_last_segment() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "overrides:\n  \"bar@1>foo@2\": ^3.0.0\n  \"bad>\": ^1.0.0\n  \"\": ^1.0.0\n";
         let result = manifest(content);
         let deps = override_deps(&result);
@@ -1628,6 +1637,7 @@ mod tests {
 
     #[test]
     fn test_wrong_shaped_overrides_drop_only_that_section() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         for content in [
             "catalog:\n  react: ^18.0.0\noverrides:\n  - a\n  - b\n",
             "catalog:\n  react: ^18.0.0\noverrides: nope\n",
@@ -1687,6 +1697,7 @@ mod tests {
 
     #[test]
     fn test_absent_or_wrong_shaped_packages_fall_back_to_the_pnpm_default() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         for content in [
             "catalog:\n  a: 1.0.0\n",
             "packages: nope\n",
@@ -1702,12 +1713,14 @@ mod tests {
 
     #[test]
     fn test_empty_packages_list_selects_no_members() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = manifest("packages: []\n");
         assert!(result.workspace_members.unwrap().globs().is_empty());
     }
 
     #[test]
     fn test_workspace_members_are_rooted_at_the_workspace_file_directory() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = manifest("packages:\n  - apps/*\n");
         let members = result.workspace_members.unwrap();
         let expected = uri().to_file_path().unwrap();
@@ -1716,6 +1729,7 @@ mod tests {
 
     #[test]
     fn test_packages_cap_bounds_the_number_of_globs() {
+        let _guard = deps_core::fs_probe::snapshot_guard();
         let mut content = String::from("packages:\n");
         for i in 0..(MAX_PACKAGE_GLOBS + 50) {
             content.push_str(&format!("  - p{i}/*\n"));

@@ -286,28 +286,32 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_handle_code_lens_disabled_returns_empty() {
-        let state = Arc::new(ServerState::new());
-        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-            "/test/Cargo.toml",
-        ));
-        let (client, config) = create_test_client_and_config();
+    #[test]
+    fn test_handle_code_lens_disabled_returns_empty() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let (client, config) = create_test_client_and_config();
 
-        let result = handle_code_lens(state, params(uri), false, client, config).await;
-        assert!(result.is_empty());
+            let result = handle_code_lens(state, params(uri), false, client, config).await;
+            assert!(result.is_empty());
+        });
     }
 
-    #[tokio::test]
-    async fn test_handle_code_lens_missing_document_returns_empty() {
-        let state = Arc::new(ServerState::new());
-        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-            "/test/unknown.txt",
-        ));
-        let (client, config) = create_test_client_and_config();
+    #[test]
+    fn test_handle_code_lens_missing_document_returns_empty() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/unknown.txt",
+            ));
+            let (client, config) = create_test_client_and_config();
 
-        let result = handle_code_lens(state, params(uri), true, client, config).await;
-        assert!(result.is_empty());
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
+            assert!(result.is_empty());
+        });
     }
 
     #[test]
@@ -470,19 +474,21 @@ mod tests {
             });
         }
 
-        #[tokio::test]
-        async fn test_handle_code_lens_no_parse_result_returns_empty() {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
-            let doc_state =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            state.update_document(uri.clone(), doc_state);
+        #[test]
+        fn test_handle_code_lens_no_parse_result_returns_empty() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/test/Cargo.toml",
+                ));
+                let doc_state =
+                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+                state.update_document(uri.clone(), doc_state);
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_code_lens(state, params(uri), true, client, config).await;
-            assert!(result.is_empty());
+                let (client, config) = create_test_client_and_config();
+                let result = handle_code_lens(state, params(uri), true, client, config).await;
+                assert!(result.is_empty());
+            });
         }
 
         #[test]
@@ -1342,46 +1348,48 @@ let package = Package(
         /// assertion is non-vacuous (proves the lens genuinely renders when enabled,
         /// not that this fixture can never produce one at all).
         #[cfg(feature = "github-actions")]
-        #[tokio::test]
-        async fn test_pin_all_to_sha_lens_present_when_mutable_ref_pin_enabled() {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
+        #[test]
+        fn test_pin_all_to_sha_lens_present_when_mutable_ref_pin_enabled() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            seed_gha_tag_index(
-                ecosystem.as_ref(),
-                "actions/checkout",
-                "v4",
-                &"a".repeat(40),
-            );
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc_state = crate::document::DocumentState::new_from_parse_result(
-                deps_core::EcosystemId::GithubActions,
-                content.clone(),
-                parse_result,
-            );
-            doc_state.set_loaded();
-            doc_state.set_version(Some(1));
-            state.update_document(uri.clone(), doc_state);
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                seed_gha_tag_index(
+                    ecosystem.as_ref(),
+                    "actions/checkout",
+                    "v4",
+                    &"a".repeat(40),
+                );
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let mut doc_state = crate::document::DocumentState::new_from_parse_result(
+                    deps_core::EcosystemId::GithubActions,
+                    content.clone(),
+                    parse_result,
+                );
+                doc_state.set_loaded();
+                doc_state.set_version(Some(1));
+                state.update_document(uri.clone(), doc_state);
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_code_lens(state, params(uri), true, client, config).await;
+                let (client, config) = create_test_client_and_config();
+                let result = handle_code_lens(state, params(uri), true, client, config).await;
 
-            assert!(
-                result.iter().any(|l| l.command.as_ref().is_some_and(
-                    |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
-                )),
-                "expected the Pin-all-to-SHA lens when mutable_ref_pin_enabled is true \
+                assert!(
+                    result.iter().any(|l| l.command.as_ref().is_some_and(
+                        |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
+                    )),
+                    "expected the Pin-all-to-SHA lens when mutable_ref_pin_enabled is true \
                  (the default): {result:?}"
-            );
+                );
+            });
         }
 
         /// S3 (impl-critic re-review): pairs the suppression assertion with proof the
@@ -1392,79 +1400,81 @@ let package = Package(
         /// seeded both as outdated (`v3` declared, `v4` cached) and as a resolvable Tag pin
         /// for `v3` so both lenses have a genuine reason to render absent that assertion.
         #[cfg(feature = "github-actions")]
-        #[tokio::test]
-        async fn test_pin_all_to_sha_lens_absent_when_mutable_ref_pin_disabled() {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "steps:\n  - uses: actions/checkout@v3\n".to_string();
+        #[test]
+        fn test_pin_all_to_sha_lens_absent_when_mutable_ref_pin_disabled() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let content = "steps:\n  - uses: actions/checkout@v3\n".to_string();
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GithubActions)
-                .unwrap();
-            seed_gha_tag_index(
-                ecosystem.as_ref(),
-                "actions/checkout",
-                "v3",
-                &"a".repeat(40),
-            );
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc_state = crate::document::DocumentState::new_from_parse_result(
-                deps_core::EcosystemId::GithubActions,
-                content.clone(),
-                parse_result,
-            );
-            let mut cached = std::collections::HashMap::new();
-            cached.insert(
-                NormalizedName::for_test("actions/checkout"),
-                deps_core::PackageVersions::latest_only("v4"),
-            );
-            doc_state.update_cached_versions(cached);
-            // Issue #1517: this test is about the mutable-ref-pin gate, not OSV
-            // verification — mark the outdated dependency's latest as already
-            // OSV-verified-clean so the sibling `updateAllOutdated` lens assertion below
-            // isn't affected by the new fail-closed-when-unverified gate.
-            let mut latest_status = deps_core::osv::LatestStatusMap::new();
-            latest_status.insert(
-                deps_core::test_util::vuln_key("actions/checkout"),
-                deps_core::osv::UpgradeStatus::CandidateClean {
-                    version: ConcreteVersion::new("v4"),
-                },
-            );
-            doc_state.update_latest_status(latest_status);
-            doc_state.set_loaded();
-            doc_state.set_version(Some(1));
-            state.update_document(uri.clone(), doc_state);
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::GithubActions)
+                    .unwrap();
+                seed_gha_tag_index(
+                    ecosystem.as_ref(),
+                    "actions/checkout",
+                    "v3",
+                    &"a".repeat(40),
+                );
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap();
+                let mut doc_state = crate::document::DocumentState::new_from_parse_result(
+                    deps_core::EcosystemId::GithubActions,
+                    content.clone(),
+                    parse_result,
+                );
+                let mut cached = std::collections::HashMap::new();
+                cached.insert(
+                    NormalizedName::for_test("actions/checkout"),
+                    deps_core::PackageVersions::latest_only("v4"),
+                );
+                doc_state.update_cached_versions(cached);
+                // Issue #1517: this test is about the mutable-ref-pin gate, not OSV
+                // verification — mark the outdated dependency's latest as already
+                // OSV-verified-clean so the sibling `updateAllOutdated` lens assertion below
+                // isn't affected by the new fail-closed-when-unverified gate.
+                let mut latest_status = deps_core::osv::LatestStatusMap::new();
+                latest_status.insert(
+                    deps_core::test_util::vuln_key("actions/checkout"),
+                    deps_core::osv::UpgradeStatus::CandidateClean {
+                        version: ConcreteVersion::new("v4"),
+                    },
+                );
+                doc_state.update_latest_status(latest_status);
+                doc_state.set_loaded();
+                doc_state.set_version(Some(1));
+                state.update_document(uri.clone(), doc_state);
 
-            let (client, config) = create_test_client_and_config();
-            // `handle_code_lens` derives severities from the config, not a hand-built
-            // `DiagnosticSeverities`, so the flag must be driven through it.
-            config
-                .write()
-                .await
-                .policy
-                .diagnostics
-                .mutable_ref_pin_enabled = false;
-            let result = handle_code_lens(state, params(uri), true, client, config).await;
+                let (client, config) = create_test_client_and_config();
+                // `handle_code_lens` derives severities from the config, not a hand-built
+                // `DiagnosticSeverities`, so the flag must be driven through it.
+                config
+                    .write()
+                    .await
+                    .policy
+                    .diagnostics
+                    .mutable_ref_pin_enabled = false;
+                let result = handle_code_lens(state, params(uri), true, client, config).await;
 
-            assert!(
-                !result.iter().any(|l| l.command.as_ref().is_some_and(
-                    |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
-                )),
-                "mutable_ref_pin_enabled: false must suppress the Pin-all-to-SHA lens, \
+                assert!(
+                    !result.iter().any(|l| l.command.as_ref().is_some_and(
+                        |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
+                    )),
+                    "mutable_ref_pin_enabled: false must suppress the Pin-all-to-SHA lens, \
                  mirroring the diagnostic's own suppression: {result:?}"
-            );
-            assert!(
-                result
-                    .iter()
-                    .any(|l| l.command.as_ref().is_some_and(|c| c.command == COMMAND_ID)),
-                "the sibling updateAllOutdated lens must be unaffected by \
+                );
+                assert!(
+                    result
+                        .iter()
+                        .any(|l| l.command.as_ref().is_some_and(|c| c.command == COMMAND_ID)),
+                    "the sibling updateAllOutdated lens must be unaffected by \
                  mutable_ref_pin_enabled: {result:?}"
-            );
+                );
+            });
         }
     }
 }

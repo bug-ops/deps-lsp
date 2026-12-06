@@ -924,29 +924,31 @@ mod tests {
         /// doesn't panic on a missing document, which it would if it read past the
         /// ecosystem gate.
         #[cfg(feature = "cargo")]
-        #[tokio::test]
-        async fn run_license_prefetch_no_op_for_non_tier3_ecosystem() {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem = state
-                .ecosystem_registry
-                .for_uri(&url)
-                .expect("Cargo ecosystem not found");
+        #[test]
+        fn run_license_prefetch_no_op_for_non_tier3_ecosystem() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let ecosystem = state
+                    .ecosystem_registry
+                    .for_uri(&url)
+                    .expect("Cargo ecosystem not found");
 
-            // No document inserted for `uri` at all — if the ecosystem gate didn't
-            // short-circuit first, `state.get_document(&uri)` inside would return
-            // `None` and the function would still just return early, so this also
-            // doubles as a "never panics on a missing document" check.
-            run_license_prefetch(
-                uri,
-                Arc::clone(&state),
-                ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+                // No document inserted for `uri` at all — if the ecosystem gate didn't
+                // short-circuit first, `state.get_document(&uri)` inside would return
+                // `None` and the function would still just return early, so this also
+                // doubles as a "never panics on a missing document" check.
+                run_license_prefetch(
+                    uri,
+                    Arc::clone(&state),
+                    ecosystem,
+                    FetchTimeout::constant::<5>(),
+                )
+                .await;
 
-            assert_eq!(state.document_count(), 0);
+                assert_eq!(state.document_count(), 0);
+            });
         }
 
         /// Live end-to-end (Registry Integration Gate): a real Dart document, routed
@@ -1409,129 +1411,133 @@ mod tests {
             state.update_document(uri.clone(), doc_state);
         }
 
-        #[tokio::test]
-        async fn run_license_prefetch_drops_stale_commit_on_concurrent_generation_bump() {
-            let state = Arc::new(ServerState::new());
-            state.set_license_policy(non_empty_license_policy());
-            let url = deps_core::test_util::test_uri("/test/pubspec.yaml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[test]
+        fn run_license_prefetch_drops_stale_commit_on_concurrent_generation_bump() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                state.set_license_policy(non_empty_license_policy());
+                let url = deps_core::test_util::test_uri("/test/pubspec.yaml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let started = Arc::new(Barrier::new(2));
-            let release = Arc::new(Barrier::new(2));
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(SignalingLicenseEcosystem {
-                started: Arc::clone(&started),
-                release: Arc::clone(&release),
-                license: vec!["MIT".to_string()],
-            });
-            setup_document(&state, &uri, &ecosystem, &url).await;
-            state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .set_license_refresh(LicenseRefresh::Pending);
+                let started = Arc::new(Barrier::new(2));
+                let release = Arc::new(Barrier::new(2));
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(SignalingLicenseEcosystem {
+                    started: Arc::clone(&started),
+                    release: Arc::clone(&release),
+                    license: vec!["MIT".to_string()],
+                });
+                setup_document(&state, &uri, &ecosystem, &url).await;
+                state
+                    .documents
+                    .get_mut(&uri)
+                    .unwrap()
+                    .set_license_refresh(LicenseRefresh::Pending);
 
-            let task = {
-                let uri = uri.clone();
-                let state = Arc::clone(&state);
-                let ecosystem = Arc::clone(&ecosystem);
-                tokio::spawn(async move {
-                    run_license_prefetch(uri, state, ecosystem, FetchTimeout::constant::<5>())
-                        .await;
-                })
-            };
+                let task = {
+                    let uri = uri.clone();
+                    let state = Arc::clone(&state);
+                    let ecosystem = Arc::clone(&ecosystem);
+                    tokio::spawn(async move {
+                        run_license_prefetch(uri, state, ecosystem, FetchTimeout::constant::<5>())
+                            .await;
+                    })
+                };
 
-            // `fetch_license` has been entered, so `run_license_prefetch`'s content/generation
-            // snapshot has necessarily already been taken. Timeout-wrapped (critic minor,
-            // issue #1407): a future regression that made `run_license_prefetch` skip the
-            // fetch entirely (e.g. an over-eager early return) would otherwise hang this
-            // test forever instead of failing it.
-            tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
-                .await
-                .expect("run_license_prefetch must reach fetch_license within 5s");
+                // `fetch_license` has been entered, so `run_license_prefetch`'s content/generation
+                // snapshot has necessarily already been taken. Timeout-wrapped (critic minor,
+                // issue #1407): a future regression that made `run_license_prefetch` skip the
+                // fetch entirely (e.g. an over-eager early return) would otherwise hang this
+                // test forever instead of failing it.
+                tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
+                    .await
+                    .expect("run_license_prefetch must reach fetch_license within 5s");
 
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                doc.bump_resolved_generation(state.next_resolved_versions_generation());
-            }
+                {
+                    let mut doc = state.documents.get_mut(&uri).unwrap();
+                    doc.bump_resolved_generation(state.next_resolved_versions_generation());
+                }
 
-            // Let `fetch_license` return its (otherwise real) license result.
-            tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
-                .await
-                .expect("test must release fetch_license's second barrier within 5s");
-            tokio::time::timeout(std::time::Duration::from_secs(5), task)
-                .await
-                .expect("run_license_prefetch task must complete within 5s")
-                .unwrap();
+                // Let `fetch_license` return its (otherwise real) license result.
+                tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+                    .await
+                    .expect("test must release fetch_license's second barrier within 5s");
+                tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                    .await
+                    .expect("run_license_prefetch task must complete within 5s")
+                    .unwrap();
 
-            let doc = state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.license_refresh(),
-                LicenseRefresh::Pending,
-                "a stale drop leaves the fetch owed"
-            );
-            assert!(
-                doc.signals.licenses.is_empty(),
-                "an intervening generation bump between snapshot and commit must drop this \
+                let doc = state.get_document(&uri).unwrap();
+                assert_eq!(
+                    doc.license_refresh(),
+                    LicenseRefresh::Pending,
+                    "a stale drop leaves the fetch owed"
+                );
+                assert!(
+                    doc.signals.licenses.is_empty(),
+                    "an intervening generation bump between snapshot and commit must drop this \
                  pre-fetch's result, even though the fetch itself succeeded: {:?}",
-                doc.signals.licenses
-            );
+                    doc.signals.licenses
+                );
+            });
         }
 
         /// Negative control, proving the guard above is not vacuously passing: with no
         /// intervening bump, the same fetch must still commit successfully.
-        #[tokio::test]
-        async fn run_license_prefetch_commits_when_no_concurrent_bump() {
-            let state = Arc::new(ServerState::new());
-            state.set_license_policy(non_empty_license_policy());
-            let url = deps_core::test_util::test_uri("/test/pubspec.yaml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[test]
+        fn run_license_prefetch_commits_when_no_concurrent_bump() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                state.set_license_policy(non_empty_license_policy());
+                let url = deps_core::test_util::test_uri("/test/pubspec.yaml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let started = Arc::new(Barrier::new(2));
-            let release = Arc::new(Barrier::new(2));
-            let ecosystem: Arc<dyn Ecosystem> = Arc::new(SignalingLicenseEcosystem {
-                started: Arc::clone(&started),
-                release: Arc::clone(&release),
-                license: vec!["MIT".to_string()],
+                let started = Arc::new(Barrier::new(2));
+                let release = Arc::new(Barrier::new(2));
+                let ecosystem: Arc<dyn Ecosystem> = Arc::new(SignalingLicenseEcosystem {
+                    started: Arc::clone(&started),
+                    release: Arc::clone(&release),
+                    license: vec!["MIT".to_string()],
+                });
+                setup_document(&state, &uri, &ecosystem, &url).await;
+                state
+                    .documents
+                    .get_mut(&uri)
+                    .unwrap()
+                    .set_license_refresh(LicenseRefresh::Pending);
+
+                let task = {
+                    let uri = uri.clone();
+                    let state = Arc::clone(&state);
+                    let ecosystem = Arc::clone(&ecosystem);
+                    tokio::spawn(async move {
+                        run_license_prefetch(uri, state, ecosystem, FetchTimeout::constant::<5>())
+                            .await;
+                    })
+                };
+
+                // Timeout-wrapped for the same reason as the positive test above (critic
+                // minor, issue #1407): a future regression must fail this test cleanly,
+                // not hang it.
+                tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
+                    .await
+                    .expect("run_license_prefetch must reach fetch_license within 5s");
+                tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+                    .await
+                    .expect("test must release fetch_license's second barrier within 5s");
+                tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                    .await
+                    .expect("run_license_prefetch task must complete within 5s")
+                    .unwrap();
+
+                let doc = state.get_document(&uri).unwrap();
+                assert_eq!(doc.license_refresh(), LicenseRefresh::Settled);
+                assert_eq!(
+                    doc.signals.licenses.get(&NormalizedName::for_test("dep-0")),
+                    Some(&vec!["MIT".to_string()]),
+                    "no intervening bump occurred, so the fetch's result must commit: {:?}",
+                    doc.signals.licenses
+                );
             });
-            setup_document(&state, &uri, &ecosystem, &url).await;
-            state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .set_license_refresh(LicenseRefresh::Pending);
-
-            let task = {
-                let uri = uri.clone();
-                let state = Arc::clone(&state);
-                let ecosystem = Arc::clone(&ecosystem);
-                tokio::spawn(async move {
-                    run_license_prefetch(uri, state, ecosystem, FetchTimeout::constant::<5>())
-                        .await;
-                })
-            };
-
-            // Timeout-wrapped for the same reason as the positive test above (critic
-            // minor, issue #1407): a future regression must fail this test cleanly,
-            // not hang it.
-            tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
-                .await
-                .expect("run_license_prefetch must reach fetch_license within 5s");
-            tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
-                .await
-                .expect("test must release fetch_license's second barrier within 5s");
-            tokio::time::timeout(std::time::Duration::from_secs(5), task)
-                .await
-                .expect("run_license_prefetch task must complete within 5s")
-                .unwrap();
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_eq!(doc.license_refresh(), LicenseRefresh::Settled);
-            assert_eq!(
-                doc.signals.licenses.get(&NormalizedName::for_test("dep-0")),
-                Some(&vec!["MIT".to_string()]),
-                "no intervening bump occurred, so the fetch's result must commit: {:?}",
-                doc.signals.licenses
-            );
         }
     }
 

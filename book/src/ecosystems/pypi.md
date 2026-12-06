@@ -221,6 +221,22 @@ routing/fallback mechanism itself still works correctly for any unauthenticated
 private index (an internal mirror behind network-level access control, or a devpi
 instance with anonymous read).
 
+**HTML-only indexes.** Self-hosted indexes (devpi, Artifactory, Azure Artifacts) often serve only
+the PEP 503 HTML Simple API, not the PEP 691 JSON one. Requests to a declared index send
+`Accept: application/vnd.pypi.simple.v1+json, text/html;q=0.1`, and the format of the response is
+detected from its body, so both kinds of index work. Yanked files (`data-yanked`) are honoured.
+The public `pypi.org` lookup stays JSON-only.
+
+An HTML page counts as a package listing only when one of these holds:
+
+- it lists at least one release file of the requested project;
+- it carries the PEP 629 `<meta name="pypi:repository-version">` tag, in which case an empty
+  listing is valid and resolution continues with the next index.
+
+Any other HTML response, such as a single sign-on sign-in page or an unauthenticated landing page,
+is a failed lookup. It halts the resolution chain: the package name is **not** passed on to the
+next index or to `pypi.org`, which keeps private package names from leaking.
+
 **Fail-closed on misconfiguration**: an explicit `--index-url`, Poetry
 primary/named source, or uv `default`/named index that fails validation (not
 `https`, malformed, or blocked by the reachability policy below) shows no version

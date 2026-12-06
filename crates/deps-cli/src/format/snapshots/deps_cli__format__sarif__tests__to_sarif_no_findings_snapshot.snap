@@ -1,0 +1,24 @@
+---
+source: crates/deps-cli/src/format/sarif.rs
+expression: "to_sarif(&CheckReport::default())"
+---
+{
+  "$schema": "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0.json",
+  "runs": [
+    {
+      "automationDetails": {
+        "id": "[automation_id]"
+      },
+      "results": [],
+      "tool": {
+        "driver": {
+          "informationUri": "https://github.com/bug-ops/deps-lsp",
+          "name": "deps-cli",
+          "rules": [],
+          "version": "7.0.0"
+        }
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

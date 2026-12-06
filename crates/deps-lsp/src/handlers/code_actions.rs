@@ -462,24 +462,26 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_handle_code_actions_missing_document() {
-        let state = Arc::new(ServerState::new());
-        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-            "/test/Cargo.toml",
-        ));
+    #[test]
+    fn test_handle_code_actions_missing_document() {
+        deps_core::test_util::block_on_guarded(async {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
 
-        let params = CodeActionParams {
-            text_document: TextDocumentIdentifier { uri },
-            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-            context: Default::default(),
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        };
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                context: Default::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
 
-        let (client, config) = create_test_client_and_config();
-        let result = handle_code_actions(state, params, client, config).await;
-        assert!(result.is_empty());
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
+            assert!(result.is_empty());
+        });
     }
 
     /// Issue #1819: the advisory quickfix follows `vulnerabilities_enabled` at runtime, and
@@ -1066,28 +1068,30 @@ serde = "0.9.0"
             });
         }
 
-        #[tokio::test]
-        async fn test_handle_code_actions_no_parse_result() {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+        #[test]
+        fn test_handle_code_actions_no_parse_result() {
+            deps_core::test_util::block_on_guarded(async {
+                let state = Arc::new(ServerState::new());
+                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                    "/test/Cargo.toml",
+                ));
 
-            let doc_state =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+                state.update_document(uri.clone(), doc_state);
 
-            let params = CodeActionParams {
-                text_document: TextDocumentIdentifier { uri },
-                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                context: Default::default(),
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            };
+                let params = CodeActionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    context: Default::default(),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_code_actions(state, params, client, config).await;
-            assert!(result.is_empty());
+                let (client, config) = create_test_client_and_config();
+                let result = handle_code_actions(state, params, client, config).await;
+                assert!(result.is_empty());
+            });
         }
 
         /// Canonical-in/canonical-out regression (issue #1086, replaces #1071's
@@ -1366,97 +1370,102 @@ serde = "0.9.0"
         use super::*;
         use crate::document::DocumentState;
 
-        #[tokio::test]
-        async fn test_handle_code_actions_exact_form_produces_vulnerability_fix() {
-            // Regression for #367: real end-to-end through SwiftEcosystem, not the synthetic
-            // fixture deps-core's own tests use. Uses OSV data instead of a live registry
-            // fetch to keep the assertion deterministic and network-free.
-            use deps_core::osv::{
-                Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
-                UpgradeStatus, VulnSeverity, VulnerabilityMap,
-            };
-            use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
+        #[test]
+        fn test_handle_code_actions_exact_form_produces_vulnerability_fix() {
+            deps_core::test_util::block_on_guarded(async {
+                // Regression for #367: real end-to-end through SwiftEcosystem, not the synthetic
+                // fixture deps-core's own tests use. Uses OSV data instead of a live registry
+                // fetch to keep the assertion deterministic and network-free.
+                use deps_core::osv::{
+                    Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
+                    UpgradeStatus, VulnSeverity, VulnerabilityMap,
+                };
+                use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
 
-            let state = Arc::new(ServerState::new());
-            state.cache.set_offline(deps_core::NetworkMode::Offline);
-            let url = deps_core::test_util::test_uri("/test/Package.swift");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let state = Arc::new(ServerState::new());
+                state.cache.set_offline(deps_core::NetworkMode::Offline);
+                let url = deps_core::test_util::test_uri("/test/Package.swift");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Swift)
-                .unwrap();
-            let content =
-                r#".package(url: "https://github.com/vapor/vapor", .exact("4.50.0"))"#.to_string();
-            let version_col = content.find("4.50.0").unwrap() as u32;
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Swift)
+                    .unwrap();
+                let content =
+                    r#".package(url: "https://github.com/vapor/vapor", .exact("4.50.0"))"#
+                        .to_string();
+                let version_col = content.find("4.50.0").unwrap() as u32;
 
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
 
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse_result);
+                let mut doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse_result);
 
-            // Keyed by `SwiftFormatter::normalize_package_name` (`owner/repo`) — the lookup
-            // `build_vulnerability_fix_action` uses, not `osv_package_name`'s wire-request format.
-            let mut vulnerabilities = VulnerabilityMap::new();
-            vulnerabilities.insert(
-                deps_core::test_util::vuln_key("vapor/vapor"),
-                ScanOutcome::Vulnerable(
-                    DependencyVulnerabilities::new(Capped::new(
-                        vec![Arc::new(
-                            Advisory::new(
-                                "GHSA-test-0001".to_string(),
-                                "2023-01-01T00:00:00Z".to_string(),
-                                VulnSeverity::High,
-                            )
-                            .expect("valid osv id")
-                            .with_fixed_versions(vec![OsvVersion::new("4.50.1")]),
-                        )],
-                        1,
-                    ))
-                    .with_fix_target_status(UpgradeStatus::CandidateClean {
-                        version: ConcreteVersion::new("4.50.1"),
-                    }),
-                ),
-            );
-            doc_state.signals.vulnerabilities = vulnerabilities;
-            state.update_document(uri.clone(), doc_state);
+                // Keyed by `SwiftFormatter::normalize_package_name` (`owner/repo`) — the lookup
+                // `build_vulnerability_fix_action` uses, not `osv_package_name`'s wire-request format.
+                let mut vulnerabilities = VulnerabilityMap::new();
+                vulnerabilities.insert(
+                    deps_core::test_util::vuln_key("vapor/vapor"),
+                    ScanOutcome::Vulnerable(
+                        DependencyVulnerabilities::new(Capped::new(
+                            vec![Arc::new(
+                                Advisory::new(
+                                    "GHSA-test-0001".to_string(),
+                                    "2023-01-01T00:00:00Z".to_string(),
+                                    VulnSeverity::High,
+                                )
+                                .expect("valid osv id")
+                                .with_fixed_versions(vec![OsvVersion::new("4.50.1")]),
+                            )],
+                            1,
+                        ))
+                        .with_fix_target_status(
+                            UpgradeStatus::CandidateClean {
+                                version: ConcreteVersion::new("4.50.1"),
+                            },
+                        ),
+                    ),
+                );
+                doc_state.signals.vulnerabilities = vulnerabilities;
+                state.update_document(uri.clone(), doc_state);
 
-            let params = CodeActionParams {
-                text_document: TextDocumentIdentifier { uri },
-                range: Range::new(
-                    Position::new(0, version_col),
-                    Position::new(0, version_col + "4.50.0".len() as u32),
-                ),
-                context: CodeActionContext {
-                    diagnostics: vec![Diagnostic {
-                        source: Some("deps-lsp".to_string()),
-                        code: Some(NumberOrString::String("GHSA-test-0001".to_string())),
+                let params = CodeActionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    range: Range::new(
+                        Position::new(0, version_col),
+                        Position::new(0, version_col + "4.50.0".len() as u32),
+                    ),
+                    context: CodeActionContext {
+                        diagnostics: vec![Diagnostic {
+                            source: Some("deps-lsp".to_string()),
+                            code: Some(NumberOrString::String("GHSA-test-0001".to_string())),
+                            ..Default::default()
+                        }],
+                        only: Some(vec![CodeActionKind::QUICKFIX]),
                         ..Default::default()
-                    }],
-                    only: Some(vec![CodeActionKind::QUICKFIX]),
-                    ..Default::default()
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            };
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_code_actions(state, params, client, config).await;
+                let (client, config) = create_test_client_and_config();
+                let result = handle_code_actions(state, params, client, config).await;
 
-            assert_eq!(
-                result.len(),
-                1,
-                "the literal-span guard must accept the .exact(...) form and produce the \
+                assert_eq!(
+                    result.len(),
+                    1,
+                    "the literal-span guard must accept the .exact(...) form and produce the \
                  vulnerability-fix quickfix, the exact bug #367 reported: {result:?}"
-            );
-            let CodeActionOrCommand::CodeAction(action) = &result[0] else {
-                panic!("expected a CodeAction, got {:?}", result[0]);
-            };
-            assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
-            assert!(action.title.starts_with("Update to 4.50.1"));
+                );
+                let CodeActionOrCommand::CodeAction(action) = &result[0] else {
+                    panic!("expected a CodeAction, got {:?}", result[0]);
+                };
+                assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
+                assert!(action.title.starts_with("Update to 4.50.1"));
+            });
         }
     }
 }
