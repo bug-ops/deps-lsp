@@ -411,17 +411,32 @@ fn strip_comments(content: &str) -> String {
     deps_core::quote_scan::blank_comments(content, deps_core::quote_scan::ScanSyntax::Swift)
 }
 
-/// Computes the next major version string for `upToNextMajor` requirements.
-fn next_major(version: &str) -> String {
-    let parts: Vec<&str> = version.split('.').collect();
-    let major: u64 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-    format!("{}", major + 1)
+/// Exclusive upper-bound major for `upToNextMajor`/`from:` requirements.
+///
+/// `None` when the major is not numeric or `+ 1` would overflow `u64`; callers then declare no
+/// upper bound instead of panicking (debug) or wrapping to an inverted range (release).
+fn next_major(version: &str) -> Option<u64> {
+    version
+        .split('.')
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_add(1)
 }
 
-/// Computes the next minor version string for `upToNextMinor` requirements.
-fn next_minor(major: &str, minor: &str) -> String {
-    let minor_num: u64 = minor.parse().unwrap_or(0);
-    format!("{major}.{}.0", minor_num + 1)
+/// Exclusive upper bound `major.(minor + 1).0` for `upToNextMinor`; `None` as for [`next_major`].
+fn next_minor(major: &str, minor: &str) -> Option<String> {
+    let major_num = major.parse::<u64>().ok()?;
+    let minor_num = minor.parse::<u64>().ok()?.checked_add(1)?;
+    Some(format!("{major_num}.{minor_num}.0"))
+}
+
+/// `>=lower` plus an `, <upper` clause when the upper bound is representable.
+fn bounded_req(lower: &str, upper: Option<String>) -> String {
+    upper.map_or_else(
+        || format!(">={lower}"),
+        |upper| format!(">={lower}, <{upper}"),
+    )
 }
 
 /// Parses a Package.swift file and returns all dependencies with LSP positions.
@@ -539,8 +554,7 @@ type PinForm = fn(&regex::Captures<'_>, &str) -> VersionedPin;
 
 fn up_to_next_major_pin(cap: &regex::Captures<'_>, content: &str) -> VersionedPin {
     let ver = required(cap.name("ver"), content);
-    let major = ver.text.split('.').next().unwrap_or("0");
-    let version_req = format!(">={}, <{}.0.0", ver.text, next_major(major));
+    let version_req = bounded_req(ver.text, next_major(ver.text).map(|n| format!("{n}.0.0")));
     VersionedPin::single(&ver, version_req)
 }
 
@@ -549,7 +563,7 @@ fn up_to_next_minor_pin(cap: &regex::Captures<'_>, content: &str) -> VersionedPi
     let mut parts = ver.text.split('.');
     let major = parts.next().unwrap_or("0");
     let minor = parts.next().unwrap_or("0");
-    let version_req = format!(">={}, <{}", ver.text, next_minor(major, minor));
+    let version_req = bounded_req(ver.text, next_minor(major, minor));
     VersionedPin::single(&ver, version_req)
 }
 
@@ -575,7 +589,7 @@ fn closed_range_pin(cap: &regex::Captures<'_>, content: &str) -> VersionedPin {
 
 fn from_pin(cap: &regex::Captures<'_>, content: &str) -> VersionedPin {
     let ver = required(cap.name("ver"), content);
-    let version_req = format!(">={}, <{}.0.0", ver.text, next_major(ver.text));
+    let version_req = bounded_req(ver.text, next_major(ver.text).map(|n| format!("{n}.0.0")));
     VersionedPin::single(&ver, version_req)
 }
 
@@ -914,6 +928,26 @@ let package = Package(
     }
 
     #[test]
+    fn test_parse_overflowing_bounds_keep_all_dependencies() {
+        let content = r#"
+.package(url: "https://github.com/apple/swift-log", from: "18446744073709551615.0.0"),
+.package(url: "https://github.com/apple/swift-nio", .upToNextMinor(from: "2.18446744073709551615.0")),
+.package(url: "https://github.com/apple/swift-metrics", .upToNextMajor(from: "18446744073709551615.0.0")),
+.package(url: "https://github.com/apple/swift-crypto", from: "3.0.0")
+"#;
+        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let reqs: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.version_requirement().map(deps_core::VersionReq::as_str))
+            .collect();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs.contains(&Some(">=18446744073709551615.0.0")));
+        assert!(reqs.contains(&Some(">=2.18446744073709551615.0")));
+        assert!(reqs.contains(&Some(">=3.0.0, <4.0.0")));
+    }
+
+    #[test]
     fn test_parse_exact() {
         let content = r#".package(url: "https://github.com/apple/swift-crypto", .exact("3.0.0"))"#;
         let result = parse_package_swift(content, &test_uri()).unwrap();
@@ -1211,15 +1245,19 @@ let package = Package(
 
     #[test]
     fn test_next_major() {
-        assert_eq!(next_major("2"), "3");
-        assert_eq!(next_major("2.40.0"), "3");
-        assert_eq!(next_major("0"), "1");
+        assert_eq!(next_major("2"), Some(3));
+        assert_eq!(next_major("2.40.0"), Some(3));
+        assert_eq!(next_major("0"), Some(1));
+        assert_eq!(next_major("18446744073709551615.0.0"), None);
+        assert_eq!(next_major("abc"), None);
     }
 
     #[test]
     fn test_next_minor() {
-        assert_eq!(next_minor("2", "3"), "2.4.0");
-        assert_eq!(next_minor("1", "4"), "1.5.0");
+        assert_eq!(next_minor("2", "3").as_deref(), Some("2.4.0"));
+        assert_eq!(next_minor("1", "4").as_deref(), Some("1.5.0"));
+        assert_eq!(next_minor("2", "18446744073709551615"), None);
+        assert_eq!(next_minor("abc", "1"), None);
     }
 
     // --- url_to_identity edge cases ---

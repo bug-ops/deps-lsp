@@ -400,7 +400,7 @@ fn invalid_yarn_rc_makes_references_report_the_malformed_outcome_naming_yarn() {
 }
 
 #[test]
-fn wrong_shaped_bun_catalog_is_malformed_and_names_package_json() {
+fn wrong_shaped_bun_catalog_is_misshapen_and_names_package_json() {
     let (_dir, root) = root();
     write(&root.join("package.json"), r#"{"catalog":"left-pad"}"#);
     let member = parse_json(
@@ -408,9 +408,92 @@ fn wrong_shaped_bun_catalog_is_malformed_and_names_package_json() {
         r#"{"dependencies":{"left-pad":"catalog:"}}"#,
     );
     let origin = dep(&member, "left-pad").catalog_ref().unwrap();
-    assert_eq!(origin.outcome, CatalogOutcome::MalformedWorkspaceFile);
+    assert_eq!(
+        origin.outcome,
+        CatalogOutcome::MisshapenSection {
+            section: "catalog".to_string()
+        }
+    );
     assert_eq!(origin.source, Some(CatalogSource::PackageJson));
     assert!(messages(&member)[0].contains("package.json"));
+}
+
+/// #2360: a wrong-shaped named catalog hurts only its own references, and the JSON wording
+/// never claims the file failed to parse.
+#[test]
+fn wrong_shaped_named_bun_catalog_leaves_the_default_catalog_resolving() {
+    let (_dir, root) = root();
+    write(
+        &root.join("package.json"),
+        r#"{"workspaces":{"catalog":{"lodash":"^4.17.0"},"catalogs":{"a":"notmap"}}}"#,
+    );
+    let member = parse_json(
+        &root.join("a/package.json"),
+        r#"{"dependencies":{"lodash":"catalog:","react":"catalog:a"}}"#,
+    );
+
+    let lodash = dep(&member, "lodash").catalog_ref().unwrap();
+    assert_eq!(
+        lodash.outcome,
+        CatalogOutcome::Resolved("^4.17.0".to_string())
+    );
+    let react = dep(&member, "react").catalog_ref().unwrap();
+    assert_eq!(
+        react.outcome,
+        CatalogOutcome::MisshapenSection {
+            section: "workspaces.catalogs.a".to_string()
+        }
+    );
+    let message = messages(&member).remove(0);
+    assert!(message.contains("`workspaces.catalogs.a`"), "{message}");
+    assert!(message.contains("is not an object"), "{message}");
+    assert!(!message.contains("parsed"), "{message}");
+}
+
+#[test]
+fn wrong_shaped_yarn_catalogs_section_keeps_the_default_catalog_resolving() {
+    let (_dir, root) = root();
+    write(
+        &root.join(".yarnrc.yml"),
+        "catalog:\n  lodash: ^4.17.0\ncatalogs: oops\n",
+    );
+    let member = parse_json(
+        &root.join("a/package.json"),
+        r#"{"dependencies":{"lodash":"catalog:","react":"catalog:a"}}"#,
+    );
+
+    assert_eq!(
+        dep(&member, "lodash").catalog_ref().unwrap().outcome,
+        CatalogOutcome::Resolved("^4.17.0".to_string())
+    );
+    let react = dep(&member, "react").catalog_ref().unwrap();
+    assert_eq!(
+        react.outcome,
+        CatalogOutcome::MisshapenSection {
+            section: "catalogs".to_string()
+        }
+    );
+    let message = messages(&member).remove(0);
+    assert!(message.contains("is not a mapping"), "{message}");
+}
+
+/// #2359: a container alias in an unrelated settings key does not defeat catalog resolution.
+#[test]
+fn container_alias_in_an_unrelated_workspace_key_keeps_catalogs_resolving() {
+    let (_dir, root) = root();
+    write(
+        &root.join("pnpm-workspace.yaml"),
+        "packages: [\"p/*\"]\ncatalog:\n  lodash: ^4.17.0\nx: &a [1, 2]\ny: *a\n",
+    );
+    let member = parse_json(
+        &root.join("a/package.json"),
+        r#"{"dependencies":{"lodash":"catalog:"}}"#,
+    );
+
+    assert_eq!(
+        dep(&member, "lodash").catalog_ref().unwrap().outcome,
+        CatalogOutcome::Resolved("^4.17.0".to_string())
+    );
 }
 
 #[test]

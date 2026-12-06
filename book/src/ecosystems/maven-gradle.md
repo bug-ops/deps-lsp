@@ -64,6 +64,31 @@ dependencies {
 }
 ```
 
+Build scripts are read statement by statement, so a dependency may be written in any of the usual
+notations, on one line or spread over several, and comments never produce dependencies:
+
+```kotlin
+dependencies {
+    implementation("com.google.guava:guava:33.0.0-jre")                  // coordinate string
+    implementation("org.slf4j:slf4j-api:2.0.9", "ch.qos.logback:logback-classic:1.4.14")  // several coordinates
+    implementation(group = "org.apache.commons", name = "commons-lang3", version = "3.14.0")  // named arguments
+    implementation("org.apache.commons", "commons-text", "1.11.0")       // Kotlin positional form
+    // implementation("com.example:old:1.0")  <- ignored, it is a comment
+}
+```
+
+```groovy
+dependencies {
+    implementation group: 'org.apache.commons', name: 'commons-lang3', version: '3.14.0'
+    implementation 'com.google.guava:guava:33.0.0-jre', 'junit:junit:4.13.2'
+}
+```
+
+Comments (`//` and `/* */`) are ignored in Groovy, Kotlin and `settings.gradle(.kts)` files, so
+a commented-out dependency, repository or plugin never shows up in hover or diagnostics. A
+`platform(...)` wrapper is looked through, and a call that cannot be read is reported as an invalid
+declaration instead of being dropped silently.
+
 ```toml
 # gradle/libs.versions.toml
 [versions]
@@ -202,7 +227,7 @@ surfaced as version-checkable dependencies at all, so no Gradle dependency ever 
 local source through this pipeline that way). Instead, a `repositories { <repo> { content {
 includeGroup(...)/includeGroupByRegex(...)/includeModule(...) } } }` restriction (Gradle 6+,
 Groovy and Kotlin DSL, including `maven("url") { }`/`url.set(uri("..."))` call-site
-spellings) is read as a per-dependency non-registry classification signal: a dependency
+spellings and the paren-less Groovy form `includeGroup 'org.example'`) is read as a per-dependency non-registry classification signal: a dependency
 whose group matches a `content {}` restriction scoped to a repository with an explicit URL
 is classified as a custom-registry source the same way Maven's `systemPath` is (resolves
 #1212). An explicit repository URL is required — the common shorthand repos

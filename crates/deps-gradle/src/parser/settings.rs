@@ -6,7 +6,7 @@ use crate::parser::{GradleParseResult, LineOffsetTable, SourceLine};
 use crate::settings_catalogs::{DeclaredCatalogFile, DeclaredCatalogs, MAX_DECLARED_CATALOGS};
 use crate::types::GradleDependency;
 use deps_core::Result;
-use deps_core::quote_scan::{CodeSpans, ScanSyntax, read_string_literal};
+use deps_core::quote_scan::{CodeSpans, ScanSyntax, blank_comments, read_string_literal};
 use regex::Regex;
 use std::sync::LazyLock;
 use url::Url;
@@ -201,6 +201,7 @@ pub(crate) fn declared_catalog_files(content: &str) -> DeclaredCatalogs {
 pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
     let mut dependencies = Vec::new();
     let line_table = LineOffsetTable::new(content);
+    let code = blank_comments(content, ScanSyntax::Groovy);
     let mut brace_depth: i32 = 0;
     let mut in_plugin_management = false;
     let mut pm_depth: i32 = 0;
@@ -208,7 +209,7 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
     let mut plugins_depth: i32 = 0;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    for (line_idx, line) in content.lines().enumerate() {
+    for (line_idx, (line, original)) in code.lines().zip(content.lines()).enumerate() {
         let trimmed = line.trim();
 
         if !in_plugin_management && trimmed.starts_with("pluginManagement") && trimmed.contains('{')
@@ -246,7 +247,7 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
             continue;
         }
 
-        let src = SourceLine::new(&line_table, content, line_idx, line);
+        let src = SourceLine::new(&line_table, content, line_idx, original);
 
         for caps in RE_PLUGIN.captures_iter(line) {
             if budget.reject_if_exhausted() {
@@ -465,5 +466,18 @@ mod tests {
         assert_eq!(second.name_range.end.character, id_col + 5);
         let ver_col = u32::try_from(line.rfind("1.0").unwrap()).unwrap();
         assert_eq!(second.version_range.unwrap().start.character, ver_col);
+    }
+
+    /// #2361: a commented-out plugin is not reported and a comment brace cannot end the block.
+    #[test]
+    fn test_comments_are_ignored() {
+        let content = "pluginManagement {\n    plugins {\n        // id(\"org.a\") version \"1.0\"\n        id(\"org.b\") version \"2.0\" // }\n        id(\"org.c\") version \"3.0\"\n    }\n}\n";
+        let result = parse_settings(content, &make_uri("settings.gradle.kts")).unwrap();
+        let ids: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.group_id.as_str())
+            .collect();
+        assert_eq!(ids, ["org.b", "org.c"]);
     }
 }

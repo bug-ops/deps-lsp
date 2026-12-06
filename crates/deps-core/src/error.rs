@@ -444,6 +444,20 @@ pub enum DepsError {
         status: u16,
     },
 
+    /// A registry answered `403` with an object store's `AccessDenied` error document (the
+    /// S3 body an object-store backed index serves for a key it does not hold, e.g. the
+    /// PyTorch wheel index), as opposed to any other `403`.
+    ///
+    /// Built only by the [`HttpCache`](crate::HttpCache) live-fetch path, which reads at most
+    /// 1 KiB of a `403` body to tell the two apart. Everything else treats it exactly like
+    /// [`Self::HttpStatus`] with `status: 403`; a registry client may read it as "this index
+    /// does not carry the package".
+    #[error("HTTP 403 Forbidden for {url} (object store AccessDenied)")]
+    ObjectStoreAccessDenied {
+        /// URL that was requested — stored redacted.
+        url: RedactedUrl,
+    },
+
     /// A registry's response body failed to deserialize as JSON.
     #[error("failed to parse {registry} response for {package}: {source}")]
     ApiResponse {
@@ -699,6 +713,10 @@ impl std::fmt::Debug for DepsError {
                 .debug_struct("HttpStatus")
                 .field("url", url)
                 .field("status", status)
+                .finish(),
+            Self::ObjectStoreAccessDenied { url } => f
+                .debug_struct("ObjectStoreAccessDenied")
+                .field("url", url)
                 .finish(),
             Self::ApiResponse {
                 package,
@@ -1013,6 +1031,7 @@ impl DepsError {
             | Self::RecentlyFailed
             | Self::PackageNotFound { .. }
             | Self::HttpStatus { .. }
+            | Self::ObjectStoreAccessDenied { .. }
             | Self::ApiResponse { .. }
             | Self::ResponseTooLarge { .. }
             | Self::InvalidVersionReq(_)
@@ -1075,6 +1094,7 @@ impl DepsError {
             | Self::RateLimited { .. }
             | Self::PackageNotFound { .. }
             | Self::HttpStatus { .. }
+            | Self::ObjectStoreAccessDenied { .. }
             | Self::ApiResponse { .. }
             | Self::ResponseTooLarge { .. }
             | Self::InvalidVersionReq(_)
@@ -1113,6 +1133,7 @@ impl DepsError {
     pub(crate) const fn safe_tracing_summary(&self) -> (Option<u16>, &'static str) {
         match self {
             Self::HttpStatus { status, .. } => (Some(*status), "http-status"),
+            Self::ObjectStoreAccessDenied { .. } => (Some(403), "object-store-access-denied"),
             Self::RegistryError { .. } => (None, "transport"),
             Self::InsecureScheme { .. } => (None, "insecure-scheme"),
             Self::BudgetExceeded(_) => (None, "budget-exceeded"),
@@ -1170,6 +1191,7 @@ impl DepsError {
         match self {
             Self::PackageNotFound { origin, .. } => *origin,
             Self::HttpStatus { .. }
+            | Self::ObjectStoreAccessDenied { .. }
             | Self::ApiResponse { .. }
             | Self::ResponseTooLarge { .. }
             | Self::ChainResolutionHalted

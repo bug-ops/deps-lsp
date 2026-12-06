@@ -176,9 +176,9 @@ up to date (see [GitHub Actions](ecosystems/github-actions.md#commits-ahead-of-t
 mirror is never sent to OSV: an npm dependency routed by the top-level `registry=` entry in `.npmrc`
 (valid or not; an explicit `registry=https://registry.npmjs.org/` is the public registry and is scanned),
 a Deno `deno.json` `npm:` import routed by that same top-level `registry=` to a non-public registry (an `@scope:registry=` entry stays private and silent),
-a PyPI dependency whose primary `--index-url` or uv `default = true` index replaces public PyPI (an invalid or
+a PyPI dependency routed through any declared index (a primary `--index-url` or uv `default = true` index that replaces public PyPI, an extra or supplemental index, or a named source; an invalid or
 blocked `default = true` index counts, with or without extra indexes; it fails closed to an unverifiable custom registry), a NuGet
-dependency whose `<clear/>`-replaced feed chain has no public feed, a Go module whose every `GOPROXY` hop was rejected (including one that also
+dependency on a plain feed chain (a `<clear/>`-replaced chain with no public feed, or an additive chain that still reaches `nuget.org`; a `<packageSourceMapping>` group stays silent), a Bundler gem served by a top-level or per-gem `source` mirror (a `source ... do` block, `git:` and `path:` stay silent), a Composer dependency when `{"packagist.org": false}` leaves a `composer`-type repository (`vcs`, `path`, `artifact` and `package` repositories stay silent), a Go module whose every `GOPROXY` hop was rejected (including one that also
 matches `GONOSUMDB`), or a Go module matched only by a `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` pattern of a `go.env` found through `PATH`
 (not `GOROOT`): that file is not operator-trusted, so the module counts as reaching a registry not verified as a public mirror. Such a dependency produces no finding, so `--fail-on vulnerable` cannot see it.
 When the run skipped any, `deps-cli` prints exactly one line on stderr and the exit code is

@@ -1,235 +1,23 @@
 //! Parser for Gradle Groovy DSL (build.gradle).
 //!
-//! Regex-based extraction of dependency declarations from dependencies { } blocks.
+//! Extracts dependency declarations from `dependencies { }` blocks via the shared
+//! statement-level scanner in `super::notation`.
 
-use crate::parser::{
-    GradleParseResult, LineOffsetTable, SourceLine, build_dependency, is_dependency_configuration,
-    opens_dependencies_block,
-};
-use crate::types::GradleDependency;
+use crate::parser::GradleParseResult;
+use crate::parser::notation::{Dsl, parse_build_script};
 use deps_core::Result;
-use regex::Regex;
-use std::sync::LazyLock;
 use url::Url;
-
-/// Matches: implementation('group:artifact:version') or implementation("group:artifact:version")
-/// (optional whitespace between the configuration word and the opening paren)
-// Compile-time-constant pattern; a malformed literal is a build-visible programmer error,
-// not attacker-influenceable input.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_WITH_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s*\(\s*['"]([^:'"]+):([^:'"]+):([^'"]+)['"]\s*\)"#).expect("RE_WITH_PARENS")
-});
-/// Matches: implementation 'group:artifact:version' or implementation "group:artifact:version"
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_WITHOUT_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s+['"]([^:'"]+):([^:'"]+):([^'"]+)['"]"#).expect("RE_WITHOUT_PARENS")
-});
-/// Matches: implementation 'group:artifact' or implementation "group:artifact" (no version)
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_NO_VERSION_WITHOUT_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s+['"]([^:'"]+):([^:'"]+)['"]"#).expect("RE_NO_VERSION_WITHOUT_PARENS")
-});
-/// Matches: implementation('group:artifact') (no version, with parens)
-/// (optional whitespace between the configuration word and the opening paren)
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_NO_VERSION_WITH_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s*\(\s*['"]([^:'"]+):([^:'"]+)['"]\s*\)"#)
-        .expect("RE_NO_VERSION_WITH_PARENS")
-});
-/// Matches: implementation(platform('group:artifact:version')) / enforcedPlatform(...)
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLATFORM_WITH_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(\w+)\s*\(\s*(?:platform|enforcedPlatform)\s*\(\s*['"]([^:'"]+):([^:'"]+):([^'"]+)['"]\s*\)\s*\)"#,
-    )
-    .expect("RE_PLATFORM_WITH_PARENS")
-});
-/// Matches: implementation platform('group:artifact:version') (no parens around the configuration call)
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLATFORM_WITHOUT_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(\w+)\s+(?:platform|enforcedPlatform)\s*\(\s*['"]([^:'"]+):([^:'"]+):([^'"]+)['"]\s*\)"#,
-    )
-    .expect("RE_PLATFORM_WITHOUT_PARENS")
-});
-/// Same as RE_PLATFORM_WITH_PARENS, no version
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLATFORM_NO_VERSION_WITH_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s*\(\s*(?:platform|enforcedPlatform)\s*\(\s*['"]([^:'"]+):([^:'"]+)['"]\s*\)\s*\)"#)
-        .expect("RE_PLATFORM_NO_VERSION_WITH_PARENS")
-});
-/// Same as RE_PLATFORM_WITHOUT_PARENS, no version
-// Same guarantee as RE_WITH_PARENS above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLATFORM_NO_VERSION_WITHOUT_PARENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s+(?:platform|enforcedPlatform)\s*\(\s*['"]([^:'"]+):([^:'"]+)['"]\s*\)"#)
-        .expect("RE_PLATFORM_NO_VERSION_WITHOUT_PARENS")
-});
-
-/// Runs `re` over `line`, filters matches to known dependency configurations, dedups
-/// against `matched_positions` (shared across all patterns tried on this
-/// line), and pushes a [`GradleDependency`] for each surviving match.
-///
-/// All eight Groovy DSL regex variants (with/without parens, with/without
-/// version, plain/platform-wrapped) share identical capture group indices —
-/// 1: configuration, 2: group id, 3: artifact id, 4: version (when present) —
-/// so `has_version` alone distinguishes the two capture shapes.
-fn extract_matches(
-    re: &Regex,
-    line: &SourceLine<'_>,
-    has_version: bool,
-    matched_positions: &mut deps_core::MatchedSpans,
-    dependencies: &mut Vec<GradleDependency>,
-    budget: &mut deps_core::DependencyBudget,
-) {
-    for caps in re.captures_iter(line.text()) {
-        let config = caps.get(1).map_or("", |m| m.as_str());
-        if !is_dependency_configuration(config) {
-            continue;
-        }
-        let start = caps.get(0).map_or(0, |m| m.start());
-        if !matched_positions.insert_point(start) {
-            continue;
-        }
-
-        if budget.reject_if_exhausted() {
-            continue;
-        }
-        dependencies.extend(budget.admit(build_dependency(&caps, line, has_version, config)));
-    }
-}
 
 /// Parses a Groovy-DSL `build.gradle` file into a [`GradleParseResult`].
 ///
-/// Always succeeds: unrecognized lines are simply skipped. Returns [`Result`]
+/// Always succeeds: unrecognized statements are simply skipped. Returns [`Result`]
 /// only to match the shared parser signature every ecosystem implements.
 ///
 /// # Errors
 ///
 /// Infallible by construction: this function never returns `Err`.
 pub fn parse_groovy_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
-    let mut dependencies = Vec::new();
-    let line_table = LineOffsetTable::new(content);
-
-    let mut brace_depth: i32 = 0;
-    let mut in_dependencies_block = false;
-    let mut deps_brace_depth: i32 = 0;
-    let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
-
-    for (line_idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-
-        if !in_dependencies_block && opens_dependencies_block(trimmed) {
-            in_dependencies_block = true;
-            deps_brace_depth = brace_depth + 1;
-        }
-
-        for ch in line.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth -= 1;
-                    if in_dependencies_block && brace_depth < deps_brace_depth {
-                        in_dependencies_block = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !in_dependencies_block && !opens_dependencies_block(trimmed) {
-            continue;
-        }
-
-        let src = SourceLine::new(&line_table, content, line_idx, line);
-        let mut matched_positions = deps_core::MatchedSpans::default();
-
-        extract_matches(
-            &RE_WITH_PARENS,
-            &src,
-            true,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_WITHOUT_PARENS,
-            &src,
-            true,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_NO_VERSION_WITH_PARENS,
-            &src,
-            false,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_NO_VERSION_WITHOUT_PARENS,
-            &src,
-            false,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_PLATFORM_WITH_PARENS,
-            &src,
-            true,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_PLATFORM_WITHOUT_PARENS,
-            &src,
-            true,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_PLATFORM_NO_VERSION_WITH_PARENS,
-            &src,
-            false,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-
-        extract_matches(
-            &RE_PLATFORM_NO_VERSION_WITHOUT_PARENS,
-            &src,
-            false,
-            &mut matched_positions,
-            &mut dependencies,
-            &mut budget,
-        );
-    }
-
-    Ok(GradleParseResult {
-        dependencies,
-        uri: uri.clone(),
-        dependency_truncation: budget.truncation(),
-        invalid_declarations: Vec::new(),
-    })
+    Ok(parse_build_script(content, uri, Dsl::Groovy))
 }
 
 #[cfg(test)]
@@ -577,7 +365,7 @@ mod tests {
     #[test]
     fn test_single_long_line_utf16_columns() {
         const N: usize = 5000;
-        let filler = "/*\u{1F600}\u{65E5}*/ ";
+        let filler = "; /*\u{1F600}\u{65E5}*/ ";
         let head = "implementation '";
         let units = |s: &str| u32::try_from(s.encode_utf16().count()).unwrap();
         let mut line = String::from("dependencies { ");
@@ -601,5 +389,156 @@ mod tests {
             .map(|d| (d.name_range.start.character, d.name_range.end.character))
             .collect();
         assert_eq!(got, expected);
+    }
+
+    fn summary(content: &str) -> Vec<(String, Option<String>)> {
+        parse_groovy_dsl(content, &make_uri())
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str().to_string(),
+                    d.version_req.as_ref().map(|v| v.as_str().to_string()),
+                )
+            })
+            .collect()
+    }
+
+    fn pair(name: &str, version: &str) -> (String, Option<String>) {
+        (name.to_string(), Some(version.to_string()))
+    }
+
+    /// #2361: commented-out declarations are not dependencies.
+    #[test]
+    fn test_commented_out_dependencies_are_ignored() {
+        let content = "plugins { id \"java\" }\ndependencies {\n    // implementation \"junit:junit:4.12\"\n    /* testImplementation \"commons-io:commons-io:2.6\" */\n}\n";
+        assert!(summary(content).is_empty());
+    }
+
+    /// #2361: a brace in a trailing comment must not close the block early (fail-open).
+    #[test]
+    fn test_comment_brace_does_not_hide_later_dependencies() {
+        let content = "dependencies {\n    implementation 'org.slf4j:slf4j-api:1.7.0' // }\n    implementation 'commons-io:commons-io:2.6'\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("org.slf4j:slf4j-api", "1.7.0"),
+                pair("commons-io:commons-io", "2.6")
+            ]
+        );
+    }
+
+    /// #2361: a commented-out `dependencies {` does not open a block.
+    #[test]
+    fn test_commented_dependencies_block_does_not_open() {
+        let content = "// dependencies {\nimplementation 'a:b:1.0'\n";
+        assert!(summary(content).is_empty());
+    }
+
+    /// #2361: a URL-like `//` inside a string is not a comment.
+    #[test]
+    fn test_double_slash_inside_string_is_kept() {
+        let content = "dependencies {\n    implementation 'a:b:1.0' // note\n    implementation \"c:d:2.0\"\n}\n";
+        assert_eq!(summary(content), [pair("a:b", "1.0"), pair("c:d", "2.0")]);
+    }
+
+    /// #2374: `group:`/`name:`/`version:` map notation, paren-less and parenthesized, any order.
+    #[test]
+    fn test_map_notation() {
+        let content = "dependencies {\n    implementation group: 'org.apache.logging.log4j', name: 'log4j-core', version: '2.14.1'\n    implementation(group: 'a', version: '2', name: 'b')\n    api group: 'g', name: 'n'\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("org.apache.logging.log4j:log4j-core", "2.14.1"),
+                pair("a:b", "2"),
+                ("g:n".to_string(), None)
+            ]
+        );
+    }
+
+    /// #2374: a call wrapped over several lines.
+    #[test]
+    fn test_multi_line_call() {
+        let content = "dependencies {\n    implementation(\n        'org.apache.logging.log4j:log4j-core:2.14.1'\n    )\n    implementation group: 'a',\n        name: 'b',\n        version: '1'\n}\n";
+        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        assert_eq!(
+            summary(content),
+            [
+                pair("org.apache.logging.log4j:log4j-core", "2.14.1"),
+                pair("a:b", "1")
+            ]
+        );
+        assert_eq!(result.dependencies[0].version_range.unwrap().start.line, 2);
+        assert_eq!(result.dependencies[1].version_range.unwrap().start.line, 6);
+    }
+
+    /// #2374: every coordinate of a multi-coordinate call is a dependency.
+    #[test]
+    fn test_multi_coordinate_call() {
+        let content = "dependencies {\n    implementation 'org.apache.logging.log4j:log4j-api:2.14.1', 'org.apache.logging.log4j:log4j-core:2.14.1'\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("org.apache.logging.log4j:log4j-api", "2.14.1"),
+                pair("org.apache.logging.log4j:log4j-core", "2.14.1")
+            ]
+        );
+    }
+
+    /// #2374: a classifier or extension is not part of the version.
+    #[test]
+    fn test_classifier_and_extension_are_split_from_version() {
+        let content = "dependencies {\n    implementation 'a:b:1.0:sources'\n    implementation 'c:d:2.0@jar'\n    implementation 'e:f@aar'\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("a:b", "1.0"),
+                pair("c:d", "2.0"),
+                ("e:f".to_string(), None)
+            ]
+        );
+    }
+
+    /// #2374: a platform wrapper around map notation and non-coordinate arguments.
+    #[test]
+    fn test_platform_and_non_coordinate_arguments() {
+        let content = "dependencies {\n    implementation platform(group: 'a', name: 'bom', version: '1')\n    implementation project(':lib')\n    implementation files('x.jar')\n}\n";
+        assert_eq!(summary(content), [pair("a:bom", "1")]);
+    }
+
+    /// #2374: an interpolated version keeps its raw text so it is reported as unresolved.
+    #[test]
+    fn test_interpolated_version_keeps_raw_text() {
+        let content = "dependencies {\n    implementation \"a:b:${extra[\"v\"]}\"\n}\n";
+        assert_eq!(summary(content), [pair("a:b", "${extra[\"v\"]}")]);
+    }
+
+    /// #2374: a coordinate string with a trailing expression is surfaced, not dropped.
+    #[test]
+    fn test_unsupported_expression_is_reported() {
+        let content = "dependencies {\n    implementation 'a:b:' + version\n    implementation group: 'a', name: 'b', version: v\n}\n";
+        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 2);
+    }
+
+    /// #2374: a list-wrapped map and a list of coordinates are read.
+    #[test]
+    fn test_bracketed_map_and_list() {
+        let content = "dependencies {\n    implementation([group: 'a', name: 'b', version: '1'])\n    implementation(['c:d:2', 'e:f:3'])\n}\n";
+        assert_eq!(
+            summary(content),
+            [pair("a:b", "1"), pair("c:d", "2"), pair("e:f", "3")]
+        );
+    }
+
+    /// #2374: a call with a literal that yields no dependency is reported, never dropped.
+    #[test]
+    fn test_uninterpretable_calls_are_reported() {
+        let content = "dependencies {\n    implementation group: 'a', name: 'b', version: v\n    implementation('only-a-name')\n    implementation project(':lib')\n    implementation libs.foo\n}\n";
+        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 2);
     }
 }

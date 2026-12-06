@@ -1,6 +1,6 @@
 //! Version formatting for Bundler ecosystem.
 
-use crate::types::BundlerDependency;
+use crate::types::{BundlerDependency, SourceScope};
 use crate::version::{compare_versions, is_valid_rubygems_version, version_matches_requirement};
 use deps_core::ConcreteVersion;
 use deps_core::InvalidPackageName;
@@ -11,6 +11,8 @@ use deps_core::lsp_helpers::{
     RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, grammar_candidates,
     grammar_matcher, requirement_contains_template_placeholder, requirement_is_compound,
 };
+use deps_core::osv::NonPublicRoute;
+use deps_core::parser::DependencySource;
 
 /// Whether every character of `name` is in RubyGems' gem-name charset
 /// (`Gem::Specification::VALID_NAME_PATTERN`): ASCII letters, digits, `.`, `-`, `_`.
@@ -295,6 +297,19 @@ impl PackageRendering for BundlerFormatter {
 
 impl DependencyFormatter for BundlerFormatter {
     type Dep = BundlerDependency;
+
+    /// A gem routed through a non-rubygems.org top-level or per-gem `source` is an unverified
+    /// mirror of rubygems.org, so the skipped OSV scan is reported (#2377). Git, path and
+    /// `source ... do` block gems stay silent.
+    fn non_public_route(&self, dep: &BundlerDependency) -> NonPublicRoute {
+        let is_mirror = matches!(dep.source, DependencySource::CustomRegistry { .. })
+            && dep.source_scope == SourceScope::File;
+        if is_mirror {
+            NonPublicRoute::UnverifiedMirror
+        } else {
+            NonPublicRoute::Private
+        }
+    }
 
     /// #1366 impl-critic S2: a multi-constraint requirement whose constraints were written
     /// with inconsistent quote characters (see `literal_span_has_mixed_quote_styles`) echoes
@@ -980,6 +995,7 @@ mod tests {
             source: deps_core::parser::DependencySource::Registry,
             platforms: Vec::new(),
             require: None,
+            source_scope: crate::types::SourceScope::default(),
         }
     }
 

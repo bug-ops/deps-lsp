@@ -254,6 +254,17 @@ manifest text at the version position is the whole `npm:pkg@range` literal,
 not just the range, so an automated rewrite would need to preserve the alias
 prefix — not yet implemented. This is a deliberate, safe degradation (no
 version data is lost, only the one-click fix), not a bug.
+`deps-cli update` lists such a dependency as skipped with the reason that the declared version is
+inside an alias specifier and must be edited by hand.
+
+## Dist-Tag Specifiers
+
+A dependency declared with a dist-tag instead of a range, such as `"typescript": "next"`,
+`"react": "latest"` or `"vue": "beta"`, floats with the registry by definition. It is treated like
+the dist-tag `npm:` alias above: an existence check, equivalent to `"*"`. It is never reported as
+outdated and never rewritten by "Update all outdated dependencies" or `deps-cli update`. Specifiers
+with a protocol, path or whitespace (`https://...`, `workspace:*`) are not dist-tags and keep their
+own handling.
 
 **Known limitation**: the pnpm-catalog combination form
 (`npm:<pkg>@catalog:<name>`) is not detected — see pnpm Catalogs below.
@@ -296,6 +307,12 @@ before it is even parsed as a semver range, closing a resource-exhaustion
 vector in an unbounded `pnpm-workspace.yaml` entry — unlike the other
 fail-closed cases above, this one *does* surface a diagnostic, since no real
 catalog entry approaches this length.
+
+**A misshapen catalog is isolated.** When a `catalog:` or `catalogs:` section has the wrong shape
+(not a mapping in YAML, not an object in the root `package.json` of Bun), or one named catalog is
+misshapen, only the references to that catalog are left unresolved, with a message naming the
+section. Every other catalog keeps resolving. A file that cannot be parsed at all, or that repeats
+a key, still marks every `catalog:` reference unresolved.
 
 **Both a top-level `catalog:` block and a `catalogs.default:` section present**
 is treated as unresolvable for *every* `catalog:` specifier in the workspace

@@ -698,6 +698,9 @@ pub enum UnplannableReason {
     /// references (`1&#46;2&#46;3`): the decoded version is known, but the edit would have to
     /// rewrite the reference markup.
     EntityEncodedLiteral,
+    /// The declared span holds an alias specifier around the requirement,
+    /// which a rewrite would have to splice into; the requirement itself is known.
+    AliasedSpecifier,
     /// The formatter's rewrite would be a no-op (no single unambiguous rewrite exists, e.g.
     /// `deps-gradle`'s `{strictly}!!{preferred}` shorthand).
     NoOpRewrite,
@@ -818,7 +821,8 @@ pub enum UpdateCandidate {
         /// Why no edit could be planned.
         reason: UnplannableReason,
         /// What is known of the in-use version: the decoded one for
-        /// [`UnplannableReason::EntityEncodedLiteral`], otherwise
+        /// [`UnplannableReason::EntityEncodedLiteral`] and [`UnplannableReason::AliasedSpecifier`],
+        /// otherwise
         /// [`PlannedCurrent::Unresolved`].
         current: PlannedCurrent,
     },
@@ -1199,6 +1203,14 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                     key,
                     name_range,
                     reason: UnplannableReason::EntityEncodedLiteral,
+                    current: PlannedCurrent::Declared(version_req.clone()),
+                });
+            }
+            if dep.indirect_version() == Some(crate::IndirectVersion::Alias) {
+                return Some(UpdateCandidate::Unplannable {
+                    key,
+                    name_range,
+                    reason: UnplannableReason::AliasedSpecifier,
                     current: PlannedCurrent::Declared(version_req.clone()),
                 });
             }

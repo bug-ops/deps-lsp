@@ -83,7 +83,8 @@ impl RateLimitRevocation {
         match error {
             DepsError::HttpStatus {
                 status: 401 | 403, ..
-            } => true,
+            }
+            | DepsError::ObjectStoreAccessDenied { .. } => true,
             DepsError::RateLimited {
                 source_status: Some(401 | 403),
                 ..

@@ -1,171 +1,23 @@
 //! Parser for Gradle Kotlin DSL (build.gradle.kts).
 //!
-//! Regex-based extraction of dependency declarations from dependencies { } blocks.
+//! Extracts dependency declarations from `dependencies { }` blocks via the shared
+//! statement-level scanner in `super::notation`.
 
-use crate::parser::{
-    GradleParseResult, LineOffsetTable, SourceLine, build_dependency, is_dependency_configuration,
-    opens_dependencies_block,
-};
+use crate::parser::GradleParseResult;
+use crate::parser::notation::{Dsl, parse_build_script};
 use deps_core::Result;
-use regex::Regex;
-use std::sync::LazyLock;
 use url::Url;
-
-/// Matches: implementation("group:artifact:version")
-/// (optional whitespace between the configuration word and the opening paren)
-// Compile-time-constant pattern; a malformed literal is a build-visible programmer error,
-// not attacker-influenceable input.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_WITH_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s*\(\s*"([^:"\s]+):([^:"\s]+):([^"]+)"\s*\)"#).expect("RE_WITH_VERSION")
-});
-/// Matches: implementation("group:artifact") — no version
-/// (optional whitespace between the configuration word and the opening paren)
-// Same guarantee as RE_WITH_VERSION above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_NO_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s*\(\s*"([^:"\s]+):([^:"\s]+)"\s*\)"#).expect("RE_NO_VERSION")
-});
-/// Matches: implementation(platform("group:artifact:version")) / enforcedPlatform(...)
-// Same guarantee as RE_WITH_VERSION above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLATFORM_WITH_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\w+)\s*\(\s*(?:platform|enforcedPlatform)\s*\(\s*"([^:"\s]+):([^:"\s]+):([^"]+)"\s*\)\s*\)"#)
-        .expect("RE_PLATFORM_WITH_VERSION")
-});
-/// Matches: implementation(platform("group:artifact")) — no version
-// Same guarantee as RE_WITH_VERSION above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLATFORM_NO_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(\w+)\s*\(\s*(?:platform|enforcedPlatform)\s*\(\s*"([^:"\s]+):([^:"\s]+)"\s*\)\s*\)"#,
-    )
-    .expect("RE_PLATFORM_NO_VERSION")
-});
-
-/// Start offsets (as unit spans) of dependency-configuration matches of `re` on `line`.
-fn claimed_starts(re: &Regex, line: &str) -> deps_core::MatchedSpans {
-    let mut spans = deps_core::MatchedSpans::default();
-    for caps in re.captures_iter(line) {
-        let is_dependency = caps
-            .get(1)
-            .is_some_and(|config| is_dependency_configuration(config.as_str()));
-        if let (true, Some(m)) = (is_dependency, caps.get(0)) {
-            spans.insert_point(m.start());
-        }
-    }
-    spans
-}
 
 /// Parses a Kotlin-DSL `build.gradle.kts` file into a [`GradleParseResult`].
 ///
-/// Always succeeds: unrecognized lines are simply skipped. Returns [`Result`]
+/// Always succeeds: unrecognized statements are simply skipped. Returns [`Result`]
 /// only to match the shared parser signature every ecosystem implements.
 ///
 /// # Errors
 ///
 /// Infallible by construction: this function never returns `Err`.
 pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
-    let mut dependencies = Vec::new();
-    let line_table = LineOffsetTable::new(content);
-
-    let mut brace_depth: i32 = 0;
-    let mut in_dependencies_block = false;
-    let mut deps_brace_depth: i32 = 0;
-    let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
-
-    for (line_idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-
-        if !in_dependencies_block && opens_dependencies_block(trimmed) {
-            in_dependencies_block = true;
-            deps_brace_depth = brace_depth + 1;
-        }
-
-        for ch in line.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth -= 1;
-                    if in_dependencies_block && brace_depth < deps_brace_depth {
-                        in_dependencies_block = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !in_dependencies_block && !opens_dependencies_block(trimmed) {
-            continue;
-        }
-
-        let src = SourceLine::new(&line_table, content, line_idx, line);
-
-        for caps in RE_WITH_VERSION.captures_iter(line) {
-            let config = caps.get(1).map_or("", |m| m.as_str());
-            if !is_dependency_configuration(config) {
-                continue;
-            }
-            if budget.reject_if_exhausted() {
-                continue;
-            }
-            dependencies.extend(budget.admit(build_dependency(&caps, &src, true, config)));
-        }
-
-        // Only match a versionless coordinate if this line has no versioned match already.
-        let already_matched = claimed_starts(&RE_WITH_VERSION, line);
-
-        for caps in RE_NO_VERSION.captures_iter(line) {
-            let config = caps.get(1).map_or("", |m| m.as_str());
-            if !is_dependency_configuration(config) {
-                continue;
-            }
-            let match_start = caps.get(0).map_or(0, |m| m.start());
-            if already_matched.contains_point(match_start) {
-                continue;
-            }
-            if budget.reject_if_exhausted() {
-                continue;
-            }
-            dependencies.extend(budget.admit(build_dependency(&caps, &src, false, config)));
-        }
-
-        // Same as above, for platform()/enforcedPlatform()-wrapped BOM coordinates
-        let already_matched_platform = claimed_starts(&RE_PLATFORM_WITH_VERSION, line);
-
-        for caps in RE_PLATFORM_WITH_VERSION.captures_iter(line) {
-            let config = caps.get(1).map_or("", |m| m.as_str());
-            if !is_dependency_configuration(config) {
-                continue;
-            }
-            if budget.reject_if_exhausted() {
-                continue;
-            }
-            dependencies.extend(budget.admit(build_dependency(&caps, &src, true, config)));
-        }
-
-        for caps in RE_PLATFORM_NO_VERSION.captures_iter(line) {
-            let config = caps.get(1).map_or("", |m| m.as_str());
-            if !is_dependency_configuration(config) {
-                continue;
-            }
-            let match_start = caps.get(0).map_or(0, |m| m.start());
-            if already_matched_platform.contains_point(match_start) {
-                continue;
-            }
-            if budget.reject_if_exhausted() {
-                continue;
-            }
-            dependencies.extend(budget.admit(build_dependency(&caps, &src, false, config)));
-        }
-    }
-
-    Ok(GradleParseResult {
-        dependencies,
-        uri: uri.clone(),
-        dependency_truncation: budget.truncation(),
-        invalid_declarations: Vec::new(),
-    })
+    Ok(parse_build_script(content, uri, Dsl::Kotlin))
 }
 
 #[cfg(test)]
@@ -622,5 +474,128 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [(1, 20, 24), (2, 27, 31), (3, 20, 24)]);
+    }
+
+    fn summary(content: &str) -> Vec<(String, Option<String>)> {
+        parse_kotlin_dsl(content, &make_uri())
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str().to_string(),
+                    d.version_req.as_ref().map(|v| v.as_str().to_string()),
+                )
+            })
+            .collect()
+    }
+
+    fn pair(name: &str, version: &str) -> (String, Option<String>) {
+        (name.to_string(), Some(version.to_string()))
+    }
+
+    /// #2361: a commented-out dependency is dropped and a `}` in a trailing comment does not
+    /// close the block early (fail-open).
+    #[test]
+    fn test_comments_ignored_and_comment_brace_does_not_hide_dependencies() {
+        let content = "dependencies {\n    // implementation(\"junit:junit:4.12\")\n    implementation(\"org.slf4j:slf4j-api:1.7.0\") // }\n    implementation(\"commons-io:commons-io:2.6\")\n    /* implementation(\"x:y:1\") */\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("org.slf4j:slf4j-api", "1.7.0"),
+                pair("commons-io:commons-io", "2.6")
+            ]
+        );
+    }
+
+    /// #2374: named-argument notation.
+    #[test]
+    fn test_named_arguments() {
+        let content = "dependencies {\n    implementation(group = \"org.apache.logging.log4j\", name = \"log4j-core\", version = \"2.14.1\")\n}\n";
+        assert_eq!(
+            summary(content),
+            [pair("org.apache.logging.log4j:log4j-core", "2.14.1")]
+        );
+    }
+
+    /// #2374: positional `(group, name, version)` overload, with and without a version.
+    #[test]
+    fn test_positional_overload() {
+        let content = "dependencies {\n    implementation(\"org.apache.logging.log4j\", \"log4j-core\", \"2.14.1\")\n    implementation(\"g\", \"n\")\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("org.apache.logging.log4j:log4j-core", "2.14.1"),
+                ("g:n".to_string(), None)
+            ]
+        );
+    }
+
+    /// #2374: a call wrapped over several lines.
+    #[test]
+    fn test_multi_line_call() {
+        let content = "dependencies {\n    implementation(\n        \"org.apache.logging.log4j:log4j-core:2.14.1\",\n    )\n}\n";
+        assert_eq!(
+            summary(content),
+            [pair("org.apache.logging.log4j:log4j-core", "2.14.1")]
+        );
+    }
+
+    /// #2374: several coordinates in one call.
+    #[test]
+    fn test_multi_coordinate_call() {
+        let content = "dependencies {\n    implementation(\"a:b:1\", \"c:d:2\")\n}\n";
+        assert_eq!(summary(content), [pair("a:b", "1"), pair("c:d", "2")]);
+    }
+
+    /// #2374: `${extra[...]}` / `${property(...)}` versions keep their raw text (unchecked
+    /// downstream) instead of dropping the dependency.
+    #[test]
+    fn test_interpolated_versions_are_not_dropped() {
+        let content = "dependencies {\n    implementation(\"a:b:${extra[\"log4jVersion\"]}\")\n    implementation(\"c:d:${property(\"v\")}\")\n}\n";
+        assert_eq!(
+            summary(content),
+            [
+                pair("a:b", "${extra[\"log4jVersion\"]}"),
+                pair("c:d", "${property(\"v\")}")
+            ]
+        );
+    }
+
+    /// #2374: classifier and extension are not part of the version.
+    #[test]
+    fn test_classifier_and_extension_are_split_from_version() {
+        let content = "dependencies {\n    implementation(\"a:b:1.0:sources\")\n    implementation(\"c:d:2.0@jar\")\n}\n";
+        assert_eq!(summary(content), [pair("a:b", "1.0"), pair("c:d", "2.0")]);
+    }
+
+    /// Kotlin calls always need parentheses; platform wrappers and project references still work.
+    #[test]
+    fn test_platform_project_and_catalog_references() {
+        let content = "dependencies {\n    implementation(platform(\"a:bom:1\"))\n    implementation(project(\":lib\"))\n    implementation(libs.foo)\n    implementation(kotlin(\"stdlib\"))\n}\n";
+        assert_eq!(summary(content), [pair("a:bom", "1")]);
+    }
+
+    /// #2374: a positional call whose version is a variable is reported, never dropped.
+    #[test]
+    fn test_positional_with_variable_version_is_reported() {
+        let content = "dependencies {\n    implementation(\"org.apache.logging.log4j\", \"log4j-core\", v)\n    implementation(group = \"g\", name = \"n\", version = v)\n    implementation(project(\":lib\"))\n    implementation(libs.foo)\n}\n";
+        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        assert!(result.dependencies.is_empty());
+        let keys: Vec<_> = result
+            .invalid_declarations
+            .iter()
+            .map(|d| d.key.as_str())
+            .collect();
+        assert_eq!(keys, ["implementation", "implementation"]);
+    }
+
+    /// A named `dependencyNotation` argument is an ordinary coordinate, not an unreadable call.
+    #[test]
+    fn test_dependency_notation_named_argument() {
+        let content = "dependencies {\n    implementation(dependencyNotation = \"g:a:1\")\n}\n";
+        let result = parse_kotlin_dsl(content, &make_uri()).unwrap();
+        assert!(result.invalid_declarations.is_empty());
+        assert_eq!(summary(content), [pair("g:a", "1")]);
     }
 }

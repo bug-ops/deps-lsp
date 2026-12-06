@@ -42,6 +42,8 @@ related:
 > T006a (tier guard) and T015/T016 folded from r1's T013/T014 with expanded
 > criteria.
 >
+> **r4 (2026-12-06)** — T007 stop condition amended per spec FR-005(c) r4 (S3 `AccessDenied` 403 is a miss; issue #2380) and halt-WARN cause wording (issue #2381). Checkbox state unchanged.
+>
 > **r3 (2026-09-02)** — a second critic pass on r2 (verdict downgraded
 > `critical` → `significant`; all r1 findings confirmed genuinely fixed) found
 > 6 new Significant defects in r2's own fixes, closed here: T002 gains the
@@ -379,7 +381,13 @@ work, including the corrected failure taxonomy (S5) that distinguishes
 - [x] Stop condition implements the plan's three-way taxonomy exactly:
       `Ok(non-empty)` → terminal, return; `Err(PackageNotFound)` or
       `Ok(empty)` → continue to next hop; any other `Err` → terminal,
-      propagate immediately, do **not** try the next hop
+      propagate immediately, do **not** try the next hop.
+      **r4 amendment (2026-12-06, issue #2380)**: a 403 with an S3
+      `<Error><Code>AccessDenied</Code>` body (typed marker from the
+      `deps-core` cache, 1 KiB body read limit) counts as `PackageNotFound`
+      for any declared hop (extra or explicit primary, not the public tier); every other 403, 401, 5xx stays terminal. Accepted residual risk: bucket-policy AccessDenied on a private S3 index is indistinguishable (spec NFR-003). The
+      halt WARN names its cause (transport / HTTP status / not a recognized
+      index page, issue #2381)
 - [x] **Confirmed trade-off (N4, second critic pass)**: this applies to a
       case-(b) chain exactly as to case (a) — an unreachable hop 0 (a
       declared extra, when no explicit primary exists) halts resolution for

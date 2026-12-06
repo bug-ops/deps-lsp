@@ -478,3 +478,73 @@ fn test_preflight_error_maps_blocked_to_policy_and_everything_else_to_registry_e
     let error = preflight_error("https://h.test/", Box::new(empty));
     assert_eq!(error.fetch_failure(), crate::FetchFailure::Transient);
 }
+
+const S3_ACCESS_DENIED_BODY: &str = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+
+async fn get_with_status(status: usize, body: &str) -> Result<Bytes> {
+    let mut server = mockito::Server::new_async().await;
+    let url = format!("{}/simple/pkg/", server.url());
+    let _m = server
+        .mock("GET", "/simple/pkg/")
+        .with_status(status)
+        .with_body(body)
+        .create_async()
+        .await;
+    HttpCache::new().get_cached(&url).await
+}
+
+#[tokio::test]
+async fn test_forbidden_with_object_store_access_denied_body_is_typed() {
+    assert_matches!(
+        get_with_status(403, S3_ACCESS_DENIED_BODY).await,
+        Err(DepsError::ObjectStoreAccessDenied { .. })
+    );
+}
+
+#[tokio::test]
+async fn test_forbidden_with_other_or_empty_body_stays_http_status() {
+    for body in [
+        "",
+        "Forbidden",
+        "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+    ] {
+        assert_matches!(
+            get_with_status(403, body).await,
+            Err(DepsError::HttpStatus { status: 403, .. }),
+            "{body:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_forbidden_access_denied_marker_beyond_probe_limit_stays_http_status() {
+    let body = format!("{}{S3_ACCESS_DENIED_BODY}", " ".repeat(2048));
+    assert_matches!(
+        get_with_status(403, &body).await,
+        Err(DepsError::HttpStatus { status: 403, .. })
+    );
+}
+
+#[tokio::test]
+async fn test_non_forbidden_status_never_reads_body_for_access_denied() {
+    assert_matches!(
+        get_with_status(404, S3_ACCESS_DENIED_BODY).await,
+        Err(DepsError::HttpStatus { status: 404, .. })
+    );
+}
+
+#[tokio::test]
+async fn test_transport_only_forbidden_access_denied_body_is_typed() {
+    let mut server = mockito::Server::new_async().await;
+    let url = format!("{}/v1/x", server.url());
+    let _m = server
+        .mock("GET", "/v1/x")
+        .with_status(403)
+        .with_body(S3_ACCESS_DENIED_BODY)
+        .create_async()
+        .await;
+    assert_matches!(
+        HttpCache::new().get_transport_only(&url).await,
+        Err(DepsError::ObjectStoreAccessDenied { .. })
+    );
+}

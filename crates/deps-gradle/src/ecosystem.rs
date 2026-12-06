@@ -1252,32 +1252,29 @@ dependencies {
             assert_eq!(v, "org.springframework:spring-co");
         }
 
-        /// Regression for impl-critic S2 on #1447: `dsl_declaration_scope`'s `Within` span used to
-        /// start at the configuration word, extending across an earlier, already-closed vararg
-        /// sibling — pass 2's anchor-containment check then wrongly admitted that sibling. The
-        /// parser's own DSL regexes require an identifier word directly before the quote, so they
-        /// only ever capture the FIRST comma-separated argument as a real `GradleDependency`; the
-        /// second sibling here is deliberately never parsed, forcing pass 1 to miss and pass 2 to
-        /// be what's under test. Same-family libraries sharing a version prefix
-        /// (`io.ktor:ktor-client-core` / `-cio`) make the misattribution realistic.
+        /// Regression for impl-critic S2 on #1447 / #2374: a version completion inside a vararg
+        /// sibling resolves to that sibling's own dependency, never to the earlier argument. Both
+        /// comma-separated coordinates are real dependencies now; same-family libraries sharing a
+        /// version prefix (`io.ktor:ktor-client-core` / `-cio`) make a misattribution realistic.
         #[tokio::test]
         async fn test_literal_version_dependency_vararg_sibling_not_misattributed() {
             let eco = GradleEcosystem::new(make_cache());
             let content = "dependencies { implementation \"io.ktor:ktor-client-core:2.3.0\", \"io.ktor:ktor-client-cio:2.3.0\" }\n";
             let uri = deps_core::test_util::test_uri("/project/build.gradle");
             let parse_result = eco.parse(content, &uri).await.unwrap();
+            let names: Vec<_> = parse_result
+                .dependencies()
+                .iter()
+                .map(|d| d.name().as_str().to_string())
+                .collect();
             assert_eq!(
-                parse_result.dependencies().len(),
-                1,
-                "only the first vararg argument parses as a real dependency: {content}"
-            );
-            assert_eq!(
-                parse_result.dependencies()[0].name().as_str(),
-                "io.ktor:ktor-client-core"
+                names,
+                ["io.ktor:ktor-client-core", "io.ktor:ktor-client-cio"],
+                "every vararg argument parses as a dependency: {content}"
             );
 
             let line = content.lines().next().unwrap();
-            let col = line.rfind("2.3.0").unwrap() + 3; // mid-version, inside the unparsed sibling
+            let col = line.rfind("2.3.0").unwrap() + 3; // mid-version, inside the second sibling
             let before = &line[..col];
             let (ctx, _, range, scope) = detect_dsl_context(before, line, col, 0);
             assert_eq!(ctx, GradleCompletionContext::Version);
@@ -1290,11 +1287,10 @@ dependencies {
                 range,
                 scope,
             );
-            assert!(
-                resolved.is_none(),
-                "must not misattribute the unparsed vararg sibling to the earlier, already-parsed \
-             ktor-client-core dependency: got {:?}",
-                resolved.map(|d| d.name().as_str().to_string())
+            assert_eq!(
+                resolved.map(|d| d.name().as_str().to_string()).as_deref(),
+                Some("io.ktor:ktor-client-cio"),
+                "the version inside the second argument belongs to ktor-client-cio"
             );
         }
 

@@ -56,14 +56,41 @@ use crate::workspace::{EntryValue, WorkspaceDocument, WorkspaceEntry};
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigDefect {
-    /// The file could not be parsed as YAML, exceeded a nesting/expansion guard, or a
-    /// `catalog:`/`catalogs:`/`catalogs.<name>` key held a non-mapping, non-null value.
+    /// The file could not be parsed as YAML, exceeded a nesting/expansion guard, or repeats a
+    /// key within one mapping.
     Malformed,
     /// Both a top-level `catalog:` block and a `catalogs.default:` section are present.
     /// pnpm's own `checkDefaultCatalogIsDefinedOnce` rejects the whole workspace manifest
     /// before returning any catalog map in this situation, so this defect applies to every
     /// catalog specifier in the workspace, not only default-catalog references.
     DuplicateDefaultCatalog,
+}
+
+/// Which catalogs a wrong-shaped section makes unresolvable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MisshapenScope {
+    /// The section defines exactly this catalog.
+    Catalog(CatalogId),
+    /// The `catalogs` section itself is wrong-shaped, so no named catalog is defined.
+    EveryNamed,
+}
+
+/// A catalog section whose value has the wrong shape, isolated to the catalogs it defines so the
+/// other catalogs of the same file keep resolving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MisshapenSection {
+    pub(crate) scope: MisshapenScope,
+    /// Dotted key path of the offending section, e.g. `catalogs.a`.
+    pub(crate) path: String,
+}
+
+impl MisshapenSection {
+    fn affects(&self, id: &CatalogId) -> bool {
+        match &self.scope {
+            MisshapenScope::Catalog(own) => own == id,
+            MisshapenScope::EveryNamed => matches!(id, CatalogId::Named(_)),
+        }
+    }
 }
 
 /// One catalog entry's YAML leaf value, classified during parsing so a non-string leaf (e.g.
@@ -110,6 +137,7 @@ pub struct CatalogEntryLocation {
 pub struct PnpmWorkspaceConfig {
     catalogs: HashMap<CatalogId, HashMap<String, ConfigEntry>>,
     defect: Option<ConfigDefect>,
+    misshapen: Vec<MisshapenSection>,
     file: Option<Url>,
     source: CatalogSource,
     declares_catalog: bool,
@@ -120,6 +148,7 @@ impl PnpmWorkspaceConfig {
         Self {
             catalogs: HashMap::new(),
             defect: Some(defect),
+            misshapen: Vec::new(),
             file: None,
             source,
             declares_catalog: true,
@@ -131,6 +160,7 @@ impl PnpmWorkspaceConfig {
         Self {
             catalogs: HashMap::new(),
             defect: None,
+            misshapen: Vec::new(),
             file: None,
             source,
             declares_catalog: false,
@@ -149,6 +179,7 @@ impl PnpmWorkspaceConfig {
     fn from_entries(
         entries: impl IntoIterator<Item = WorkspaceEntry>,
         defect: Option<ConfigDefect>,
+        misshapen: Vec<MisshapenSection>,
         file: Option<Url>,
         source: CatalogSource,
         declares_catalog: bool,
@@ -167,6 +198,7 @@ impl PnpmWorkspaceConfig {
         Self {
             catalogs,
             defect,
+            misshapen,
             file,
             source,
             declares_catalog,
@@ -182,6 +214,7 @@ impl PnpmWorkspaceConfig {
         Self::from_entries(
             document.entries,
             document.defect,
+            document.misshapen,
             file,
             source,
             declares_catalog,
@@ -242,7 +275,7 @@ fn parse_package_json_definition(content: &str, file: Option<Url>) -> PnpmWorksp
         return PnpmWorkspaceConfig::without_catalogs(source);
     }
     let entries: Vec<WorkspaceEntry> = found.resolvable().cloned().collect();
-    PnpmWorkspaceConfig::from_entries(entries, found.defect, file, source, true)
+    PnpmWorkspaceConfig::from_entries(entries, None, found.misshapen, file, source, true)
 }
 
 /// Fuzz-only entry point for the catalog definition parsers (issue #727). Gated on the
@@ -356,9 +389,15 @@ pub enum CatalogOutcome {
     /// being parsed (or the manifest has no filesystem directory to search from at all, e.g. a
     /// non-`file:` URI).
     NoWorkspaceFile,
-    /// A `pnpm-workspace.yaml` was found but could not be parsed, or had a
-    /// `catalog:`/`catalogs:`/`catalogs.<name>` key of the wrong shape.
+    /// A `pnpm-workspace.yaml` was found but could not be parsed (invalid YAML, a nesting or
+    /// expansion guard, a repeated key).
     MalformedWorkspaceFile,
+    /// The referenced catalog's section (or the `catalogs` section holding it) has the wrong
+    /// shape; every other catalog of the definition file still resolves.
+    MisshapenSection {
+        /// Dotted key path of the offending section, e.g. `catalogs.a`.
+        section: String,
+    },
     /// The workspace file defines the default catalog twice (a top-level `catalog:` block
     /// *and* a `catalogs.default:` section) — unresolvable, workspace-wide (see
     /// [`ConfigDefect::DuplicateDefaultCatalog`]).
@@ -400,6 +439,7 @@ impl std::fmt::Debug for CatalogOutcome {
             Self::MalformedEntry => f.debug_struct("MalformedEntry").finish(),
             Self::NoWorkspaceFile => f.debug_struct("NoWorkspaceFile").finish(),
             Self::MalformedWorkspaceFile => f.debug_struct("MalformedWorkspaceFile").finish(),
+            Self::MisshapenSection { .. } => f.debug_struct("MisshapenSection").finish(),
             Self::DuplicateDefaultCatalog => f.debug_struct("DuplicateDefaultCatalog").finish(),
             Self::UnknownCatalog => f.debug_struct("UnknownCatalog").finish(),
             Self::MissingEntry => f.debug_struct("MissingEntry").finish(),
@@ -619,6 +659,18 @@ impl CatalogOrigin {
             CatalogOutcome::MalformedWorkspaceFile => Some(format!(
                 "{file} could not be parsed; {specifier} cannot be resolved"
             )),
+            CatalogOutcome::MisshapenSection { section } => {
+                let noun = match self.source {
+                    Some(CatalogSource::PackageJson) => "an object",
+                    Some(CatalogSource::PnpmWorkspace | CatalogSource::YarnRc) | None => {
+                        "a mapping"
+                    }
+                };
+                Some(format!(
+                    "{} in {file} is not {noun}; {specifier} cannot be resolved",
+                    code(&bounded(section))
+                ))
+            }
             CatalogOutcome::DuplicateDefaultCatalog => Some(format!(
                 "{file} defines the default catalog twice (top-level `catalog:` and \
                  `catalogs.default:`); pnpm rejects this, so {specifier} cannot be resolved"
@@ -643,6 +695,11 @@ fn resolve(
             ConfigDefect::DuplicateDefaultCatalog => CatalogOutcome::DuplicateDefaultCatalog,
         };
         return (outcome, None);
+    }
+
+    if let Some(section) = config.misshapen.iter().find(|section| section.affects(id)) {
+        let section = section.path.clone();
+        return (CatalogOutcome::MisshapenSection { section }, None);
     }
 
     let Some(catalog) = config.catalogs.get(id) else {
@@ -1191,7 +1248,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_non_mapping_catalog_shape_is_malformed_not_panicking() {
+    fn test_apply_non_mapping_catalog_shape_is_misshapen_not_panicking() {
         // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
@@ -1204,12 +1261,14 @@ mod tests {
 
         assert_eq!(
             deps[0].catalog_ref().unwrap().outcome,
-            CatalogOutcome::MalformedWorkspaceFile
+            CatalogOutcome::MisshapenSection {
+                section: "catalog".to_string()
+            }
         );
     }
 
     #[test]
-    fn test_apply_non_mapping_catalogs_sequence_is_malformed() {
+    fn test_apply_non_mapping_catalogs_sequence_is_misshapen() {
         // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
         let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
@@ -1222,7 +1281,9 @@ mod tests {
 
         assert_eq!(
             deps[0].catalog_ref().unwrap().outcome,
-            CatalogOutcome::MalformedWorkspaceFile
+            CatalogOutcome::MisshapenSection {
+                section: "catalogs".to_string()
+            }
         );
     }
 

@@ -322,7 +322,7 @@ fn has_wildcard_component(version: &str) -> bool {
 /// Returns the concrete version text `requirement` denotes, or `None` if
 /// `requirement` is not the shape of a single concrete version.
 ///
-/// Any pin marker (`=`/`==`, or a single-value bracket wrap like NuGet's
+/// Any pin marker (`=`/`==`/`===`, optionally followed by whitespace, or a single-value bracket wrap like NuGet's
 /// `[1.0.0]`) is stripped off. The only shape safe to query OSV with
 /// directly, and, for #233, the only shape safe to compare against a real
 /// registry version string in the yanked-version probe. A wrong answer here
@@ -352,6 +352,16 @@ fn has_wildcard_component(version: &str) -> bool {
 ///     Some("1.2.3")
 /// );
 ///
+/// // Whitespace after the marker and PEP 440 arbitrary equality are pins too.
+/// assert_eq!(
+///     concrete_pin_version("= 1.2.3", EcosystemId::Cargo),
+///     Some("1.2.3")
+/// );
+/// assert_eq!(
+///     concrete_pin_version("===1.2.3", EcosystemId::Pypi),
+///     Some("1.2.3")
+/// );
+///
 /// // Cargo's bare version is a caret range by default, not a pin.
 /// assert_eq!(concrete_pin_version("1.2.3", EcosystemId::Cargo), None);
 ///
@@ -367,9 +377,10 @@ pub fn concrete_pin_version(requirement: &str, ecosystem: EcosystemId) -> Option
         return None;
     }
 
-    let pinned = trimmed
-        .strip_prefix("==")
-        .or_else(|| trimmed.strip_prefix('='));
+    let pinned = ["===", "==", "="]
+        .iter()
+        .find_map(|marker| trimmed.strip_prefix(marker))
+        .map(str::trim_start);
     let bracket_pinned = trimmed
         .strip_circumfix('[', ']')
         .filter(|inner| !inner.contains(','));
@@ -2172,6 +2183,28 @@ mod tests {
             concrete_pin_version("[1.0.0]", EcosystemId::NuGet),
             Some("1.0.0")
         );
+    }
+
+    /// #2379: whitespace after the pin operator and PEP 440 `===` still denote an exact pin.
+    #[test]
+    fn concrete_pin_version_accepts_spaced_and_arbitrary_equality_pins() {
+        for (requirement, ecosystem, expected) in [
+            ("= 2.0.0", EcosystemId::Bundler, "2.0.0"),
+            ("= 4.17.15", EcosystemId::Npm, "4.17.15"),
+            ("= 0.1.43", EcosystemId::Cargo, "0.1.43"),
+            ("= 7.4.0", EcosystemId::Composer, "7.4.0"),
+            ("== 3.1.2", EcosystemId::Pypi, "3.1.2"),
+            ("===3.1.2", EcosystemId::Pypi, "3.1.2"),
+            ("=== 3.1.2", EcosystemId::Pypi, "3.1.2"),
+        ] {
+            assert_eq!(
+                concrete_pin_version(requirement, ecosystem),
+                Some(expected),
+                "{requirement:?} in {ecosystem:?}"
+            );
+        }
+        assert_eq!(concrete_pin_version("= >2.0.0", EcosystemId::Bundler), None);
+        assert_eq!(concrete_pin_version("=", EcosystemId::Bundler), None);
     }
 
     #[test]

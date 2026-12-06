@@ -73,6 +73,29 @@ pub(crate) fn parse_anchors(html: &[u8]) -> Vec<HtmlFile> {
 /// Whether the page carries the PEP 629 `<meta name="pypi:repository-version">` marker, the
 /// positive signal that it is a Simple Repository page even when it lists no files.
 pub(crate) fn declares_repository_version(html: &[u8]) -> bool {
+    meta_content(html, "pypi:repository-version").is_some()
+}
+
+/// The PEP 792 project status a page declares through `<meta name="pypi:project-status">` and
+/// the optional `pypi:project-status-reason`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HtmlProjectStatus {
+    pub(crate) status: String,
+    pub(crate) reason: Option<String>,
+}
+
+/// Reads the PEP 792 project-status meta tags, `None` when the page declares no status.
+pub(crate) fn project_status(html: &[u8]) -> Option<HtmlProjectStatus> {
+    let status = meta_content(html, "pypi:project-status")?;
+    Some(HtmlProjectStatus {
+        status: status.trim().to_ascii_lowercase(),
+        reason: meta_content(html, "pypi:project-status-reason"),
+    })
+}
+
+/// The `content` of the first `<meta>` tag named `name` (case-insensitive); an empty string
+/// when the tag has no `content`, `None` when no such tag exists.
+fn meta_content(html: &[u8], name: &str) -> Option<String> {
     let html = strip_inert_markup(html);
     let mut pos = 0;
     while let Some(lt) = html
@@ -83,7 +106,7 @@ pub(crate) fn declares_repository_version(html: &[u8]) -> bool {
         let name_len = html.get(start..).map_or(0, |r| {
             r.iter().take_while(|b| b.is_ascii_alphanumeric()).count()
         });
-        let name = html.get(start..start + name_len).unwrap_or_default();
+        let tag_name = html.get(start..start + name_len).unwrap_or_default();
         let Some((attributes, end)) = (name_len > 0)
             .then(|| parse_attributes(&html, start + name_len))
             .flatten()
@@ -94,21 +117,30 @@ pub(crate) fn declares_repository_version(html: &[u8]) -> bool {
             }
             // An unterminated tag swallows the rest of the page; stop instead of rescanning
             // it from every later `<`, which would be quadratic.
-            return false;
+            return None;
         };
-        if name.eq_ignore_ascii_case(b"meta")
-            && attributes.iter().any(|(attr, value)| {
-                attr == b"name"
-                    && value
-                        .as_deref()
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("pypi:repository-version"))
-            })
-        {
-            return true;
+        if tag_name.eq_ignore_ascii_case(b"meta") {
+            let attr = |key: &[u8]| {
+                attributes
+                    .iter()
+                    .find(|(attr, _)| attr == key)
+                    .map(|(_, value)| value.as_deref())
+            };
+            if attr(b"name")
+                .flatten()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(name))
+            {
+                return Some(
+                    attr(b"content")
+                        .flatten()
+                        .map(|v| decode_entities(v).into_owned())
+                        .unwrap_or_default(),
+                );
+            }
         }
         pos = end;
     }
-    false
+    None
 }
 
 /// Removes comments and `<script>`/`<style>` bodies so markup inside them is never read as
@@ -317,6 +349,23 @@ fn entity_char(name: &str) -> Option<char> {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[test]
+    fn project_status_reads_status_and_reason_case_insensitively() {
+        let page = br#"<META NAME="PyPI:Project-Status" CONTENT=" Quarantined "><meta name="pypi:project-status-reason" content="bad &amp; worse">"#;
+        assert_eq!(
+            project_status(page),
+            Some(HtmlProjectStatus {
+                status: "quarantined".to_owned(),
+                reason: Some("bad & worse".to_owned()),
+            })
+        );
+        assert_eq!(project_status(b"<html></html>"), None);
+        assert_eq!(
+            project_status(b"<!-- <meta name=\"pypi:project-status\" content=\"quarantined\"> -->"),
+            None
+        );
+    }
 
     fn files(html: &str) -> Vec<(String, bool)> {
         parse_anchors(html.as_bytes())

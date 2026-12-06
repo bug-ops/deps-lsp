@@ -206,7 +206,7 @@ mod tests {
             Some(">=3")
         );
         assert_eq!(flask.extras, vec!["async".to_string()]);
-        assert!(flask.version_range.is_none());
+        assert!(flask.version_range.is_some());
     }
 
     #[test]

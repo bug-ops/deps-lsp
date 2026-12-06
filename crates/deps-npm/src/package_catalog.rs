@@ -13,7 +13,7 @@ use deps_core::json_ast::{JsonAst, JsonSection};
 use deps_core::lsp_helpers::LineOffsetTable;
 use serde_json::{Map, Value};
 
-use crate::catalog::ConfigDefect;
+use crate::catalog::{MisshapenScope, MisshapenSection};
 use crate::types::{CatalogId, CatalogSite};
 use crate::workspace::{EntryValue, WorkspaceEntry};
 
@@ -22,8 +22,9 @@ use crate::workspace::{EntryValue, WorkspaceEntry};
 pub(crate) struct PackageCatalogs {
     /// Every string-or-unusable entry of every declared site, in site order, shadowed ones included.
     pub(crate) entries: Vec<WorkspaceEntry>,
-    /// Set when an active (not shadowed) site has a wrong-shaped value.
-    pub(crate) defect: Option<ConfigDefect>,
+    /// Wrong-shaped values of active (not shadowed) sites; each makes only its own catalogs
+    /// unresolvable.
+    pub(crate) misshapen: Vec<MisshapenSection>,
     /// Whether any catalog field is present with a non-null value, i.e. the file is a definition.
     pub(crate) declares: bool,
     /// Whether `workspaces` declares catalogs, which makes Bun ignore the top-level fields.
@@ -157,7 +158,13 @@ impl Reader<'_> {
                     self.read_named(site, positions.as_ref(), name, catalog, shadowed);
                 }
             }
-            _ => self.mark_malformed(shadowed),
+            _ => {
+                let scope = match site.shape {
+                    Shape::Default => MisshapenScope::Catalog(CatalogId::Default),
+                    Shape::Named => MisshapenScope::EveryNamed,
+                };
+                self.mark_misshapen(shadowed, scope, site.path.join("."));
+            }
         }
     }
 
@@ -174,7 +181,12 @@ impl Reader<'_> {
             return;
         }
         let Value::Object(map) = catalog else {
-            self.mark_malformed(shadowed);
+            let path = format!("{}.{name}", site.path.join("."));
+            self.mark_misshapen(
+                shadowed,
+                MisshapenScope::Catalog(CatalogId::from_name(name)),
+                path,
+            );
             return;
         };
         let positions = catalogs.and_then(|section| section.object_section(name));
@@ -186,9 +198,9 @@ impl Reader<'_> {
         );
     }
 
-    fn mark_malformed(&mut self, shadowed: bool) {
+    fn mark_misshapen(&mut self, shadowed: bool, scope: MisshapenScope, path: String) {
         if !shadowed {
-            self.out.defect = Some(ConfigDefect::Malformed);
+            self.out.misshapen.push(MisshapenSection { scope, path });
         }
     }
 
@@ -325,7 +337,7 @@ mod tests {
         let found = catalogs(r#"{"workspaces":["packages/*"],"catalog":{"a":"1.0.0"}}"#);
         assert_eq!(found.entries.len(), 1);
         assert!(!found.top_level_shadowed);
-        assert_eq!(found.defect, None);
+        assert!(found.misshapen.is_empty());
     }
 
     #[test]
@@ -339,30 +351,64 @@ mod tests {
     fn test_null_catalog_is_absent() {
         let found = catalogs(r#"{"catalog":null,"catalogs":null}"#);
         assert!(!found.declares);
-        assert_eq!(found.defect, None);
+        assert!(found.misshapen.is_empty());
     }
 
     #[test]
-    fn test_wrong_shaped_active_site_is_malformed() {
-        for content in [
-            r#"{"catalog":"x"}"#,
-            r#"{"catalog":["a"]}"#,
-            r#"{"catalogs":{"n":"x"}}"#,
-            r#"{"catalogs":[]}"#,
-            r#"{"workspaces":{"catalog":3}}"#,
+    fn test_wrong_shaped_active_site_is_isolated_to_its_catalogs() {
+        let section = |scope, path: &str| MisshapenSection {
+            scope,
+            path: path.to_string(),
+        };
+        let named = |name| MisshapenScope::Catalog(CatalogId::from_name(name));
+        for (content, expected) in [
+            (
+                r#"{"catalog":"x"}"#,
+                section(MisshapenScope::Catalog(CatalogId::Default), "catalog"),
+            ),
+            (
+                r#"{"catalog":["a"]}"#,
+                section(MisshapenScope::Catalog(CatalogId::Default), "catalog"),
+            ),
+            (
+                r#"{"catalogs":{"n":"x"}}"#,
+                section(named("n"), "catalogs.n"),
+            ),
+            (
+                r#"{"catalogs":{"n":[1]}}"#,
+                section(named("n"), "catalogs.n"),
+            ),
+            (
+                r#"{"catalogs":[]}"#,
+                section(MisshapenScope::EveryNamed, "catalogs"),
+            ),
+            (
+                r#"{"workspaces":{"catalog":3}}"#,
+                section(
+                    MisshapenScope::Catalog(CatalogId::Default),
+                    "workspaces.catalog",
+                ),
+            ),
+            (
+                r#"{"workspaces":{"catalogs":{"a":"x"}}}"#,
+                section(named("a"), "workspaces.catalogs.a"),
+            ),
         ] {
-            assert_eq!(
-                catalogs(content).defect,
-                Some(ConfigDefect::Malformed),
-                "{content}"
-            );
+            assert_eq!(catalogs(content).misshapen, [expected], "{content}");
         }
+    }
+
+    #[test]
+    fn test_wrong_shaped_named_catalog_keeps_the_other_catalogs_readable() {
+        let found = catalogs(r#"{"catalog":{"a":"1.0.0"},"catalogs":{"n":"x","m":{"b":"2.0.0"}}}"#);
+        assert_eq!(found.misshapen.len(), 1);
+        assert_eq!(found.entries.len(), 2);
     }
 
     #[test]
     fn test_wrong_shaped_shadowed_site_is_not_a_defect() {
         let found = catalogs(r#"{"catalog":"x","workspaces":{"catalog":{"a":"1.0.0"}}}"#);
-        assert_eq!(found.defect, None);
+        assert!(found.misshapen.is_empty());
     }
 
     #[test]

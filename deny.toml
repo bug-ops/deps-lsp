@@ -33,6 +33,10 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 multiple-versions = "warn"
 wildcards = "allow"
 highlight = "all"
+deny = [
+  { name = "ring" },
+  { name = "rustls", version = "<0.23.48" },
+]
 
 [sources]
 unknown-registry = "deny"

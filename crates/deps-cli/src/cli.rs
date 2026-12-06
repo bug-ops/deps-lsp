@@ -87,7 +87,9 @@ pub struct CheckArgs {
     ///
     /// `unchecked` is a strict, additive run-level gate: the run also exits 1 when
     /// vulnerability data was not checked for at least one dependency (an unverified registry
-    /// mirror, an incomplete or failed scan, a dependency missing from an existing lock
+    /// mirror or custom source, including a PyPI extra, supplemental or named index, an
+    /// additive NuGet feed, a Bundler `source` mirror and a Composer mirror replacing
+    /// Packagist; an incomplete or failed scan, a dependency missing from an existing lock
     /// file, or a dependency whose satisfying lock-file entries were not all scanned even
     /// though some already carry advisories), or when vulnerability scanning is disabled in
     /// the config. It adds to the

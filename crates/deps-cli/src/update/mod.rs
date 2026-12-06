@@ -875,6 +875,9 @@ impl PlannedUpdateItem {
             UnplannableReason::EntityEncodedLiteral => {
                 "the declared version is written with XML character references and cannot be safely rewritten: edit it by hand"
             }
+            UnplannableReason::AliasedSpecifier => {
+                "the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand"
+            }
             UnplannableReason::NoOpRewrite => {
                 "no single unambiguous rewrite exists for this dependency's requirement syntax"
             }

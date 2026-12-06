@@ -764,10 +764,9 @@ impl PypiParser {
         }
 
         if let Some(table) = value.as_table() {
-            let version_req = table
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(String::from);
+            let version_value = table.get("version").filter(|v| v.as_str().is_some());
+            let version_req = version_value.and_then(|v| v.as_str()).map(String::from);
+            let version_range = version_value.map(|v| span_to_range(content, line_table, v.span));
             let extras = table
                 .get("extras")
                 .and_then(|e| e.as_array())
@@ -831,7 +830,7 @@ impl PypiParser {
                 name: name.into(),
                 name_range,
                 version_req: version_req.map(Into::into),
-                version_range: None,
+                version_range,
                 extras,
                 extras_range: None,
                 markers,
@@ -1457,6 +1456,29 @@ dev = [
         let version_range = maturin.version_range.unwrap();
         assert_eq!(version_range.start.character, 12);
         assert_eq!(version_range.end.character, 23);
+    }
+
+    #[test]
+    fn test_poetry_inline_table_version_has_range() {
+        let content = "[tool.poetry.dependencies]\nrequests = { version = \"2.0.0\", extras = [\"socks\"] }\n";
+        let result = PypiParser::new()
+            .parse_content(content, &test_uri())
+            .unwrap();
+        let requests = &result.dependencies[0];
+        let range = requests.version_range.expect("inline-table version range");
+        assert_eq!(range.start.line, 1);
+        assert_eq!(range.start.character, 24);
+        assert_eq!(range.end.character, 29);
+    }
+
+    #[test]
+    fn test_poetry_inline_table_without_version_has_no_range() {
+        let content =
+            "[tool.poetry.dependencies]\nmypkg = { git = \"https://example.com/x.git\" }\n";
+        let result = PypiParser::new()
+            .parse_content(content, &test_uri())
+            .unwrap();
+        assert!(result.dependencies[0].version_range.is_none());
     }
 
     #[test]

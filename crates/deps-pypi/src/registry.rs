@@ -152,6 +152,19 @@ fn not_found_or(err: DepsError, name: &str) -> DepsError {
     core_not_found_or(err, name, REGISTRY, &[])
 }
 
+/// Names what stopped an alternate-index hop, so the halt log tells a dead transport from an
+/// HTTP error status and from a `200` body that is not an index page.
+const fn halt_cause(err: &DepsError) -> &'static str {
+    match err {
+        DepsError::RegistryError { .. } | DepsError::BudgetExceeded(_) => "transport error",
+        DepsError::HttpStatus { .. } | DepsError::ObjectStoreAccessDenied { .. } => {
+            "HTTP status error"
+        }
+        DepsError::ApiResponse { .. } => "response is not a recognized index page",
+        _ => "other error",
+    }
+}
+
 /// Builds a search-result stub for `name`, a normalized name matched from the
 /// package-name search index.
 ///
@@ -474,8 +487,9 @@ impl PypiRegistry {
                     tracing::warn!(
                         package = %deps_core::net_policy::redact_declaration_key(name),
                         error = %other,
-                        "PyPI alternate-index chain resolution halted on a transport error \
-                         — not falling back to pypi.org or the next configured index"
+                        cause = halt_cause(&other),
+                        "PyPI alternate-index chain resolution halted — not falling back to \
+                         pypi.org or the next configured index"
                     );
                     return Err(other.into_chain_halt());
                 }
@@ -483,6 +497,27 @@ impl PypiRegistry {
         }
 
         last_miss
+    }
+
+    /// Maps a fetch error to a package miss where this hop's own answer says "not here".
+    ///
+    /// Beyond `404`, a declared index counts as missing the package only when it answers `403`
+    /// with an object store's `AccessDenied` document (the PyTorch wheel index on S3, which pip
+    /// also reads as a miss, #2380). Any other `403` and `401` stay errors: a private index
+    /// rejecting the request must halt the chain, never leak the package name to the next hop
+    /// (spec 033 FR-005(c)).
+    fn not_found_or_miss(&self, err: DepsError, name: &str) -> DepsError {
+        match (self.tier, err) {
+            (PypiRegistryTier::WorkspaceDeclared, DepsError::ObjectStoreAccessDenied { url }) => {
+                core_not_found_or(
+                    DepsError::HttpStatus { url, status: 403 },
+                    name,
+                    REGISTRY,
+                    &[403],
+                )
+            }
+            (_, err) => not_found_or(err, name),
+        }
     }
 
     async fn get_catalog(&self, name: &str) -> Result<ParsedSimpleApi> {
@@ -508,7 +543,7 @@ impl PypiRegistry {
                     .await
             }
         }
-        .map_err(|e| not_found_or(e, name))?;
+        .map_err(|e| self.not_found_or_miss(e, name))?;
 
         match (self.tier, SimpleFormat::sniff(&data)) {
             (PypiRegistryTier::WorkspaceDeclared, SimpleFormat::Html) => {
@@ -1000,6 +1035,17 @@ enum WireProjectStatus {
 }
 
 impl WireProjectStatus {
+    /// Reads a lowercase PEP 792 status token; anything else is `Unknown`.
+    fn from_token(token: &str) -> Self {
+        match token {
+            "active" => Self::Active,
+            "archived" => Self::Archived,
+            "quarantined" => Self::Quarantined,
+            "deprecated" => Self::Deprecated,
+            _ => Self::Unknown,
+        }
+    }
+
     const fn into_status(self) -> Option<Pep792Status> {
         match self {
             Self::Active => Some(Pep792Status::Active),
@@ -1137,9 +1183,6 @@ const KNOWN_ARCHIVE_EXTENSIONS: &[&str] = &[
 /// Returns `None` if `filename` doesn't conform closely enough to derive a
 /// version unambiguously; callers skip attributing that file rather than
 /// guess (see [`build_version_metadata`]).
-// `fi` only advances over ASCII-compared bytes and is checked to sit on `b'-'` before use;
-// `end` comes from `find('-')`, also ASCII. Both slice bounds are always char boundaries.
-#[allow(clippy::string_slice)]
 fn parse_version_from_filename<'a>(filename: &'a str, normalized_name: &str) -> Option<&'a str> {
     let bytes = filename.as_bytes();
     let mut fi = 0usize;
@@ -1162,12 +1205,33 @@ fn parse_version_from_filename<'a>(filename: &'a str, normalized_name: &str) -> 
     if bytes.get(fi) != Some(&b'-') {
         return None;
     }
-    let rest = &filename[fi + 1..];
-    match rest.find('-') {
-        Some(end) => Some(&rest[..end]),
-        None => KNOWN_ARCHIVE_EXTENSIONS
+    let rest = filename.get(fi + 1..)?;
+    let candidate = if let Some(stem) = rest.strip_suffix(".whl") {
+        wheel_version(stem)?
+    } else if let Some(stem) = rest.strip_suffix(".egg") {
+        stem.split('-').next()?
+    } else {
+        KNOWN_ARCHIVE_EXTENSIONS
             .iter()
-            .find_map(|ext| rest.strip_suffix(ext)),
+            .find_map(|ext| rest.strip_suffix(ext))
+            .filter(|stem| !stem.contains('-'))?
+    };
+    (candidate.starts_with(|c: char| c.is_ascii_digit()) && Version::from_str(candidate).is_ok())
+        .then_some(candidate)
+}
+
+/// The version segment of a wheel stem after `{name}-`:
+/// `{version}(-{build})?-{python}-{abi}-{platform}`.
+fn wheel_version(stem: &str) -> Option<&str> {
+    let segments: Vec<&str> = stem.split('-').collect();
+    match segments.as_slice() {
+        [version, _python, _abi, _platform] => Some(version),
+        [version, build, _python, _abi, _platform]
+            if build.starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            Some(version)
+        }
+        _ => None,
     }
 }
 
@@ -1302,7 +1366,10 @@ fn parse_simple_html_catalog(package_name: &str, data: &[u8]) -> Option<ParsedSi
         SimpleApiResponse {
             versions,
             files,
-            project_status: None,
+            project_status: simple_html::project_status(data).map(|declared| ProjectStatus {
+                status: WireProjectStatus::from_token(&declared.status),
+                reason: declared.reason,
+            }),
         },
     );
     (!catalog.versions.is_empty() || simple_html::declares_repository_version(data))
@@ -1846,6 +1913,37 @@ mod tests {
                 "typing-extensions"
             ),
             Some("3.6.2")
+        );
+    }
+
+    #[test]
+    fn test_parse_version_from_filename_rejects_sibling_and_malformed_names() {
+        for filename in [
+            "pkg-10.0.0-beta.tar.gz",
+            "pkg-2-3.tar.gz",
+            "pkg-1.0.0-1.tar.gz",
+            "pkg-v2.0.0.tar.gz",
+            "pkg-5.0.0-py3-none-any.whl.metadata",
+            "pkg-2.0.0.tar.gz.metadata",
+            "pkg-1.0.0-py3.whl",
+        ] {
+            assert_eq!(
+                parse_version_from_filename(filename, "pkg"),
+                None,
+                "{filename}"
+            );
+        }
+        assert_eq!(
+            parse_version_from_filename("corp-secret-pkg-2-legacy", "corp-secret-pkg"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_version_from_filename_wheel_build_tag() {
+        assert_eq!(
+            parse_version_from_filename("pkg-1.0.0-1-py3-none-any.whl", "pkg"),
+            Some("1.0.0")
         );
     }
 
@@ -2939,6 +3037,139 @@ mod tests {
         hop0_mock.assert_async().await;
     }
 
+    const S3_ACCESS_DENIED: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+        <Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+
+    /// Runs `head -> hop1` with hop 0 answering `403 <body>` and returns the chain result plus
+    /// whether hop 1 was contacted.
+    async fn chain_with_forbidden_hop0(body: &str) -> (Result<Vec<PypiVersion>>, bool) {
+        let mut hop0_server = mockito::Server::new_async().await;
+        let _hop0_mock = hop0_server
+            .mock("GET", "/simple/pkg/")
+            .with_status(403)
+            .with_body(body)
+            .create_async()
+            .await;
+        let mut hop1_server = mockito::Server::new_async().await;
+        let hop1_mock = hop1_server
+            .mock("GET", "/simple/pkg/")
+            .with_status(200)
+            .with_body(r#"{"versions": ["2.0.0"], "files": []}"#)
+            .create_async()
+            .await;
+
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let hop1 = Arc::new(PypiRegistry::with_base(
+            Arc::clone(&cache),
+            &index_url(&format!("{}/simple", hop1_server.url())),
+            Vec::new(),
+        ));
+        let head = PypiRegistry::with_base(
+            Arc::clone(&cache),
+            &index_url(&format!("{}/simple", hop0_server.url())),
+            vec![hop1],
+        );
+        let result = head.get_versions_chained("pkg").await;
+        (result, hop1_mock.matched())
+    }
+
+    /// #2380: an extra index answering `403` with an object store's `AccessDenied` document
+    /// for a package it lacks (the PyTorch CPU index) is a miss, so the chain continues.
+    #[tokio::test]
+    async fn test_object_store_access_denied_on_alternate_hop_falls_through() {
+        let (result, hop1_contacted) = chain_with_forbidden_hop0(S3_ACCESS_DENIED).await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert!(hop1_contacted);
+    }
+
+    /// Spec 033 FR-005(c): a `403` that is not the object-store document (a private index
+    /// rejecting the caller) halts the chain without contacting the next hop.
+    #[tokio::test]
+    async fn test_other_forbidden_on_alternate_hop_halts_chain() {
+        for body in [
+            "",
+            "Forbidden",
+            "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+        ] {
+            let (result, hop1_contacted) = chain_with_forbidden_hop0(body).await;
+            assert_matches!(result, Err(DepsError::ChainResolutionHalted), "{body:?}");
+            assert!(!hop1_contacted, "{body:?}");
+        }
+    }
+
+    /// `401` is a credential failure, not an absent package: the chain still halts.
+    #[tokio::test]
+    async fn test_unauthorized_on_alternate_hop_halts_chain() {
+        let mut hop0_server = mockito::Server::new_async().await;
+        let _hop0_mock = hop0_server
+            .mock("GET", "/simple/pkg/")
+            .with_status(401)
+            .create_async()
+            .await;
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let head = PypiRegistry::with_base(
+            Arc::clone(&cache),
+            &index_url(&format!("{}/simple", hop0_server.url())),
+            Vec::new(),
+        );
+        let err = head.get_versions_chained("pkg").await.unwrap_err();
+        assert_matches!(err, DepsError::ChainResolutionHalted);
+    }
+
+    /// #2381: a non-index `200` page is reported as such, not as a transport error.
+    #[tokio::test]
+    async fn test_halt_log_names_non_index_page_not_transport_error() {
+        let mut hop0_server = mockito::Server::new_async().await;
+        let _hop0_mock = hop0_server
+            .mock("GET", "/simple/pkg/")
+            .with_status(200)
+            .with_body("<html><body>Sign in</body></html>")
+            .create_async()
+            .await;
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let head = PypiRegistry::with_base(
+            Arc::clone(&cache),
+            &index_url(&format!("{}/simple", hop0_server.url())),
+            Vec::new(),
+        );
+        let log = deps_core::test_util::capture_tracing_output_async(async {
+            head.get_versions_chained("pkg").await.unwrap_err();
+        })
+        .await;
+        assert!(
+            log.contains("response is not a recognized index page"),
+            "{log:?}"
+        );
+        assert!(!log.contains("transport error"), "{log:?}");
+        assert!(log.contains("not falling back to pypi.org"), "{log:?}");
+    }
+
+    /// #2381: an HTTP error status is named as such in the halt log.
+    #[tokio::test]
+    async fn test_halt_log_names_http_status_error() {
+        let mut hop0_server = mockito::Server::new_async().await;
+        let _hop0_mock = hop0_server
+            .mock("GET", "/simple/pkg/")
+            .with_status(503)
+            .create_async()
+            .await;
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let head = PypiRegistry::with_base(
+            Arc::clone(&cache),
+            &index_url(&format!("{}/simple", hop0_server.url())),
+            Vec::new(),
+        );
+        let log = deps_core::test_util::capture_tracing_output_async(async {
+            head.get_versions_chained("pkg").await.unwrap_err();
+        })
+        .await;
+        assert!(log.contains("HTTP status error"), "{log:?}");
+    }
+
     /// Spec 033 case (b) (N4, second critic pass): a sole declared extra that errors halts the
     /// chain with the distinguishable halted diagnostic, the implicit public fallback is never
     /// queried, and a second, unrelated dependency in the same file fails to resolve too —
@@ -3788,6 +4019,48 @@ mod tests {
 
     /// Wire-to-catalog check of the HTML path without a server: filename-derived versions are
     /// deduplicated and odd filenames are skipped.
+    fn status_page(status: &str) -> String {
+        format!(
+            r#"<html><head><meta name="pypi:repository-version" content="1.4"><meta name="pypi:project-status" content="{status}"><meta name="pypi:project-status-reason" content="malware found"></head><body><a href="../../packages/quar-1.0.0.tar.gz">quar-1.0.0.tar.gz</a></body></html>"#
+        )
+    }
+
+    #[test]
+    fn test_parse_simple_html_catalog_reads_quarantined_status() {
+        let catalog = parse_simple_html_catalog("quar", status_page("quarantined").as_bytes())
+            .expect("listing");
+        assert!(catalog.quarantine.is_some());
+        assert!(catalog.versions[0].quarantine.is_some());
+    }
+
+    #[test]
+    fn test_parse_simple_html_catalog_reads_deprecated_and_archived_status() {
+        for status in ["deprecated", "archived"] {
+            let catalog =
+                parse_simple_html_catalog("quar", status_page(status).as_bytes()).expect(status);
+            assert!(catalog.deprecation.is_some(), "{status}");
+            assert!(catalog.quarantine.is_none(), "{status}");
+        }
+    }
+
+    #[test]
+    fn test_parse_simple_html_catalog_unknown_or_active_status_is_no_finding() {
+        for status in ["active", "mystery"] {
+            let catalog =
+                parse_simple_html_catalog("quar", status_page(status).as_bytes()).expect(status);
+            assert!(catalog.deprecation.is_none(), "{status}");
+            assert!(catalog.quarantine.is_none(), "{status}");
+        }
+    }
+
+    #[test]
+    fn test_parse_simple_html_catalog_quarantined_with_no_files() {
+        let page = br#"<meta name="pypi:repository-version" content="1.4"><meta name="pypi:project-status" content="quarantined">"#;
+        let catalog = parse_simple_html_catalog("quar", page).expect("listing");
+        assert!(catalog.versions.is_empty());
+        assert!(catalog.quarantine.is_some());
+    }
+
     #[test]
     fn test_parse_simple_html_catalog_dedupes_and_skips_odd_filenames() {
         let catalog = parse_simple_html_catalog("MyPkg", HTML_LISTING.as_bytes()).expect("listing");
