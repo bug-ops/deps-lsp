@@ -115,6 +115,26 @@ mod tests {
     }
 
     #[test]
+    fn escaped_line_break_does_not_continue_a_string() {
+        for content in ["'\\\n'", "\"\\\r\n\"", "\"\\\r\""] {
+            assert_eq!(string_end(content.as_bytes(), 0, content.len()), None);
+        }
+        let triple = "\"\"\"a \\\n}\n\"\"\" {";
+        let structure = MaskedSource::new(triple);
+        assert_eq!(structure.view().structure.matches(['{', '}']).count(), 1);
+    }
+
+    #[test]
+    fn crafted_escaped_newlines_do_not_rescan_the_file() {
+        for content in ["\\'\\\n".repeat(200_000), "\\\"\\\n".repeat(200_000)] {
+            assert_eq!(
+                MaskedSource::new(&content).view().structure.len(),
+                content.len()
+            );
+        }
+    }
+
+    #[test]
     fn crafted_interpolations_neither_overflow_nor_rescan_the_file() {
         for content in ["\"${".repeat(200_000), "\"${\n".repeat(200_000)] {
             assert_eq!(

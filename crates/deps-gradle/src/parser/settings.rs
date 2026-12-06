@@ -343,7 +343,7 @@ mod tests {
             "org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin"
         );
         assert_eq!(dep.version_req, Some("2.1.10".into()));
-        assert_eq!(dep.configuration, "plugin");
+        assert_eq!(dep.configuration.as_str(), "plugin");
 
         let dep2 = &result.dependencies[1];
         assert_eq!(dep2.group_id(), "com.google.devtools.ksp");

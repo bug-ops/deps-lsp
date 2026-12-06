@@ -300,7 +300,7 @@ impl DependencyFormatter for SwiftFormatter {
                 .map(|content| format!("github.com/{}", content.name.as_str()))
                 .and_then(OsvPackageName::new_or_skip),
             SwiftOrigin::Declared => {
-                let host = reqwest::Url::parse(dep.url.as_ref()?.as_str()).ok()?;
+                let host = reqwest::Url::parse(dep.url.as_ref()?.expose_secret()).ok()?;
                 host.host_str()
                     .is_some_and(crate::is_github_host)
                     .then(|| format!("github.com/{}", dep.name.as_str()))

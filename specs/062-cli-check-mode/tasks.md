@@ -50,7 +50,7 @@ mapping.
 > - Tests added in #2343/#2344 and ticked: no-findings/one-finding snapshots (T022, T023, T027),
 >   `--offline` overriding the file end to end, `--cooldown` at unit level (T018), partially-warm-cache `--offline` (T025,
 >   reworded to FR-013's run-wide offline notice, no per-dependency marker, #1884/#2348).
-> - Still open: one-manifest-per-ecosystem mockito test (T025, needs per-ecosystem test seams).
+> - One-manifest-per-ecosystem mockito test (T025) added and ticked (#2349).
 > - Manual or historical, no retained evidence: `--help` review, smoke test, live parity check,
 >   pre-commit local install, deliberate re-export break, unchanged-test and same-pass-count claims.
 
@@ -762,11 +762,12 @@ checks embedded in earlier tasks. The FR-005 parity test is the backstop
 [[architecture-decision]] §5.6.2 names for what per-adapter orchestration (T020) gives up.
 **Spec reference**: [[spec#7-success-criteria]] (SC-001, SC-004), [[plan#7-testing-strategy]]
 **Acceptance criteria**:
-- [ ] `mockito`-backed integration test: a fixture repo with one manifest per enabled
+- [x] `mockito`-backed integration test: a fixture repo with one manifest per enabled
       ecosystem, mocked registry responses, asserts `deps-cli check --format json` produces the
       expected `CheckReport` for every ecosystem
-      (open, #2344: only npm and pypi expose a public-base-URL test seam in `EcosystemRuntime`; the
-      other ecosystems need production seams, so one manifest per enabled ecosystem is not yet possible)
+      (#2349, `ecosystem_parity_cli::every_ecosystem_reports_its_outdated_dependency`: one mock
+      mirrors every registry through the `test-util`-only `DEPS_CLI_TEST_HTTP_MIRROR` instead of
+      per-ecosystem seams; it asserts one `outdated` finding per manifest, not the whole report)
 - [x] **FR-005 parity test** (automated, not manual-only as v1 had it): the same
       manifest+lockfile fixture run through both `deps-cli check --format json`'s orchestrator
       (T020) and the LSP's `handlers/diagnostics.rs` path, both now calling the same

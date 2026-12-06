@@ -6,8 +6,6 @@
 //! Vec<LegacyProject { dir, files: Vec<PathBuf> }> }` and `pub(super) fn new(&str) -> Option<Self>`
 //! on both newtypes (the plan names the constructor's shape, not its name).
 
-#![allow(clippy::panic)]
-
 use std::assert_matches;
 use std::path::{Path, PathBuf};
 

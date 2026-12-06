@@ -115,16 +115,26 @@ pub(super) const VERSION_OPEN_TAG_UTF16_LEN: u32 = 8;
 /// See [`innermost_open_element`]'s own doc for the one case this does not cover — a comment
 /// nested *inside* a real `<dependency>`/`<plugin>` — which applies equally to this arm and
 /// the `<version>...</version>` arm below, not something introduced here.
-// Every bound is an ASCII-token-length offset from an already-valid boundary, same invariant as `detect_xml_context`'s own `#[allow(clippy::string_slice)]`.
-#[allow(clippy::string_slice)]
 pub(super) fn find_self_closing_version_tag(
     line: &str,
     cursor_byte: usize,
 ) -> Option<(usize, usize)> {
     let mut search_from = 0;
-    while let Some(rel) = line[search_from..].find(VERSION_OPEN_TAG) {
+    loop {
+        #[expect(
+            clippy::string_slice,
+            reason = "bounds are ASCII token offsets and lengths from a char boundary"
+        )]
+        let unsearched = &line[search_from..];
+        let Some(rel) = unsearched.find(VERSION_OPEN_TAG) else {
+            break;
+        };
         let tag_start = search_from + rel;
         let after_open = tag_start + VERSION_OPEN_TAG.len();
+        #[expect(
+            clippy::string_slice,
+            reason = "bounds are ASCII token offsets and lengths from a char boundary"
+        )]
         let Some(next_char) = line[after_open..].chars().next() else {
             break;
         };
@@ -133,10 +143,19 @@ pub(super) fn find_self_closing_version_tag(
             search_from = after_open;
             continue;
         }
+        #[expect(
+            clippy::string_slice,
+            reason = "bounds are ASCII token offsets and lengths from a char boundary"
+        )]
         let after_ws = line[after_open..]
             .find(|c: char| !c.is_ascii_whitespace())
             .map_or(line.len(), |rel_ws| after_open + rel_ws);
-        if line[after_ws..].starts_with("/>") {
+        #[expect(
+            clippy::string_slice,
+            reason = "bounds are ASCII token offsets and lengths from a char boundary"
+        )]
+        let self_closing = line[after_ws..].starts_with("/>");
+        if self_closing {
             let tag_end = after_ws + 2;
             if cursor_byte >= tag_start && cursor_byte <= tag_end {
                 return Some((tag_start, tag_end));
@@ -173,7 +192,7 @@ pub(super) fn self_closing_version_probe_range(tag_span: LspRange) -> LspRange {
 /// Takes `registry`/`formatter` as trait objects rather than reading `self.registry`/
 /// `self.formatter` directly, so this — the arm's entire logic — can run against a test
 /// double instead of requiring live network access.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "each parameter is independently meaningful and this is the whole arm's inputs \
               extracted verbatim for testability; wrapping them in a request struct now would \

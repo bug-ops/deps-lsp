@@ -652,37 +652,35 @@ mod tests {
 
     /// #1774: the pull path overrides severities after the snapshot is built, so the OSV gate
     /// must follow the override and the snapshot's own network mode, never a stale copy.
-    #[test]
-    fn snapshot_osv_checks_follows_severities_override_and_network() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
-            let mut offline_config = DepsConfig::default();
-            offline_config.policy.network.offline = true;
-            let offline_config = RwLock::new(offline_config);
-            let online_config = RwLock::new(DepsConfig::default());
-            let mut diagnostics = DiagnosticsConfig::default();
-            diagnostics.vulnerabilities_enabled = true;
-            let enabled = diagnostics.to_severities();
-            let offline = DiagnosticsSnapshot::capture(&state, &uri, &offline_config)
-                .await
-                .with_severities(enabled);
-            assert!(!offline.osv_checks().is_active());
+    #[tokio::test]
+    async fn snapshot_osv_checks_follows_severities_override_and_network() {
+        let state = ServerState::new();
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
+        let mut offline_config = DepsConfig::default();
+        offline_config.policy.network.offline = true;
+        let offline_config = RwLock::new(offline_config);
+        let online_config = RwLock::new(DepsConfig::default());
+        let mut diagnostics = DiagnosticsConfig::default();
+        diagnostics.vulnerabilities_enabled = true;
+        let enabled = diagnostics.to_severities();
+        let offline = DiagnosticsSnapshot::capture(&state, &uri, &offline_config)
+            .await
+            .with_severities(enabled);
+        assert!(!offline.osv_checks().is_active());
 
-            diagnostics.vulnerabilities_enabled = false;
-            let disabled = diagnostics.to_severities();
-            let online = DiagnosticsSnapshot::capture(&state, &uri, &online_config)
-                .await
-                .with_severities(disabled);
-            assert!(!online.osv_checks().is_active());
+        diagnostics.vulnerabilities_enabled = false;
+        let disabled = diagnostics.to_severities();
+        let online = DiagnosticsSnapshot::capture(&state, &uri, &online_config)
+            .await
+            .with_severities(disabled);
+        assert!(!online.osv_checks().is_active());
 
-            let online = DiagnosticsSnapshot::capture(&state, &uri, &online_config)
-                .await
-                .with_severities(enabled);
-            assert!(online.osv_checks().is_active());
-        });
+        let online = DiagnosticsSnapshot::capture(&state, &uri, &online_config)
+            .await
+            .with_severities(enabled);
+        assert!(online.osv_checks().is_active());
     }
 
     /// Resolves a real `crossenv`/`cross-env` typosquat signal through a mocked deps.dev
@@ -838,76 +836,73 @@ mod tests {
     /// against the real `https://api.deps.dev` `state.deps_dev` still points at (never
     /// otherwise reached in this test) or blow well past the timeout.
     #[cfg(feature = "npm")]
-    #[test]
-    fn test_generate_diagnostics_internal_typosquat_prefetch_is_synchronous() {
+    #[tokio::test]
+    async fn test_generate_diagnostics_internal_typosquat_prefetch_is_synchronous() {
         use crate::document::DocumentState;
 
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/package.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/package.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Npm)
-                .unwrap();
-            let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#.to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
-
-            // Resolved through a mocked server, the same way
-            // `document::typosquat::run_typosquat_prefetch` resolves it in production — the
-            // network round trip happens here, in setup, *before* the timed call below, never
-            // inside `generate_diagnostics_internal` itself.
-            let typosquats =
-                resolve_test_crossenv_typosquat_signal(ecosystem.as_ref(), parse_result.as_ref())
-                    .await;
-
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-            let mut cached = std::collections::HashMap::new();
-            cached.insert(
-                NormalizedName::for_test("crossenv"),
-                deps_core::PackageVersions::latest_only("1.0.0"),
-            );
-            doc_state.update_cached_versions(cached);
-            doc_state.set_loaded();
-            doc_state.merge_typosquats(typosquats);
-            state.update_document(uri.clone(), doc_state);
-
-            let result = tokio::time::timeout(
-                std::time::Duration::from_millis(200),
-                generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    )
-                    .with_typosquat_checks(typosquat_checks(true)),
-                    MIN_LOADING_CEILING,
-                ),
-            )
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Npm)
+            .unwrap();
+        let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#.to_string();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
             .await
-            .expect(
-                "generate_diagnostics_internal must never block on a deps.dev fan-out \
+            .expect("Failed to parse manifest");
+
+        // Resolved through a mocked server, the same way
+        // `document::typosquat::run_typosquat_prefetch` resolves it in production — the
+        // network round trip happens here, in setup, *before* the timed call below, never
+        // inside `generate_diagnostics_internal` itself.
+        let typosquats =
+            resolve_test_crossenv_typosquat_signal(ecosystem.as_ref(), parse_result.as_ref()).await;
+
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+        let mut cached = std::collections::HashMap::new();
+        cached.insert(
+            NormalizedName::for_test("crossenv"),
+            deps_core::PackageVersions::latest_only("1.0.0"),
+        );
+        doc_state.update_cached_versions(cached);
+        doc_state.set_loaded();
+        doc_state.merge_typosquats(typosquats);
+        state.update_document(uri.clone(), doc_state);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
+                )
+                .with_typosquat_checks(typosquat_checks(true)),
+                MIN_LOADING_CEILING,
+            ),
+        )
+        .await
+        .expect(
+            "generate_diagnostics_internal must never block on a deps.dev fan-out \
              (NFR-002) — it timed out, which means the typosquat prefetch is (again) \
              being awaited inline on this path",
-            );
+        );
 
-            assert!(
-                result.iter().any(|d| matches!(
-                    &d.code,
-                    Some(tower_lsp_server::ls_types::NumberOrString::String(code))
-                        if code == deps_core::lsp_helpers::TYPOSQUAT_DIAGNOSTIC_CODE
-                )),
-                "expected a typosquat diagnostic from the pre-populated `doc.signals.typosquats` map, \
+        assert!(
+            result.iter().any(|d| matches!(
+                &d.code,
+                Some(tower_lsp_server::ls_types::NumberOrString::String(code))
+                    if code == deps_core::lsp_helpers::TYPOSQUAT_DIAGNOSTIC_CODE
+            )),
+            "expected a typosquat diagnostic from the pre-populated `doc.signals.typosquats` map, \
              got: {result:?}"
-            );
-        });
+        );
     }
 
     /// Issue #1437 security review N1: a live `did_change_configuration` disabling
@@ -918,64 +913,61 @@ mod tests {
     /// directly (bypassing the prefetch, which would itself never repopulate once
     /// disabled — this test isolates the read-side half of the fix).
     #[cfg(feature = "npm")]
-    #[test]
-    fn test_generate_diagnostics_internal_typosquat_disabled_suppresses_stale_signal() {
+    #[tokio::test]
+    async fn test_generate_diagnostics_internal_typosquat_disabled_suppresses_stale_signal() {
         use crate::document::DocumentState;
 
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/package.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/package.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Npm)
-                .unwrap();
-            let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#.to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Npm)
+            .unwrap();
+        let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#.to_string();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .expect("Failed to parse manifest");
 
-            let typosquats =
-                resolve_test_crossenv_typosquat_signal(ecosystem.as_ref(), parse_result.as_ref())
-                    .await;
+        let typosquats =
+            resolve_test_crossenv_typosquat_signal(ecosystem.as_ref(), parse_result.as_ref()).await;
 
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-            let mut cached = std::collections::HashMap::new();
-            cached.insert(
-                NormalizedName::for_test("crossenv"),
-                deps_core::PackageVersions::latest_only("1.0.0"),
-            );
-            doc_state.update_cached_versions(cached);
-            doc_state.set_loaded();
-            doc_state.merge_typosquats(typosquats);
-            state.update_document(uri.clone(), doc_state);
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+        let mut cached = std::collections::HashMap::new();
+        cached.insert(
+            NormalizedName::for_test("crossenv"),
+            deps_core::PackageVersions::latest_only("1.0.0"),
+        );
+        doc_state.update_cached_versions(cached);
+        doc_state.set_loaded();
+        doc_state.merge_typosquats(typosquats);
+        state.update_document(uri.clone(), doc_state);
 
-            let result = generate_diagnostics_internal(
-                Arc::clone(&state),
-                &uri,
-                &DiagnosticsSnapshot::for_test(
-                    deps_core::FreshnessSettings::default(),
-                    deps_core::DiagnosticSeverities::default(),
-                    deps_core::NetworkMode::Online,
-                )
-                .with_typosquat_checks(typosquat_checks(false)),
-                MIN_LOADING_CEILING,
+        let result = generate_diagnostics_internal(
+            Arc::clone(&state),
+            &uri,
+            &DiagnosticsSnapshot::for_test(
+                deps_core::FreshnessSettings::default(),
+                deps_core::DiagnosticSeverities::default(),
+                deps_core::NetworkMode::Online,
             )
-            .await;
+            .with_typosquat_checks(typosquat_checks(false)),
+            MIN_LOADING_CEILING,
+        )
+        .await;
 
-            assert!(
-                !result.iter().any(|d| matches!(
-                    &d.code,
-                    Some(tower_lsp_server::ls_types::NumberOrString::String(code))
-                        if code == deps_core::lsp_helpers::TYPOSQUAT_DIAGNOSTIC_CODE
-                )),
-                "a stale `doc.signals.typosquats` entry must not render once the feature is disabled, \
+        assert!(
+            !result.iter().any(|d| matches!(
+                &d.code,
+                Some(tower_lsp_server::ls_types::NumberOrString::String(code))
+                    if code == deps_core::lsp_helpers::TYPOSQUAT_DIAGNOSTIC_CODE
+            )),
+            "a stale `doc.signals.typosquats` entry must not render once the feature is disabled, \
              got: {result:?}"
-            );
-        });
+        );
     }
 
     /// Issue #1437 impl-critic N1 (extending security's N1 to the offline case): a stale
@@ -984,65 +976,62 @@ mod tests {
     /// `offline` parameter `generate_diagnostics_internal` already threads through (still
     /// enabled the whole time, unlike the sibling test).
     #[cfg(feature = "npm")]
-    #[test]
-    fn test_generate_diagnostics_internal_offline_suppresses_stale_signal() {
+    #[tokio::test]
+    async fn test_generate_diagnostics_internal_offline_suppresses_stale_signal() {
         use crate::document::DocumentState;
 
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/package.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/package.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Npm)
-                .unwrap();
-            let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#.to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .expect("Failed to parse manifest");
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Npm)
+            .unwrap();
+        let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#.to_string();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .expect("Failed to parse manifest");
 
-            let typosquats =
-                resolve_test_crossenv_typosquat_signal(ecosystem.as_ref(), parse_result.as_ref())
-                    .await;
+        let typosquats =
+            resolve_test_crossenv_typosquat_signal(ecosystem.as_ref(), parse_result.as_ref()).await;
 
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-            let mut cached = std::collections::HashMap::new();
-            cached.insert(
-                NormalizedName::for_test("crossenv"),
-                deps_core::PackageVersions::latest_only("1.0.0"),
-            );
-            doc_state.update_cached_versions(cached);
-            doc_state.set_loaded();
-            doc_state.merge_typosquats(typosquats);
-            state.update_document(uri.clone(), doc_state);
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+        let mut cached = std::collections::HashMap::new();
+        cached.insert(
+            NormalizedName::for_test("crossenv"),
+            deps_core::PackageVersions::latest_only("1.0.0"),
+        );
+        doc_state.update_cached_versions(cached);
+        doc_state.set_loaded();
+        doc_state.merge_typosquats(typosquats);
+        state.update_document(uri.clone(), doc_state);
 
-            // `policy.typosquat.enabled` stays `true` — only `offline` (the argument
-            // `generate_diagnostics_internal` already threads through) flips.
-            let result = generate_diagnostics_internal(
-                Arc::clone(&state),
-                &uri,
-                &DiagnosticsSnapshot::for_test(
-                    deps_core::FreshnessSettings::default(),
-                    deps_core::DiagnosticSeverities::default(),
-                    deps_core::NetworkMode::Offline,
-                )
-                .with_typosquat_checks(typosquat_checks(true)),
-                MIN_LOADING_CEILING,
+        // `policy.typosquat.enabled` stays `true` — only `offline` (the argument
+        // `generate_diagnostics_internal` already threads through) flips.
+        let result = generate_diagnostics_internal(
+            Arc::clone(&state),
+            &uri,
+            &DiagnosticsSnapshot::for_test(
+                deps_core::FreshnessSettings::default(),
+                deps_core::DiagnosticSeverities::default(),
+                deps_core::NetworkMode::Offline,
             )
-            .await;
+            .with_typosquat_checks(typosquat_checks(true)),
+            MIN_LOADING_CEILING,
+        )
+        .await;
 
-            assert!(
-                !result.iter().any(|d| matches!(
-                    &d.code,
-                    Some(tower_lsp_server::ls_types::NumberOrString::String(code))
-                        if code == deps_core::lsp_helpers::TYPOSQUAT_DIAGNOSTIC_CODE
-                )),
-                "a stale `doc.signals.typosquats` entry must not render while offline, got: {result:?}"
-            );
-        });
+        assert!(
+            !result.iter().any(|d| matches!(
+                &d.code,
+                Some(tower_lsp_server::ls_types::NumberOrString::String(code))
+                    if code == deps_core::lsp_helpers::TYPOSQUAT_DIAGNOSTIC_CODE
+            )),
+            "a stale `doc.signals.typosquats` entry must not render while offline, got: {result:?}"
+        );
     }
 
     /// Issue #1819: the advisory toggle and offline mode over a document with an already
@@ -1134,110 +1123,92 @@ mod tests {
             })
         }
 
-        #[test]
-        fn disabling_hides_cached_advisories_and_re_enabling_shows_them() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri) = state_with_advisory().await;
-                let online = deps_core::NetworkMode::Online;
-                assert!(advisory_rendered(&state, &uri, true, online).await);
-                assert!(!advisory_rendered(&state, &uri, false, online).await);
-                assert!(advisory_rendered(&state, &uri, true, online).await);
-            });
+        #[tokio::test]
+        async fn disabling_hides_cached_advisories_and_re_enabling_shows_them() {
+            let (state, uri) = state_with_advisory().await;
+            let online = deps_core::NetworkMode::Online;
+            assert!(advisory_rendered(&state, &uri, true, online).await);
+            assert!(!advisory_rendered(&state, &uri, false, online).await);
+            assert!(advisory_rendered(&state, &uri, true, online).await);
         }
 
         /// The pull path reads one config: toggling it between requests changes the advisory
         /// set, never a mix of the old severities and the new gates (#1815).
-        #[test]
-        fn pull_path_follows_the_config_it_captured() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri) = state_with_advisory().await;
-                let (client, config) =
-                    crate::test_utils::test_helpers::create_test_client_and_config();
-                for enabled in [true, false, true] {
-                    config
-                        .write()
-                        .await
-                        .policy
-                        .diagnostics
-                        .vulnerabilities_enabled = enabled;
-                    let result = handle_diagnostics(
-                        Arc::clone(&state),
-                        &uri,
-                        client.clone(),
-                        Arc::clone(&config),
+        #[tokio::test]
+        async fn pull_path_follows_the_config_it_captured() {
+            let (state, uri) = state_with_advisory().await;
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+            for enabled in [true, false, true] {
+                config
+                    .write()
+                    .await
+                    .policy
+                    .diagnostics
+                    .vulnerabilities_enabled = enabled;
+                let result = handle_diagnostics(
+                    Arc::clone(&state),
+                    &uri,
+                    client.clone(),
+                    Arc::clone(&config),
+                )
+                .await;
+                let shown = result.iter().any(|d| {
+                    matches!(
+                        &d.code,
+                        Some(tower_lsp_server::ls_types::NumberOrString::String(code))
+                            if code == ADVISORY_ID
                     )
-                    .await;
-                    let shown = result.iter().any(|d| {
-                        matches!(
-                            &d.code,
-                            Some(tower_lsp_server::ls_types::NumberOrString::String(code))
-                                if code == ADVISORY_ID
-                        )
-                    });
-                    assert_eq!(shown, enabled);
-                }
-            });
+                });
+                assert_eq!(shown, enabled);
+            }
         }
 
-        #[test]
-        fn offline_keeps_rendering_cached_advisories() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri) = state_with_advisory().await;
-                assert!(
-                    advisory_rendered(&state, &uri, true, deps_core::NetworkMode::Offline).await
-                );
-                assert!(
-                    !advisory_rendered(&state, &uri, false, deps_core::NetworkMode::Offline).await
-                );
-            });
+        #[tokio::test]
+        async fn offline_keeps_rendering_cached_advisories() {
+            let (state, uri) = state_with_advisory().await;
+            assert!(advisory_rendered(&state, &uri, true, deps_core::NetworkMode::Offline).await);
+            assert!(!advisory_rendered(&state, &uri, false, deps_core::NetworkMode::Offline).await);
         }
     }
 
     /// Issue #1815: a generation reads the config gates from its snapshot, never from the
     /// `ServerState` mirrors, which a later config apply may already have moved.
-    #[test]
-    fn capture_ignores_the_state_mirrors() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            state.set_license_policy(deps_core::LicensePolicy::new(
-                Vec::new(),
-                vec!["GPL-3.0".to_string()],
-            ));
-            let uri = epoch_test_uri();
-            let snapshot =
-                DiagnosticsSnapshot::capture(&state, &uri, &RwLock::new(DepsConfig::default()))
-                    .await;
-            assert!(snapshot.license_policy.is_empty());
-            assert!(!snapshot.typosquat.is_active());
-            assert!(!snapshot.gossip.is_active());
-        });
+    #[tokio::test]
+    async fn capture_ignores_the_state_mirrors() {
+        let state = ServerState::new();
+        state.set_license_policy(deps_core::LicensePolicy::new(
+            Vec::new(),
+            vec!["GPL-3.0".to_string()],
+        ));
+        let uri = epoch_test_uri();
+        let snapshot =
+            DiagnosticsSnapshot::capture(&state, &uri, &RwLock::new(DepsConfig::default())).await;
+        assert!(snapshot.license_policy.is_empty());
+        assert!(!snapshot.typosquat.is_active());
+        assert!(!snapshot.gossip.is_active());
     }
 
-    #[test]
-    fn capture_copies_the_gates_of_the_config_it_read() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let mut config = DepsConfig::default();
-            config.policy.license_policy = deps_core::policy_config::LicensePolicyConfig::new()
-                .with_deny(vec!["GPL-3.0".to_string()]);
-            let snapshot =
-                DiagnosticsSnapshot::capture(&state, &epoch_test_uri(), &RwLock::new(config)).await;
-            assert!(!snapshot.license_policy.is_empty());
-        });
+    #[tokio::test]
+    async fn capture_copies_the_gates_of_the_config_it_read() {
+        let state = ServerState::new();
+        let mut config = DepsConfig::default();
+        config.policy.license_policy = deps_core::policy_config::LicensePolicyConfig::new()
+            .with_deny(vec!["GPL-3.0".to_string()]);
+        let snapshot =
+            DiagnosticsSnapshot::capture(&state, &epoch_test_uri(), &RwLock::new(config)).await;
+        assert!(!snapshot.license_policy.is_empty());
     }
 
-    #[test]
-    fn capture_copies_the_suppression_rules_of_the_config_it_read() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let mut config = DepsConfig::default();
-            config.policy.diagnostics = config.policy.diagnostics.with_suppress(
-                serde_json::from_str(r#"[{"package":"request","kinds":["deprecated"]}]"#).unwrap(),
-            );
-            let snapshot =
-                DiagnosticsSnapshot::capture(&state, &epoch_test_uri(), &RwLock::new(config)).await;
-            assert!(!snapshot.suppression.is_empty());
-        });
+    #[tokio::test]
+    async fn capture_copies_the_suppression_rules_of_the_config_it_read() {
+        let state = ServerState::new();
+        let mut config = DepsConfig::default();
+        config.policy.diagnostics = config.policy.diagnostics.with_suppress(
+            serde_json::from_str(r#"[{"package":"request","kinds":["deprecated"]}]"#).unwrap(),
+        );
+        let snapshot =
+            DiagnosticsSnapshot::capture(&state, &epoch_test_uri(), &RwLock::new(config)).await;
+        assert!(!snapshot.suppression.is_empty());
     }
 
     fn epoch_test_uri() -> Uri {
@@ -1250,211 +1221,191 @@ mod tests {
         drop(state.begin_config_apply(&guard));
     }
 
-    #[test]
-    fn snapshot_is_stale_after_a_config_apply() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
+    #[tokio::test]
+    async fn snapshot_is_stale_after_a_config_apply() {
+        let state = ServerState::new();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
 
-            let snapshot = DiagnosticsSnapshot::capture(&state, &uri, &config).await;
-            assert!(snapshot.is_current(&state, &uri));
+        let snapshot = DiagnosticsSnapshot::capture(&state, &uri, &config).await;
+        assert!(snapshot.is_current(&state, &uri));
 
-            apply_empty_config_change(&state, &config).await;
-            assert!(!snapshot.is_current(&state, &uri));
-        });
+        apply_empty_config_change(&state, &config).await;
+        assert!(!snapshot.is_current(&state, &uri));
     }
 
-    #[test]
-    fn snapshot_is_stale_after_the_document_changes() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
+    #[tokio::test]
+    async fn snapshot_is_stale_after_the_document_changes() {
+        use crate::document::DocumentState;
 
-            let state = ServerState::new();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-            let mut doc =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            doc.set_version(Some(1));
-            state.update_document(uri.clone(), doc.clone());
+        let state = ServerState::new();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
+        let mut doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+        doc.set_version(Some(1));
+        state.update_document(uri.clone(), doc.clone());
 
-            let snapshot = DiagnosticsSnapshot::capture(&state, &uri, &config).await;
-            assert!(snapshot.is_current(&state, &uri));
+        let snapshot = DiagnosticsSnapshot::capture(&state, &uri, &config).await;
+        assert!(snapshot.is_current(&state, &uri));
 
-            doc.set_version(Some(2));
-            state.update_document(uri.clone(), doc);
-            assert!(!snapshot.is_current(&state, &uri));
-        });
+        doc.set_version(Some(2));
+        state.update_document(uri.clone(), doc);
+        assert!(!snapshot.is_current(&state, &uri));
     }
 
-    #[test]
-    fn capture_waits_for_an_in_flight_config_apply() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let config = Arc::new(RwLock::new(DepsConfig::default()));
-            let uri = epoch_test_uri();
+    #[tokio::test]
+    async fn capture_waits_for_an_in_flight_config_apply() {
+        let state = Arc::new(ServerState::new());
+        let config = Arc::new(RwLock::new(DepsConfig::default()));
+        let uri = epoch_test_uri();
 
-            let guard = config.write().await;
-            let apply = state.begin_config_apply(&guard);
-            drop(guard);
-            let capture = tokio::spawn({
-                let (state, config, uri) = (Arc::clone(&state), Arc::clone(&config), uri.clone());
-                async move { DiagnosticsSnapshot::capture(&state, &uri, &config).await }
-            });
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(
-                !capture.is_finished(),
-                "capture must not read config while an apply is in flight"
-            );
-
-            drop(apply);
-            let snapshot = tokio::time::timeout(Duration::from_secs(2), capture)
-                .await
-                .expect("capture must resume once the apply settles")
-                .expect("capture task");
-            assert!(snapshot.is_current(&state, &uri));
+        let guard = config.write().await;
+        let apply = state.begin_config_apply(&guard);
+        drop(guard);
+        let capture = tokio::spawn({
+            let (state, config, uri) = (Arc::clone(&state), Arc::clone(&config), uri.clone());
+            async move { DiagnosticsSnapshot::capture(&state, &uri, &config).await }
         });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !capture.is_finished(),
+            "capture must not read config while an apply is in flight"
+        );
+
+        drop(apply);
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), capture)
+            .await
+            .expect("capture must resume once the apply settles")
+            .expect("capture task");
+        assert!(snapshot.is_current(&state, &uri));
     }
 
-    #[test]
-    fn generation_is_redone_when_a_config_apply_overtakes_it() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-            let calls = std::sync::atomic::AtomicU32::new(0);
+    #[tokio::test]
+    async fn generation_is_redone_when_a_config_apply_overtakes_it() {
+        let state = ServerState::new();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
+        let calls = std::sync::atomic::AtomicU32::new(0);
 
-            let generated = generate_until_current(&state, &uri, &config, |_snapshot| {
-                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (state, config) = (&state, &config);
-                async move {
-                    if call == 0 {
-                        apply_empty_config_change(state, config).await;
-                    }
-                    call
-                }
-            })
-            .await;
-
-            assert_eq!(generated.value, 1, "the second generation is the one kept");
-            assert!(generated.current);
-        });
-    }
-
-    #[test]
-    fn exhausted_retries_request_a_republish_from_the_worker() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let (client, _) = create_test_client_and_config();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-
-            publish_with(&state, &client, &uri, &config, |_snapshot| {
-                let (state, config) = (&state, &config);
-                async move {
+        let generated = generate_until_current(&state, &uri, &config, |_snapshot| {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (state, config) = (&state, &config);
+            async move {
+                if call == 0 {
                     apply_empty_config_change(state, config).await;
-                    Vec::new()
                 }
-            })
-            .await;
+                call
+            }
+        })
+        .await;
 
-            tokio::time::timeout(Duration::from_millis(200), state.republish_requested())
-                .await
-                .expect("an exhausted publish must wake the republish worker");
-        });
+        assert_eq!(generated.value, 1, "the second generation is the one kept");
+        assert!(generated.current);
     }
 
-    #[test]
-    fn settled_generation_does_not_request_a_republish() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let (client, _) = create_test_client_and_config();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
+    #[tokio::test]
+    async fn exhausted_retries_request_a_republish_from_the_worker() {
+        let state = ServerState::new();
+        let (client, _) = create_test_client_and_config();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
 
-            publish_with(&state, &client, &uri, &config, |_snapshot| async {
+        publish_with(&state, &client, &uri, &config, |_snapshot| {
+            let (state, config) = (&state, &config);
+            async move {
+                apply_empty_config_change(state, config).await;
                 Vec::new()
-            })
-            .await;
+            }
+        })
+        .await;
 
-            assert!(state.has_published(&uri));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), state.republish_requested())
-                    .await
-                    .is_err()
-            );
-        });
+        tokio::time::timeout(Duration::from_millis(200), state.republish_requested())
+            .await
+            .expect("an exhausted publish must wake the republish worker");
     }
 
-    #[test]
-    fn retry_that_meets_a_loading_document_stays_silent() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
+    #[tokio::test]
+    async fn settled_generation_does_not_request_a_republish() {
+        let state = ServerState::new();
+        let (client, _) = create_test_client_and_config();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
 
-            let state = ServerState::new();
-            let (client, _) = create_test_client_and_config();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-            let mut doc =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            doc.set_loading();
-            state.update_document(uri.clone(), doc);
-            let calls = std::sync::atomic::AtomicU32::new(0);
+        publish_with(&state, &client, &uri, &config, |_snapshot| async {
+            Vec::new()
+        })
+        .await;
 
-            publish_with(&state, &client, &uri, &config, |_snapshot| {
-                let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                let (state, config) = (&state, &config);
-                async move {
-                    if first {
-                        apply_empty_config_change(state, config).await;
-                    }
-                    Vec::new()
+        assert!(state.has_published(&uri));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), state.republish_requested())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_that_meets_a_loading_document_stays_silent() {
+        use crate::document::DocumentState;
+
+        let state = ServerState::new();
+        let (client, _) = create_test_client_and_config();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
+        let mut doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+        doc.set_loading();
+        state.update_document(uri.clone(), doc);
+        let calls = std::sync::atomic::AtomicU32::new(0);
+
+        publish_with(&state, &client, &uri, &config, |_snapshot| {
+            let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let (state, config) = (&state, &config);
+            async move {
+                if first {
+                    apply_empty_config_change(state, config).await;
                 }
-            })
-            .await;
+                Vec::new()
+            }
+        })
+        .await;
 
-            assert!(
-                !state.has_published(&uri),
-                "an empty set from a retry must not replace a loading document's diagnostics"
-            );
-        });
+        assert!(
+            !state.has_published(&uri),
+            "an empty set from a retry must not replace a loading document's diagnostics"
+        );
     }
 
-    #[test]
-    fn older_generation_cannot_publish_after_a_newer_one() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            let older = state.next_publish_ticket();
-            let newer = state.next_publish_ticket();
+    #[tokio::test]
+    async fn older_generation_cannot_publish_after_a_newer_one() {
+        let state = ServerState::new();
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        let older = state.next_publish_ticket();
+        let newer = state.next_publish_ticket();
 
-            assert!(state.claim_publish(&uri, newer));
-            assert!(!state.claim_publish(&uri, older));
-            assert!(state.claim_publish(&uri, state.next_publish_ticket()));
-        });
+        assert!(state.claim_publish(&uri, newer));
+        assert!(!state.claim_publish(&uri, older));
+        assert!(state.claim_publish(&uri, state.next_publish_ticket()));
     }
 
     /// N3: a generation still in flight when its document closes must not leave a claim behind.
-    #[test]
-    fn claim_for_a_closed_document_is_not_retained() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            assert!(state.claim_publish(&uri, state.next_publish_ticket()));
-            assert!(state.has_published(&uri));
+    #[tokio::test]
+    async fn claim_for_a_closed_document_is_not_retained() {
+        let state = ServerState::new();
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        assert!(state.claim_publish(&uri, state.next_publish_ticket()));
+        assert!(state.has_published(&uri));
 
-            let in_flight = state.next_publish_ticket();
-            state.remove_document(&uri);
-            assert!(!state.has_published(&uri));
-            assert!(!state.claim_publish(&uri, in_flight));
-            assert!(
-                !state.has_published(&uri),
-                "a late claim must not re-insert after the document was removed"
-            );
-        });
+        let in_flight = state.next_publish_ticket();
+        state.remove_document(&uri);
+        assert!(!state.has_published(&uri));
+        assert!(!state.claim_publish(&uri, in_flight));
+        assert!(
+            !state.has_published(&uri),
+            "a late claim must not re-insert after the document was removed"
+        );
     }
 
     fn publish_recorder() -> Arc<std::sync::Mutex<Vec<usize>>> {
@@ -1469,147 +1420,140 @@ mod tests {
     }
 
     /// #1938: a generation stalled before its claim, then overtaken by a close, stays silent.
-    #[test]
-    fn generation_stalled_before_claim_cannot_publish_after_close() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let config = Arc::new(RwLock::new(DepsConfig::default()));
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            let sent = publish_recorder();
-            let release = Arc::new(tokio::sync::Notify::new());
-            let entered = Arc::new(tokio::sync::Notify::new());
+    #[tokio::test]
+    async fn generation_stalled_before_claim_cannot_publish_after_close() {
+        let state = Arc::new(ServerState::new());
+        let config = Arc::new(RwLock::new(DepsConfig::default()));
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        let sent = publish_recorder();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
 
-            let publish = tokio::spawn({
-                let (state, config, uri, sent, release, entered) = (
-                    Arc::clone(&state),
-                    Arc::clone(&config),
-                    uri.clone(),
-                    Arc::clone(&sent),
-                    Arc::clone(&release),
-                    Arc::clone(&entered),
-                );
-                async move {
-                    let recorder = Arc::clone(&sent);
-                    let calls = std::sync::atomic::AtomicU32::new(0);
-                    publish_via(
-                        &state,
-                        &uri,
-                        &config,
-                        |_snapshot| {
-                            let first =
-                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                            let (release, entered) = (Arc::clone(&release), Arc::clone(&entered));
-                            async move {
-                                if first {
-                                    entered.notify_one();
-                                    release.notified().await;
-                                }
-                                one_diagnostic()
+        let publish = tokio::spawn({
+            let (state, config, uri, sent, release, entered) = (
+                Arc::clone(&state),
+                Arc::clone(&config),
+                uri.clone(),
+                Arc::clone(&sent),
+                Arc::clone(&release),
+                Arc::clone(&entered),
+            );
+            async move {
+                let recorder = Arc::clone(&sent);
+                let calls = std::sync::atomic::AtomicU32::new(0);
+                publish_via(
+                    &state,
+                    &uri,
+                    &config,
+                    |_snapshot| {
+                        let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                        let (release, entered) = (Arc::clone(&release), Arc::clone(&entered));
+                        async move {
+                            if first {
+                                entered.notify_one();
+                                release.notified().await;
                             }
-                        },
-                        |_uri, diagnostics| async move {
-                            recorder.lock().unwrap().push(diagnostics.len());
-                        },
-                    )
-                    .await;
-                }
-            });
-            entered.notified().await;
-
-            let recorder = Arc::clone(&sent);
-            clear_diagnostics_on_close(&state, &uri, |_uri, diagnostics| async move {
-                recorder.lock().unwrap().push(diagnostics.len());
-            })
-            .await;
-            release.notify_one();
-            publish.await.expect("publish task");
-
-            assert_eq!(*sent.lock().unwrap(), vec![0], "only the clearing publish");
+                            one_diagnostic()
+                        }
+                    },
+                    |_uri, diagnostics| async move {
+                        recorder.lock().unwrap().push(diagnostics.len());
+                    },
+                )
+                .await;
+            }
         });
+        entered.notified().await;
+
+        let recorder = Arc::clone(&sent);
+        clear_diagnostics_on_close(&state, &uri, |_uri, diagnostics| async move {
+            recorder.lock().unwrap().push(diagnostics.len());
+        })
+        .await;
+        release.notify_one();
+        publish.await.expect("publish task");
+
+        assert_eq!(*sent.lock().unwrap(), vec![0], "only the clearing publish");
     }
 
     /// #1938: a generation stalled between its claim and its send finishes before the close's
     /// clearing publish, so the empty set is the last one the client receives.
-    #[test]
-    fn generation_stalled_between_claim_and_send_cannot_outlive_close() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let config = Arc::new(RwLock::new(DepsConfig::default()));
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            let sent = publish_recorder();
-            let in_send = Arc::new(tokio::sync::Notify::new());
-            let release = Arc::new(tokio::sync::Notify::new());
+    #[tokio::test]
+    async fn generation_stalled_between_claim_and_send_cannot_outlive_close() {
+        let state = Arc::new(ServerState::new());
+        let config = Arc::new(RwLock::new(DepsConfig::default()));
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        let sent = publish_recorder();
+        let in_send = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
 
-            let publish = tokio::spawn({
-                let (state, config, uri, sent) = (
-                    Arc::clone(&state),
-                    Arc::clone(&config),
-                    uri.clone(),
-                    Arc::clone(&sent),
-                );
-                let (in_send, release) = (Arc::clone(&in_send), Arc::clone(&release));
-                async move {
-                    publish_via(
-                        &state,
-                        &uri,
-                        &config,
-                        |_snapshot| async { one_diagnostic() },
-                        |_uri, diagnostics| async move {
-                            in_send.notify_one();
-                            release.notified().await;
-                            sent.lock().unwrap().push(diagnostics.len());
-                        },
-                    )
-                    .await;
-                }
-            });
-            in_send.notified().await;
-
-            let close = tokio::spawn({
-                let (state, uri, sent) = (Arc::clone(&state), uri.clone(), Arc::clone(&sent));
-                async move {
-                    clear_diagnostics_on_close(&state, &uri, |_uri, diagnostics| async move {
-                        sent.lock().unwrap().push(diagnostics.len());
-                    })
-                    .await;
-                }
-            });
-            // The ordering assertion below is the real proof; yielding only lets a gate-ignoring
-            // close run to completion first, so it would be caught as `[0, 1]`.
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
-            assert!(
-                !close.is_finished(),
-                "close must wait for the in-flight send"
+        let publish = tokio::spawn({
+            let (state, config, uri, sent) = (
+                Arc::clone(&state),
+                Arc::clone(&config),
+                uri.clone(),
+                Arc::clone(&sent),
             );
-
-            release.notify_one();
-            publish.await.expect("publish task");
-            close.await.expect("close task");
-
-            assert_eq!(*sent.lock().unwrap(), vec![1, 0]);
-            assert!(!state.has_published(&uri));
+            let (in_send, release) = (Arc::clone(&in_send), Arc::clone(&release));
+            async move {
+                publish_via(
+                    &state,
+                    &uri,
+                    &config,
+                    |_snapshot| async { one_diagnostic() },
+                    |_uri, diagnostics| async move {
+                        in_send.notify_one();
+                        release.notified().await;
+                        sent.lock().unwrap().push(diagnostics.len());
+                    },
+                )
+                .await;
+            }
         });
+        in_send.notified().await;
+
+        let close = tokio::spawn({
+            let (state, uri, sent) = (Arc::clone(&state), uri.clone(), Arc::clone(&sent));
+            async move {
+                clear_diagnostics_on_close(&state, &uri, |_uri, diagnostics| async move {
+                    sent.lock().unwrap().push(diagnostics.len());
+                })
+                .await;
+            }
+        });
+        // The ordering assertion below is the real proof; yielding only lets a gate-ignoring
+        // close run to completion first, so it would be caught as `[0, 1]`.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !close.is_finished(),
+            "close must wait for the in-flight send"
+        );
+
+        release.notify_one();
+        publish.await.expect("publish task");
+        close.await.expect("close task");
+
+        assert_eq!(*sent.lock().unwrap(), vec![1, 0]);
+        assert!(!state.has_published(&uri));
     }
 
-    #[test]
-    fn closing_an_untracked_document_publishes_nothing() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = epoch_test_uri();
-            let sent = publish_recorder();
-            let recorder = Arc::clone(&sent);
+    #[tokio::test]
+    async fn closing_an_untracked_document_publishes_nothing() {
+        let state = ServerState::new();
+        let uri = epoch_test_uri();
+        let sent = publish_recorder();
+        let recorder = Arc::clone(&sent);
 
-            clear_diagnostics_on_close(&state, &uri, |_uri, diagnostics| async move {
-                recorder.lock().unwrap().push(diagnostics.len());
-            })
-            .await;
+        clear_diagnostics_on_close(&state, &uri, |_uri, diagnostics| async move {
+            recorder.lock().unwrap().push(diagnostics.len());
+        })
+        .await;
 
-            assert!(sent.lock().unwrap().is_empty());
-        });
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     /// Yields until `uri`'s gate entry has `count` strong references (map, holder, waiters).
@@ -1624,93 +1568,88 @@ mod tests {
     }
 
     /// #2013: a publish and the close's clearing publish both target the canonical key.
-    #[test]
-    fn publish_and_close_send_to_the_canonical_uri() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            let targets: Arc<std::sync::Mutex<Vec<Uri>>> = Arc::default();
+    #[tokio::test]
+    async fn publish_and_close_send_to_the_canonical_uri() {
+        let state = ServerState::new();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        let targets: Arc<std::sync::Mutex<Vec<Uri>>> = Arc::default();
 
-            let recorder = Arc::clone(&targets);
-            publish_via(
-                &state,
-                &uri,
-                &config,
-                |_snapshot| async { Vec::new() },
-                |target, _| async move { recorder.lock().unwrap().push(target) },
-            )
-            .await;
-            let recorder = Arc::clone(&targets);
-            clear_diagnostics_on_close(&state, &uri, |target, _| async move {
-                recorder.lock().unwrap().push(target);
-            })
-            .await;
+        let recorder = Arc::clone(&targets);
+        publish_via(
+            &state,
+            &uri,
+            &config,
+            |_snapshot| async { Vec::new() },
+            |target, _| async move { recorder.lock().unwrap().push(target) },
+        )
+        .await;
+        let recorder = Arc::clone(&targets);
+        clear_diagnostics_on_close(&state, &uri, |target, _| async move {
+            recorder.lock().unwrap().push(target);
+        })
+        .await;
 
-            assert_eq!(*targets.lock().unwrap(), vec![uri.clone(), uri]);
-        });
+        assert_eq!(*targets.lock().unwrap(), vec![uri.clone(), uri]);
     }
 
     /// #2010: publishers queued on the gate hold no config guard, so a config apply is not
     /// delayed by them.
-    #[test]
-    fn queued_publisher_does_not_block_a_config_apply() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let config = Arc::new(RwLock::new(DepsConfig::default()));
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            let holder = state.lock_publish(&uri).await;
+    #[tokio::test]
+    async fn queued_publisher_does_not_block_a_config_apply() {
+        let state = Arc::new(ServerState::new());
+        let config = Arc::new(RwLock::new(DepsConfig::default()));
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        let holder = state.lock_publish(&uri).await;
 
-            let queued = tokio::spawn({
-                let (state, config, uri) = (Arc::clone(&state), Arc::clone(&config), uri.clone());
-                async move {
-                    publish_via(
-                        &state,
-                        &uri,
-                        &config,
-                        |_snapshot| async { Vec::new() },
-                        |_, _| async {},
-                    )
-                    .await;
-                }
-            });
-            wait_for_gate_count(&state, &uri, 3).await;
-
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), config.write())
-                    .await
-                    .is_ok(),
-                "a publisher parked on the gate must not hold the config read guard"
-            );
-
-            drop(holder);
-            queued.await.expect("queued publisher");
+        let queued = tokio::spawn({
+            let (state, config, uri) = (Arc::clone(&state), Arc::clone(&config), uri.clone());
+            async move {
+                publish_via(
+                    &state,
+                    &uri,
+                    &config,
+                    |_snapshot| async { Vec::new() },
+                    |_, _| async {},
+                )
+                .await;
+            }
         });
+        wait_for_gate_count(&state, &uri, 3).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), config.write())
+                .await
+                .is_ok(),
+            "a publisher parked on the gate must not hold the config read guard"
+        );
+
+        drop(holder);
+        queued.await.expect("queued publisher");
     }
 
     /// #2010: close removes the document before waiting on the gate, so a publisher queued ahead
     /// of it fails its claim instead of sending a stale set first.
-    #[test]
-    fn close_silences_publishers_queued_on_the_gate() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let config = Arc::new(RwLock::new(DepsConfig::default()));
-            let uri = epoch_test_uri();
-            open_empty_document(&state, &uri);
-            let sent = publish_recorder();
-            let holder = state.lock_publish(&uri).await;
+    #[tokio::test]
+    async fn close_silences_publishers_queued_on_the_gate() {
+        let state = Arc::new(ServerState::new());
+        let config = Arc::new(RwLock::new(DepsConfig::default()));
+        let uri = epoch_test_uri();
+        open_empty_document(&state, &uri);
+        let sent = publish_recorder();
+        let holder = state.lock_publish(&uri).await;
 
-            let queued = tokio::spawn({
-                let (state, config, uri, sent) = (
-                    Arc::clone(&state),
-                    Arc::clone(&config),
-                    uri.clone(),
-                    Arc::clone(&sent),
-                );
-                async move {
-                    publish_via(
+        let queued = tokio::spawn({
+            let (state, config, uri, sent) = (
+                Arc::clone(&state),
+                Arc::clone(&config),
+                uri.clone(),
+                Arc::clone(&sent),
+            );
+            async move {
+                publish_via(
                     &state,
                     &uri,
                     &config,
@@ -1718,52 +1657,49 @@ mod tests {
                     |_, diagnostics| async move { sent.lock().unwrap().push(diagnostics.len()) },
                 )
                 .await;
-                }
-            });
-            wait_for_gate_count(&state, &uri, 3).await;
-            let close = tokio::spawn({
-                let (state, uri, sent) = (Arc::clone(&state), uri.clone(), Arc::clone(&sent));
-                async move {
-                    clear_diagnostics_on_close(&state, &uri, |_, diagnostics| async move {
-                        sent.lock().unwrap().push(diagnostics.len());
-                    })
-                    .await;
-                }
-            });
-            wait_for_gate_count(&state, &uri, 4).await;
-
-            drop(holder);
-            queued.await.expect("queued publisher");
-            close.await.expect("close");
-
-            assert_eq!(*sent.lock().unwrap(), vec![0], "only the clearing publish");
+            }
         });
+        wait_for_gate_count(&state, &uri, 3).await;
+        let close = tokio::spawn({
+            let (state, uri, sent) = (Arc::clone(&state), uri.clone(), Arc::clone(&sent));
+            async move {
+                clear_diagnostics_on_close(&state, &uri, |_, diagnostics| async move {
+                    sent.lock().unwrap().push(diagnostics.len());
+                })
+                .await;
+            }
+        });
+        wait_for_gate_count(&state, &uri, 4).await;
+
+        drop(holder);
+        queued.await.expect("queued publisher");
+        close.await.expect("close");
+
+        assert_eq!(*sent.lock().unwrap(), vec![0], "only the clearing publish");
     }
 
     /// #2009: a waiter cancelled while parked on the gate leaves no map entry behind. The
     /// holder is released and the waiter aborted before it is polled again, so the holder's own
     /// prune cannot mask a waiter that fails to prune (it sees the waiter's reference).
-    #[test]
-    fn cancelled_gate_waiter_leaves_no_entry() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = epoch_test_uri();
-            let holder = state.lock_publish(&uri).await;
+    #[tokio::test]
+    async fn cancelled_gate_waiter_leaves_no_entry() {
+        let state = Arc::new(ServerState::new());
+        let uri = epoch_test_uri();
+        let holder = state.lock_publish(&uri).await;
 
-            let waiter = tokio::spawn({
-                let (state, uri) = (Arc::clone(&state), uri.clone());
-                async move {
-                    let _gate = state.lock_publish(&uri).await;
-                }
-            });
-            wait_for_gate_count(&state, &uri, 3).await;
-
-            drop(holder);
-            waiter.abort();
-            assert!(waiter.await.expect_err("waiter was aborted").is_cancelled());
-
-            assert_eq!(state.publish_gate_entries(), 0);
+        let waiter = tokio::spawn({
+            let (state, uri) = (Arc::clone(&state), uri.clone());
+            async move {
+                let _gate = state.lock_publish(&uri).await;
+            }
         });
+        wait_for_gate_count(&state, &uri, 3).await;
+
+        drop(holder);
+        waiter.abort();
+        assert!(waiter.await.expect_err("waiter was aborted").is_cancelled());
+
+        assert_eq!(state.publish_gate_entries(), 0);
     }
 
     /// I1: a client that never drains the send must not hold the config guard forever.
@@ -1776,27 +1712,24 @@ mod tests {
 
     /// I1: while the (bounded) send runs, the config guard is held, so an apply queues behind it
     /// instead of slipping in between the currency check and the send.
-    #[test]
-    fn config_apply_waits_for_the_publish_guard() {
-        deps_core::test_util::block_on_guarded(async {
-            let config = RwLock::new(DepsConfig::default());
-            let state = ServerState::new();
-            let uri = epoch_test_uri();
-            let generated =
-                generate_until_current(&state, &uri, &config, |_snapshot| async {}).await;
-            assert!(generated.current);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), config.write())
-                    .await
-                    .is_err()
-            );
-            drop(generated);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), config.write())
-                    .await
-                    .is_ok()
-            );
-        });
+    #[tokio::test]
+    async fn config_apply_waits_for_the_publish_guard() {
+        let config = RwLock::new(DepsConfig::default());
+        let state = ServerState::new();
+        let uri = epoch_test_uri();
+        let generated = generate_until_current(&state, &uri, &config, |_snapshot| async {}).await;
+        assert!(generated.current);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), config.write())
+                .await
+                .is_err()
+        );
+        drop(generated);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), config.write())
+                .await
+                .is_ok()
+        );
     }
 
     fn open_empty_document(state: &ServerState, uri: &Uri) {
@@ -1809,40 +1742,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn generation_stops_retrying_after_the_attempt_cap() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let config = RwLock::new(DepsConfig::default());
-            let uri = epoch_test_uri();
-            let calls = std::sync::atomic::AtomicU32::new(0);
+    #[tokio::test]
+    async fn generation_stops_retrying_after_the_attempt_cap() {
+        let state = ServerState::new();
+        let config = RwLock::new(DepsConfig::default());
+        let uri = epoch_test_uri();
+        let calls = std::sync::atomic::AtomicU32::new(0);
 
-            let generated = generate_until_current(&state, &uri, &config, |_snapshot| {
-                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (state, config) = (&state, &config);
-                async move {
-                    apply_empty_config_change(state, config).await;
-                    call
-                }
-            })
-            .await;
+        let generated = generate_until_current(&state, &uri, &config, |_snapshot| {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (state, config) = (&state, &config);
+            async move {
+                apply_empty_config_change(state, config).await;
+                call
+            }
+        })
+        .await;
 
-            assert_eq!(generated.value, MAX_PUBLISH_ATTEMPTS - 1);
-            assert!(!generated.current);
-        });
+        assert_eq!(generated.value, MAX_PUBLISH_ATTEMPTS - 1);
+        assert!(!generated.current);
     }
 
-    #[test]
-    fn test_handle_diagnostics_missing_document() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_handle_diagnostics_missing_document() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let (client, full_config) = create_test_client_and_config();
-            let result = handle_diagnostics(state, &uri, client, full_config).await;
-            assert!(result.is_empty());
-        });
+        let (client, full_config) = create_test_client_and_config();
+        let result = handle_diagnostics(state, &uri, client, full_config).await;
+        assert!(result.is_empty());
     }
 
     /// #333 liveness regression: `handle_diagnostics` must release the DashMap shard
@@ -1856,68 +1785,62 @@ mod tests {
     /// proceeds to race the writer once that future has demonstrably started executing
     /// (via the barrier); a concurrent write racing here must complete almost
     /// immediately, proving the `Ref` was already dropped before the call was awaited.
-    #[test]
-    fn test_concurrent_document_write_not_blocked_by_in_flight_diagnostics() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_multi_thread().worker_threads(4),
-            async {
-                use crate::document::DocumentState;
-                use crate::test_utils::blocking_ecosystem::{BlockingEcosystem, BlockingHook};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_document_write_not_blocked_by_in_flight_diagnostics() {
+        use crate::document::DocumentState;
+        use crate::test_utils::blocking_ecosystem::{BlockingEcosystem, BlockingHook};
 
-                use tokio::sync::Barrier;
+        use tokio::sync::Barrier;
 
-                let state = Arc::new(ServerState::new());
-                let started = Arc::new(Barrier::new(2));
-                let blocking = Arc::new(BlockingEcosystem {
-                    started: Arc::clone(&started),
-                    hook: BlockingHook::Diagnostics,
-                });
-                state.ecosystem_registry.register(blocking.clone());
+        let state = Arc::new(ServerState::new());
+        let started = Arc::new(Barrier::new(2));
+        let blocking = Arc::new(BlockingEcosystem {
+            started: Arc::clone(&started),
+            hook: BlockingHook::Diagnostics,
+        });
+        state.ecosystem_registry.register(blocking.clone());
 
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
 
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-                let manifest = blocking.manifest(&url);
-                let doc =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-                state.update_document(uri.clone(), doc);
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+        let manifest = blocking.manifest(&url);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
+        state.update_document(uri.clone(), doc);
 
-                let (client, full_config) = create_test_client_and_config();
+        let (client, full_config) = create_test_client_and_config();
 
-                let handler_task = tokio::spawn({
-                    let state = Arc::clone(&state);
-                    let uri = uri.clone();
-                    async move { handle_diagnostics(state, &uri, client, full_config).await }
-                });
+        let handler_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let uri = uri.clone();
+            async move { handle_diagnostics(state, &uri, client, full_config).await }
+        });
 
-                // Block until `generate_diagnostics` has actually started (barrier) before racing
-                // the writer; timeout so a regression that never reaches the await hangs loudly instead of forever.
-                tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
-                    .await
-                    .expect("handle_diagnostics did not reach generate_diagnostics within 5s");
+        // Block until `generate_diagnostics` has actually started (barrier) before racing
+        // the writer; timeout so a regression that never reaches the await hangs loudly instead of forever.
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.wait())
+            .await
+            .expect("handle_diagnostics did not reach generate_diagnostics within 5s");
 
-                // Spawned as its own task deliberately — see completion.rs's #319 test for why
-                // `DashMap::get_mut` needs a real async yield point to race the timeout.
-                let write_task = tokio::spawn({
-                    let state = Arc::clone(&state);
-                    let uri = uri.clone();
-                    async move {
-                        state.documents.get_mut(&uri).unwrap().set_loading();
-                    }
-                });
-                let write_result =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), write_task).await;
+        // Spawned as its own task deliberately — see completion.rs's #319 test for why
+        // `DashMap::get_mut` needs a real async yield point to race the timeout.
+        let write_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let uri = uri.clone();
+            async move {
+                state.documents.get_mut(&uri).unwrap().set_loading();
+            }
+        });
+        let write_result =
+            tokio::time::timeout(std::time::Duration::from_millis(500), write_task).await;
 
-                handler_task.abort();
+        handler_task.abort();
 
-                assert!(
-                    write_result.is_ok(),
-                    "#333 regression: a concurrent documents.get_mut on the same URI must not \
+        assert!(
+            write_result.is_ok(),
+            "#333 regression: a concurrent documents.get_mut on the same URI must not \
              block on an in-flight generate_diagnostics call — the DashMap shard Ref \
              must be dropped before the call is awaited, not after it"
-                );
-            },
         );
     }
 
@@ -1932,200 +1855,190 @@ mod tests {
         use std::collections::HashMap;
         use tower_lsp_server::ls_types::DiagnosticSeverity;
 
-        #[test]
-        fn test_unknown_package_uses_configured_severity() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let config = DiagnosticsConfig::new().with_unknown_severity(Severity::Error);
+        #[tokio::test]
+        async fn test_unknown_package_uses_configured_severity() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let config = DiagnosticsConfig::new().with_unknown_severity(Severity::Error);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-                .to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            .to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                full_config.write().await.policy.diagnostics = config;
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            full_config.write().await.policy.diagnostics = config;
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1);
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
-            });
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
         }
 
-        #[test]
-        fn test_unknown_package_default_severity_unchanged() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_unknown_package_default_severity_unchanged() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-                .to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            .to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1);
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::WARNING));
-            });
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::WARNING));
         }
 
-        #[test]
-        fn test_outdated_dependency_uses_configured_severity() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let config = DiagnosticsConfig::new().with_outdated_severity(Severity::Error);
+        #[tokio::test]
+        async fn test_outdated_dependency_uses_configured_severity() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let config = DiagnosticsConfig::new().with_outdated_severity(Severity::Error);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-                .to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            .to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = HashMap::new();
-                // `available` must include "1.0.0" alongside "2.0.0" — a `latest_only` list with
-                // just "2.0.0" would make "1.0.0" look unsatisfiable and fire WARNING instead of HINT/ERROR.
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "2.0.0".into(),
-                        std::sync::Arc::from(vec!["2.0.0".into(), "1.0.0".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = HashMap::new();
+            // `available` must include "1.0.0" alongside "2.0.0" — a `latest_only` list with
+            // just "2.0.0" would make "1.0.0" look unsatisfiable and fire WARNING instead of HINT/ERROR.
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "2.0.0".into(),
+                    std::sync::Arc::from(vec!["2.0.0".into(), "1.0.0".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                full_config.write().await.policy.diagnostics = config;
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            full_config.write().await.policy.diagnostics = config;
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1);
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
-                assert!(result[0].message.contains("Newer version available"));
-            });
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
+            assert!(result[0].message.contains("Newer version available"));
         }
 
-        #[test]
-        fn test_outdated_dependency_default_severity_unchanged() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_outdated_dependency_default_severity_unchanged() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-                .to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            .to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = HashMap::new();
-                // See the sibling test above for why `available` must include "1.0.0", not
-                // just "2.0.0".
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "2.0.0".into(),
-                        std::sync::Arc::from(vec!["2.0.0".into(), "1.0.0".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = HashMap::new();
+            // See the sibling test above for why `available` must include "1.0.0", not
+            // just "2.0.0".
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "2.0.0".into(),
+                    std::sync::Arc::from(vec!["2.0.0".into(), "1.0.0".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1);
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::HINT));
-            });
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::HINT));
         }
 
-        #[test]
-        fn test_unsatisfiable_requirement_uses_configured_severity() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let config = DiagnosticsConfig::new().with_unsatisfiable_severity(Severity::Error);
+        #[tokio::test]
+        async fn test_unsatisfiable_requirement_uses_configured_severity() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let config = DiagnosticsConfig::new().with_unsatisfiable_severity(Severity::Error);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"99\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"99\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "1.0.214".into(),
-                        std::sync::Arc::from(vec!["1.0.214".into(), "1.0.213".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "1.0.214".into(),
+                    std::sync::Arc::from(vec!["1.0.214".into(), "1.0.213".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                full_config.write().await.policy.diagnostics = config;
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            full_config.write().await.policy.diagnostics = config;
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1);
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
-                assert!(result[0].message.contains("No published version satisfies"));
-            });
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
+            assert!(result[0].message.contains("No published version satisfies"));
         }
     }
 
@@ -2137,164 +2050,151 @@ serde = "1.0.0"
         /// Issue #636 tester finding: `handle_diagnostics`'s existing coverage only ever
         /// used a single-dependency fixture, so nothing proved `document_dependency_count`
         /// actually reads the document's real dependency count rather than e.g. always `0`.
-        #[test]
-        fn test_document_dependency_count_reflects_real_dependency_count() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content =
-                    "[dependencies]\nserde = \"1.0\"\ntokio = \"1.0\"\nanyhow = \"1.0\"\n"
-                        .to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+        #[tokio::test]
+        async fn test_document_dependency_count_reflects_real_dependency_count() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content =
+                "[dependencies]\nserde = \"1.0\"\ntokio = \"1.0\"\nanyhow = \"1.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                assert_eq!(document_dependency_count(&state, &uri), 3);
-            });
+            assert_eq!(document_dependency_count(&state, &uri), 3);
         }
 
-        #[test]
-        fn test_document_dependency_count_missing_document_is_zero() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                assert_eq!(document_dependency_count(&state, &uri), 0);
-            });
+        #[tokio::test]
+        async fn test_document_dependency_count_missing_document_is_zero() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            assert_eq!(document_dependency_count(&state, &uri), 0);
         }
 
-        #[test]
-        fn test_document_dependency_count_no_parse_result_is_zero() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let doc_state =
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-                state.update_document(uri.clone(), doc_state);
+        #[tokio::test]
+        async fn test_document_dependency_count_no_parse_result_is_zero() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let doc_state =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            state.update_document(uri.clone(), doc_state);
 
-                assert_eq!(document_dependency_count(&state, &uri), 0);
-            });
+            assert_eq!(document_dependency_count(&state, &uri), 0);
         }
 
-        #[test]
-        fn test_handle_diagnostics() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-                .to_string();
+            .to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let _result = handle_diagnostics(state, &uri, client, full_config).await;
-            });
+            let (client, full_config) = create_test_client_and_config();
+            let _result = handle_diagnostics(state, &uri, client, full_config).await;
         }
 
-        #[test]
-        fn test_handle_diagnostics_no_parse_result() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_no_parse_result() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let doc_state =
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
-                assert!(result.is_empty());
-            });
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
+            assert!(result.is_empty());
         }
 
         /// Issue #632: a document stuck in `Loading` past `loading_ceiling` must fall
         /// through to diagnostics generated from whatever cache is already available,
         /// instead of returning nothing forever (e.g. a background fetch task that
         /// panicked without reaching `set_loaded`/`set_failed`).
-        #[test]
-        fn test_generate_diagnostics_internal_falls_through_after_loading_ceiling_exceeded() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_generate_diagnostics_internal_falls_through_after_loading_ceiling_exceeded() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "2.0.0".into(),
-                        std::sync::Arc::from(vec!["2.0.0".into(), "1.0.0".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
-                doc_state.set_loading();
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "2.0.0".into(),
+                    std::sync::Arc::from(vec!["2.0.0".into(), "1.0.0".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
+            doc_state.set_loading();
+            state.update_document(uri.clone(), doc_state);
 
-                // Let real elapsed time exceed a deliberately tiny ceiling.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            // Let real elapsed time exceed a deliberately tiny ceiling.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-                let result = generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    ),
-                    std::time::Duration::from_millis(1),
-                )
-                .await;
+            let result = generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
+                ),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected the outdated diagnostic to render from cache once the loading \
+            assert_eq!(
+                result.len(),
+                1,
+                "expected the outdated diagnostic to render from cache once the loading \
                  ceiling is exceeded, got: {result:?}"
-                );
+            );
 
-                // Critic M1: the fallthrough must repair `loading_state`, not just read past it —
-                // otherwise other handlers keep believing it's still loading and the warning refires.
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.loading_state(), deps_core::LoadingState::Failed);
-            });
+            // Critic M1: the fallthrough must repair `loading_state`, not just read past it —
+            // otherwise other handlers keep believing it's still loading and the warning refires.
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.loading_state(), deps_core::LoadingState::Failed);
         }
 
         /// Issue #632 critic S2: forcing a stuck-`Loading` document to `Failed` must seed
@@ -2303,261 +2203,252 @@ serde = "1.0.0"
         /// renders it as "Unknown package" (a registry lookup that never happened looks
         /// identical to one that came back empty), turning a silently suppressed
         /// diagnostic into a misleading one.
-        #[test]
-        fn test_generate_diagnostics_internal_ceiling_exceeded_seeds_not_attempted_instead_of_unknown_package()
+        #[tokio::test]
+        async fn test_generate_diagnostics_internal_ceiling_exceeded_seeds_not_attempted_instead_of_unknown_package()
          {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                // No cached_versions/resolved_versions seeded for "serde" at all — the exact
-                // "never actually fetched" shape S2 covers.
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            // No cached_versions/resolved_versions seeded for "serde" at all — the exact
+            // "never actually fetched" shape S2 covers.
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_loading();
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_loading();
+            state.update_document(uri.clone(), doc_state);
 
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-                let result = generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    ),
-                    std::time::Duration::from_millis(1),
-                )
-                .await;
+            let result = generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
+                ),
+                std::time::Duration::from_millis(1),
+            )
+            .await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected exactly one diagnostic, got: {result:?}"
-                );
-                assert!(
-                    result[0].message.contains("could not be determined"),
-                    "expected the 'lookup could not be determined' message, got: {:?}",
-                    result[0].message
-                );
-                assert!(
-                    !result[0].message.contains("Unknown package"),
-                    "a dependency that was never actually fetched must not render as 'Unknown \
+            assert_eq!(
+                result.len(),
+                1,
+                "expected exactly one diagnostic, got: {result:?}"
+            );
+            assert!(
+                result[0].message.contains("could not be determined"),
+                "expected the 'lookup could not be determined' message, got: {:?}",
+                result[0].message
+            );
+            assert!(
+                !result[0].message.contains("Unknown package"),
+                "a dependency that was never actually fetched must not render as 'Unknown \
                  package', got: {:?}",
-                    result[0].message
-                );
+                result[0].message
+            );
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.loading_state(), deps_core::LoadingState::Failed);
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.loading_state(), deps_core::LoadingState::Failed);
         }
 
         /// Issue #632 companion: within the ceiling, the pre-existing suppression must
         /// still apply — no diagnostics render for a document that is still legitimately
         /// loading.
-        #[test]
-        fn test_generate_diagnostics_internal_still_suppressed_within_loading_ceiling() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_generate_diagnostics_internal_still_suppressed_within_loading_ceiling() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_loading();
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_loading();
+            state.update_document(uri.clone(), doc_state);
 
-                let result = generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    ),
-                    std::time::Duration::from_secs(60),
-                )
-                .await;
+            let result = generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
+                ),
+                std::time::Duration::from_secs(60),
+            )
+            .await;
 
-                assert!(
-                    result.is_empty(),
-                    "expected diagnostics to stay suppressed within the loading ceiling, got: \
+            assert!(
+                result.is_empty(),
+                "expected diagnostics to stay suppressed within the loading ceiling, got: \
                  {result:?}"
-                );
-            });
+            );
         }
 
         /// End-to-end coverage for issue #206's unsatisfiable-requirement diagnostic,
         /// through the real `DocumentState` -> `Ecosystem::generate_diagnostics` ->
         /// `generate_diagnostics_from_cache` -> `CargoFormatter::compile_bounded_requirement` path
         /// (not just the pure `requirement_is_unsatisfiable` function).
-        #[test]
-        fn test_handle_diagnostics_unsatisfiable_requirement_yields_one_warning() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_unsatisfiable_requirement_yields_one_warning() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"99\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"99\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "1.0.214".into(),
-                        std::sync::Arc::from(vec!["1.0.214".into(), "1.0.213".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "1.0.214".into(),
+                    std::sync::Arc::from(vec!["1.0.214".into(), "1.0.213".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1, "expected exactly one diagnostic");
-                assert_eq!(
-                    result[0].severity,
-                    Some(tower_lsp_server::ls_types::DiagnosticSeverity::WARNING)
-                );
-                assert!(result[0].message.contains("No published version satisfies"));
-                assert!(
-                    !result
-                        .iter()
-                        .any(|d| d.message.contains("Newer version available")),
-                    "the unsatisfiable WARNING must replace the outdated HINT, not add to it"
-                );
-            });
+            assert_eq!(result.len(), 1, "expected exactly one diagnostic");
+            assert_eq!(
+                result[0].severity,
+                Some(tower_lsp_server::ls_types::DiagnosticSeverity::WARNING)
+            );
+            assert!(result[0].message.contains("No published version satisfies"));
+            assert!(
+                !result
+                    .iter()
+                    .any(|d| d.message.contains("Newer version available")),
+                "the unsatisfiable WARNING must replace the outdated HINT, not add to it"
+            );
         }
 
         /// SC-005: an empty `available` list (still loading, or a registry that never
         /// populated it) must suppress the check entirely rather than treating "nothing
         /// fetched yet" as "nothing published".
-        #[test]
-        fn test_handle_diagnostics_unsatisfiable_requirement_empty_available_yields_nothing() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_unsatisfiable_requirement_empty_available_yields_nothing()
+        {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"99\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"99\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::latest_without_list("1.0.214"),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::latest_without_list("1.0.214"),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
-                assert!(
-                    !result
-                        .iter()
-                        .any(|d| d.message.contains("No published version satisfies")),
-                    "an empty available list must suppress the unsatisfiable check, got: {result:?}"
-                );
-            });
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
+            assert!(
+                !result
+                    .iter()
+                    .any(|d| d.message.contains("No published version satisfies")),
+                "an empty available list must suppress the unsatisfiable check, got: {result:?}"
+            );
         }
 
         /// NFR-004: a satisfiable-but-outdated dependency alongside an unsatisfiable one
         /// must still get its usual "Newer version available" HINT.
-        #[test]
-        fn test_handle_diagnostics_unsatisfiable_and_outdated_side_by_side() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_unsatisfiable_and_outdated_side_by_side() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"99\"\ntokio = \"1.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"99\"\ntokio = \"1.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "1.0.214".into(),
-                        std::sync::Arc::from(vec!["1.0.214".into()]),
-                    ),
-                );
-                cached.insert(
-                    NormalizedName::for_test("tokio"),
-                    deps_core::PackageVersions::new(
-                        "2.0.0".into(),
-                        // Includes an older version satisfying "^1.0" so this is genuinely
-                        // outdated-but-satisfiable, not unsatisfiable.
-                        std::sync::Arc::from(vec!["2.0.0".into(), "1.5.0".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "1.0.214".into(),
+                    std::sync::Arc::from(vec!["1.0.214".into()]),
+                ),
+            );
+            cached.insert(
+                NormalizedName::for_test("tokio"),
+                deps_core::PackageVersions::new(
+                    "2.0.0".into(),
+                    // Includes an older version satisfying "^1.0" so this is genuinely
+                    // outdated-but-satisfiable, not unsatisfiable.
+                    std::sync::Arc::from(vec!["2.0.0".into(), "1.5.0".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 2, "expected one warning and one hint");
-                assert!(
-                    result
-                        .iter()
-                        .any(|d| d.message.contains("No published version satisfies"))
-                );
-                assert!(
-                    result
-                        .iter()
-                        .any(|d| d.message.contains("Newer version available"))
-                );
-            });
+            assert_eq!(result.len(), 2, "expected one warning and one hint");
+            assert!(
+                result
+                    .iter()
+                    .any(|d| d.message.contains("No published version satisfies"))
+            );
+            assert!(
+                result
+                    .iter()
+                    .any(|d| d.message.contains("Newer version available"))
+            );
         }
 
         /// End-to-end coverage for issue #247: a dependency pinned to an exact version that
@@ -2566,53 +2457,51 @@ serde = "1.0.0"
         /// `generate_diagnostics_from_cache` -> `CargoFormatter::compile_bounded_requirement` path —
         /// the same live path the LSP server actually calls, not just the pure
         /// `requirement_matches_only_yanked` function.
-        #[test]
-        fn test_handle_diagnostics_yanked_only_match_yields_one_warning() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_yanked_only_match_yields_one_warning() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"=1.0.213\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"=1.0.213\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::new(
-                        "1.0.214".into(),
-                        std::sync::Arc::from(vec!["1.0.214".into(), "1.0.213".into()]),
-                    )
-                    .with_yanked(std::sync::Arc::from(vec![(
-                        "1.0.213".into(),
-                        deps_core::RemovalStatus::Yanked,
-                    )])),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::new(
+                    "1.0.214".into(),
+                    std::sync::Arc::from(vec!["1.0.214".into(), "1.0.213".into()]),
+                )
+                .with_yanked(std::sync::Arc::from(vec![(
+                    "1.0.213".into(),
+                    deps_core::RemovalStatus::Yanked,
+                )])),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(result.len(), 1, "expected exactly one diagnostic");
-                assert_eq!(
-                    result[0].severity,
-                    Some(tower_lsp_server::ls_types::DiagnosticSeverity::WARNING)
-                );
-                assert_eq!(
-                    result[0].message,
-                    "This version has been yanked; latest is 1.0.214"
-                );
-            });
+            assert_eq!(result.len(), 1, "expected exactly one diagnostic");
+            assert_eq!(
+                result[0].severity,
+                Some(tower_lsp_server::ls_types::DiagnosticSeverity::WARNING)
+            );
+            assert_eq!(
+                result[0].message,
+                "This version has been yanked; latest is 1.0.214"
+            );
         }
     }
 
@@ -2622,31 +2511,29 @@ serde = "1.0.0"
         use crate::document::DocumentState;
         use deps_core::DiagnosticMessages;
 
-        #[test]
-        fn test_handle_diagnostics() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Npm)
-                    .unwrap();
-                let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Npm)
+                .unwrap();
+            let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let _result = handle_diagnostics(state, &uri, client, full_config).await;
-            });
+            let (client, full_config) = create_test_client_and_config();
+            let _result = handle_diagnostics(state, &uri, client, full_config).await;
         }
 
         /// #436 S1 regression: after #436 narrowed npm's fix to only suppress the
@@ -2662,68 +2549,66 @@ serde = "1.0.0"
         /// lockfile-resolved in-use version (1.0.1) is flagged. This is exactly the coverage
         /// the critic's S1 finding said `Registry::reports_yanked() == false` would have
         /// silently killed had npm's first #436 pass gone unrevised.
-        #[test]
-        fn test_handle_diagnostics_in_use_version_yanked_still_fires_post_436() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_in_use_version_yanked_still_fires_post_436() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Npm)
-                    .unwrap();
-                let content = r#"{"dependencies": {"left-pad": "^1.0.0"}}"#.to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Npm)
+                .unwrap();
+            let content = r#"{"dependencies": {"left-pad": "^1.0.0"}}"#.to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
 
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("left-pad"),
-                    deps_core::PackageVersions::new(
-                        "1.0.2".into(),
-                        std::sync::Arc::from(vec!["1.0.2".into(), "1.0.1".into(), "1.0.0".into()]),
-                    ),
-                );
-                doc_state.update_cached_versions(cached);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("left-pad"),
+                deps_core::PackageVersions::new(
+                    "1.0.2".into(),
+                    std::sync::Arc::from(vec!["1.0.2".into(), "1.0.1".into(), "1.0.0".into()]),
+                ),
+            );
+            doc_state.update_cached_versions(cached);
 
-                // Lockfile resolves the "^1.0.0" range to the old, flagged 1.0.1 — `latest`
-                // itself is clean, so this is only reachable via the lockfile-resolved
-                // in-use-version check (#263), not the manifest-requirement check (#247).
-                let mut resolved = std::collections::HashMap::new();
-                resolved.insert(NormalizedName::for_test("left-pad"), "1.0.1".into());
-                doc_state
-                    .set_resolved_versions_without_bump(resolved, std::collections::HashMap::new());
+            // Lockfile resolves the "^1.0.0" range to the old, flagged 1.0.1 — `latest`
+            // itself is clean, so this is only reachable via the lockfile-resolved
+            // in-use-version check (#263), not the manifest-requirement check (#247).
+            let mut resolved = std::collections::HashMap::new();
+            resolved.insert(NormalizedName::for_test("left-pad"), "1.0.1".into());
+            doc_state
+                .set_resolved_versions_without_bump(resolved, std::collections::HashMap::new());
 
-                doc_state.replace_outcomes(deps_core::DependencyOutcomes::new().with_yanked(
-                    deps_core::NormalizedName::for_test("left-pad"),
-                    ("1.0.1".into(), deps_core::RemovalStatus::AdvisoryDeprecated),
-                ));
+            doc_state.replace_outcomes(deps_core::DependencyOutcomes::new().with_yanked(
+                deps_core::NormalizedName::for_test("left-pad"),
+                ("1.0.1".into(), deps_core::RemovalStatus::AdvisoryDeprecated),
+            ));
 
-                state.update_document(uri.clone(), doc_state);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected exactly one diagnostic, got {result:?}"
-                );
-                assert_eq!(
-                    result[0].severity,
-                    Some(tower_lsp_server::ls_types::DiagnosticSeverity::WARNING)
-                );
-                assert_eq!(
-                    result[0].message,
-                    format!("{} (1.0.1)", deps_npm::NpmFormatter.yanked_message())
-                );
-            });
+            assert_eq!(
+                result.len(),
+                1,
+                "expected exactly one diagnostic, got {result:?}"
+            );
+            assert_eq!(
+                result[0].severity,
+                Some(tower_lsp_server::ls_types::DiagnosticSeverity::WARNING)
+            );
+            assert_eq!(
+                result[0].message,
+                format!("{} (1.0.1)", deps_npm::NpmFormatter.yanked_message())
+            );
         }
 
         /// #436 S1 companion: the manifest-requirement-level yanked diagnostic (#247) must
@@ -2733,57 +2618,56 @@ serde = "1.0.0"
         /// `NpmFormatter::yanked_diagnostic_applies_to`'s unconditional `false` is doing real
         /// work here, not merely benefiting from the `yanked_263_diagnostic_pushed` dedup
         /// guard the sibling test above would also satisfy on its own.
-        #[test]
-        fn test_handle_diagnostics_manifest_requirement_yanked_stays_suppressed_for_exact_pin() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_manifest_requirement_yanked_stays_suppressed_for_exact_pin()
+         {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Npm)
-                    .unwrap();
-                // Bare exact pin (npm's ordinary package.json style, no `=` marker) — the
-                // shape `yanked_diagnostic_applies_to` still allowed through pre-#436.
-                let content = r#"{"dependencies": {"old-pkg": "1.0.1"}}"#.to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Npm)
+                .unwrap();
+            // Bare exact pin (npm's ordinary package.json style, no `=` marker) — the
+            // shape `yanked_diagnostic_applies_to` still allowed through pre-#436.
+            let content = r#"{"dependencies": {"old-pkg": "1.0.1"}}"#.to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
 
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("old-pkg"),
-                    // The pin is satisfiable only by a flagged version — pre-#436, this
-                    // exact shape fired the #247 "yanked" diagnostic.
-                    deps_core::PackageVersions::new(
-                        "1.0.1".into(),
-                        std::sync::Arc::from(vec!["1.0.1".into()]),
-                    )
-                    .with_yanked(std::sync::Arc::from(vec![(
-                        "1.0.1".into(),
-                        deps_core::RemovalStatus::AdvisoryDeprecated,
-                    )])),
-                );
-                doc_state.update_cached_versions(cached);
-                // No `resolved_versions`/`yanked_versions` — the #263 in-use-version path has
-                // nothing to match against, isolating this assertion to the #247 path alone.
-                state.update_document(uri.clone(), doc_state);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("old-pkg"),
+                // The pin is satisfiable only by a flagged version — pre-#436, this
+                // exact shape fired the #247 "yanked" diagnostic.
+                deps_core::PackageVersions::new(
+                    "1.0.1".into(),
+                    std::sync::Arc::from(vec!["1.0.1".into()]),
+                )
+                .with_yanked(std::sync::Arc::from(vec![(
+                    "1.0.1".into(),
+                    deps_core::RemovalStatus::AdvisoryDeprecated,
+                )])),
+            );
+            doc_state.update_cached_versions(cached);
+            // No `resolved_versions`/`yanked_versions` — the #263 in-use-version path has
+            // nothing to match against, isolating this assertion to the #247 path alone.
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert!(
-                    result.is_empty(),
-                    "expected no diagnostics for an exact pin satisfiable only by a flagged \
+            assert!(
+                result.is_empty(),
+                "expected no diagnostics for an exact pin satisfiable only by a flagged \
                  version — the #247 manifest-requirement diagnostic must stay suppressed for \
                  npm regardless of requirement shape (#436), got {result:?}"
-                );
-            });
+            );
         }
     }
 
@@ -2800,113 +2684,109 @@ serde = "1.0.0"
         /// path — an exact-pin `npm:` specifier in `deno.json` satisfiable only by a flagged
         /// version must NOT surface the #247 manifest-requirement yanked diagnostic, exactly
         /// like the equivalent `package.json` dependency (fixes the #436 M1 divergence).
-        #[test]
-        fn test_handle_diagnostics_npm_scheme_exact_pin_yanked_stays_suppressed() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/deno.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_npm_scheme_exact_pin_yanked_stays_suppressed() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/deno.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Deno)
-                    .unwrap();
-                let content = r#"{"imports": {"lodash": "npm:lodash@4.17.20"}}"#.to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Deno)
+                .unwrap();
+            let content = r#"{"imports": {"lodash": "npm:lodash@4.17.20"}}"#.to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Deno, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Deno, content, parse_result);
 
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("npm:lodash"),
-                    // The pin is satisfiable only by a flagged version — for `package.json`
-                    // this exact shape used to fire the #247 "yanked" diagnostic pre-#436.
-                    deps_core::PackageVersions::new(
-                        "4.17.20".into(),
-                        std::sync::Arc::from(vec!["4.17.20".into()]),
-                    )
-                    .with_yanked(std::sync::Arc::from(vec![(
-                        "4.17.20".into(),
-                        deps_core::RemovalStatus::AdvisoryDeprecated,
-                    )])),
-                );
-                doc_state.update_cached_versions(cached);
-                // No `resolved_versions`/`yanked_versions` — isolates this assertion to the #247
-                // manifest-requirement path, same as the npm companion test.
-                state.update_document(uri.clone(), doc_state);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("npm:lodash"),
+                // The pin is satisfiable only by a flagged version — for `package.json`
+                // this exact shape used to fire the #247 "yanked" diagnostic pre-#436.
+                deps_core::PackageVersions::new(
+                    "4.17.20".into(),
+                    std::sync::Arc::from(vec!["4.17.20".into()]),
+                )
+                .with_yanked(std::sync::Arc::from(vec![(
+                    "4.17.20".into(),
+                    deps_core::RemovalStatus::AdvisoryDeprecated,
+                )])),
+            );
+            doc_state.update_cached_versions(cached);
+            // No `resolved_versions`/`yanked_versions` — isolates this assertion to the #247
+            // manifest-requirement path, same as the npm companion test.
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert!(
-                    result.is_empty(),
-                    "expected no diagnostics for an exact-pin npm: specifier satisfiable only by a \
+            assert!(
+                result.is_empty(),
+                "expected no diagnostics for an exact-pin npm: specifier satisfiable only by a \
                  flagged version — the #247 manifest-requirement diagnostic must stay \
                  suppressed for deno's npm: scheme (#448), got {result:?}"
-                );
-            });
+            );
         }
 
         /// #448/#454: an exact-pin `jsr:` specifier satisfiable only by a flagged version
         /// fires the #247 diagnostic, proving the scheme split actually discriminates
         /// `jsr:` from `npm:` end-to-end, not just in the isolated
         /// `yanked_diagnostic_applies_to` unit tests.
-        #[test]
-        fn test_handle_diagnostics_jsr_scheme_exact_pin_yanked_still_fires() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/deno.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_jsr_scheme_exact_pin_yanked_still_fires() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/deno.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Deno)
-                    .unwrap();
-                let content = r#"{"imports": {"@std/fs": "jsr:@std/fs@1.0.0"}}"#.to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Deno)
+                .unwrap();
+            let content = r#"{"imports": {"@std/fs": "jsr:@std/fs@1.0.0"}}"#.to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Deno, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Deno, content, parse_result);
 
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("jsr:@std/fs"),
-                    deps_core::PackageVersions::new(
-                        "1.0.1".into(),
-                        std::sync::Arc::from(vec!["1.0.1".into(), "1.0.0".into()]),
-                    )
-                    .with_yanked(std::sync::Arc::from(vec![(
-                        "1.0.0".into(),
-                        deps_core::RemovalStatus::Yanked,
-                    )])),
-                );
-                doc_state.update_cached_versions(cached);
-                state.update_document(uri.clone(), doc_state);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("jsr:@std/fs"),
+                deps_core::PackageVersions::new(
+                    "1.0.1".into(),
+                    std::sync::Arc::from(vec!["1.0.1".into(), "1.0.0".into()]),
+                )
+                .with_yanked(std::sync::Arc::from(vec![(
+                    "1.0.0".into(),
+                    deps_core::RemovalStatus::Yanked,
+                )])),
+            );
+            doc_state.update_cached_versions(cached);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected the #247 diagnostic to still fire for an exact-pin jsr: specifier, \
+            assert_eq!(
+                result.len(),
+                1,
+                "expected the #247 diagnostic to still fire for an exact-pin jsr: specifier, \
                  got {result:?}"
-                );
-                assert_eq!(
-                    result[0].message,
-                    format!(
-                        "{}; latest is 1.0.1",
-                        deps_deno::DenoFormatter.yanked_message()
-                    )
-                );
-            });
+            );
+            assert_eq!(
+                result[0].message,
+                format!(
+                    "{}; latest is 1.0.1",
+                    deps_deno::DenoFormatter.yanked_message()
+                )
+            );
         }
 
         /// #454: the actual bug fix, proven end-to-end — a `jsr:` *range* requirement
@@ -2916,62 +2796,60 @@ serde = "1.0.0"
         /// rejected any non-exact-pin `jsr:` requirement). Exactly one diagnostic fires,
         /// confirming this does not double up with any package-level deprecation (#205)
         /// signal — deno has no such diagnostic for `jsr:` in the first place.
-        #[test]
-        fn test_handle_diagnostics_jsr_scheme_range_yanked_only_now_fires() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/deno.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics_jsr_scheme_range_yanked_only_now_fires() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/deno.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Deno)
-                    .unwrap();
-                let content = r#"{"imports": {"@std/fs": "jsr:@std/fs@^1.0.0"}}"#.to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Deno)
+                .unwrap();
+            let content = r#"{"imports": {"@std/fs": "jsr:@std/fs@^1.0.0"}}"#.to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Deno, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Deno, content, parse_result);
 
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("jsr:@std/fs"),
-                    // Every version matching "^1.0.0" is yanked — the concrete #454 bug
-                    // scenario, which previously produced zero diagnostic signal.
-                    deps_core::PackageVersions::new(
-                        "1.0.1".into(),
-                        std::sync::Arc::from(vec!["1.0.1".into(), "1.0.0".into()]),
-                    )
-                    .with_yanked(std::sync::Arc::from(vec![
-                        ("1.0.1".into(), deps_core::RemovalStatus::Yanked),
-                        ("1.0.0".into(), deps_core::RemovalStatus::Yanked),
-                    ])),
-                );
-                doc_state.update_cached_versions(cached);
-                // No `resolved_versions`/`yanked_versions` — isolates this assertion to the #247
-                // manifest-requirement path, same as the sibling exact-pin test.
-                state.update_document(uri.clone(), doc_state);
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("jsr:@std/fs"),
+                // Every version matching "^1.0.0" is yanked — the concrete #454 bug
+                // scenario, which previously produced zero diagnostic signal.
+                deps_core::PackageVersions::new(
+                    "1.0.1".into(),
+                    std::sync::Arc::from(vec!["1.0.1".into(), "1.0.0".into()]),
+                )
+                .with_yanked(std::sync::Arc::from(vec![
+                    ("1.0.1".into(), deps_core::RemovalStatus::Yanked),
+                    ("1.0.0".into(), deps_core::RemovalStatus::Yanked),
+                ])),
+            );
+            doc_state.update_cached_versions(cached);
+            // No `resolved_versions`/`yanked_versions` — isolates this assertion to the #247
+            // manifest-requirement path, same as the sibling exact-pin test.
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let (client, full_config) = create_test_client_and_config();
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected exactly one diagnostic for a jsr: range satisfiable only by yanked \
+            assert_eq!(
+                result.len(),
+                1,
+                "expected exactly one diagnostic for a jsr: range satisfiable only by yanked \
                  versions (#454), got {result:?}"
-                );
-                assert_eq!(
-                    result[0].message,
-                    format!(
-                        "{}; latest is 1.0.1",
-                        deps_deno::DenoFormatter.yanked_message()
-                    )
-                );
-            });
+            );
+            assert_eq!(
+                result[0].message,
+                format!(
+                    "{}; latest is 1.0.1",
+                    deps_deno::DenoFormatter.yanked_message()
+                )
+            );
         }
     }
 
@@ -2980,34 +2858,32 @@ serde = "1.0.0"
         use super::*;
         use crate::document::DocumentState;
 
-        #[test]
-        fn test_handle_diagnostics() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/pyproject.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_diagnostics() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/pyproject.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Pypi)
-                    .unwrap();
-                let content = r#"[project]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Pypi)
+                .unwrap();
+            let content = r#"[project]
 dependencies = ["requests>=2.0.0"]
 "#
-                .to_string();
+            .to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let _result = handle_diagnostics(state, &uri, client, full_config).await;
-            });
+            let (client, full_config) = create_test_client_and_config();
+            let _result = handle_diagnostics(state, &uri, client, full_config).await;
         }
     }
 
@@ -3079,103 +2955,92 @@ dependencies = ["requests>=2.0.0"]
             (state, uri, client, full_config)
         }
 
-        #[test]
-        fn empty_policy_produces_no_diagnostics() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, client, full_config) =
-                    setup("GPL-3.0", Vec::new(), Vec::new()).await;
+        #[tokio::test]
+        async fn empty_policy_produces_no_diagnostics() {
+            let (state, uri, client, full_config) = setup("GPL-3.0", Vec::new(), Vec::new()).await;
 
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
-                assert!(result.is_empty());
-            });
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
+            assert!(result.is_empty());
         }
 
-        #[test]
-        fn denied_license_produces_error_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, client, full_config) =
-                    setup("GPL-3.0", Vec::new(), vec!["GPL-3.0".to_string()]).await;
+        #[tokio::test]
+        async fn denied_license_produces_error_diagnostic() {
+            let (state, uri, client, full_config) =
+                setup("GPL-3.0", Vec::new(), vec!["GPL-3.0".to_string()]).await;
 
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected exactly one diagnostic, got: {result:?}"
-                );
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
-                assert_eq!(result[0].message, "serde: GPL-3.0 denied by policy");
-                assert_eq!(
-                    result[0].code,
-                    Some(NumberOrString::String(
-                        deps_core::LICENSE_POLICY_VIOLATION_DIAGNOSTIC_CODE.into()
-                    ))
-                );
-            });
+            assert_eq!(
+                result.len(),
+                1,
+                "expected exactly one diagnostic, got: {result:?}"
+            );
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(result[0].message, "serde: GPL-3.0 denied by policy");
+            assert_eq!(
+                result[0].code,
+                Some(NumberOrString::String(
+                    deps_core::LICENSE_POLICY_VIOLATION_DIAGNOSTIC_CODE.into()
+                ))
+            );
         }
 
-        #[test]
-        fn not_allowed_license_produces_warning_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, client, full_config) =
-                    setup("ISC", vec!["MIT".to_string()], Vec::new()).await;
+        #[tokio::test]
+        async fn not_allowed_license_produces_warning_diagnostic() {
+            let (state, uri, client, full_config) =
+                setup("ISC", vec!["MIT".to_string()], Vec::new()).await;
 
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected exactly one diagnostic, got: {result:?}"
-                );
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::WARNING));
-                assert_eq!(
-                    result[0].message,
-                    "serde: ISC not on the allowed license list"
-                );
-            });
+            assert_eq!(
+                result.len(),
+                1,
+                "expected exactly one diagnostic, got: {result:?}"
+            );
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::WARNING));
+            assert_eq!(
+                result[0].message,
+                "serde: ISC not on the allowed license list"
+            );
         }
 
-        #[test]
-        fn compliant_license_produces_no_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, client, full_config) =
-                    setup("MIT", vec!["MIT".to_string()], vec!["GPL-3.0".to_string()]).await;
+        #[tokio::test]
+        async fn compliant_license_produces_no_diagnostic() {
+            let (state, uri, client, full_config) =
+                setup("MIT", vec!["MIT".to_string()], vec!["GPL-3.0".to_string()]).await;
 
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
-                assert!(result.is_empty(), "got: {result:?}");
-            });
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
+            assert!(result.is_empty(), "got: {result:?}");
         }
 
         /// A dependency this feature has no license data for (not in the pre-fetch map —
         /// e.g. an ecosystem/tier the background pre-fetch doesn't cover yet) must never
         /// be treated as a violation (NFR-003 graceful degradation).
-        #[test]
-        fn dependency_with_no_known_license_produces_no_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-                let parse_result = cargo_parse_result(&state, &url, &content).await;
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached_versions = HashMap::new();
-                cached_versions.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::latest_only("1.0.0"),
-                );
-                doc_state.update_cached_versions(cached_versions);
-                // No `update_licenses` call — `licenses` stays empty.
-                state.update_document(uri.clone(), doc_state);
+        #[tokio::test]
+        async fn dependency_with_no_known_license_produces_no_diagnostic() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+            let parse_result = cargo_parse_result(&state, &url, &content).await;
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached_versions = HashMap::new();
+            cached_versions.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::latest_only("1.0.0"),
+            );
+            doc_state.update_cached_versions(cached_versions);
+            // No `update_licenses` call — `licenses` stays empty.
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, full_config) = create_test_client_and_config();
-                let policy_config = LicensePolicyConfig::new().with_allow(vec!["MIT".to_string()]);
-                state.set_license_policy(policy_config.to_policy());
-                full_config.write().await.policy.license_policy = policy_config;
+            let (client, full_config) = create_test_client_and_config();
+            let policy_config = LicensePolicyConfig::new().with_allow(vec!["MIT".to_string()]);
+            state.set_license_policy(policy_config.to_policy());
+            full_config.write().await.policy.license_policy = policy_config;
 
-                let result = handle_diagnostics(state, &uri, client, full_config).await;
-                assert!(result.is_empty(), "got: {result:?}");
-            });
+            let result = handle_diagnostics(state, &uri, client, full_config).await;
+            assert!(result.is_empty(), "got: {result:?}");
         }
 
         /// Issue #660/#661 critic C1 regression: the push path — `generate_diagnostics_internal`,
@@ -3184,55 +3049,53 @@ dependencies = ["requests>=2.0.0"]
         /// policy as the pull path (`handle_diagnostics`), both reading
         /// the policy from the `DiagnosticsSnapshot`. Before this fix, only `handle_diagnostics` ever
         /// saw a configured policy.
-        #[test]
-        fn push_path_also_evaluates_license_policy() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-                let parse_result = cargo_parse_result(&state, &url, &content).await;
+        #[tokio::test]
+        async fn push_path_also_evaluates_license_policy() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+            let parse_result = cargo_parse_result(&state, &url, &content).await;
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                let mut cached_versions = HashMap::new();
-                cached_versions.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::latest_only("1.0.0"),
-                );
-                doc_state.update_cached_versions(cached_versions);
-                let mut licenses = HashMap::new();
-                licenses.insert(
-                    NormalizedName::for_test("serde"),
-                    vec!["GPL-3.0".to_string()],
-                );
-                doc_state.update_licenses(licenses);
-                state.update_document(uri.clone(), doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut cached_versions = HashMap::new();
+            cached_versions.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::latest_only("1.0.0"),
+            );
+            doc_state.update_cached_versions(cached_versions);
+            let mut licenses = HashMap::new();
+            licenses.insert(
+                NormalizedName::for_test("serde"),
+                vec!["GPL-3.0".to_string()],
+            );
+            doc_state.update_licenses(licenses);
+            state.update_document(uri.clone(), doc_state);
 
-                let result = generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    )
-                    .with_license_policy(deps_core::LicensePolicy::new(
-                        Vec::new(),
-                        vec!["GPL-3.0".to_string()],
-                    )),
-                    std::time::Duration::from_secs(60),
+            let result = generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
                 )
-                .await;
+                .with_license_policy(deps_core::LicensePolicy::new(
+                    Vec::new(),
+                    vec!["GPL-3.0".to_string()],
+                )),
+                std::time::Duration::from_secs(60),
+            )
+            .await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "expected the license-policy diagnostic to fire on the push path too, got: \
+            assert_eq!(
+                result.len(),
+                1,
+                "expected the license-policy diagnostic to fire on the push path too, got: \
                  {result:?}"
-                );
-                assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
-            });
+            );
+            assert_eq!(result[0].severity, Some(DiagnosticSeverity::ERROR));
         }
     }
 
@@ -3310,85 +3173,70 @@ dependencies = ["requests>=2.0.0"]
         }
 
         #[cfg(feature = "npm")]
-        #[test]
-        fn too_deeply_nested_json_publishes_nesting_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let content = over_nested_json(deps_core::MAX_JSON_NESTING_DEPTH + 1);
-                assert_nesting_too_deep_diagnostic(
-                    EcosystemId::Npm,
-                    "/test/package.json",
-                    &content,
-                )
+        #[tokio::test]
+        async fn too_deeply_nested_json_publishes_nesting_diagnostic() {
+            let content = over_nested_json(deps_core::MAX_JSON_NESTING_DEPTH + 1);
+            assert_nesting_too_deep_diagnostic(EcosystemId::Npm, "/test/package.json", &content)
                 .await;
-            });
         }
 
         #[cfg(feature = "composer")]
-        #[test]
-        fn too_deeply_nested_composer_json_publishes_nesting_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let content = over_nested_json(deps_core::MAX_JSON_NESTING_DEPTH + 1);
-                assert_nesting_too_deep_diagnostic(
-                    EcosystemId::Composer,
-                    "/test/composer.json",
-                    &content,
-                )
-                .await;
-            });
+        #[tokio::test]
+        async fn too_deeply_nested_composer_json_publishes_nesting_diagnostic() {
+            let content = over_nested_json(deps_core::MAX_JSON_NESTING_DEPTH + 1);
+            assert_nesting_too_deep_diagnostic(
+                EcosystemId::Composer,
+                "/test/composer.json",
+                &content,
+            )
+            .await;
         }
 
         #[cfg(feature = "deno")]
-        #[test]
-        fn deno_json_beyond_parser_native_cap_publishes_nesting_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let content = over_nested_json(513);
-                assert_nesting_too_deep_diagnostic(EcosystemId::Deno, "/test/deno.json", &content)
-                    .await;
-            });
+        #[tokio::test]
+        async fn deno_json_beyond_parser_native_cap_publishes_nesting_diagnostic() {
+            let content = over_nested_json(513);
+            assert_nesting_too_deep_diagnostic(EcosystemId::Deno, "/test/deno.json", &content)
+                .await;
         }
 
-        #[test]
-        fn too_deeply_nested_toml_publishes_nesting_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let content = format!(
-                    "[dependencies]\na = {}1{}\n",
-                    "[".repeat(100),
-                    "]".repeat(100)
-                );
-                let (failure, diagnostics) =
-                    diagnostics_for_rejected_cargo_manifest(&content).await;
+        #[tokio::test]
+        async fn too_deeply_nested_toml_publishes_nesting_diagnostic() {
+            let content = format!(
+                "[dependencies]\na = {}1{}\n",
+                "[".repeat(100),
+                "]".repeat(100)
+            );
+            let (failure, diagnostics) = diagnostics_for_rejected_cargo_manifest(&content).await;
 
-                assert_eq!(failure.kind, ParseFailureKind::NestingTooDeep);
-                let [diagnostic] = diagnostics.as_slice() else {
-                    panic!("expected exactly one diagnostic, got: {diagnostics:?}");
-                };
-                assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
-                assert_eq!(
-                    diagnostic.code,
-                    Some(NumberOrString::String("nesting-too-deep".into()))
-                );
-                assert_eq!(diagnostic.range, Range::default());
-                assert!(diagnostic.message.contains("nesting is too deep"));
-            });
+            assert_eq!(failure.kind, ParseFailureKind::NestingTooDeep);
+            let [diagnostic] = diagnostics.as_slice() else {
+                panic!("expected exactly one diagnostic, got: {diagnostics:?}");
+            };
+            assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(
+                diagnostic.code,
+                Some(NumberOrString::String("nesting-too-deep".into()))
+            );
+            assert_eq!(diagnostic.range, Range::default());
+            assert!(diagnostic.message.contains("nesting is too deep"));
         }
 
-        #[test]
-        fn toml_syntax_error_publishes_parse_error_diagnostic() {
-            deps_core::test_util::block_on_guarded(async {
-                let (failure, diagnostics) =
-                    diagnostics_for_rejected_cargo_manifest("[dependencies\nserde = ").await;
+        #[tokio::test]
+        async fn toml_syntax_error_publishes_parse_error_diagnostic() {
+            let (failure, diagnostics) =
+                diagnostics_for_rejected_cargo_manifest("[dependencies\nserde = ").await;
 
-                assert_eq!(failure.kind, ParseFailureKind::Malformed);
-                let [diagnostic] = diagnostics.as_slice() else {
-                    panic!("expected exactly one diagnostic, got: {diagnostics:?}");
-                };
-                assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::WARNING));
-                assert_eq!(
-                    diagnostic.code,
-                    Some(NumberOrString::String("parse-error".into()))
-                );
-                assert!(diagnostic.message.contains("could not be parsed"));
-            });
+            assert_eq!(failure.kind, ParseFailureKind::Malformed);
+            let [diagnostic] = diagnostics.as_slice() else {
+                panic!("expected exactly one diagnostic, got: {diagnostics:?}");
+            };
+            assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::WARNING));
+            assert_eq!(
+                diagnostic.code,
+                Some(NumberOrString::String("parse-error".into()))
+            );
+            assert!(diagnostic.message.contains("could not be parsed"));
         }
     }
 }

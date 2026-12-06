@@ -1729,8 +1729,6 @@ mod tests {
 
     #[test]
     fn test_resolve_with_home_no_npmrc_anywhere_is_default() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let cache = NpmConfigCache::new();
         let policy = all_policy();
@@ -1744,8 +1742,6 @@ mod tests {
 
     #[test]
     fn test_resolve_with_home_project_tier_applies() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".npmrc"),
@@ -1773,8 +1769,6 @@ mod tests {
     /// otherwise fetch, exfiltrating that variable's value to an attacker-controlled host.
     #[test]
     fn test_resolve_with_home_project_tier_rejects_env_var_expansion() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let path_value = std::env::var("PATH").expect("test precondition: PATH must be set");
         std::fs::write(
@@ -1810,8 +1804,6 @@ mod tests {
     /// FR-002: project tier overrides user tier.
     #[test]
     fn test_resolve_with_home_project_overrides_user() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let project_dir = tempfile::tempdir().unwrap();
         let home_dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1847,7 +1839,6 @@ mod tests {
         user: Option<&str>,
         policy: &RegistryAccessPolicy,
     ) -> NpmConfig {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let project_dir = tempfile::tempdir().unwrap();
         let home_dir = tempfile::tempdir().unwrap();
         if let Some(content) = project {
@@ -1954,7 +1945,6 @@ mod tests {
     /// No home directory means no operator set: nothing is Trusted.
     #[test]
     fn test_no_home_means_no_operator_tier() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let project_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             project_dir.path().join(".npmrc"),
@@ -1972,8 +1962,6 @@ mod tests {
 
     #[test]
     fn test_resolve_with_home_user_tier_applies_when_no_project_tier() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let project_dir = tempfile::tempdir().unwrap();
         let home_dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2003,8 +1991,6 @@ mod tests {
     /// path, so the single file is read once and applied once.
     #[test]
     fn test_resolve_with_home_dedupes_ancestor_matching_user_tier() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let home_dir = tempfile::tempdir().unwrap();
         let project_dir = home_dir.path().join("project");
         std::fs::create_dir(&project_dir).unwrap();
@@ -2032,8 +2018,6 @@ mod tests {
 
     #[test]
     fn test_resolve_with_home_empty_npmrc_is_default() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".npmrc"), "# just a comment\n").unwrap();
         let cache = NpmConfigCache::new();
@@ -2069,19 +2053,18 @@ mod tests {
 
         let cache = NpmConfigCache::new();
         let policy = all_policy();
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let config = resolve_with_home(
-            &current,
-            &cache,
-            &policy,
-            Some(OperatorPath::for_test(home_dir.path())),
-        );
-        let (stats_after, _) = deps_core::fs_probe::snapshot();
+        let (config, probes) = deps_core::fs_probe::measure(|| {
+            resolve_with_home(
+                &current,
+                &cache,
+                &policy,
+                Some(OperatorPath::for_test(home_dir.path())),
+            )
+        });
 
         assert!(config.resolved_registries().is_empty());
         assert_eq!(
-            stats_after - stats_before,
+            probes.stats,
             MAX_CONFIG_ANCESTOR_DEPTH + 1,
             "expected one stat per ancestor (capped at MAX_CONFIG_ANCESTOR_DEPTH) plus one \
              for the user-tier `.npmrc`"
@@ -2092,8 +2075,6 @@ mod tests {
 
     #[test]
     fn test_config_cache_reparses_after_mtime_change() {
-        // `NpmConfigCache::get_or_parse` transitively touches fs_probe (see snapshot_guard).
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".npmrc");
         std::fs::write(&path, "registry=https://npm.one.example\n").unwrap();

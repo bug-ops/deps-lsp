@@ -286,32 +286,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_handle_code_lens_disabled_returns_empty() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
-            let (client, config) = create_test_client_and_config();
+    #[tokio::test]
+    async fn test_handle_code_lens_disabled_returns_empty() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
+        let (client, config) = create_test_client_and_config();
 
-            let result = handle_code_lens(state, params(uri), false, client, config).await;
-            assert!(result.is_empty());
-        });
+        let result = handle_code_lens(state, params(uri), false, client, config).await;
+        assert!(result.is_empty());
     }
 
-    #[test]
-    fn test_handle_code_lens_missing_document_returns_empty() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/unknown.txt",
-            ));
-            let (client, config) = create_test_client_and_config();
+    #[tokio::test]
+    async fn test_handle_code_lens_missing_document_returns_empty() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/unknown.txt",
+        ));
+        let (client, config) = create_test_client_and_config();
 
-            let result = handle_code_lens(state, params(uri), true, client, config).await;
-            assert!(result.is_empty());
-        });
+        let result = handle_code_lens(state, params(uri), true, client, config).await;
+        assert!(result.is_empty());
     }
 
     #[test]
@@ -419,176 +415,163 @@ mod tests {
         }
 
         /// The command once wrote an OSV-flagged `latest` the lens had excluded from its count.
-        #[test]
-        fn update_all_command_edits_match_the_lens_count_when_one_latest_is_flagged() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let content = "[dependencies]\nserde = \"1.0.0\"\ntokio = \"1.0.0\"\n";
-                let cached = ["serde", "tokio"]
-                    .into_iter()
-                    .map(|name| {
-                        (
-                            NormalizedName::for_test(name),
-                            PackageVersions::latest_only("2.0.0"),
-                        )
-                    })
-                    .collect();
-                seed(&state, &uri, content, cached).await;
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    let mut latest_status = doc.signals.latest_status.clone();
-                    latest_status.insert(
-                        deps_core::test_util::vuln_key("tokio"),
-                        deps_core::osv::UpgradeStatus::CandidateVulnerable {
-                            version: ConcreteVersion::from("2.0.0"),
-                            advisory_ids: deps_core::osv::Capped::new(
-                                vec![deps_core::test_util::osv_id("MAL-2026-00001")],
-                                1,
-                            ),
-                            worst_severity: Some(deps_core::osv::VulnSeverity::Malicious),
-                            via_sibling_tags: None,
-                        },
-                    );
-                    doc.update_latest_status(latest_status);
-                }
-
-                let (client, config) = create_test_client_and_config();
-                let policy = UpdateAllPolicy::from_config(&*config.read().await);
-                let input = UpdateAllInput::read(&state, &uri, policy).expect("ready document");
-                let edits = update_all_edits(Arc::new(input), UpdateScope::All)
-                    .await
-                    .expect("planning succeeds");
-                let lenses = handle_code_lens(state, params(uri), true, client, config).await;
-
-                let titles: Vec<_> = lenses
-                    .iter()
-                    .filter_map(|lens| lens.command.as_ref())
-                    .map(|command| command.title.as_str())
-                    .collect();
-                assert_eq!(titles, ["Update 1 outdated dependency"]);
-                assert_eq!(edits.len(), 1, "only the unflagged dependency: {edits:?}");
-                assert_eq!(edits[0].range.start.line, 1, "serde, not the flagged tokio");
-            });
-        }
-
-        #[test]
-        fn test_handle_code_lens_no_parse_result_returns_empty() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let doc_state =
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-                state.update_document(uri.clone(), doc_state);
-
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_lens(state, params(uri), true, client, config).await;
-                assert!(result.is_empty());
-            });
-        }
-
-        #[test]
-        fn test_handle_code_lens_loading_returns_empty() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let content = "[dependencies]\nserde = \"1.0.0\"\n";
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.2.0"),
+        #[tokio::test]
+        async fn update_all_command_edits_match_the_lens_count_when_one_latest_is_flagged() {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let content = "[dependencies]\nserde = \"1.0.0\"\ntokio = \"1.0.0\"\n";
+            let cached = ["serde", "tokio"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        NormalizedName::for_test(name),
+                        PackageVersions::latest_only("2.0.0"),
+                    )
+                })
+                .collect();
+            seed(&state, &uri, content, cached).await;
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                let mut latest_status = doc.signals.latest_status.clone();
+                latest_status.insert(
+                    deps_core::test_util::vuln_key("tokio"),
+                    deps_core::osv::UpgradeStatus::CandidateVulnerable {
+                        version: ConcreteVersion::from("2.0.0"),
+                        advisory_ids: deps_core::osv::Capped::new(
+                            vec![deps_core::test_util::osv_id("MAL-2026-00001")],
+                            1,
+                        ),
+                        worst_severity: Some(deps_core::osv::VulnSeverity::Malicious),
+                        via_sibling_tags: None,
+                    },
                 );
-                seed(&state, &uri, content, cached).await;
-                state.documents.get_mut(&uri).unwrap().set_loading();
+                doc.update_latest_status(latest_status);
+            }
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_lens(state, params(uri), true, client, config).await;
-                assert!(result.is_empty());
-            });
+            let (client, config) = create_test_client_and_config();
+            let policy = UpdateAllPolicy::from_config(&*config.read().await);
+            let input = UpdateAllInput::read(&state, &uri, policy).expect("ready document");
+            let edits = update_all_edits(Arc::new(input), UpdateScope::All)
+                .await
+                .expect("planning succeeds");
+            let lenses = handle_code_lens(state, params(uri), true, client, config).await;
+
+            let titles: Vec<_> = lenses
+                .iter()
+                .filter_map(|lens| lens.command.as_ref())
+                .map(|command| command.title.as_str())
+                .collect();
+            assert_eq!(titles, ["Update 1 outdated dependency"]);
+            assert_eq!(edits.len(), 1, "only the unflagged dependency: {edits:?}");
+            assert_eq!(edits[0].range.start.line, 1, "serde, not the flagged tokio");
         }
 
-        #[test]
-        fn test_handle_code_lens_no_version_returns_empty() {
-            deps_core::test_util::block_on_guarded(async {
-                // Regression guard (S1): a document with `version: None` (loaded from disk after
-                // a missed didOpen) must not render a lens `execute_update_all_outdated` would refuse.
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let content = "[dependencies]\nserde = \"1.0.0\"\n";
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.2.0"),
-                );
-                seed(&state, &uri, content, cached).await;
-                state.documents.get_mut(&uri).unwrap().set_version(None);
+        #[tokio::test]
+        async fn test_handle_code_lens_no_parse_result_returns_empty() {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let doc_state =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_lens(state, params(uri), true, client, config).await;
-                assert!(result.is_empty());
-            });
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
+            assert!(result.is_empty());
         }
 
-        #[test]
-        fn test_handle_code_lens_up_to_date_fixture_returns_no_lens() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let content = "[dependencies]\nserde = \"1.0.0\"\n";
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.0.0"),
-                );
-                seed(&state, &uri, content, cached).await;
+        #[tokio::test]
+        async fn test_handle_code_lens_loading_returns_empty() {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let content = "[dependencies]\nserde = \"1.0.0\"\n";
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.2.0"),
+            );
+            seed(&state, &uri, content, cached).await;
+            state.documents.get_mut(&uri).unwrap().set_loading();
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_lens(state, params(uri), true, client, config).await;
-                assert!(result.is_empty());
-            });
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
+            assert!(result.is_empty());
         }
 
-        #[test]
-        fn test_handle_code_lens_outdated_fixture_returns_one_lens() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let content = "[dependencies]\nserde = \"1.0.0\"\n";
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.2.0"),
-                );
-                seed(&state, &uri, content, cached).await;
+        #[tokio::test]
+        async fn test_handle_code_lens_no_version_returns_empty() {
+            // Regression guard (S1): a document with `version: None` (loaded from disk after
+            // a missed didOpen) must not render a lens `execute_update_all_outdated` would refuse.
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let content = "[dependencies]\nserde = \"1.0.0\"\n";
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.2.0"),
+            );
+            seed(&state, &uri, content, cached).await;
+            state.documents.get_mut(&uri).unwrap().set_version(None);
 
-                let (client, config) = create_test_client_and_config();
-                let result =
-                    handle_code_lens(state, params(uri.clone()), true, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
+            assert!(result.is_empty());
+        }
 
-                assert_eq!(result.len(), 1);
-                let command = result[0].command.as_ref().expect("lens has a command");
-                assert_eq!(command.title, "Update 1 outdated dependency");
-                assert_eq!(command.command, COMMAND_ID);
-                let args = command
-                    .arguments
-                    .as_ref()
-                    .expect("command has arguments")
-                    .first()
-                    .expect("command has one argument");
-                assert_eq!(args["uri"], uri.as_str());
-            });
+        #[tokio::test]
+        async fn test_handle_code_lens_up_to_date_fixture_returns_no_lens() {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let content = "[dependencies]\nserde = \"1.0.0\"\n";
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.0.0"),
+            );
+            seed(&state, &uri, content, cached).await;
+
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
+            assert!(result.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_handle_code_lens_outdated_fixture_returns_one_lens() {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let content = "[dependencies]\nserde = \"1.0.0\"\n";
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.2.0"),
+            );
+            seed(&state, &uri, content, cached).await;
+
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri.clone()), true, client, config).await;
+
+            assert_eq!(result.len(), 1);
+            let command = result[0].command.as_ref().expect("lens has a command");
+            assert_eq!(command.title, "Update 1 outdated dependency");
+            assert_eq!(command.command, COMMAND_ID);
+            let args = command
+                .arguments
+                .as_ref()
+                .expect("command has arguments")
+                .first()
+                .expect("command has one argument");
+            assert_eq!(args["uri"], uri.as_str());
         }
 
         /// Canonical-in/canonical-out regression (issue #1086, replaces #1071's
@@ -608,45 +591,42 @@ mod tests {
         /// fixture-portability limit, not a difference in the canonicalization
         /// mechanism under test, which the cross-platform `lsp_types_interop`
         /// round-trip tests already cover on Windows.
-        #[test]
+        #[tokio::test]
         #[cfg(not(windows))]
-        fn test_handle_code_lens_command_argument_uses_canonical_uri() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let raw_uri: tower_lsp_server::ls_types::Uri =
-                    "file://localhost/test/Cargo.toml".parse().unwrap();
-                let uri = crate::lsp_types_interop::canonicalize_uri(&raw_uri);
-                assert_ne!(
-                    uri.as_str(),
-                    raw_uri.as_str(),
-                    "expected this URI shape to be normalized by canonicalize_uri"
-                );
-                let content = "[dependencies]\nserde = \"1.0.0\"\n";
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.2.0"),
-                );
-                seed(&state, &uri, content, cached).await;
+        async fn test_handle_code_lens_command_argument_uses_canonical_uri() {
+            let state = Arc::new(ServerState::new());
+            let raw_uri: tower_lsp_server::ls_types::Uri =
+                "file://localhost/test/Cargo.toml".parse().unwrap();
+            let uri = crate::lsp_types_interop::canonicalize_uri(&raw_uri);
+            assert_ne!(
+                uri.as_str(),
+                raw_uri.as_str(),
+                "expected this URI shape to be normalized by canonicalize_uri"
+            );
+            let content = "[dependencies]\nserde = \"1.0.0\"\n";
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.2.0"),
+            );
+            seed(&state, &uri, content, cached).await;
 
-                let (client, config) = create_test_client_and_config();
-                let result =
-                    handle_code_lens(state, params(uri.clone()), true, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri.clone()), true, client, config).await;
 
-                assert_eq!(result.len(), 1);
-                let command = result[0].command.as_ref().expect("lens has a command");
-                let args = command
-                    .arguments
-                    .as_ref()
-                    .expect("command has arguments")
-                    .first()
-                    .expect("command has one argument");
-                assert_eq!(
-                    args["uri"],
-                    uri.as_str(),
-                    "command argument must carry the canonical Uri the document is keyed by"
-                );
-            });
+            assert_eq!(result.len(), 1);
+            let command = result[0].command.as_ref().expect("lens has a command");
+            let args = command
+                .arguments
+                .as_ref()
+                .expect("command has arguments")
+                .first()
+                .expect("command has one argument");
+            assert_eq!(
+                args["uri"],
+                uri.as_str(),
+                "command argument must carry the canonical Uri the document is keyed by"
+            );
         }
     }
 
@@ -657,9 +637,6 @@ mod tests {
     /// asserts the *resulting document text is a valid, re-parseable declaration* (not
     /// merely "an edit exists"); every "skipped" fixture asserts no edit is produced at
     /// all, proving the guard — not the absence of a fixture — is what stops it.
-    // `clippy::string_slice` has no `allow-*-in-tests` clippy.toml knob (unlike
-    // indexing_slicing/unwrap_used/expect_used), so it needs an explicit allow here.
-    #[allow(clippy::string_slice)]
     // Every test below is gated on one specific ecosystem feature; with none of them
     // enabled the shared helpers (`apply_single_edit` and friends) have no caller left.
     #[cfg(any(
@@ -718,7 +695,12 @@ mod tests {
             let table = deps_core::LineOffsetTable::new(content);
             let start = table.position_to_byte_offset(content, edit.range.start.into());
             let end = table.position_to_byte_offset(content, edit.range.end.into());
-            format!("{}{}{}", &content[..start], edit.new_text, &content[end..])
+            #[expect(
+                clippy::string_slice,
+                reason = "offsets from the position table are char boundaries"
+            )]
+            let (head, tail) = (&content[..start], &content[end..]);
+            format!("{head}{}{tail}", edit.new_text)
         }
 
         /// Asserts the ecosystem produces exactly one edit for `content`, and that
@@ -799,243 +781,227 @@ mod tests {
         }
 
         #[cfg(feature = "cargo")]
-        #[test]
-        fn test_cargo_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let content = "[dependencies]\nserde = \"1.0.0\"\n";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.2.0"),
-                );
+        #[tokio::test]
+        async fn test_cargo_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let content = "[dependencies]\nserde = \"1.0.0\"\n";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.2.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "serde = \"1.2.0\"",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "serde = \"1.2.0\"",
+            )
+            .await;
         }
 
         #[cfg(feature = "npm")]
-        #[test]
-        fn test_npm_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Npm)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/package.json");
-                let content = r#"{"dependencies": {"express": "^4.0.0"}}"#;
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("express"),
-                    PackageVersions::latest_only("5.0.0"),
-                );
+        #[tokio::test]
+        async fn test_npm_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Npm)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/package.json");
+            let content = r#"{"dependencies": {"express": "^4.0.0"}}"#;
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("express"),
+                PackageVersions::latest_only("5.0.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "\"express\": \"^5.0.0\"",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "\"express\": \"^5.0.0\"",
+            )
+            .await;
         }
 
         #[cfg(feature = "pypi")]
-        #[test]
-        fn test_pypi_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Pypi)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/pyproject.toml");
-                // An exact pin, not a lower bound: "==2.0.0" doesn't accept "2.5.0" like ">=2.0.0"
-                // would. `format_version_replacing` preserves the `==` style (§6.1), not a range.
-                let content = "[project]\ndependencies = [\"requests==2.0.0\"]\n";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("requests"),
-                    PackageVersions::latest_only("2.5.0"),
-                );
+        #[tokio::test]
+        async fn test_pypi_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Pypi)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/pyproject.toml");
+            // An exact pin, not a lower bound: "==2.0.0" doesn't accept "2.5.0" like ">=2.0.0"
+            // would. `format_version_replacing` preserves the `==` style (§6.1), not a range.
+            let content = "[project]\ndependencies = [\"requests==2.0.0\"]\n";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("requests"),
+                PackageVersions::latest_only("2.5.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "requests==2.5.0",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "requests==2.5.0",
+            )
+            .await;
         }
 
         #[cfg(feature = "go")]
-        #[test]
-        fn test_go_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Go)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/go.mod");
-                let content = "module example.com/myapp\n\ngo 1.21\n\nrequire github.com/gin-gonic/gin v1.9.1\n";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("github.com/gin-gonic/gin"),
-                    PackageVersions::latest_only("v1.10.0"),
-                );
+        #[tokio::test]
+        async fn test_go_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Go)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/go.mod");
+            let content =
+                "module example.com/myapp\n\ngo 1.21\n\nrequire github.com/gin-gonic/gin v1.9.1\n";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("github.com/gin-gonic/gin"),
+                PackageVersions::latest_only("v1.10.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "require github.com/gin-gonic/gin v1.10.0",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "require github.com/gin-gonic/gin v1.10.0",
+            )
+            .await;
         }
 
         #[cfg(feature = "dart")]
-        #[test]
-        fn test_dart_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Dart)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/pubspec.yaml");
-                // A major-version bump: "^1.0.0" does not accept "2.0.0".
-                let content = "dependencies:\n  http: ^1.0.0\n";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("http"),
-                    PackageVersions::latest_only("2.0.0"),
-                );
+        #[tokio::test]
+        async fn test_dart_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Dart)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/pubspec.yaml");
+            // A major-version bump: "^1.0.0" does not accept "2.0.0".
+            let content = "dependencies:\n  http: ^1.0.0\n";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("http"),
+                PackageVersions::latest_only("2.0.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "http: ^2.0.0",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "http: ^2.0.0",
+            )
+            .await;
         }
 
         #[cfg(feature = "nuget")]
-        #[test]
-        fn test_nuget_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::NuGet)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/project.csproj");
-                let content = r#"<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="12.0.3" /></ItemGroup></Project>"#;
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("newtonsoft.json"),
-                    PackageVersions::latest_only("13.0.3"),
-                );
+        #[tokio::test]
+        async fn test_nuget_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::NuGet)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/project.csproj");
+            let content = r#"<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="12.0.3" /></ItemGroup></Project>"#;
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("newtonsoft.json"),
+                PackageVersions::latest_only("13.0.3"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    r#"Version="13.0.3""#,
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                r#"Version="13.0.3""#,
+            )
+            .await;
         }
 
         #[cfg(feature = "composer")]
-        #[test]
-        fn test_composer_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Composer)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/composer.json");
-                let content = "{\n  \"require\": {\n    \"symfony/console\": \"^6.0\"\n  }\n}";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("symfony/console"),
-                    PackageVersions::latest_only("7.0.0"),
-                );
+        #[tokio::test]
+        async fn test_composer_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Composer)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/composer.json");
+            let content = "{\n  \"require\": {\n    \"symfony/console\": \"^6.0\"\n  }\n}";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("symfony/console"),
+                PackageVersions::latest_only("7.0.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "\"symfony/console\": \"^7.0\"",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "\"symfony/console\": \"^7.0\"",
+            )
+            .await;
         }
 
         #[cfg(feature = "bundler")]
-        #[test]
-        fn test_bundler_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Bundler)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/Gemfile");
-                let content = "source 'https://rubygems.org'\ngem 'rails', '~> 7.0'";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("rails"),
-                    PackageVersions::latest_only("8.0.0"),
-                );
+        #[tokio::test]
+        async fn test_bundler_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Bundler)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/Gemfile");
+            let content = "source 'https://rubygems.org'\ngem 'rails', '~> 7.0'";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("rails"),
+                PackageVersions::latest_only("8.0.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "gem 'rails', '~> 8.0'",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "gem 'rails', '~> 8.0'",
+            )
+            .await;
         }
 
         #[cfg(feature = "maven")]
-        #[test]
-        fn test_maven_literal_version_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Maven)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/pom.xml");
-                let content = r"<project>
+        #[tokio::test]
+        async fn test_maven_literal_version_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Maven)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/pom.xml");
+            let content = r"<project>
   <dependencies>
     <dependency>
       <groupId>org.apache.commons</groupId>
@@ -1045,34 +1011,32 @@ mod tests {
   </dependencies>
 </project>
 ";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("org.apache.commons:commons-lang3"),
-                    PackageVersions::latest_only("3.14.0"),
-                );
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("org.apache.commons:commons-lang3"),
+                PackageVersions::latest_only("3.14.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    content,
-                    cached,
-                    "<version>3.14.0</version>",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                content,
+                cached,
+                "<version>3.14.0</version>",
+            )
+            .await;
         }
 
         #[cfg(feature = "maven")]
-        #[test]
-        fn test_maven_property_version_is_skipped() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Maven)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/pom.xml");
-                let content = r"<project>
+        #[tokio::test]
+        async fn test_maven_property_version_is_skipped() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Maven)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/pom.xml");
+            let content = r"<project>
   <properties>
     <slf4j.version>2.0.16</slf4j.version>
   </properties>
@@ -1085,260 +1049,243 @@ mod tests {
   </dependencies>
 </project>
 ";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("org.slf4j:slf4j-api"),
-                    PackageVersions::latest_only("2.1.0"),
-                );
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("org.slf4j:slf4j-api"),
+                PackageVersions::latest_only("2.1.0"),
+            );
 
-                assert_guard_skips(&ecosystem, &uri, content, cached).await;
-            });
+            assert_guard_skips(&ecosystem, &uri, content, cached).await;
         }
 
         #[cfg(feature = "gradle")]
-        #[test]
-        fn test_gradle_dsl_variable_is_skipped() {
-            deps_core::test_util::block_on_guarded(async {
-                // Gradle resolves `$var`/`${var}` only from a real gradle.properties file next
-                // to the build script, so this fixture needs a real temp directory.
-                let temp_dir = tempfile::TempDir::new().unwrap();
-                let build_gradle_path = temp_dir.path().join("build.gradle");
-                let content = "dependencies {\n    implementation \"org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion\"\n}\n";
-                std::fs::write(&build_gradle_path, content).unwrap();
-                std::fs::write(
-                    temp_dir.path().join("gradle.properties"),
-                    "kotlinVersion=2.1.10\n",
-                )
+        #[tokio::test]
+        async fn test_gradle_dsl_variable_is_skipped() {
+            // Gradle resolves `$var`/`${var}` only from a real gradle.properties file next
+            // to the build script, so this fixture needs a real temp directory.
+            let temp_dir = tempfile::TempDir::new().unwrap();
+            let build_gradle_path = temp_dir.path().join("build.gradle");
+            let content = "dependencies {\n    implementation \"org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion\"\n}\n";
+            std::fs::write(&build_gradle_path, content).unwrap();
+            std::fs::write(
+                temp_dir.path().join("gradle.properties"),
+                "kotlinVersion=2.1.10\n",
+            )
+            .unwrap();
+
+            let uri = url::Url::from_file_path(&build_gradle_path).unwrap();
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Gradle)
                 .unwrap();
 
-                let uri = url::Url::from_file_path(&build_gradle_path).unwrap();
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Gradle)
-                    .unwrap();
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("org.jetbrains.kotlin:kotlin-stdlib"),
+                PackageVersions::latest_only("2.2.0"),
+            );
 
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("org.jetbrains.kotlin:kotlin-stdlib"),
-                    PackageVersions::latest_only("2.2.0"),
-                );
-
-                assert_guard_skips(&ecosystem, &uri, content, cached).await;
-            });
+            assert_guard_skips(&ecosystem, &uri, content, cached).await;
         }
 
         #[cfg(feature = "gradle")]
-        #[test]
-        fn test_gradle_version_catalog_alias_is_skipped() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Gradle)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/gradle/libs.versions.toml");
-                let content = "[versions]\nspring = \"3.2.0\"\n\n[libraries]\nspring-boot = { module = \"org.springframework.boot:spring-boot-starter\", version.ref = \"spring\" }\n";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("org.springframework.boot:spring-boot-starter"),
-                    PackageVersions::latest_only("3.3.0"),
-                );
+        #[tokio::test]
+        async fn test_gradle_version_catalog_alias_is_skipped() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Gradle)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/gradle/libs.versions.toml");
+            let content = "[versions]\nspring = \"3.2.0\"\n\n[libraries]\nspring-boot = { module = \"org.springframework.boot:spring-boot-starter\", version.ref = \"spring\" }\n";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("org.springframework.boot:spring-boot-starter"),
+                PackageVersions::latest_only("3.3.0"),
+            );
 
-                assert_guard_skips(&ecosystem, &uri, content, cached).await;
-            });
+            assert_guard_skips(&ecosystem, &uri, content, cached).await;
         }
 
         #[cfg(feature = "swift")]
-        #[test]
-        fn test_swift_from_form_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                // Regression for #367: `version_literal` now matches Swift's synthesized
-                // comparator requirement against the bare `version_range` span, so this
-                // previously-always-skipped case now produces an edit.
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Swift)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/Package.swift");
-                let content = r#"
+        #[tokio::test]
+        async fn test_swift_from_form_is_edited() {
+            // Regression for #367: `version_literal` now matches Swift's synthesized
+            // comparator requirement against the bare `version_range` span, so this
+            // previously-always-skipped case now produces an edit.
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Swift)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/Package.swift");
+            let content = r#"
 let package = Package(
     dependencies: [
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.40.0"),
     ]
 )
 "#;
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("apple/swift-nio"),
-                    PackageVersions::latest_only("3.0.0"),
-                );
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("apple/swift-nio"),
+                PackageVersions::latest_only("3.0.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem, &uri, content, cached, "3.0.0",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem, &uri, content, cached, "3.0.0",
+            )
+            .await;
         }
 
         #[cfg(feature = "swift")]
-        #[test]
-        fn test_swift_range_forms_are_still_skipped() {
-            deps_core::test_util::block_on_guarded(async {
-                // Regression for #367 critic C1: `version_range` for `..<`/`...` spans only the
-                // lower bound. If the guard mistook that for `version_literal`, the edit would
-                // rewrite just the lower bound and invert the range (SwiftPM traps on
-                // `lowerBound > upperBound`). Must keep producing zero edits, as for other
-                // unsupported-literal cases (Maven `${property}`, Gradle DSL var).
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Swift)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/test/Package.swift");
+        #[tokio::test]
+        async fn test_swift_range_forms_are_still_skipped() {
+            // Regression for #367 critic C1: `version_range` for `..<`/`...` spans only the
+            // lower bound. If the guard mistook that for `version_literal`, the edit would
+            // rewrite just the lower bound and invert the range (SwiftPM traps on
+            // `lowerBound > upperBound`). Must keep producing zero edits, as for other
+            // unsupported-literal cases (Maven `${property}`, Gradle DSL var).
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Swift)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/test/Package.swift");
 
-                for content in [
-                    r#".package(url: "https://github.com/foo/bar", "1.0.0"..<"2.0.0")"#,
-                    r#".package(url: "https://github.com/baz/qux", "1.0.0"..."1.9.9")"#,
-                ] {
-                    let mut cached = HashMap::new();
-                    cached.insert(
-                        NormalizedName::for_test("foo/bar"),
-                        PackageVersions::latest_only("3.5.0"),
-                    );
-                    cached.insert(
-                        NormalizedName::for_test("baz/qux"),
-                        PackageVersions::latest_only("3.5.0"),
-                    );
+            for content in [
+                r#".package(url: "https://github.com/foo/bar", "1.0.0"..<"2.0.0")"#,
+                r#".package(url: "https://github.com/baz/qux", "1.0.0"..."1.9.9")"#,
+            ] {
+                let mut cached = HashMap::new();
+                cached.insert(
+                    NormalizedName::for_test("foo/bar"),
+                    PackageVersions::latest_only("3.5.0"),
+                );
+                cached.insert(
+                    NormalizedName::for_test("baz/qux"),
+                    PackageVersions::latest_only("3.5.0"),
+                );
 
-                    assert_guard_skips(&ecosystem, &uri, content, cached).await;
-                }
-            });
+                assert_guard_skips(&ecosystem, &uri, content, cached).await;
+            }
         }
 
         #[cfg(feature = "github-actions")]
-        #[test]
-        fn test_github_actions_tag_pin_is_edited() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let content = "steps:\n  - uses: actions/checkout@v4.2.0\n";
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("actions/checkout"),
-                    PackageVersions::latest_only("v4.3.0"),
-                );
+        #[tokio::test]
+        async fn test_github_actions_tag_pin_is_edited() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let content = "steps:\n  - uses: actions/checkout@v4.2.0\n";
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("actions/checkout"),
+                PackageVersions::latest_only("v4.3.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem, &uri, content, cached, "v4.3.0",
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem, &uri, content, cached, "v4.3.0",
+            )
+            .await;
         }
 
         #[cfg(feature = "github-actions")]
-        #[test]
-        fn test_github_actions_sha_with_comment_pin_is_edited_to_new_sha_and_tag() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let old_sha = "a".repeat(40);
-                let new_sha = "b".repeat(40);
-                seed_gha_tag_index(ecosystem.as_ref(), "actions/checkout", "v4.3.0", &new_sha);
+        #[tokio::test]
+        async fn test_github_actions_sha_with_comment_pin_is_edited_to_new_sha_and_tag() {
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let old_sha = "a".repeat(40);
+            let new_sha = "b".repeat(40);
+            seed_gha_tag_index(ecosystem.as_ref(), "actions/checkout", "v4.3.0", &new_sha);
 
-                let content = format!("steps:\n  - uses: actions/checkout@{old_sha} # v4.2.0\n");
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("actions/checkout"),
-                    PackageVersions::latest_only("v4.3.0"),
-                );
+            let content = format!("steps:\n  - uses: actions/checkout@{old_sha} # v4.2.0\n");
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("actions/checkout"),
+                PackageVersions::latest_only("v4.3.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    &content,
-                    cached,
-                    &format!("{new_sha} # v4.3.0"),
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                &content,
+                cached,
+                &format!("{new_sha} # v4.3.0"),
+            )
+            .await;
         }
 
         #[cfg(feature = "github-actions")]
-        #[test]
-        fn test_github_actions_subdirectory_action_sha_pin_is_edited_preserving_subpath() {
-            deps_core::test_util::block_on_guarded(async {
-                // Critic S1 regression gate: a subdirectory action's `version_range` must start
-                // after the full `owner/repo/sub@` prefix, not the truncated `owner/repo@` —
-                // otherwise the edit corrupts the `/init@` segment and silently drops the pin.
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let old_sha = "a".repeat(40);
-                let new_sha = "b".repeat(40);
-                seed_gha_tag_index(
-                    ecosystem.as_ref(),
-                    "github/codeql-action",
-                    "v3.1.0",
-                    &new_sha,
-                );
+        #[tokio::test]
+        async fn test_github_actions_subdirectory_action_sha_pin_is_edited_preserving_subpath() {
+            // Critic S1 regression gate: a subdirectory action's `version_range` must start
+            // after the full `owner/repo/sub@` prefix, not the truncated `owner/repo@` —
+            // otherwise the edit corrupts the `/init@` segment and silently drops the pin.
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let old_sha = "a".repeat(40);
+            let new_sha = "b".repeat(40);
+            seed_gha_tag_index(
+                ecosystem.as_ref(),
+                "github/codeql-action",
+                "v3.1.0",
+                &new_sha,
+            );
 
-                let content =
-                    format!("steps:\n  - uses: github/codeql-action/init@{old_sha} # v3.0.0\n");
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("github/codeql-action"),
-                    PackageVersions::latest_only("v3.1.0"),
-                );
+            let content =
+                format!("steps:\n  - uses: github/codeql-action/init@{old_sha} # v3.0.0\n");
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("github/codeql-action"),
+                PackageVersions::latest_only("v3.1.0"),
+            );
 
-                assert_single_edit_produces_valid_declaration(
-                    &ecosystem,
-                    &uri,
-                    &content,
-                    cached,
-                    &format!("codeql-action/init@{new_sha} # v3.1.0"),
-                )
-                .await;
-            });
+            assert_single_edit_produces_valid_declaration(
+                &ecosystem,
+                &uri,
+                &content,
+                cached,
+                &format!("codeql-action/init@{new_sha} # v3.1.0"),
+            )
+            .await;
         }
 
         #[cfg(feature = "github-actions")]
-        #[test]
-        fn test_github_actions_sha_pin_tag_index_miss_is_skipped() {
-            deps_core::test_util::block_on_guarded(async {
-                // B1's regression gate: on a `TagIndex` miss, the formatted replacement must
-                // equal the raw span byte-for-byte, so the no-op guard suppresses the edit
-                // instead of silently downgrading the SHA pin to a bare tag.
-                let state = ServerState::new();
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let old_sha = "a".repeat(40);
-                // No seed_gha_tag_index call: the index has no entry for "v4.3.0", so the lookup misses.
+        #[tokio::test]
+        async fn test_github_actions_sha_pin_tag_index_miss_is_skipped() {
+            // B1's regression gate: on a `TagIndex` miss, the formatted replacement must
+            // equal the raw span byte-for-byte, so the no-op guard suppresses the edit
+            // instead of silently downgrading the SHA pin to a bare tag.
+            let state = ServerState::new();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let old_sha = "a".repeat(40);
+            // No seed_gha_tag_index call: the index has no entry for "v4.3.0", so the lookup misses.
 
-                let content = format!("steps:\n  - uses: actions/checkout@{old_sha} # v4.2.0\n");
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("actions/checkout"),
-                    PackageVersions::latest_only("v4.3.0"),
-                );
+            let content = format!("steps:\n  - uses: actions/checkout@{old_sha} # v4.2.0\n");
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("actions/checkout"),
+                PackageVersions::latest_only("v4.3.0"),
+            );
 
-                assert_guard_skips(&ecosystem, &uri, &content, cached).await;
-            });
+            assert_guard_skips(&ecosystem, &uri, &content, cached).await;
         }
 
         /// (C′) test split, issue #640: migrated from
@@ -1348,48 +1295,46 @@ let package = Package(
         /// assertion is non-vacuous (proves the lens genuinely renders when enabled,
         /// not that this fixture can never produce one at all).
         #[cfg(feature = "github-actions")]
-        #[test]
-        fn test_pin_all_to_sha_lens_present_when_mutable_ref_pin_enabled() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
+        #[tokio::test]
+        async fn test_pin_all_to_sha_lens_present_when_mutable_ref_pin_enabled() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                seed_gha_tag_index(
-                    ecosystem.as_ref(),
-                    "actions/checkout",
-                    "v4",
-                    &"a".repeat(40),
-                );
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state = crate::document::DocumentState::new_from_parse_result(
-                    deps_core::EcosystemId::GithubActions,
-                    content.clone(),
-                    parse_result,
-                );
-                doc_state.set_loaded();
-                doc_state.set_version(Some(1));
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            seed_gha_tag_index(
+                ecosystem.as_ref(),
+                "actions/checkout",
+                "v4",
+                &"a".repeat(40),
+            );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc_state = crate::document::DocumentState::new_from_parse_result(
+                deps_core::EcosystemId::GithubActions,
+                content.clone(),
+                parse_result,
+            );
+            doc_state.set_loaded();
+            doc_state.set_version(Some(1));
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_lens(state, params(uri), true, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
 
-                assert!(
-                    result.iter().any(|l| l.command.as_ref().is_some_and(
-                        |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
-                    )),
-                    "expected the Pin-all-to-SHA lens when mutable_ref_pin_enabled is true \
+            assert!(
+                result.iter().any(|l| l.command.as_ref().is_some_and(
+                    |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
+                )),
+                "expected the Pin-all-to-SHA lens when mutable_ref_pin_enabled is true \
                  (the default): {result:?}"
-                );
-            });
+            );
         }
 
         /// S3 (impl-critic re-review): pairs the suppression assertion with proof the
@@ -1400,81 +1345,79 @@ let package = Package(
         /// seeded both as outdated (`v3` declared, `v4` cached) and as a resolvable Tag pin
         /// for `v3` so both lenses have a genuine reason to render absent that assertion.
         #[cfg(feature = "github-actions")]
-        #[test]
-        fn test_pin_all_to_sha_lens_absent_when_mutable_ref_pin_disabled() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "steps:\n  - uses: actions/checkout@v3\n".to_string();
+        #[tokio::test]
+        async fn test_pin_all_to_sha_lens_absent_when_mutable_ref_pin_disabled() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "steps:\n  - uses: actions/checkout@v3\n".to_string();
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                seed_gha_tag_index(
-                    ecosystem.as_ref(),
-                    "actions/checkout",
-                    "v3",
-                    &"a".repeat(40),
-                );
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state = crate::document::DocumentState::new_from_parse_result(
-                    deps_core::EcosystemId::GithubActions,
-                    content.clone(),
-                    parse_result,
-                );
-                let mut cached = std::collections::HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("actions/checkout"),
-                    deps_core::PackageVersions::latest_only("v4"),
-                );
-                doc_state.update_cached_versions(cached);
-                // Issue #1517: this test is about the mutable-ref-pin gate, not OSV
-                // verification — mark the outdated dependency's latest as already
-                // OSV-verified-clean so the sibling `updateAllOutdated` lens assertion below
-                // isn't affected by the new fail-closed-when-unverified gate.
-                let mut latest_status = deps_core::osv::LatestStatusMap::new();
-                latest_status.insert(
-                    deps_core::test_util::vuln_key("actions/checkout"),
-                    deps_core::osv::UpgradeStatus::CandidateClean {
-                        version: ConcreteVersion::new("v4"),
-                    },
-                );
-                doc_state.update_latest_status(latest_status);
-                doc_state.set_loaded();
-                doc_state.set_version(Some(1));
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            seed_gha_tag_index(
+                ecosystem.as_ref(),
+                "actions/checkout",
+                "v3",
+                &"a".repeat(40),
+            );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc_state = crate::document::DocumentState::new_from_parse_result(
+                deps_core::EcosystemId::GithubActions,
+                content.clone(),
+                parse_result,
+            );
+            let mut cached = std::collections::HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("actions/checkout"),
+                deps_core::PackageVersions::latest_only("v4"),
+            );
+            doc_state.update_cached_versions(cached);
+            // Issue #1517: this test is about the mutable-ref-pin gate, not OSV
+            // verification — mark the outdated dependency's latest as already
+            // OSV-verified-clean so the sibling `updateAllOutdated` lens assertion below
+            // isn't affected by the new fail-closed-when-unverified gate.
+            let mut latest_status = deps_core::osv::LatestStatusMap::new();
+            latest_status.insert(
+                deps_core::test_util::vuln_key("actions/checkout"),
+                deps_core::osv::UpgradeStatus::CandidateClean {
+                    version: ConcreteVersion::new("v4"),
+                },
+            );
+            doc_state.update_latest_status(latest_status);
+            doc_state.set_loaded();
+            doc_state.set_version(Some(1));
+            state.update_document(uri.clone(), doc_state);
 
-                let (client, config) = create_test_client_and_config();
-                // `handle_code_lens` derives severities from the config, not a hand-built
-                // `DiagnosticSeverities`, so the flag must be driven through it.
-                config
-                    .write()
-                    .await
-                    .policy
-                    .diagnostics
-                    .mutable_ref_pin_enabled = false;
-                let result = handle_code_lens(state, params(uri), true, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            // `handle_code_lens` derives severities from the config, not a hand-built
+            // `DiagnosticSeverities`, so the flag must be driven through it.
+            config
+                .write()
+                .await
+                .policy
+                .diagnostics
+                .mutable_ref_pin_enabled = false;
+            let result = handle_code_lens(state, params(uri), true, client, config).await;
 
-                assert!(
-                    !result.iter().any(|l| l.command.as_ref().is_some_and(
-                        |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
-                    )),
-                    "mutable_ref_pin_enabled: false must suppress the Pin-all-to-SHA lens, \
+            assert!(
+                !result.iter().any(|l| l.command.as_ref().is_some_and(
+                    |c| c.command == deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID
+                )),
+                "mutable_ref_pin_enabled: false must suppress the Pin-all-to-SHA lens, \
                  mirroring the diagnostic's own suppression: {result:?}"
-                );
-                assert!(
-                    result
-                        .iter()
-                        .any(|l| l.command.as_ref().is_some_and(|c| c.command == COMMAND_ID)),
-                    "the sibling updateAllOutdated lens must be unaffected by \
+            );
+            assert!(
+                result
+                    .iter()
+                    .any(|l| l.command.as_ref().is_some_and(|c| c.command == COMMAND_ID)),
+                "the sibling updateAllOutdated lens must be unaffected by \
                  mutable_ref_pin_enabled: {result:?}"
-                );
-            });
+            );
         }
     }
 }

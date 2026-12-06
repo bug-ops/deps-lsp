@@ -131,27 +131,25 @@ mod tests {
         uri
     }
 
-    #[test]
-    fn targets_skip_loading_documents_and_the_reparse_scope() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = hermetic_state();
-            let cargo = open_doc(&state, "/t/a/Cargo.toml", EcosystemId::Cargo, false);
-            let npm = open_doc(&state, "/t/b/package.json", EcosystemId::Npm, false);
-            open_doc(&state, "/t/c/Cargo.toml", EcosystemId::Cargo, true);
+    #[tokio::test]
+    async fn targets_skip_loading_documents_and_the_reparse_scope() {
+        let state = hermetic_state();
+        let cargo = open_doc(&state, "/t/a/Cargo.toml", EcosystemId::Cargo, false);
+        let npm = open_doc(&state, "/t/b/package.json", EcosystemId::Npm, false);
+        open_doc(&state, "/t/c/Cargo.toml", EcosystemId::Cargo, true);
 
-            let mut all = republish_targets(&state, None).await;
-            all.sort_by_key(|uri| uri.to_string());
-            assert_eq!(all, vec![cargo, npm.clone()]);
+        let mut all = republish_targets(&state, None).await;
+        all.sort_by_key(|uri| uri.to_string());
+        assert_eq!(all, vec![cargo, npm.clone()]);
 
-            let reparsed = ReparseScope::Ecosystems(vec![EcosystemId::Cargo]);
-            assert_eq!(republish_targets(&state, Some(&reparsed)).await, vec![npm]);
+        let reparsed = ReparseScope::Ecosystems(vec![EcosystemId::Cargo]);
+        assert_eq!(republish_targets(&state, Some(&reparsed)).await, vec![npm]);
 
-            assert!(
-                republish_targets(&state, Some(&ReparseScope::All))
-                    .await
-                    .is_empty()
-            );
-        });
+        assert!(
+            republish_targets(&state, Some(&ReparseScope::All))
+                .await
+                .is_empty()
+        );
     }
 
     async fn wait_for(count: &AtomicUsize, expected: usize) {
@@ -169,71 +167,65 @@ mod tests {
         });
     }
 
-    #[test]
-    fn request_before_the_worker_waits_is_not_lost() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(hermetic_state());
-            state.request_republish();
-            let passes = Arc::new(AtomicUsize::new(0));
-            let counter = Arc::clone(&passes);
-            let worker = tokio::spawn(run_worker(Arc::clone(&state), move || {
-                let counter = Arc::clone(&counter);
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-            }));
-            wait_for(&passes, 1).await;
-            worker.abort();
-        });
-    }
-
-    #[test]
-    fn a_burst_of_requests_collapses_into_one_extra_pass() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(hermetic_state());
-            let passes = Arc::new(AtomicUsize::new(0));
-            let gate = Arc::new(tokio::sync::Semaphore::new(0));
-            let (counter, pass_gate) = (Arc::clone(&passes), Arc::clone(&gate));
-            let worker = tokio::spawn(run_worker(Arc::clone(&state), move || {
-                let (counter, gate) = (Arc::clone(&counter), Arc::clone(&pass_gate));
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    gate.acquire().await.expect("gate open").forget();
-                }
-            }));
-            state.request_republish();
-            wait_for(&passes, 1).await;
-            for _ in 0..10 {
-                state.request_republish();
+    #[tokio::test]
+    async fn request_before_the_worker_waits_is_not_lost() {
+        let state = Arc::new(hermetic_state());
+        state.request_republish();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&passes);
+        let worker = tokio::spawn(run_worker(Arc::clone(&state), move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
             }
-            gate.add_permits(10);
-            wait_for(&passes, 2).await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(passes.load(Ordering::SeqCst), 2);
-            worker.abort();
-        });
+        }));
+        wait_for(&passes, 1).await;
+        worker.abort();
     }
 
-    #[test]
-    fn a_panicking_pass_does_not_stop_the_worker() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(hermetic_state());
-            let passes = Arc::new(AtomicUsize::new(0));
-            let counter = Arc::clone(&passes);
-            let worker = tokio::spawn(run_worker(Arc::clone(&state), move || {
-                let counter = Arc::clone(&counter);
-                async move {
-                    let previous_passes = counter.fetch_add(1, Ordering::SeqCst);
-                    assert_ne!(previous_passes, 0, "first pass fails");
-                }
-            }));
+    #[tokio::test]
+    async fn a_burst_of_requests_collapses_into_one_extra_pass() {
+        let state = Arc::new(hermetic_state());
+        let passes = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (counter, pass_gate) = (Arc::clone(&passes), Arc::clone(&gate));
+        let worker = tokio::spawn(run_worker(Arc::clone(&state), move || {
+            let (counter, gate) = (Arc::clone(&counter), Arc::clone(&pass_gate));
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("gate open").forget();
+            }
+        }));
+        state.request_republish();
+        wait_for(&passes, 1).await;
+        for _ in 0..10 {
             state.request_republish();
-            wait_for(&passes, 1).await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            state.request_republish();
-            wait_for(&passes, 2).await;
-            assert!(!worker.is_finished());
-            worker.abort();
-        });
+        }
+        gate.add_permits(10);
+        wait_for(&passes, 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn a_panicking_pass_does_not_stop_the_worker() {
+        let state = Arc::new(hermetic_state());
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&passes);
+        let worker = tokio::spawn(run_worker(Arc::clone(&state), move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                let previous_passes = counter.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(previous_passes, 0, "first pass fails");
+            }
+        }));
+        state.request_republish();
+        wait_for(&passes, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        state.request_republish();
+        wait_for(&passes, 2).await;
+        assert!(!worker.is_finished());
+        worker.abort();
     }
 }

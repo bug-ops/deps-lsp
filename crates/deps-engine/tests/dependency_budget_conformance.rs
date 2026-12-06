@@ -447,7 +447,6 @@ async fn failure(
 
 #[tokio::test]
 async fn invalid_declarations_never_take_a_dependency_slot() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = registry();
     let mut violations = Vec::new();
     for &ecosystem in EcosystemId::ALL {

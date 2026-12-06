@@ -7,7 +7,7 @@ tags:
   - security
   - github-actions
 created: 2026-12-06
-status: draft
+status: implemented
 related:
   - "[[constitution]]"
   - "[[031-github-actions-sha-pin-diagnostic/spec|GitHub Actions mutable-ref-pin diagnostic]]"

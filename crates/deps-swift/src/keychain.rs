@@ -804,7 +804,6 @@ pub(crate) mod fake {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::fake::Fake;
     use super::*;

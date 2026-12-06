@@ -12,7 +12,7 @@
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
-use deps_core::fs_probe::{read_to_string_capped_no_follow, snapshot_guard};
+use deps_core::fs_probe::read_to_string_capped_no_follow;
 
 fn setup_unavailable(reason: &str) {
     assert!(
@@ -54,7 +54,6 @@ fn compress_with_wof(path: &Path) -> Result<u32, String> {
 
 #[test]
 fn no_follow_read_of_a_wof_compressed_file_returns_the_content_or_fails() {
-    let _guard = snapshot_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Cargo.toml");
     let content = "# a line of a compressible manifest\n".repeat(2048);

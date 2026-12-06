@@ -505,7 +505,6 @@ mod tests {
 
     #[test]
     fn test_double_star_counts_nested_levels() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "apps/a/package.json", &pkg(REACT));
         write(dir.path(), "apps/a/b/package.json", &pkg(REACT));
@@ -526,7 +525,6 @@ mod tests {
 
     #[test]
     fn test_root_package_always_counts() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "package.json", &pkg(REACT));
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
@@ -583,7 +581,6 @@ mod tests {
 
     #[test]
     fn test_entry_cap_marks_index_truncated() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         for i in 0..20 {
             write(
@@ -605,7 +602,6 @@ mod tests {
 
     #[test]
     fn test_member_cap_marks_index_truncated() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         for i in 0..10 {
             write(
@@ -662,7 +658,6 @@ mod tests {
 
     #[test]
     fn test_malformed_member_manifest_is_ignored() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", "{ not json");
         write(dir.path(), "packages/b/package.json", &pkg(REACT));
@@ -679,7 +674,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_serves_index_and_recomputes_on_changed_globs() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
         write(dir.path(), "apps/b/package.json", &pkg(REACT));
@@ -701,7 +695,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_reuses_fresh_index_without_rewalking() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "packages/a/package.json", &pkg(REACT));
         let cache = CatalogUsageCache::default();
@@ -767,7 +760,6 @@ mod tests {
 
     #[test]
     fn test_oversized_member_manifest_is_ignored() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let padding = " ".repeat(usize::try_from(MAX_MEMBER_MANIFEST_BYTES).unwrap());
         write(
@@ -801,7 +793,6 @@ mod tests {
 
     #[test]
     fn test_expired_slot_serves_the_stale_index_while_refreshing() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // The blocking thread is held by the test: the rebuild cannot start until the stale
         // read has been asserted, whatever the scheduler does (#2276).
         deps_core::test_util::run_with_one_blocking_thread(
@@ -851,7 +842,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_sibling_package_json_invalidates_immediately_on_edit_and_delete() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write(&root, "packages/a/package.json", &pkg(REACT));
@@ -882,7 +872,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_isolates_different_catalog_sources_at_same_root() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write(&root, "packages/a/package.json", &pkg(REACT));
@@ -927,7 +916,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_sibling_package_json_malformed_degrades_to_empty_globs() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write(&root, "packages/a/package.json", &pkg(REACT));

@@ -914,6 +914,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_parse_package_metadata_abandoned_shapes_never_fail_the_response() {
+        for (abandoned, expected) in [
+            ("true", Some(None)),
+            (r#"" vendor/next ""#, Some(Some("vendor/next"))),
+            ("false", None),
+            ("null", None),
+            ("42", None),
+            (r#"["vendor/next"]"#, None),
+            (r#"{"name":"vendor/next"}"#, None),
+        ] {
+            let json = format!(
+                r#"{{"packages":{{"a/b":[{{"version":"1.0.0","version_normalized":"1.0.0.0","abandoned":{abandoned}}}]}}}}"#
+            );
+            let versions = parse_package_metadata("a/b", json.as_bytes()).unwrap();
+            let replacement = versions[0]
+                .deprecation
+                .as_ref()
+                .map(|d| d.replacement.as_deref());
+            assert_eq!(replacement, expected, "abandoned: {abandoned}");
+        }
+    }
+
     /// #205: a bare `"abandoned": true` still fires — both `Deprecation` fields `None`
     /// (no known successor) — distinct from `Some` with an empty payload.
     #[test]

@@ -132,9 +132,12 @@ static SOURCE_BLOCK_SUFFIX: LazyLock<Regex> =
 /// now a single implementation in `deps-core` backs both call sites).
 // `prefix_end` is a regex match end, always a char boundary; `literal.content`/`literal.end`
 // come from `read_string_literal`, likewise always char-boundary bounds.
-#[allow(clippy::string_slice)]
 fn parse_source_block_start(line: &str) -> Option<&str> {
     let prefix_end = SOURCE_BLOCK_PREFIX.find(line)?.end();
+    #[expect(
+        clippy::string_slice,
+        reason = "regex match ends and `read_string_literal` bounds are char boundaries"
+    )]
     let rest = &line[prefix_end..];
     let first = rest.chars().next()?;
     if first != '\'' && first != '"' {
@@ -154,8 +157,18 @@ fn parse_source_block_start(line: &str) -> Option<&str> {
     if literal.content.is_empty() {
         return None;
     }
-    if SOURCE_BLOCK_SUFFIX.is_match(&rest[literal.end..]) {
-        Some(&rest[literal.content])
+    #[expect(
+        clippy::string_slice,
+        reason = "`read_string_literal` bounds are char boundaries"
+    )]
+    let tail = &rest[literal.end..];
+    if SOURCE_BLOCK_SUFFIX.is_match(tail) {
+        #[expect(
+            clippy::string_slice,
+            reason = "`read_string_literal` bounds are char boundaries"
+        )]
+        let source = &rest[literal.content];
+        Some(source)
     } else {
         None
     }
@@ -251,11 +264,15 @@ static GENERIC_OPTION_KEY_SHAPE: LazyLock<Regex> =
 /// shape-based variant of the vector-3 bypass this whole check exists to close (an assignment
 /// statement, not a continuation, absorbed because its *first token* happens to look key-shaped).
 // `m.end()` is a regex match-end offset, always a char boundary.
-#[allow(clippy::string_slice)]
 fn looks_like_generic_option_key(stripped: &str) -> bool {
-    GENERIC_OPTION_KEY_SHAPE
-        .find(stripped)
-        .is_some_and(|m| m.start() == 0 && !stripped[m.end()..].starts_with(':'))
+    GENERIC_OPTION_KEY_SHAPE.find(stripped).is_some_and(|m| {
+        #[expect(
+            clippy::string_slice,
+            reason = "regex match offsets are char boundaries"
+        )]
+        let tail = &stripped[m.end()..];
+        m.start() == 0 && !tail.starts_with(':')
+    })
 }
 
 // Same guarantee as GEM_PATTERN above.
@@ -917,7 +934,6 @@ fn finalize_pending_gem(
     clippy::unwrap_used,
     reason = "regex group 0 and the mandatory group 1 always exist on a match"
 )]
-#[allow(clippy::string_slice)]
 #[expect(
     clippy::too_many_lines,
     reason = "gem, group, source and git branches share one line-loop state"
@@ -1080,6 +1096,10 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
             let name_range = byte_span_to_range(content, &line_table, name_start, name_end);
 
             let rest_offset = line_start + caps.get(0).unwrap().end();
+            #[expect(
+                clippy::string_slice,
+                reason = "regex match offsets are char boundaries"
+            )]
             let rest_of_line = &line[caps.get(0).unwrap().end()..];
 
             // Whether the call opened with `gem(...)` rather than bare `gem ...` — checked only
@@ -1089,6 +1109,10 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
             // contained a literal `(`, e.g. `gem "weird(name)"`. Gates `extract_version`'s
             // `)`-as-terminator tolerance (critic finding S3 for #1021).
             let match_start = caps.get(0).unwrap().start();
+            #[expect(
+                clippy::string_slice,
+                reason = "regex match offsets are char boundaries"
+            )]
             let is_paren_call = line[match_start..name_match.start()].contains('(');
 
             // Comment-stripped (impl-critic S5) before option extraction, so a trailing
@@ -1269,7 +1293,6 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
     clippy::unwrap_used,
     reason = "regex group 1 is mandatory in both version patterns"
 )]
-#[allow(clippy::string_slice)]
 fn extract_version(
     lines: &[(&str, usize)],
     content: &str,
@@ -1298,6 +1321,10 @@ fn extract_version(
             .chain(nested_call_match.map(|m| m.start()))
             .min()
             .unwrap_or(line.len());
+        #[expect(
+            clippy::string_slice,
+            reason = "`boundary` and `cursor` are sums of regex match offsets, so char boundaries"
+        )]
         let search_area = &line[..boundary];
 
         // Repeatedly matches another constraint immediately following the previous one (only
@@ -1305,18 +1332,27 @@ fn extract_version(
         // between) — this is what lets `"~> 1.0", "< 2.0"` accumulate as two constraints instead
         // of stopping at the first.
         let mut cursor = 0usize;
-        while let Some(caps) = version_pattern.captures(&search_area[cursor..]) {
+        loop {
+            #[expect(
+                clippy::string_slice,
+                reason = "`cursor` sums regex match offsets, so it is a char boundary"
+            )]
+            let tail = &search_area[cursor..];
+            let Some(caps) = version_pattern.captures(tail) else {
+                break;
+            };
             let whole = caps.get(0).unwrap();
             let group = caps.get(1).unwrap();
             // The very first constraint may sit anywhere in `search_area` (e.g. after the
             // `gem "name", ` prefix, same as the pre-#1366 unanchored search) — only a
             // *second or later* constraint must be immediately adjacent (nothing but the
             // previous match's own whitespace/comma terminator in between).
-            if !constraints.is_empty()
-                && !search_area[cursor..cursor + whole.start()]
-                    .trim()
-                    .is_empty()
-            {
+            #[expect(
+                clippy::string_slice,
+                reason = "`cursor` sums regex match offsets, so it is a char boundary"
+            )]
+            let gap = &search_area[cursor..cursor + whole.start()];
+            if !constraints.is_empty() && !gap.trim().is_empty() {
                 // Not an immediately-adjacent constraint — whatever this is belongs to a later,
                 // unrelated match (or nothing at all); stop accumulating on this line.
                 break;
@@ -1329,6 +1365,10 @@ fn extract_version(
             cursor += whole.end();
         }
 
+        #[expect(
+            clippy::string_slice,
+            reason = "`boundary` and `cursor` are sums of regex match offsets, so char boundaries"
+        )]
         let leftover_is_empty = search_area[cursor..].trim().is_empty();
 
         if !constraints.is_empty() {
@@ -1476,7 +1516,6 @@ fn joined_lines(lines: &[&str]) -> String {
 /// shape.
 // `idx` comes from `char_indices()` over `text`, always < `text.len()` and thus a valid index
 // into `depths` (sized `text.len() + 1`).
-#[allow(clippy::indexing_slicing)]
 fn bracket_depths(text: &str, code: &deps_core::quote_scan::CodeSpans<'_>) -> Vec<i32> {
     let mut depths = vec![0i32; text.len() + 1];
     let mut stack: Vec<char> = Vec::new();
@@ -1487,13 +1526,23 @@ fn bracket_depths(text: &str, code: &deps_core::quote_scan::CodeSpans<'_>) -> Ve
         .collect();
     for (idx, ch) in text.char_indices() {
         if poisoned {
-            depths[idx] = i32::MAX;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "`depths` has one slot per byte of `text` and `idx` comes from its `char_indices`"
+            )]
+            let slot = &mut depths[idx];
+            *slot = i32::MAX;
             continue;
         }
         // Written before `ch` is processed below, so a closer that poisons *this* position
         // still leaves it (and everything before it) trusted — only later positions are
         // affected.
-        depths[idx] = i32::try_from(stack.len()).unwrap_or(i32::MAX);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`depths` has one slot per byte of `text` and `idx` comes from its `char_indices`"
+        )]
+        let slot = &mut depths[idx];
+        *slot = i32::try_from(stack.len()).unwrap_or(i32::MAX);
         if code.is_code_byte(idx) {
             let dangling = dangling_closers.contains(&idx);
             match ch {
@@ -1635,13 +1684,18 @@ impl<'a> OptionScan<'a> {
 // A match's start is always a valid `scan.text` offset (at most `scan.text.len()`), and
 // `scan.depths` is sized `scan.text.len() + 1` (see `bracket_depths`), so indexing it at a
 // match start never panics.
-#[allow(clippy::indexing_slicing)]
 fn first_code_match_at_depth_zero<'a>(
     scan: &OptionScan<'a>,
     re: &Regex,
 ) -> Option<regex::Match<'a>> {
-    re.find_iter(scan.text)
-        .find(|m| scan.code.is_code_byte(m.start()) && scan.depths[m.start()] == 0)
+    re.find_iter(scan.text).find(|m| {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`depths` has one slot per byte of the text the match offset came from"
+        )]
+        let depth = scan.depths[m.start()];
+        scan.code.is_code_byte(m.start()) && depth == 0
+    })
 }
 
 /// Same as [`first_code_match_at_depth_zero`], but for a regex with capture groups the caller
@@ -1649,14 +1703,18 @@ fn first_code_match_at_depth_zero<'a>(
 /// `captures_iter`, one regex pass), instead of the caller having to re-run `captures` on the
 /// matched substring to recover groups after the fact.
 // Same guarantee as `first_code_match_at_depth_zero` above.
-#[allow(clippy::indexing_slicing)]
 fn first_code_captures_at_depth_zero<'a>(
     scan: &OptionScan<'a>,
     re: &Regex,
 ) -> Option<regex::Captures<'a>> {
     re.captures_iter(scan.text).find(|caps| {
         let start = caps.get(0).map_or(0, |m| m.start());
-        scan.code.is_code_byte(start) && scan.depths[start] == 0
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`depths` has one slot per byte of the text the match offset came from"
+        )]
+        let depth = scan.depths[start];
+        scan.code.is_code_byte(start) && depth == 0
     })
 }
 
@@ -1682,11 +1740,18 @@ fn first_code_captures_at_depth_zero<'a>(
 // `key_match.end()` is a regex match-end offset, always a char boundary; `rest.trim_start()`
 // only trims whitespace, itself always single-byte ASCII, so `at` stays a char boundary;
 // `literal.content` comes from `read_string_literal`, likewise always char-boundary bounds.
-#[allow(clippy::string_slice)]
 fn option_string_value<'a>(scan: &OptionScan<'a>, key_re: &Regex) -> Option<&'a str> {
     let key_match = first_code_match_at_depth_zero(scan, key_re)?;
+    #[expect(
+        clippy::string_slice,
+        reason = "regex match end plus ASCII whitespace, or `read_string_literal` bounds are char boundaries"
+    )]
     let rest = &scan.text[key_match.end()..];
     let at = key_match.end() + (rest.len() - rest.trim_start().len());
+    #[expect(
+        clippy::string_slice,
+        reason = "regex match end plus ASCII whitespace, or `read_string_literal` bounds are char boundaries"
+    )]
     let quote = scan.text[at..].chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
@@ -1699,7 +1764,12 @@ fn option_string_value<'a>(scan: &OptionScan<'a>, key_re: &Regex) -> Option<&'a 
     if literal.content.is_empty() {
         return None;
     }
-    Some(&scan.text[literal.content])
+    #[expect(
+        clippy::string_slice,
+        reason = "`read_string_literal` bounds are char boundaries"
+    )]
+    let value = &scan.text[literal.content];
+    Some(value)
 }
 
 /// Scans `scan`'s text for the inline `group:` option at bracket depth 0 and outside every
@@ -1843,9 +1913,12 @@ fn extract_platforms(scan: &OptionScan<'_>) -> Vec<String> {
 /// on the `false` prefix alone; fixed here since this line is being rewritten anyway).
 // `key_match.end()` and `rest.trim_start()`'s skip are always char boundaries — see
 // `option_string_value`'s identical justification.
-#[allow(clippy::string_slice)]
 fn extract_require(scan: &OptionScan<'_>) -> Option<GemRequire> {
     let key_match = first_code_match_at_depth_zero(scan, &REQUIRE_OPTION)?;
+    #[expect(
+        clippy::string_slice,
+        reason = "regex match end plus whitespace skip, or `read_string_literal` bounds are char boundaries"
+    )]
     let rest = &scan.text[key_match.end()..];
     let trimmed = rest.trim_start();
     if let Some(after_false) = trimmed.strip_prefix("false") {
@@ -1858,6 +1931,10 @@ fn extract_require(scan: &OptionScan<'_>) -> Option<GemRequire> {
         }
     }
     let at = key_match.end() + (rest.len() - trimmed.len());
+    #[expect(
+        clippy::string_slice,
+        reason = "regex match end plus whitespace skip, or `read_string_literal` bounds are char boundaries"
+    )]
     let quote = scan.text[at..].chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
@@ -1867,7 +1944,12 @@ fn extract_require(scan: &OptionScan<'_>) -> Option<GemRequire> {
         at,
         deps_core::quote_scan::ScanSyntax::Ruby,
     )?;
-    Some(GemRequire::Path(scan.text[literal.content].to_string()))
+    #[expect(
+        clippy::string_slice,
+        reason = "`read_string_literal` bounds are char boundaries"
+    )]
+    let path = scan.text[literal.content].to_string();
+    Some(GemRequire::Path(path))
 }
 
 deps_core::impl_parse_result!(

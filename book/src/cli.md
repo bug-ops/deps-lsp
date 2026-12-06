@@ -243,7 +243,10 @@ when:
   no concrete version to match;
 - not every lock-file entry satisfying its requirement was scanned (more than the 16 nearest, or an
   entry's version could not be matched), even when the scanned entries already carry advisories;
-- it falls beyond the per-document dependency ceiling (5000), so it was never scanned.
+- it falls beyond the per-document dependency ceiling (5000), so it was never scanned;
+- its declaration cannot be read, so it never becomes a dependency (see
+  [Skipped Invalid Declarations](cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)).
+  The stderr note reads `vulnerability data not checked for 1 declaration that could not be read`.
 
 These are not gaps: `peerDependencies` entries (never written to a lock file), dependencies that
 are unlocked by design, VCS and path dependencies, and a project with no lock file at all. The
@@ -465,7 +468,8 @@ explicit choice.
   [multiple constraints](ecosystems/pypi.md#poetry-multiple-constraints) and an npm
   `peerDependencies` range are reported, never written, and a `go.mod`
   [replacement target](ecosystems/go.md#updating-a-replacement-target) is left alone without a
-  report line) — **unless that version was published
+  report line; while a release-age window holds the latest version, a report-only row names the
+  newest eligible version instead, as `check` does) — **unless that version was published
   within `freshness.cooldown_secs` of now** (default: 3 days, Dependabot's own default), in
   which case `update` targets the newest already-cooled-down, independently OSV-verified,
   floor-protected fallback candidate instead, when one exists (issue #1528). This is on by
@@ -964,11 +968,17 @@ changes the exit code:
 | `left out by --only: the update type could not be determined` | no in-use version resolved for this requirement |
 | `a peer requirement lists the host versions the package supports` | an npm `peerDependencies` range, which bulk updates never rewrite (also reported without `--only`) |
 
-A Maven or NuGet version that is not a plain literal is never rewritten. It is reported as `skipped` with
-its current version and one of two reasons: `the declared version is not a plain literal (e.g. a property
-reference or variable) and cannot be safely rewritten`, or `the declared version is written with XML
-character references and cannot be safely rewritten: edit it by hand`. For the second, the current
-version is the decoded text (`1&#46;0&#46;0` is shown as `1.0.0`).
+A version that cannot be rewritten in place is reported as `skipped` with its declared version as
+current, and one of these reasons:
+
+| Reason | While a release-age window holds the latest version |
+|---|---|
+| `the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten` | the row reports the hold instead (exit `0`) |
+| `the declared version is written with XML character references and cannot be safely rewritten: edit it by hand` | the row keeps this reason (exit `1`), because waiting does not help |
+| `the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand` | the row keeps this reason (exit `1`), because waiting does not help |
+
+Outside a hold, each of these rows exits `1`. With XML character references, the current version is the
+decoded text (`1&#46;0&#46;0` is shown as `1.0.0`).
 
 `--only` conflicts with `--security-only` (clap rejects the combination with an argument error).
 It combines with `--package`, `--group` and `--dry-run`. The editor offers the same split through
@@ -1125,7 +1135,7 @@ writing; a mismatch (something else modified the file in the meantime) aborts wi
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown, including a Go or npm `latest` whose publish time could not be checked ([Go](ecosystems/go.md#when-a-date-cannot-be-checked), [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)) (reported as a `skipped` outcome, see above) |
+| `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown, including a Go or npm `latest` whose publish time could not be checked ([Go](ecosystems/go.md#when-a-date-cannot-be-checked), [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)) (reported as a `skipped` outcome, see above). A held version written with XML character references or in an alias specifier is not such an exclusion: it exits `1` |
 | `1` | At least one item the run *wanted* to fix but could not — an unsafe/unrecognized span, one of Poetry's multiple constraints, `requires-lockfile-update`, `unfixable`, or a cooldown-fallback candidate that was itself OSV-flagged/unverified (also under a package manager's release-age window) |
 | `2` | Execution error — a failed `--lockfile regenerate` step (report still printed), not a single recognized manifest, a registry required to classify the manifest was unreachable, a write/read failure, a symlinked manifest path (refused before any read, not just before the write), stale content detected before write, or `--security-only` combined with `network.offline`/vulnerability scanning disabled |
 

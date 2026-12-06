@@ -333,15 +333,22 @@ pub(super) fn reconstitute_component_releases(
 /// builds `url`, so no Markdown-special character can reach it in the first place.
 // `pos`/`insert_at` come from `find("\n\n")`, an ASCII token, so both are always char
 // boundaries.
-#[allow(clippy::string_slice)]
 pub(super) fn splice_project_line(markdown: &str, url: &str) -> String {
     let label = truncate_for_diagnostic(url, MAX_DIAGNOSTIC_VALUE_CHARS);
     let line = format!("**Project**: [{label}]({url})\n\n");
     if let Some(pos) = markdown.find("\n\n") {
         let insert_at = pos + 2;
         let mut out = String::with_capacity(markdown.len() + line.len());
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         out.push_str(&markdown[..insert_at]);
         out.push_str(&line);
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         out.push_str(&markdown[insert_at..]);
         out
     } else {

@@ -2414,10 +2414,14 @@ mod tests {
                 &[]
             }
             fn registry(&self) -> Arc<dyn crate::Registry> {
-                unimplemented!()
+                Arc::new(crate::test_util::MockRegistry::new().with_search(
+                    crate::test_util::SearchBehavior::Results(vec![
+                        crate::test_util::MockMetadata::new("demo-found", "1.0.0"),
+                    ]),
+                ))
             }
             fn completion_insert_text(&self, _metadata: &dyn crate::Metadata) -> Option<String> {
-                unimplemented!()
+                None
             }
         }
         impl TypedEcosystem for OriginMockEcosystem {
@@ -2444,17 +2448,8 @@ mod tests {
             ) -> BoxFuture<'a, Completions> {
                 Box::pin(std::future::ready(Completions::new(vec![])))
             }
-            fn complete_package_name<'a>(
-                &'a self,
-                _request: crate::completion::CompletionRequest<'a, Self::Parsed>,
-                _prefix: String,
-                _range: tower_lsp_server::ls_types::Range,
-            ) -> BoxFuture<'a, Completions> {
-                Box::pin(std::future::ready(Completions::default()))
-            }
         }
-        // `complete_feature` uses the trait default — this test only cares about the stamped
-        // `origin`.
+        // `complete_package_name`/`complete_feature` use the trait defaults.
 
         let content = "demo\n1.0\nderive\n";
         let dep = OriginMockDep {
@@ -2493,6 +2488,14 @@ mod tests {
                 "position {position:?} expected origin {expected:?}, got {:?}",
                 result.origin
             );
+            if expected == CompletionOrigin::PackageName {
+                let labels: Vec<_> = result.items.iter().map(|i| i.label.as_str()).collect();
+                assert_eq!(
+                    labels,
+                    ["demo-found"],
+                    "default hook must search the registry"
+                );
+            }
         }
     }
 
@@ -2590,7 +2593,11 @@ mod tests {
             crate::error::DepsError::ParseError {
                 file_type, source, ..
             } => {
-                assert!(file_type.contains("manifest at"));
+                assert_eq!(
+                    file_type,
+                    format!("manifest at {uri}"),
+                    "not the Url Debug form"
+                );
                 assert!(
                     source.to_string().contains("boom"),
                     "panic message should be preserved in the error source, got: {source}"

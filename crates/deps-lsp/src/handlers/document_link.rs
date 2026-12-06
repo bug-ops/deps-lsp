@@ -61,24 +61,22 @@ mod tests {
     use crate::test_utils::test_helpers::create_test_client_and_config;
     use tower_lsp_server::ls_types::TextDocumentIdentifier;
 
-    #[test]
-    fn test_handle_document_link_missing_document() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/requirements.txt",
-            ));
-            let (client, config) = create_test_client_and_config();
+    #[tokio::test]
+    async fn test_handle_document_link_missing_document() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/requirements.txt",
+        ));
+        let (client, config) = create_test_client_and_config();
 
-            let params = DocumentLinkParams {
-                text_document: TextDocumentIdentifier { uri },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            };
+        let params = DocumentLinkParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
 
-            let result = handle_document_link(state, params, client, config).await;
-            assert!(result.is_empty());
-        });
+        let result = handle_document_link(state, params, client, config).await;
+        assert!(result.is_empty());
     }
 
     #[cfg(feature = "pypi")]
@@ -87,46 +85,44 @@ mod tests {
         use crate::document::DocumentState;
         use deps_core::EcosystemId;
 
-        #[test]
-        fn test_handle_document_link_requirements_reference() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/requirements.txt");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_document_link_requirements_reference() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/requirements.txt");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Pypi)
-                    .unwrap();
-                let content = "-r other-requirements.txt\nrequests==2.31.0\n".to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Pypi)
+                .unwrap();
+            let content = "-r other-requirements.txt\nrequests==2.31.0\n".to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let params = DocumentLinkParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+            let params = DocumentLinkParams {
+                text_document: TextDocumentIdentifier { uri },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
 
-                let (client, config) = create_test_client_and_config();
-                let links = handle_document_link(state, params, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let links = handle_document_link(state, params, client, config).await;
 
-                assert_eq!(links.len(), 1);
-                let target = links[0].target.as_ref().expect("link must have a target");
-                assert!(
-                    target
-                        .path()
-                        .as_str()
-                        .ends_with("/test/other-requirements.txt")
-                );
-            });
+            assert_eq!(links.len(), 1);
+            let target = links[0].target.as_ref().expect("link must have a target");
+            assert!(
+                target
+                    .path()
+                    .as_str()
+                    .ends_with("/test/other-requirements.txt")
+            );
         }
     }
 }

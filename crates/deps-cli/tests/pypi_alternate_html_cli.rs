@@ -23,7 +23,6 @@ const HTML_LISTING: &str = r#"<!DOCTYPE html><html><body>
 
 #[tokio::test]
 async fn html_only_alternate_index_yields_an_outdated_finding() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let mut server = mockito::Server::new_async().await;
     let simple = server
         .mock("GET", "/simple/django/")

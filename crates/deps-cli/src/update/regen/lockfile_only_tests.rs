@@ -11,11 +11,14 @@
 //! - real `cargo` against the committed offline local registry, through the public
 //!   `regenerate_lockfile` settlement.
 
-#![allow(clippy::panic, clippy::too_many_lines)]
 // Helpers serve the feature-gated cargo/npm/go/pypi tests; a partial feature build leaves them unused.
 #![cfg_attr(
     not(all(feature = "cargo", feature = "npm", feature = "go", feature = "pypi")),
-    allow(dead_code, unused_imports)
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "helpers serve feature-gated tests"
+    )
 )]
 
 use std::assert_matches;

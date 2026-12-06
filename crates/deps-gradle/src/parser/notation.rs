@@ -67,6 +67,8 @@ fn string_end_within(bytes: &[u8], open: usize, end: usize, nesting: u8) -> Opti
     let mut i = open + 1;
     while i < end {
         match *bytes.get(i)? {
+            // Intended: Groovy allows this continuation, given up to keep every scan line-bound.
+            b'\\' if matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) => return None,
             b'\\' => i += 2,
             b'\n' => return None,
             b'$' if quote == b'"' && bytes.get(i + 1) == Some(&b'{') => {
@@ -454,11 +456,26 @@ impl Literals<'_> {
     /// dependency (a variable version, a non-coordinate string) is reported as unsupported
     /// instead of vanishing; calls without any literal (`project(...)`, `libs.x`) stay silent.
     fn interpret(&self, args: &[Arg], out: &mut Vec<Outcome>) {
+        if self.is_flat_dir_artifact(args) {
+            return;
+        }
         let before = out.len();
         self.collect(args, out);
         if out.len() == before && has_literal(args) {
             out.push(Outcome::Unsupported);
         }
+    }
+
+    /// `name:` without `group:` names a local `flatDir` file, which no registry can check.
+    fn is_flat_dir_artifact(&self, args: &[Arg]) -> bool {
+        let has_key = |name| {
+            args.iter().any(|arg| {
+                arg.key
+                    .as_ref()
+                    .is_some_and(|key| self.src.get(key.clone()) == Some(name))
+            })
+        };
+        args.iter().all(|arg| arg.key.is_some()) && has_key("name") && !has_key("group")
     }
 
     /// An argument that carries a coordinate: positional, or the named `dependencyNotation`.

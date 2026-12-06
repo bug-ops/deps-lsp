@@ -75,91 +75,81 @@ impl Fixture {
     }
 }
 
-#[test]
-fn a_close_during_the_probe_of_an_unrouted_open_does_not_open_it() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = Fixture::new();
-        fx.declare(false);
-        fx.open(EDITOR_TEXT).await;
-        fx.declare(true);
-        let plan = plan_reroute(&fx.state).await.unwrap();
+#[tokio::test]
+async fn a_close_during_the_probe_of_an_unrouted_open_does_not_open_it() {
+    let fx = Fixture::new();
+    fx.declare(false);
+    fx.open(EDITOR_TEXT).await;
+    fx.declare(true);
+    let plan = plan_reroute(&fx.state).await.unwrap();
 
-        fx.close().await;
-        apply_reroute(plan, &fx.state, &fx.client, &fx.config).await;
+    fx.close().await;
+    apply_reroute(plan, &fx.state, &fx.client, &fx.config).await;
 
-        assert_eq!(fx.content(), None, "a closed file must stay untracked");
-        assert!(fx.state.remembered_unrouted_opens().is_empty());
-    });
+    assert_eq!(fx.content(), None, "a closed file must stay untracked");
+    assert!(fx.state.remembered_unrouted_opens().is_empty());
 }
 
-#[test]
-fn a_close_during_the_probe_of_a_claimed_document_does_not_remember_it() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = Fixture::new();
-        fx.declare(true);
-        fx.open(EDITOR_TEXT).await;
-        assert!(fx.content().is_some(), "precondition: claimed");
-        fx.declare(false);
-        let plan = plan_reroute(&fx.state).await.unwrap();
+#[tokio::test]
+async fn a_close_during_the_probe_of_a_claimed_document_does_not_remember_it() {
+    let fx = Fixture::new();
+    fx.declare(true);
+    fx.open(EDITOR_TEXT).await;
+    assert!(fx.content().is_some(), "precondition: claimed");
+    fx.declare(false);
+    let plan = plan_reroute(&fx.state).await.unwrap();
 
-        fx.close().await;
-        apply_reroute(plan, &fx.state, &fx.client, &fx.config).await;
+    fx.close().await;
+    apply_reroute(plan, &fx.state, &fx.client, &fx.config).await;
 
-        assert_eq!(fx.content(), None);
-        assert!(
-            fx.state.remembered_unrouted_opens().is_empty(),
-            "a closed file must not be remembered"
-        );
-    });
+    assert_eq!(fx.content(), None);
+    assert!(
+        fx.state.remembered_unrouted_opens().is_empty(),
+        "a closed file must not be remembered"
+    );
 }
 
-#[test]
-fn a_newly_claimed_open_keeps_the_editors_unsaved_text() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = Fixture::new();
-        fx.declare(false);
-        fx.open(EDITOR_TEXT).await;
-        fx.declare(true);
+#[tokio::test]
+async fn a_newly_claimed_open_keeps_the_editors_unsaved_text() {
+    let fx = Fixture::new();
+    fx.declare(false);
+    fx.open(EDITOR_TEXT).await;
+    fx.declare(true);
 
-        fx.reroute().await;
+    fx.reroute().await;
 
-        assert_eq!(fx.content().as_deref(), Some(EDITOR_TEXT));
-    });
+    assert_eq!(fx.content().as_deref(), Some(EDITOR_TEXT));
 }
 
-#[test]
-fn an_edit_of_an_unrouted_document_is_what_a_later_claim_opens() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = Fixture::new();
-        fx.declare(false);
-        fx.open(EDITOR_TEXT).await;
-        let edited = "[libraries]\nbad-alias = \"edited\"\n";
-        fx.state.update_unrouted_open(&fx.uri, edited, Some(2));
-        fx.state.update_unrouted_open(&fx.uri, EDITOR_TEXT, Some(1));
-        fx.declare(true);
+#[tokio::test]
+async fn an_edit_of_an_unrouted_document_is_what_a_later_claim_opens() {
+    let fx = Fixture::new();
+    fx.declare(false);
+    fx.open(EDITOR_TEXT).await;
+    let edited = "[libraries]\nbad-alias = \"edited\"\n";
+    fx.state.update_unrouted_open(&fx.uri, edited, Some(2));
+    fx.state.update_unrouted_open(&fx.uri, EDITOR_TEXT, Some(1));
+    fx.declare(true);
 
-        fx.reroute().await;
+    fx.reroute().await;
 
-        assert_eq!(fx.content().as_deref(), Some(edited));
-        assert_eq!(fx.state.get_document(&fx.uri).unwrap().version, Some(2));
-    });
+    assert_eq!(fx.content().as_deref(), Some(edited));
+    assert_eq!(fx.state.get_document(&fx.uri).unwrap().version, Some(2));
 }
 
-#[test]
-fn a_dropped_claim_remembers_the_editor_text_for_the_next_declaration() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = Fixture::new();
-        fx.declare(true);
-        fx.open(EDITOR_TEXT).await;
-        fx.declare(false);
-        fx.reroute().await;
-        assert_eq!(fx.content(), None);
+#[tokio::test]
+async fn a_dropped_claim_remembers_the_editor_text_for_the_next_declaration() {
+    let fx = Fixture::new();
+    fx.declare(true);
+    fx.open(EDITOR_TEXT).await;
+    fx.declare(false);
+    fx.reroute().await;
+    assert_eq!(fx.content(), None);
 
-        fx.declare(true);
-        fx.reroute().await;
+    fx.declare(true);
+    fx.reroute().await;
 
-        assert_eq!(fx.content().as_deref(), Some(EDITOR_TEXT));
-    });
+    assert_eq!(fx.content().as_deref(), Some(EDITOR_TEXT));
 }
 
 #[test]

@@ -384,9 +384,13 @@ fn truncate_release_to_match(source_version: &str, latest: &str) -> Option<Strin
         return None;
     }
     // Guarded by the `latest_release.len() < source_release_len` early return above.
-    #[allow(clippy::indexing_slicing)]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the early return above guarantees the length"
+    )]
+    let truncated = &latest_release[..source_release_len];
     Some(
-        latest_release[..source_release_len]
+        truncated
             .iter()
             .map(u64::to_string)
             .collect::<Vec<_>>()

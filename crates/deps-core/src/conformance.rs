@@ -347,10 +347,6 @@ pub fn assert_locate_lockfile_not_found(
     manifest_name: &str,
     manifest_content: &str,
 ) {
-    // Held per `fs_probe::snapshot_guard`'s doc: `locate_lockfile` transitively touches
-    // fs_probe, and this macro-expanded helper runs in test binaries some ecosystems
-    // (deps-cargo, deps-npm, deps-nuget) share with a diffing test.
-    let _guard = crate::fs_probe::snapshot_guard();
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let manifest_path = temp_dir.path().join(manifest_name);
     std::fs::write(&manifest_path, manifest_content).expect("write manifest");
@@ -370,8 +366,6 @@ pub fn assert_locate_lockfile_same_directory(
     lock_name: &str,
     lock_content: &str,
 ) {
-    // See the comment in `assert_locate_lockfile_not_found` on why this guard is needed here.
-    let _guard = crate::fs_probe::snapshot_guard();
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let manifest_path = temp_dir.path().join(manifest_name);
     let lock_path = temp_dir.path().join(lock_name);
@@ -397,9 +391,6 @@ pub async fn assert_parse_malformed_lockfile_does_not_panic(
     lock_name: &str,
     malformed_content: &str,
 ) {
-    // See `assert_locate_lockfile_not_found` for why this guard is needed; async variant
-    // since this helper runs under `#[tokio::test]`.
-    let _guard = crate::fs_probe::snapshot_guard_async().await;
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let lockfile_path = temp_dir.path().join(lock_name);
     std::fs::write(&lockfile_path, malformed_content).expect("write malformed lockfile");
@@ -685,7 +676,6 @@ pub async fn assert_non_registry_source_yields_no_fetch(
     manifest_name: &str,
     content: &str,
 ) {
-    let _guard = crate::fs_probe::snapshot_guard_async().await;
     let uri = crate::test_util::test_uri(&format!("/test/{manifest_name}"));
     let parse_result = Arc::clone(&eco)
         .parse_manifest(content, &uri)
@@ -807,7 +797,6 @@ pub async fn assert_unresolved_requirements_never_rewritten(
         Advisory, Capped, DependencyVulnerabilities, OsvVersion, UpgradeStatus, VulnSeverity,
     };
 
-    let _guard = crate::fs_probe::snapshot_guard_async().await;
     let uri = crate::test_util::test_uri(&format!("/test/{manifest_name}"));
     let parse_result = Arc::clone(&eco)
         .parse_manifest(content, &uri)
@@ -1269,7 +1258,7 @@ macro_rules! unresolved_requirement_conformance {
         mod $mod_name:ident;
         no_placeholder_syntax: $reason:literal;
     ) => {
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "the module only records why the check is skipped")]
         mod $mod_name {
             const _: &str = $reason;
         }
@@ -2257,11 +2246,8 @@ macro_rules! registry_conformance {
         ty: $ty:ty;
     ) => {
         mod $mod_name {
-            #[allow(unused_imports)]
             use super::*;
-            #[allow(unused_imports)]
             use $crate::Registry as _;
-            #[allow(unused_imports)]
             use $crate::conformance::NotInherent as _;
 
             /// Never called (see the `ty:` form's doc on [`registry_conformance!`]): each
@@ -2277,7 +2263,10 @@ macro_rules! registry_conformance {
             /// rustc-verified: dropping this `use` was an earlier, broken version of this
             /// guard that always passed regardless of whether `$ty` had the inherent
             /// method).
-            #[allow(dead_code)]
+            #[expect(
+                dead_code,
+                reason = "never called: it only pins that these methods exist"
+            )]
             fn canonical_registry_methods_exist() {
                 let _ = <$ty>::get_versions;
                 let _ = <$ty>::get_latest_matching;

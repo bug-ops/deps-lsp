@@ -423,55 +423,51 @@ mod tests {
         /// first, `state.get_document(&uri)` would return `None` and the function would
         /// still just return early; this also doubles as a "never panics on a missing
         /// document" check, same as `run_license_prefetch_no_op_for_non_tier3_ecosystem`.
-        #[test]
-        fn run_typosquat_prefetch_no_op_when_disabled() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(EcosystemId::Npm)
-                    .expect("npm ecosystem not found");
+        #[tokio::test]
+        async fn run_typosquat_prefetch_no_op_when_disabled() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(EcosystemId::Npm)
+                .expect("npm ecosystem not found");
 
-                let changed = run_typosquat_prefetch(
-                    uri,
-                    Arc::clone(&state),
-                    ecosystem,
-                    FetchTimeout::constant::<5>(),
-                )
-                .await;
+            let changed = run_typosquat_prefetch(
+                uri,
+                Arc::clone(&state),
+                ecosystem,
+                FetchTimeout::constant::<5>(),
+            )
+            .await;
 
-                assert!(!changed);
-                assert_eq!(state.document_count(), 0);
-            });
+            assert!(!changed);
+            assert_eq!(state.document_count(), 0);
         }
 
         /// Same shape as the disabled case, for the offline gate.
-        #[test]
-        fn run_typosquat_prefetch_no_op_when_offline() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                state.set_typosquat_enabled(true);
-                state.cache.set_offline(deps_core::NetworkMode::Offline);
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(EcosystemId::Npm)
-                    .expect("npm ecosystem not found");
+        #[tokio::test]
+        async fn run_typosquat_prefetch_no_op_when_offline() {
+            let state = Arc::new(ServerState::new());
+            state.set_typosquat_enabled(true);
+            state.cache.set_offline(deps_core::NetworkMode::Offline);
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(EcosystemId::Npm)
+                .expect("npm ecosystem not found");
 
-                let changed = run_typosquat_prefetch(
-                    uri,
-                    Arc::clone(&state),
-                    ecosystem,
-                    FetchTimeout::constant::<5>(),
-                )
-                .await;
+            let changed = run_typosquat_prefetch(
+                uri,
+                Arc::clone(&state),
+                ecosystem,
+                FetchTimeout::constant::<5>(),
+            )
+            .await;
 
-                assert!(!changed);
-                assert_eq!(state.document_count(), 0);
-            });
+            assert!(!changed);
+            assert_eq!(state.document_count(), 0);
         }
 
         /// Issue #1463 impl-critic S1: builds a real document, points this test's
@@ -483,84 +479,82 @@ mod tests {
         /// `ServerState` built (not yet `Arc`-wrapped) can have `deps_dev` swapped for a
         /// `DepsDevClient::for_test` before this test wraps it in `Arc` itself.
         #[cfg(feature = "npm")]
-        #[test]
-        fn run_typosquat_prefetch_degraded_result_clears_gate_for_retry() {
-            deps_core::test_util::block_on_guarded(async {
-                let mut server = mockito::Server::new_async().await;
-                let _similarity = server
-                    .mock(
-                        "GET",
-                        "/v3alpha/systems/npm/packages/crossenv:similarlyNamedPackages",
-                    )
-                    .with_status(500)
-                    .create_async()
-                    .await;
-
-                let mut state = ServerState::new();
-                state.set_typosquat_enabled(true);
-                state.deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                    Arc::new(deps_core::HttpCache::new()),
-                    server.url(),
-                ));
-                let state = Arc::new(state);
-
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("npm ecosystem not found");
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Npm,
-                    content.to_string(),
-                    parse_result,
-                );
-                state.update_document(uri.clone(), doc_state);
-
-                // Seeds the gate exactly like the real open/edit spawn path does
-                // (`document::lifecycle`), so this test proves the *degraded-fetch* path clears
-                // an already-set gate back out, not merely that a never-set gate stays empty.
-                let names_snapshot = {
-                    let doc = state.get_document(&uri).expect("document just inserted");
-                    declared_names(
-                        doc.parse_result().expect("parse result just inserted"),
-                        ecosystem.formatter(),
-                    )
-                };
-                {
-                    let mut doc = state
-                        .documents
-                        .get_mut(&uri)
-                        .expect("document just inserted");
-                    doc.signals
-                        .typosquat_checked_names
-                        .refresh_from(names_snapshot);
-                }
-
-                let changed = run_typosquat_prefetch(
-                    uri.clone(),
-                    Arc::clone(&state),
-                    ecosystem,
-                    FetchTimeout::constant::<5>(),
+        #[tokio::test]
+        async fn run_typosquat_prefetch_degraded_result_clears_gate_for_retry() {
+            let mut server = mockito::Server::new_async().await;
+            let _similarity = server
+                .mock(
+                    "GET",
+                    "/v3alpha/systems/npm/packages/crossenv:similarlyNamedPackages",
                 )
+                .with_status(500)
+                .create_async()
                 .await;
-                assert!(
-                    !changed,
-                    "a fetch that resolved no usable signal must not report a merge"
-                );
 
-                let doc = state.get_document(&uri).expect("document still present");
-                assert!(
-                    doc.signals.typosquat_checked_names.is_empty(),
-                    "issue #1463: a degraded (non-timeout) deps.dev failure must clear the gate \
+            let mut state = ServerState::new();
+            state.set_typosquat_enabled(true);
+            state.deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+                Arc::new(deps_core::HttpCache::new()),
+                server.url(),
+            ));
+            let state = Arc::new(state);
+
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"{"dependencies": {"crossenv": "1.0.0"}}"#;
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("npm ecosystem not found");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Npm,
+                content.to_string(),
+                parse_result,
+            );
+            state.update_document(uri.clone(), doc_state);
+
+            // Seeds the gate exactly like the real open/edit spawn path does
+            // (`document::lifecycle`), so this test proves the *degraded-fetch* path clears
+            // an already-set gate back out, not merely that a never-set gate stays empty.
+            let names_snapshot = {
+                let doc = state.get_document(&uri).expect("document just inserted");
+                declared_names(
+                    doc.parse_result().expect("parse result just inserted"),
+                    ecosystem.formatter(),
+                )
+            };
+            {
+                let mut doc = state
+                    .documents
+                    .get_mut(&uri)
+                    .expect("document just inserted");
+                doc.signals
+                    .typosquat_checked_names
+                    .refresh_from(names_snapshot);
+            }
+
+            let changed = run_typosquat_prefetch(
+                uri.clone(),
+                Arc::clone(&state),
+                ecosystem,
+                FetchTimeout::constant::<5>(),
+            )
+            .await;
+            assert!(
+                !changed,
+                "a fetch that resolved no usable signal must not report a merge"
+            );
+
+            let doc = state.get_document(&uri).expect("document still present");
+            assert!(
+                doc.signals.typosquat_checked_names.is_empty(),
+                "issue #1463: a degraded (non-timeout) deps.dev failure must clear the gate \
                  so the next debounced edit retries even without a name/eligibility change"
-                );
-            });
+            );
         }
     }
 }

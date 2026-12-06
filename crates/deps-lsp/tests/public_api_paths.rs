@@ -13,7 +13,7 @@
 //! layout changed on an existing type (see the architecture decision doc's own account of a
 //! real field-layout break this style of test cannot catch).
 
-#![allow(unused_imports)]
+#![expect(unused_imports, reason = "the imports themselves are the assertion")]
 
 use deps_lsp::config::{
     CodeLensConfig, ColdStartConfig, DepsConfig, InlayHintsConfig, LoadingIndicatorConfig,

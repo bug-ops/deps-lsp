@@ -225,7 +225,7 @@ missed.
 `systemPath` (`project(":core")`/`files()`/`fileTree()` dependencies are deliberately not
 surfaced as version-checkable dependencies at all, so no Gradle dependency ever carries a
 local source through this pipeline that way). Instead, a `repositories { <repo> { content {
-includeGroup(...)/includeGroupByRegex(...)/includeModule(...) } } }` restriction (Gradle 6+,
+includeGroup(...)/includeGroupAndSubgroups(...)/includeGroupByRegex(...)/includeModule(...) } } }` restriction (Gradle 6+,
 Groovy and Kotlin DSL, including `maven("url") { }`/`url.set(uri("..."))` call-site
 spellings and the paren-less Groovy form `includeGroup 'org.example'`) is read as a per-dependency non-registry classification signal: a dependency
 whose group matches a `content {}` restriction scoped to a repository with an explicit URL
@@ -237,9 +237,14 @@ includeGroupByRegex("androidx.*") } }`) are never reclassified this way, since t
 themselves registry-shaped. A `content {}` restriction declared inside a `buildscript {}`
 block (plugin resolution) never affects the project's own `dependencies {}` classification.
 
-**Known limitation**: `exclusiveContent {}` and `includeGroupAndSubgroups(...)` are not yet
-parsed — only `includeGroup`/`includeGroupByRegex`/`includeModule` inside an ordinary
-`content {}` block.
+`includeGroupAndSubgroups("com.acme")` matches the group `com.acme` and every group below it, such
+as `com.acme.tools`. When several restrictions match one dependency, the literal filters
+(`includeGroup`, `includeGroupAndSubgroups`, `includeModule`) take precedence over
+`includeGroupByRegex`, even one declared earlier, and a regex that cannot be evaluated comes last.
+Within one of these levels, the first declared restriction wins.
+
+**Known limitation**: `exclusiveContent {}` is not parsed — only the filters above inside an
+ordinary `content {}` block.
 
 ## Version Completion (Maven)
 

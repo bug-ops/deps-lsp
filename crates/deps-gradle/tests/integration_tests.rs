@@ -93,21 +93,21 @@ fn test_kotlin_fixture() {
         .find(|d| d.name == "org.springframework.boot:spring-boot-starter")
         .expect("spring-boot-starter not found");
     assert_eq!(spring.version_req, Some("3.2.0".into()));
-    assert_eq!(spring.configuration, "implementation");
+    assert_eq!(spring.configuration.as_str(), "implementation");
 
     let guava = result
         .dependencies
         .iter()
         .find(|d| d.name == "com.google.guava:guava")
         .expect("guava not found");
-    assert_eq!(guava.configuration, "api");
+    assert_eq!(guava.configuration.as_str(), "api");
 
     let junit = result
         .dependencies
         .iter()
         .find(|d| d.name == "junit:junit")
         .expect("junit not found");
-    assert_eq!(junit.configuration, "testImplementation");
+    assert_eq!(junit.configuration.as_str(), "testImplementation");
 
     // Entry without version
     let launcher = result

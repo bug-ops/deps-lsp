@@ -51,7 +51,6 @@ fn gradle_document() -> DocumentState {
 
 #[test]
 fn reserve_and_resolve_exposes_the_reservation_while_the_probe_is_pending() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     run_with_one_blocking_thread(async {
         let fx = fixture();
         let state = Arc::new(ServerState::new());
@@ -70,65 +69,59 @@ fn reserve_and_resolve_exposes_the_reservation_while_the_probe_is_pending() {
     });
 }
 
-#[test]
-fn reserve_and_resolve_resolves_a_declared_catalog_to_gradle() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
+#[tokio::test]
+async fn reserve_and_resolve_resolves_a_declared_catalog_to_gradle() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
 
-        let Ok(resolved) = reserve_and_resolve(&state, &fx.declared, None).await else {
-            panic!("a declared catalog must resolve");
-        };
+    let Ok(resolved) = reserve_and_resolve(&state, &fx.declared, None).await else {
+        panic!("a declared catalog must resolve");
+    };
 
-        assert_eq!(resolved.ecosystem.ecosystem_id(), EcosystemId::Gradle);
-        assert_eq!(resolved.domain_uri, fx.declared_url);
-        assert!(state.capture_open_epoch(&fx.declared).is_some());
-    });
+    assert_eq!(resolved.ecosystem.ecosystem_id(), EcosystemId::Gradle);
+    assert_eq!(resolved.domain_uri, fx.declared_url);
+    assert!(state.capture_open_epoch(&fx.declared).is_some());
 }
 
-#[test]
-fn change_ecosystem_resolves_a_claimed_uri_while_an_open_holds_a_reservation() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
-        let _reservation = state.reserve_open(&fx.declared);
+#[tokio::test]
+async fn change_ecosystem_resolves_a_claimed_uri_while_an_open_holds_a_reservation() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
+    let _reservation = state.reserve_open(&fx.declared);
 
-        assert!(
-            state.ecosystem_registry.for_uri(&fx.declared_url).is_none(),
-            "static routing does not know the catalog"
-        );
-        let resolved = change_ecosystem(&state, &fx.declared, &fx.declared_url)
-            .await
-            .unwrap();
+    assert!(
+        state.ecosystem_registry.for_uri(&fx.declared_url).is_none(),
+        "static routing does not know the catalog"
+    );
+    let resolved = change_ecosystem(&state, &fx.declared, &fx.declared_url)
+        .await
+        .unwrap();
 
-        assert_eq!(resolved.ecosystem_id(), EcosystemId::Gradle);
-    });
+    assert_eq!(resolved.ecosystem_id(), EcosystemId::Gradle);
 }
 
-#[test]
-fn change_ecosystem_resolves_a_claimed_uri_during_a_cold_start_reservation() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
-        let _cold_start = state.try_reserve_cold_start(&fx.declared).unwrap();
+#[tokio::test]
+async fn change_ecosystem_resolves_a_claimed_uri_during_a_cold_start_reservation() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
+    let _cold_start = state.try_reserve_cold_start(&fx.declared).unwrap();
 
-        let resolved = change_ecosystem(&state, &fx.declared, &fx.declared_url)
-            .await
-            .unwrap();
+    let resolved = change_ecosystem(&state, &fx.declared, &fx.declared_url)
+        .await
+        .unwrap();
 
-        assert_eq!(resolved.ecosystem_id(), EcosystemId::Gradle);
-    });
+    assert_eq!(resolved.ecosystem_id(), EcosystemId::Gradle);
 }
 
 #[test]
 fn change_ecosystem_does_not_probe_a_uri_that_is_neither_tracked_nor_opening() {
-    deps_core::test_util::block_on_guarded(async {
+    deps_core::test_util::block_on_probed(|probes| async move {
         let fx = fixture();
         let state = Arc::new(ServerState::new());
 
-        let before = deps_core::fs_probe::snapshot();
+        let before = probes.counts();
         let resolved = change_ecosystem(&state, &fx.declared, &fx.declared_url).await;
-        let after = deps_core::fs_probe::snapshot();
+        let after = probes.counts();
 
         assert!(resolved.is_none());
         assert_eq!(
@@ -140,79 +133,74 @@ fn change_ecosystem_does_not_probe_a_uri_that_is_neither_tracked_nor_opening() {
 
 #[test]
 fn tracked_ecosystem_returns_the_stored_ecosystem_of_a_tracked_document() {
-    deps_core::test_util::block_on_guarded(async {
+    deps_core::test_util::block_on_probed(|probes| async move {
         let fx = fixture();
         let state = Arc::new(ServerState::new());
         let reservation = state.reserve_open(&fx.declared);
         state.insert_opened(reservation, gradle_document());
 
-        let before = deps_core::fs_probe::snapshot();
+        let before = probes.counts();
         let tracked = tracked_ecosystem(&state, &fx.declared, &fx.declared_url).unwrap();
-        let after = deps_core::fs_probe::snapshot();
+        let after = probes.counts();
 
         assert_eq!(tracked.ecosystem_id(), EcosystemId::Gradle);
         assert_eq!(after, before, "tracked_ecosystem performs no I/O");
     });
 }
 
-#[test]
-fn change_captured_during_a_claimed_open_commits_once_the_open_lands() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
-        let (client, config) = create_test_client_and_config();
+#[tokio::test]
+async fn change_captured_during_a_claimed_open_commits_once_the_open_lands() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
+    let (client, config) = create_test_client_and_config();
 
-        let reservation = state.reserve_open(&fx.declared);
-        let epoch = state.capture_open_epoch(&fx.declared).unwrap();
-        let while_untracked = change_ecosystem(&state, &fx.declared, &fx.declared_url)
-            .await
-            .unwrap();
-        assert_eq!(while_untracked.ecosystem_id(), EcosystemId::Gradle);
-        assert!(state.insert_opened(reservation, gradle_document()));
-
-        let task = handle_document_change_guarded(
-            fx.declared.clone(),
-            CHANGED_CATALOG.to_owned(),
-            Some(2),
-            CommitGuard::SameOpen(epoch),
-            ParseTrigger::Content,
-            RefetchPolicy::Diff,
-            Arc::clone(&state),
-            client,
-            config,
-        )
+    let reservation = state.reserve_open(&fx.declared);
+    let epoch = state.capture_open_epoch(&fx.declared).unwrap();
+    let while_untracked = change_ecosystem(&state, &fx.declared, &fx.declared_url)
         .await
         .unwrap();
+    assert_eq!(while_untracked.ecosystem_id(), EcosystemId::Gradle);
+    assert!(state.insert_opened(reservation, gradle_document()));
 
-        task.expect("the change of the open it captured commits")
-            .await
-            .unwrap();
-        assert_eq!(
-            state.get_document(&fx.declared).unwrap().content,
-            CHANGED_CATALOG
-        );
-    });
+    let task = handle_document_change_guarded(
+        fx.declared.clone(),
+        CHANGED_CATALOG.to_owned(),
+        Some(2),
+        CommitGuard::SameOpen(epoch),
+        ParseTrigger::Content,
+        RefetchPolicy::Diff,
+        Arc::clone(&state),
+        client,
+        config,
+    )
+    .await
+    .unwrap();
+
+    task.expect("the change of the open it captured commits")
+        .await
+        .unwrap();
+    assert_eq!(
+        state.get_document(&fx.declared).unwrap().content,
+        CHANGED_CATALOG
+    );
 }
 
-#[test]
-fn reserve_and_resolve_rejects_an_undeclared_toml_and_releases_the_reservation() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
+#[tokio::test]
+async fn reserve_and_resolve_rejects_an_undeclared_toml_and_releases_the_reservation() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
 
-        let result = reserve_and_resolve(&state, &fx.undeclared, None).await;
+    let result = reserve_and_resolve(&state, &fx.undeclared, None).await;
 
-        assert_matches!(
-            result.as_ref().err(),
-            Some(DepsError::UnsupportedEcosystem(_))
-        );
-        assert_eq!(state.capture_open_epoch(&fx.undeclared), None);
-    });
+    assert_matches!(
+        result.as_ref().err(),
+        Some(DepsError::UnsupportedEcosystem(_))
+    );
+    assert_eq!(state.capture_open_epoch(&fx.undeclared), None);
 }
 
 #[test]
 fn reserve_and_resolve_dropped_while_probing_releases_the_reservation() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     run_with_one_blocking_thread(async {
         let fx = fixture();
         let state = Arc::new(ServerState::new());
@@ -232,45 +220,41 @@ fn reserve_and_resolve_dropped_while_probing_releases_the_reservation() {
     });
 }
 
-#[test]
-fn reserve_and_resolve_reuses_a_cold_start_reservation() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
-        let cold_start = state.try_reserve_cold_start(&fx.declared).unwrap();
-        let epoch = state.capture_open_epoch(&fx.declared).unwrap();
+#[tokio::test]
+async fn reserve_and_resolve_reuses_a_cold_start_reservation() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
+    let cold_start = state.try_reserve_cold_start(&fx.declared).unwrap();
+    let epoch = state.capture_open_epoch(&fx.declared).unwrap();
 
-        let Ok(resolved) = reserve_and_resolve(&state, &fx.declared, Some(cold_start)).await else {
-            panic!("a declared catalog must resolve");
-        };
+    let Ok(resolved) = reserve_and_resolve(&state, &fx.declared, Some(cold_start)).await else {
+        panic!("a declared catalog must resolve");
+    };
 
-        assert_eq!(resolved.ecosystem.ecosystem_id(), EcosystemId::Gradle);
-        assert_eq!(state.capture_open_epoch(&fx.declared), Some(epoch));
-    });
+    assert_eq!(resolved.ecosystem.ecosystem_id(), EcosystemId::Gradle);
+    assert_eq!(state.capture_open_epoch(&fx.declared), Some(epoch));
 }
 
-#[test]
-fn change_for_an_untracked_unopened_catalog_is_dropped_quietly() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        let state = Arc::new(ServerState::new());
-        let (client, config) = create_test_client_and_config();
+#[tokio::test]
+async fn change_for_an_untracked_unopened_catalog_is_dropped_quietly() {
+    let fx = fixture();
+    let state = Arc::new(ServerState::new());
+    let (client, config) = create_test_client_and_config();
 
-        let result = handle_document_change_for_open(
-            fx.declared.clone(),
-            CHANGED_CATALOG.to_owned(),
-            Some(2),
-            Arc::clone(&state),
-            client,
-            config,
-        )
-        .await;
+    let result = handle_document_change_for_open(
+        fx.declared.clone(),
+        CHANGED_CATALOG.to_owned(),
+        Some(2),
+        Arc::clone(&state),
+        client,
+        config,
+    )
+    .await;
 
-        assert_matches!(
-            result,
-            Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked)),
-            "not an error"
-        );
-        assert!(state.get_document(&fx.declared).is_none());
-    });
+    assert_matches!(
+        result,
+        Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked)),
+        "not an error"
+    );
+    assert!(state.get_document(&fx.declared).is_none());
 }

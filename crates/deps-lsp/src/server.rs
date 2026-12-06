@@ -288,65 +288,59 @@ mod exemption_lookup_tests {
             (backend.state.advisory_exemptions().len(), messages)
         }
 
-        #[test]
-        fn initialize_refuses_an_exemption_file_inside_the_workspace() {
-            deps_core::test_util::block_on_guarded(async {
-                let home = tempfile::tempdir().expect("home");
-                let workspace = home.path().join("proj");
-                let config = workspace.join(".config");
-                write_file(&config, VALID);
+        #[tokio::test]
+        async fn initialize_refuses_an_exemption_file_inside_the_workspace() {
+            let home = tempfile::tempdir().expect("home");
+            let workspace = home.path().join("proj");
+            let config = workspace.join(".config");
+            write_file(&config, VALID);
 
-                let (count, messages) = initialize_with(&config, &workspace).await;
+            let (count, messages) = initialize_with(&config, &workspace).await;
 
-                assert_eq!(count, 0);
-                assert!(
-                    messages
-                        .iter()
-                        .any(|m| m.contains("advisory exemptions ignored")
-                            && m.contains("inside the workspace")),
-                    "messages: {messages:?}"
-                );
-            });
+            assert_eq!(count, 0);
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.contains("advisory exemptions ignored")
+                        && m.contains("inside the workspace")),
+                "messages: {messages:?}"
+            );
         }
 
-        #[test]
-        fn initialize_ignores_a_malformed_exemption_file_with_a_warning() {
-            deps_core::test_util::block_on_guarded(async {
-                let home = tempfile::tempdir().expect("home");
-                let workspace = home.path().join("proj");
-                std::fs::create_dir_all(&workspace).expect("workspace");
-                let config = home.path().join("cfg");
-                write_file(&config, "[[advisory]]\nid = ");
+        #[tokio::test]
+        async fn initialize_ignores_a_malformed_exemption_file_with_a_warning() {
+            let home = tempfile::tempdir().expect("home");
+            let workspace = home.path().join("proj");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            let config = home.path().join("cfg");
+            write_file(&config, "[[advisory]]\nid = ");
 
-                let (count, messages) = initialize_with(&config, &workspace).await;
+            let (count, messages) = initialize_with(&config, &workspace).await;
 
-                assert_eq!(count, 0);
-                assert!(
-                    messages
-                        .iter()
-                        .any(|m| m.starts_with("deps-lsp: advisory exemptions ignored")),
-                    "messages: {messages:?}"
-                );
-            });
+            assert_eq!(count, 0);
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.starts_with("deps-lsp: advisory exemptions ignored")),
+                "messages: {messages:?}"
+            );
         }
 
-        #[test]
-        fn initialize_loads_a_valid_exemption_file_outside_the_workspace() {
-            deps_core::test_util::block_on_guarded(async {
-                let home = tempfile::tempdir().expect("home");
-                let workspace = home.path().join("proj");
-                std::fs::create_dir_all(&workspace).expect("workspace");
-                let config = home.path().join("cfg");
-                write_file(&config, VALID);
+        #[tokio::test]
+        async fn initialize_loads_a_valid_exemption_file_outside_the_workspace() {
+            let home = tempfile::tempdir().expect("home");
+            let workspace = home.path().join("proj");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            let config = home.path().join("cfg");
+            write_file(&config, VALID);
 
-                let (count, messages) = initialize_with(&config, &workspace).await;
+            let (count, messages) = initialize_with(&config, &workspace).await;
 
-                assert_eq!(count, 1);
-                assert!(
-                    messages.iter().all(|m| !m.contains("advisory exemptions")),
-                    "messages: {messages:?}"
-                );
-            });
+            assert_eq!(count, 1);
+            assert!(
+                messages.iter().all(|m| !m.contains("advisory exemptions")),
+                "messages: {messages:?}"
+            );
         }
     }
 }
@@ -2359,7 +2353,10 @@ impl Backend {
     /// `Arc<dyn Ecosystem>` for every document's own ecosystem — an ecosystem with no
     /// mutable-ref pin concept simply returns no edits from the trait default, taking
     /// the same "nothing to pin" INFO path below rather than a distinct refusal.
-    #[allow(clippy::await_holding_invalid_type)]
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "the document guard is dropped before every await"
+    )]
     async fn execute_pin_all_to_sha(&self, uri: Uri) {
         let Some(doc) = self.state.get_document(&uri) else {
             self.warn_bulk_refused(BulkCommand::PinAllToSha, BulkRefusal::NotReady)
@@ -2742,11 +2739,9 @@ mod tests {
         assert!(caps.diagnostic_provider.is_some());
     }
 
-    #[test]
-    fn test_backend_creation() {
-        deps_core::test_util::block_on_guarded(async {
-            let (_service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-        });
+    #[tokio::test]
+    async fn test_backend_creation() {
+        let (_service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
     }
 
     #[test]
@@ -2808,25 +2803,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_backend_state_initialization() {
-        deps_core::test_util::block_on_guarded(async {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+    #[tokio::test]
+    async fn test_backend_state_initialization() {
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            assert_eq!(backend.state.documents.len(), 0);
-        });
+        assert_eq!(backend.state.documents.len(), 0);
     }
 
-    #[test]
-    fn test_backend_config_initialization() {
-        deps_core::test_util::block_on_guarded(async {
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+    #[tokio::test]
+    async fn test_backend_config_initialization() {
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            let config = backend.config.read().await;
-            assert!(config.inlay_hints.enabled);
-        });
+        let config = backend.config.read().await;
+        assert!(config.inlay_hints.enabled);
     }
 
     /// #1090 S2: `did_change_watched_files` used a bare `change.uri.to_file_path()` on a
@@ -2854,78 +2845,76 @@ mod tests {
     /// `did_change_watched_files` transitively relies on since it calls `from_lsp_uri` before
     /// this cache-invalidation logic ever runs.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_did_change_watched_files_rejects_malicious_uri() {
-        deps_core::test_util::block_on_guarded(async {
-            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[tokio::test]
+    async fn test_did_change_watched_files_rejects_malicious_uri() {
+        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            std::fs::write(
-                &lockfile_path,
-                "# This file is automatically @generated by Cargo.\nversion = 3\n",
-            )
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        std::fs::write(
+            &lockfile_path,
+            "# This file is automatically @generated by Cargo.\nversion = 3\n",
+        )
+        .unwrap();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
             .unwrap();
+        let provider = ecosystem.lockfile_provider().unwrap();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let provider = ecosystem.lockfile_provider().unwrap();
+        backend
+            .state
+            .lockfile_cache
+            .get_or_parse(provider.as_ref(), &lockfile_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.lockfile_cache.len(),
+            1,
+            "test premise: the cache must hold the seeded entry"
+        );
 
-            backend
-                .state
-                .lockfile_cache
-                .get_or_parse(provider.as_ref(), &lockfile_path)
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.lockfile_cache.len(),
-                1,
-                "test premise: the cache must hold the seeded entry"
-            );
+        let file_uri = Uri::from_file_path(&lockfile_path).unwrap();
+        let path_part = file_uri.as_str().strip_prefix("file://").unwrap();
 
-            let file_uri = Uri::from_file_path(&lockfile_path).unwrap();
-            let path_part = file_uri.as_str().strip_prefix("file://").unwrap();
-
-            for prefix in [
-                "untitled:",
-                "https://attacker.example",
-                "file://attacker.example",
-            ] {
-                let uri: Uri = format!("{prefix}{path_part}").parse().unwrap();
-                backend
-                    .did_change_watched_files(DidChangeWatchedFilesParams {
-                        changes: vec![FileEvent {
-                            uri,
-                            typ: FileChangeType::CHANGED,
-                        }],
-                    })
-                    .await;
-                assert_eq!(
-                    backend.state.lockfile_cache.len(),
-                    1,
-                    "a malicious-scheme/host URI ({prefix}) must not invalidate a real cache entry"
-                );
-            }
-
+        for prefix in [
+            "untitled:",
+            "https://attacker.example",
+            "file://attacker.example",
+        ] {
+            let uri: Uri = format!("{prefix}{path_part}").parse().unwrap();
             backend
                 .did_change_watched_files(DidChangeWatchedFilesParams {
                     changes: vec![FileEvent {
-                        uri: file_uri,
+                        uri,
                         typ: FileChangeType::CHANGED,
                     }],
                 })
                 .await;
             assert_eq!(
                 backend.state.lockfile_cache.len(),
-                0,
-                "an ordinary file: URI for the same real path must still invalidate the cache"
+                1,
+                "a malicious-scheme/host URI ({prefix}) must not invalidate a real cache entry"
             );
-        });
+        }
+
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: file_uri,
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+        assert_eq!(
+            backend.state.lockfile_cache.len(),
+            0,
+            "an ordinary file: URI for the same real path must still invalidate the cache"
+        );
     }
 
     /// Issue #590 end-to-end: an on-disk `pnpm-workspace.yaml` change, delivered via
@@ -2934,89 +2923,87 @@ mod tests {
     /// file change does (`Self::handle_lockfile_change`), since catalog resolution is baked
     /// into the parse result itself (see `Self::handle_watched_config_change`'s doc).
     #[cfg(feature = "npm")]
-    #[test]
-    fn test_watched_config_change_reparses_open_document_with_catalog_dependency() {
-        deps_core::test_util::block_on_guarded(async {
-            use tower_lsp_server::ls_types::{
-                FileChangeType, FileEvent, HoverContents, Position, TextDocumentIdentifier,
-                TextDocumentItem, TextDocumentPositionParams,
-            };
+    #[tokio::test]
+    async fn test_watched_config_change_reparses_open_document_with_catalog_dependency() {
+        use tower_lsp_server::ls_types::{
+            FileChangeType, FileEvent, HoverContents, Position, TextDocumentIdentifier,
+            TextDocumentItem, TextDocumentPositionParams,
+        };
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let workspace_path = temp_dir.path().join("pnpm-workspace.yaml");
-            std::fs::write(&workspace_path, "catalog:\n  react: ^17.0.0\n").unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let workspace_path = temp_dir.path().join("pnpm-workspace.yaml");
+        std::fs::write(&workspace_path, "catalog:\n  react: ^17.0.0\n").unwrap();
 
-            let manifest_path = temp_dir.path().join("package.json");
-            let content = r#"{"dependencies": {"react": "catalog:"}}"#;
-            std::fs::write(&manifest_path, content).unwrap();
-            let uri = Uri::from_file_path(&manifest_path).unwrap();
+        let manifest_path = temp_dir.path().join("package.json");
+        let content = r#"{"dependencies": {"react": "catalog:"}}"#;
+        std::fs::write(&manifest_path, content).unwrap();
+        let uri = Uri::from_file_path(&manifest_path).unwrap();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            backend
-                .did_open(DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: uri.clone(),
-                        language_id: "json".to_string(),
-                        version: 1,
-                        text: content.to_string(),
-                    },
-                })
-                .await;
-
-            let hover_params = |uri: Uri| HoverParams {
-                text_document_position_params: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(0, 20), // inside "react"'s name
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "json".to_string(),
+                    version: 1,
+                    text: content.to_string(),
                 },
-                work_done_progress_params: Default::default(),
-            };
+            })
+            .await;
 
-            let hover = backend
-                .hover(hover_params(uri.clone()))
-                .await
-                .unwrap()
-                .expect("hover must fire for a catalog-resolved dependency");
-            let HoverContents::Markup(before) = hover.contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(before.value.contains("^17.0.0"), "{}", before.value);
+        let hover_params = |uri: Uri| HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 20), // inside "react"'s name
+            },
+            work_done_progress_params: Default::default(),
+        };
 
-            // Ensure a distinguishable mtime on filesystems with coarse timestamp resolution
-            // (matches `mtime_cache::tests::forward_mtime_bump_invalidates`).
-            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-            std::fs::write(&workspace_path, "catalog:\n  react: ^18.3.0\n").unwrap();
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&workspace_path)
-                .unwrap()
-                .set_modified(future)
-                .unwrap();
+        let hover = backend
+            .hover(hover_params(uri.clone()))
+            .await
+            .unwrap()
+            .expect("hover must fire for a catalog-resolved dependency");
+        let HoverContents::Markup(before) = hover.contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(before.value.contains("^17.0.0"), "{}", before.value);
 
-            backend
-                .did_change_watched_files(DidChangeWatchedFilesParams {
-                    changes: vec![FileEvent {
-                        uri: Uri::from_file_path(&workspace_path).unwrap(),
-                        typ: FileChangeType::CHANGED,
-                    }],
-                })
-                .await;
+        // Ensure a distinguishable mtime on filesystems with coarse timestamp resolution
+        // (matches `mtime_cache::tests::forward_mtime_bump_invalidates`).
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::write(&workspace_path, "catalog:\n  react: ^18.3.0\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&workspace_path)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
 
-            let hover = backend
-                .hover(hover_params(uri))
-                .await
-                .unwrap()
-                .expect("hover must still fire after reparse");
-            let HoverContents::Markup(after) = hover.contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(
-                after.value.contains("^18.3.0"),
-                "watched config file change did not trigger a reparse of the open document: {}",
-                after.value
-            );
-        });
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Uri::from_file_path(&workspace_path).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+
+        let hover = backend
+            .hover(hover_params(uri))
+            .await
+            .unwrap()
+            .expect("hover must still fire after reparse");
+        let HoverContents::Markup(after) = hover.contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(
+            after.value.contains("^18.3.0"),
+            "watched config file change did not trigger a reparse of the open document: {}",
+            after.value
+        );
     }
 
     /// Issue #1232 end-to-end: a single `.npmrc` `didChangeWatchedFiles` event must reparse
@@ -3033,161 +3020,159 @@ mod tests {
     /// proving both ecosystems' open documents were reparsed from that single event, not just
     /// one.
     #[cfg(all(feature = "npm", feature = "deno"))]
-    #[test]
-    fn test_watched_config_change_reparses_all_matching_ecosystems_1232() {
-        deps_core::test_util::block_on_guarded(async {
-            use tower_lsp_server::ls_types::{
-                FileChangeType, FileEvent, HoverContents, Position, TextDocumentIdentifier,
-                TextDocumentItem, TextDocumentPositionParams,
-            };
+    #[tokio::test]
+    async fn test_watched_config_change_reparses_all_matching_ecosystems_1232() {
+        use tower_lsp_server::ls_types::{
+            FileChangeType, FileEvent, HoverContents, Position, TextDocumentIdentifier,
+            TextDocumentItem, TextDocumentPositionParams,
+        };
 
-            let mut alt_server = mockito::Server::new_async().await;
-            let alt_mock = alt_server
-                .mock("GET", "/@acme-corp/secretpkg")
-                .with_status(200)
-                .with_body(r#"{"versions": {"1.0.0": {}, "2.0.0": {}}}"#)
-                .expect_at_least(1)
-                .create_async()
-                .await;
+        let mut alt_server = mockito::Server::new_async().await;
+        let alt_mock = alt_server
+            .mock("GET", "/@acme-corp/secretpkg")
+            .with_status(200)
+            .with_body(r#"{"versions": {"1.0.0": {}, "2.0.0": {}}}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let npmrc_path = temp_dir.path().join(".npmrc");
-            std::fs::write(&npmrc_path, "@acme-corp:registry=not-a-valid-url\n").unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let npmrc_path = temp_dir.path().join(".npmrc");
+        std::fs::write(&npmrc_path, "@acme-corp:registry=not-a-valid-url\n").unwrap();
 
-            let npm_manifest_path = temp_dir.path().join("package.json");
-            let npm_content = r#"{"dependencies": {"@acme-corp/secretpkg": "^1.0.0"}}"#;
-            std::fs::write(&npm_manifest_path, npm_content).unwrap();
-            let npm_uri = Uri::from_file_path(&npm_manifest_path).unwrap();
+        let npm_manifest_path = temp_dir.path().join("package.json");
+        let npm_content = r#"{"dependencies": {"@acme-corp/secretpkg": "^1.0.0"}}"#;
+        std::fs::write(&npm_manifest_path, npm_content).unwrap();
+        let npm_uri = Uri::from_file_path(&npm_manifest_path).unwrap();
 
-            let deno_manifest_path = temp_dir.path().join("deno.json");
-            let deno_content = r#"{"imports": {"secret": "npm:@acme-corp/secretpkg@^1.0.0"}}"#;
-            std::fs::write(&deno_manifest_path, deno_content).unwrap();
-            let deno_uri = Uri::from_file_path(&deno_manifest_path).unwrap();
+        let deno_manifest_path = temp_dir.path().join("deno.json");
+        let deno_content = r#"{"imports": {"secret": "npm:@acme-corp/secretpkg@^1.0.0"}}"#;
+        std::fs::write(&deno_manifest_path, deno_content).unwrap();
+        let deno_uri = Uri::from_file_path(&deno_manifest_path).unwrap();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            // Workspace-declared registries must be allowed for the `.npmrc` alternate index
-            // (a loopback mockito URL) to be resolved at all.
-            backend
+        // Workspace-declared registries must be allowed for the `.npmrc` alternate index
+        // (a loopback mockito URL) to be resolved at all.
+        backend
             .did_change_configuration(DidChangeConfigurationParams {
                 settings: serde_json::json!({ "registries": { "workspace_registries": "all" } }),
             })
             .await;
 
-            backend
-                .did_open(DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: npm_uri.clone(),
-                        language_id: "json".to_string(),
-                        version: 1,
-                        text: npm_content.to_string(),
-                    },
-                })
-                .await;
-            backend
-                .did_open(DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: deno_uri.clone(),
-                        language_id: "json".to_string(),
-                        version: 1,
-                        text: deno_content.to_string(),
-                    },
-                })
-                .await;
-
-            let hover_params = |uri: Uri, character: u32| HoverParams {
-                text_document_position_params: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(0, character),
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: npm_uri.clone(),
+                    language_id: "json".to_string(),
+                    version: 1,
+                    text: npm_content.to_string(),
                 },
-                work_done_progress_params: Default::default(),
-            };
-            // Character offsets land inside each manifest's `@acme-corp/secretpkg` name range.
-            let npm_before = backend
-                .hover(hover_params(npm_uri.clone(), 25))
-                .await
-                .unwrap()
-                .expect("npm hover must fire");
-            let HoverContents::Markup(npm_before) = npm_before.contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(
-                !npm_before.value.contains("2.0.0"),
-                "npm hover must have no live version data before .npmrc resolves an index: {}",
-                npm_before.value
-            );
+            })
+            .await;
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: deno_uri.clone(),
+                    language_id: "json".to_string(),
+                    version: 1,
+                    text: deno_content.to_string(),
+                },
+            })
+            .await;
 
-            let deno_before = backend
-                .hover(hover_params(deno_uri.clone(), 35))
-                .await
-                .unwrap()
-                .expect("deno hover must fire");
-            let HoverContents::Markup(deno_before) = deno_before.contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(
-                !deno_before.value.contains("2.0.0"),
-                "deno hover must have no live version data before .npmrc resolves an index: {}",
-                deno_before.value
-            );
+        let hover_params = |uri: Uri, character: u32| HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, character),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        // Character offsets land inside each manifest's `@acme-corp/secretpkg` name range.
+        let npm_before = backend
+            .hover(hover_params(npm_uri.clone(), 25))
+            .await
+            .unwrap()
+            .expect("npm hover must fire");
+        let HoverContents::Markup(npm_before) = npm_before.contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(
+            !npm_before.value.contains("2.0.0"),
+            "npm hover must have no live version data before .npmrc resolves an index: {}",
+            npm_before.value
+        );
 
-            // Ensure a distinguishable mtime on filesystems with coarse timestamp resolution
-            // (matches `mtime_cache::tests::forward_mtime_bump_invalidates`).
-            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-            std::fs::write(
-                &npmrc_path,
-                format!("@acme-corp:registry={}\n", alt_server.url()),
-            )
+        let deno_before = backend
+            .hover(hover_params(deno_uri.clone(), 35))
+            .await
+            .unwrap()
+            .expect("deno hover must fire");
+        let HoverContents::Markup(deno_before) = deno_before.contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(
+            !deno_before.value.contains("2.0.0"),
+            "deno hover must have no live version data before .npmrc resolves an index: {}",
+            deno_before.value
+        );
+
+        // Ensure a distinguishable mtime on filesystems with coarse timestamp resolution
+        // (matches `mtime_cache::tests::forward_mtime_bump_invalidates`).
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::write(
+            &npmrc_path,
+            format!("@acme-corp:registry={}\n", alt_server.url()),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&npmrc_path)
+            .unwrap()
+            .set_modified(future)
             .unwrap();
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&npmrc_path)
-                .unwrap()
-                .set_modified(future)
-                .unwrap();
 
-            backend
-                .did_change_watched_files(DidChangeWatchedFilesParams {
-                    changes: vec![FileEvent {
-                        uri: Uri::from_file_path(&npmrc_path).unwrap(),
-                        typ: FileChangeType::CHANGED,
-                    }],
-                })
-                .await;
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Uri::from_file_path(&npmrc_path).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
 
-            let npm_after = backend
-                .hover(hover_params(npm_uri.clone(), 25))
-                .await
-                .unwrap()
-                .expect("npm hover must still fire");
-            let HoverContents::Markup(npm_after) = npm_after.contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(
-                npm_after.value.contains("2.0.0"),
-                "a single .npmrc change did not reparse the open npm document: {}",
-                npm_after.value
-            );
+        let npm_after = backend
+            .hover(hover_params(npm_uri.clone(), 25))
+            .await
+            .unwrap()
+            .expect("npm hover must still fire");
+        let HoverContents::Markup(npm_after) = npm_after.contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(
+            npm_after.value.contains("2.0.0"),
+            "a single .npmrc change did not reparse the open npm document: {}",
+            npm_after.value
+        );
 
-            let deno_after = backend
-                .hover(hover_params(deno_uri.clone(), 35))
-                .await
-                .unwrap()
-                .expect("deno hover must still fire");
-            let HoverContents::Markup(deno_after) = deno_after.contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(
-                deno_after.value.contains("2.0.0"),
-                "a single .npmrc change did not reparse the open deno document \
+        let deno_after = backend
+            .hover(hover_params(deno_uri.clone(), 35))
+            .await
+            .unwrap()
+            .expect("deno hover must still fire");
+        let HoverContents::Markup(deno_after) = deno_after.contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(
+            deno_after.value.contains("2.0.0"),
+            "a single .npmrc change did not reparse the open deno document \
              (issue #1232 regression — for_watched_config must fan out to every matching \
              ecosystem, not just npm): {}",
-                deno_after.value
-            );
+            deno_after.value
+        );
 
-            alt_mock.assert_async().await;
-        });
+        alt_mock.assert_async().await;
     }
 
     /// Issue #1232 S1 regression: a `.npmrc` change that alters registry *routing* only
@@ -3211,147 +3196,143 @@ mod tests {
     /// map is proof the forced refetch actually ran, the same observation technique
     /// `test_rapid_config_changes_coalesce_into_a_union_scope_reparse` already uses.
     #[cfg(feature = "deno")]
-    #[test]
-    fn test_npmrc_routing_only_change_forces_refetch_1232_s1() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::{EcosystemId, PackageVersions};
-            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[tokio::test]
+    async fn test_npmrc_routing_only_change_forces_refetch_1232_s1() {
+        use crate::document::DocumentState;
+        use deps_core::{EcosystemId, PackageVersions};
+        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            let deno_url = deps_core::test_util::test_uri("/test/deno.json");
-            let deno_uri = crate::lsp_types_interop::to_lsp_uri(&deno_url);
-            let deno_ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Deno)
-                .unwrap();
-            let deno_content =
-                r#"{"imports": {"secret": "npm:@acme-corp/secretpkg@^1.0.0"}}"#.to_string();
-            let deno_parse = deno_ecosystem
-                .parse_manifest(&deno_content, &deno_url)
-                .await
-                .unwrap();
-            let mut deno_doc =
-                DocumentState::new_from_parse_result(EcosystemId::Deno, deno_content, deno_parse);
-            deno_doc.set_version(Some(1));
-            // Simulates a document already successfully resolved under the OLD `.npmrc`
-            // routing: the dependency name/version-requirement is identical before and after
-            // the `.npmrc` change fired below, so `DependencyDiff` sees nothing added or
-            // version-changed — the routing-only case `RefetchPolicy::Diff` cannot detect.
-            deno_doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("@acme-corp/secretpkg"),
-                PackageVersions::latest_only("1.0.0"),
-            )]));
-            backend.state.update_document(deno_uri.clone(), deno_doc);
+        let deno_url = deps_core::test_util::test_uri("/test/deno.json");
+        let deno_uri = crate::lsp_types_interop::to_lsp_uri(&deno_url);
+        let deno_ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Deno)
+            .unwrap();
+        let deno_content =
+            r#"{"imports": {"secret": "npm:@acme-corp/secretpkg@^1.0.0"}}"#.to_string();
+        let deno_parse = deno_ecosystem
+            .parse_manifest(&deno_content, &deno_url)
+            .await
+            .unwrap();
+        let mut deno_doc =
+            DocumentState::new_from_parse_result(EcosystemId::Deno, deno_content, deno_parse);
+        deno_doc.set_version(Some(1));
+        // Simulates a document already successfully resolved under the OLD `.npmrc`
+        // routing: the dependency name/version-requirement is identical before and after
+        // the `.npmrc` change fired below, so `DependencyDiff` sees nothing added or
+        // version-changed — the routing-only case `RefetchPolicy::Diff` cannot detect.
+        deno_doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("@acme-corp/secretpkg"),
+            PackageVersions::latest_only("1.0.0"),
+        )]));
+        backend.state.update_document(deno_uri.clone(), deno_doc);
 
-            let npmrc_url = deps_core::test_util::test_uri("/test/.npmrc");
-            backend
-                .did_change_watched_files(DidChangeWatchedFilesParams {
-                    changes: vec![FileEvent {
-                        uri: crate::lsp_types_interop::to_lsp_uri(&npmrc_url),
-                        typ: FileChangeType::CHANGED,
-                    }],
-                })
-                .await;
-
-            // The forced refetch runs on a spawned background task (`spawn_background_task`),
-            // not synchronously inside the awaited `did_change_watched_files` call above, so
-            // polling with a bounded timeout is required rather than a single immediate check.
-            let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if backend
-                        .state
-                        .get_document(&deno_uri)
-                        .is_some_and(|d| d.signals.cached_versions.is_empty())
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+        let npmrc_url = deps_core::test_util::test_uri("/test/.npmrc");
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: crate::lsp_types_interop::to_lsp_uri(&npmrc_url),
+                    typ: FileChangeType::CHANGED,
+                }],
             })
             .await;
 
-            assert!(
-                cleared.is_ok(),
-                "a routing-only `.npmrc` change did not force a refetch: stale cached_versions \
+        // The forced refetch runs on a spawned background task (`spawn_background_task`),
+        // not synchronously inside the awaited `did_change_watched_files` call above, so
+        // polling with a bounded timeout is required rather than a single immediate check.
+        let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if backend
+                    .state
+                    .get_document(&deno_uri)
+                    .is_some_and(|d| d.signals.cached_versions.is_empty())
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            cleared.is_ok(),
+            "a routing-only `.npmrc` change did not force a refetch: stale cached_versions \
              from the old registry survived (RefetchPolicy must be AllDependencies for \
              `.npmrc`, not Diff, since the dependency set itself never changed)"
-            );
-        });
+        );
     }
 
     /// Issue #1793: an `.npmrc` governs its own directory subtree, so one below a manifest
     /// (a non-ancestor) must not reparse it, while one in an ancestor directory must.
     #[cfg(feature = "npm")]
-    #[test]
-    fn test_npmrc_reparses_only_manifests_in_its_subtree_1793() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::{EcosystemId, PackageVersions};
-            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[tokio::test]
+    async fn test_npmrc_reparses_only_manifests_in_its_subtree_1793() {
+        use crate::document::DocumentState;
+        use deps_core::{EcosystemId, PackageVersions};
+        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            let url = deps_core::test_util::test_uri("/test/ws/pkg/package.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(EcosystemId::Npm)
-                .unwrap();
-            let content = r#"{"dependencies": {"@acme-corp/secretpkg": "^1.0.0"}}"#.to_string();
-            let parse = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc = DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse);
-            doc.set_version(Some(1));
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("@acme-corp/secretpkg"),
-                PackageVersions::latest_only("1.0.0"),
-            )]));
-            backend.state.update_document(uri.clone(), doc);
+        let url = deps_core::test_util::test_uri("/test/ws/pkg/package.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .unwrap();
+        let content = r#"{"dependencies": {"@acme-corp/secretpkg": "^1.0.0"}}"#.to_string();
+        let parse = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc = DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse);
+        doc.set_version(Some(1));
+        doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("@acme-corp/secretpkg"),
+            PackageVersions::latest_only("1.0.0"),
+        )]));
+        backend.state.update_document(uri.clone(), doc);
 
-            let fire = |path: &'static str| {
-                let changed =
-                    crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
-                backend.did_change_watched_files(DidChangeWatchedFilesParams {
-                    changes: vec![FileEvent {
-                        uri: changed,
-                        typ: FileChangeType::CHANGED,
-                    }],
-                })
-            };
-            let cached_is_empty = || {
-                backend
-                    .state
-                    .get_document(&uri)
-                    .is_some_and(|d| d.signals.cached_versions.is_empty())
-            };
-
-            fire("/test/ws/pkg/sub/.npmrc").await;
-            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-            assert!(
-                !cached_is_empty(),
-                "an .npmrc below the manifest's directory must not reparse it"
-            );
-
-            fire("/test/ws/.npmrc").await;
-            let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !cached_is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+        let fire = |path: &'static str| {
+            let changed =
+                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
+            backend.did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: changed,
+                    typ: FileChangeType::CHANGED,
+                }],
             })
-            .await;
-            assert!(
-                cleared.is_ok(),
-                "an .npmrc in an ancestor directory must reparse the manifest"
-            );
-        });
+        };
+        let cached_is_empty = || {
+            backend
+                .state
+                .get_document(&uri)
+                .is_some_and(|d| d.signals.cached_versions.is_empty())
+        };
+
+        fire("/test/ws/pkg/sub/.npmrc").await;
+        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+        assert!(
+            !cached_is_empty(),
+            "an .npmrc below the manifest's directory must not reparse it"
+        );
+
+        fire("/test/ws/.npmrc").await;
+        let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !cached_is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            cleared.is_ok(),
+            "an .npmrc in an ancestor directory must reparse the manifest"
+        );
     }
 
     /// Issue #1759: only the project-tier `.swiftpm/configuration/registries.json` is a
@@ -3359,24 +3340,23 @@ mod tests {
     /// A reparse is observed the same way as in `test_npmrc_routing_only_change_forces_refetch_1232_s1`:
     /// swift's config is routing-affecting, so a reparse drops `cached_versions`.
     #[cfg(feature = "swift")]
-    #[test]
-    fn test_swift_registries_json_watch_is_project_tier_only_1759() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::{EcosystemId, PackageVersions};
-            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[tokio::test]
+    async fn test_swift_registries_json_watch_is_project_tier_only_1759() {
+        use crate::document::DocumentState;
+        use deps_core::{EcosystemId, PackageVersions};
+        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            let manifest_url = deps_core::test_util::test_uri("/test/swiftapp/Package.swift");
-            let manifest_uri = crate::lsp_types_interop::to_lsp_uri(&manifest_url);
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(EcosystemId::Swift)
-                .unwrap();
-            let content = r#"// swift-tools-version: 5.9
+        let manifest_url = deps_core::test_util::test_uri("/test/swiftapp/Package.swift");
+        let manifest_uri = crate::lsp_types_interop::to_lsp_uri(&manifest_url);
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(EcosystemId::Swift)
+            .unwrap();
+        let content = r#"// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(
     name: "App",
@@ -3385,56 +3365,54 @@ let package = Package(
     ]
 )
 "#
-            .to_string();
-            let parse = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &manifest_url)
-                .await
-                .unwrap();
-            let mut doc = DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse);
-            doc.set_version(Some(1));
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("acme/pkg"),
-                PackageVersions::latest_only("1.0.0"),
-            )]));
-            backend.state.update_document(manifest_uri.clone(), doc);
+        .to_string();
+        let parse = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &manifest_url)
+            .await
+            .unwrap();
+        let mut doc = DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse);
+        doc.set_version(Some(1));
+        doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("acme/pkg"),
+            PackageVersions::latest_only("1.0.0"),
+        )]));
+        backend.state.update_document(manifest_uri.clone(), doc);
 
-            let fire = |path: &'static str| {
-                let uri =
-                    crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
-                backend.did_change_watched_files(DidChangeWatchedFilesParams {
-                    changes: vec![FileEvent {
-                        uri,
-                        typ: FileChangeType::CHANGED,
-                    }],
-                })
-            };
-            let cached_is_empty = || {
-                backend
-                    .state
-                    .get_document(&manifest_uri)
-                    .is_some_and(|d| d.signals.cached_versions.is_empty())
-            };
-
-            fire("/test/swiftapp/docs/registries.json").await;
-            // Four times the reparse debounce: a wrongly-triggered reparse would have landed by now.
-            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-            assert!(
-                !cached_is_empty(),
-                "an unrelated registries.json must not trigger a reparse"
-            );
-
-            fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
-            let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !cached_is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+        let fire = |path: &'static str| {
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
+            backend.did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri,
+                    typ: FileChangeType::CHANGED,
+                }],
             })
-            .await;
-            assert!(
-                cleared.is_ok(),
-                "the project-tier registries.json change must force a refetch"
-            );
-        });
+        };
+        let cached_is_empty = || {
+            backend
+                .state
+                .get_document(&manifest_uri)
+                .is_some_and(|d| d.signals.cached_versions.is_empty())
+        };
+
+        fire("/test/swiftapp/docs/registries.json").await;
+        // Four times the reparse debounce: a wrongly-triggered reparse would have landed by now.
+        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+        assert!(
+            !cached_is_empty(),
+            "an unrelated registries.json must not trigger a reparse"
+        );
+
+        fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
+        let cleared = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !cached_is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            cleared.is_ok(),
+            "the project-tier registries.json change must force a refetch"
+        );
     }
 
     /// Issue #1793: a nested package's project-tier `registries.json` governs only that
@@ -3442,21 +3420,20 @@ let package = Package(
     /// package alone, while the root-level one reparses the root (and not the nested package,
     /// whose own project tier has no ancestor walk).
     #[cfg(feature = "swift")]
-    #[test]
-    fn test_swift_nested_registries_json_reparses_only_its_own_package_1793() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::{EcosystemId, PackageVersions};
-            use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
+    #[tokio::test]
+    async fn test_swift_nested_registries_json_reparses_only_its_own_package_1793() {
+        use crate::document::DocumentState;
+        use deps_core::{EcosystemId, PackageVersions};
+        use tower_lsp_server::ls_types::{FileChangeType, FileEvent};
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(EcosystemId::Swift)
-                .unwrap();
-            let content = r#"// swift-tools-version: 5.9
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(EcosystemId::Swift)
+            .unwrap();
+        let content = r#"// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(
     name: "App",
@@ -3465,89 +3442,84 @@ let package = Package(
     ]
 )
 "#
-            .to_string();
+        .to_string();
 
-            let open = async |path: &str| {
-                let url = deps_core::test_util::test_uri(path);
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let parse = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .unwrap();
-                let mut doc = DocumentState::new_from_parse_result(
-                    EcosystemId::Swift,
-                    content.clone(),
-                    parse,
-                );
-                doc.set_version(Some(1));
-                doc.update_cached_versions(HashMap::from([(
-                    NormalizedName::for_test("acme/pkg"),
-                    PackageVersions::latest_only("1.0.0"),
-                )]));
-                backend.state.update_document(uri.clone(), doc);
-                uri
-            };
-            let root = open("/test/swiftapp/Package.swift").await;
-            let nested = open("/test/swiftapp/other/Package.swift").await;
+        let open = async |path: &str| {
+            let url = deps_core::test_util::test_uri(path);
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let parse = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc =
+                DocumentState::new_from_parse_result(EcosystemId::Swift, content.clone(), parse);
+            doc.set_version(Some(1));
+            doc.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("acme/pkg"),
+                PackageVersions::latest_only("1.0.0"),
+            )]));
+            backend.state.update_document(uri.clone(), doc);
+            uri
+        };
+        let root = open("/test/swiftapp/Package.swift").await;
+        let nested = open("/test/swiftapp/other/Package.swift").await;
 
-            let fire = |path: &'static str| {
-                let uri =
-                    crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
-                backend.did_change_watched_files(DidChangeWatchedFilesParams {
-                    changes: vec![FileEvent {
-                        uri,
-                        typ: FileChangeType::CHANGED,
-                    }],
+        let fire = |path: &'static str| {
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(path));
+            backend.did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri,
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+        };
+        let cached_is_empty = |uri: &Uri| {
+            backend
+                .state
+                .get_document(uri)
+                .is_some_and(|d| d.signals.cached_versions.is_empty())
+        };
+        let wait_cleared = |uri: &Uri| {
+            let uri = uri.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !cached_is_empty(&uri) {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
                 })
-            };
-            let cached_is_empty = |uri: &Uri| {
-                backend
-                    .state
-                    .get_document(uri)
-                    .is_some_and(|d| d.signals.cached_versions.is_empty())
-            };
-            let wait_cleared = |uri: &Uri| {
-                let uri = uri.clone();
-                async move {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        while !cached_is_empty(&uri) {
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        }
-                    })
-                    .await
-                }
-            };
+                .await
+            }
+        };
 
-            fire("/test/swiftapp/other/.swiftpm/configuration/registries.json").await;
-            assert!(
-                wait_cleared(&nested).await.is_ok(),
-                "the nested package must be reparsed by its own registries.json"
-            );
-            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-            assert!(
-                !cached_is_empty(&root),
-                "the root package must not be reparsed by a nested package's registries.json"
-            );
+        fire("/test/swiftapp/other/.swiftpm/configuration/registries.json").await;
+        assert!(
+            wait_cleared(&nested).await.is_ok(),
+            "the nested package must be reparsed by its own registries.json"
+        );
+        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+        assert!(
+            !cached_is_empty(&root),
+            "the root package must not be reparsed by a nested package's registries.json"
+        );
 
-            backend.state.update_document(nested.clone(), {
-                let mut doc = backend.state.get_document_clone(&nested).unwrap();
-                doc.update_cached_versions(HashMap::from([(
-                    NormalizedName::for_test("acme/pkg"),
-                    PackageVersions::latest_only("1.0.0"),
-                )]));
-                doc
-            });
-            fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
-            assert!(
-                wait_cleared(&root).await.is_ok(),
-                "the root package must be reparsed by the root registries.json"
-            );
-            tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
-            assert!(
-                !cached_is_empty(&nested),
-                "the root registries.json must not reparse the nested package"
-            );
+        backend.state.update_document(nested.clone(), {
+            let mut doc = backend.state.get_document_clone(&nested).unwrap();
+            doc.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("acme/pkg"),
+                PackageVersions::latest_only("1.0.0"),
+            )]));
+            doc
         });
+        fire("/test/swiftapp/.swiftpm/configuration/registries.json").await;
+        assert!(
+            wait_cleared(&root).await.is_ok(),
+            "the root package must be reparsed by the root registries.json"
+        );
+        tokio::time::sleep(crate::document::reparse::RECONFIGURE_DEBOUNCE * 4).await;
+        assert!(
+            !cached_is_empty(&nested),
+            "the root registries.json must not reparse the nested package"
+        );
     }
 
     /// Cross-handler dedup regression (issue #1086, US-001/FR-004): a client opening a
@@ -3565,78 +3537,76 @@ let package = Package(
     /// the canonicalization mechanism under test, which the cross-platform
     /// `lsp_types_interop` round-trip tests already cover on Windows.
     #[cfg(feature = "cargo")]
-    #[test]
+    #[tokio::test]
     #[cfg(not(windows))]
-    fn test_differently_spelled_uris_resolve_the_same_document() {
-        deps_core::test_util::block_on_guarded(async {
-            use tower_lsp_server::ls_types::{
-                HoverContents, Position, TextDocumentIdentifier, TextDocumentItem,
-                TextDocumentPositionParams,
-            };
+    async fn test_differently_spelled_uris_resolve_the_same_document() {
+        use tower_lsp_server::ls_types::{
+            HoverContents, Position, TextDocumentIdentifier, TextDocumentItem,
+            TextDocumentPositionParams,
+        };
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let manifest_path = temp_dir.path().join("Cargo.toml");
-            let content = "[dependencies]\nserde = \"1.0.0\"\n";
-            std::fs::write(&manifest_path, content).unwrap();
-            let path_str = manifest_path.to_str().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let manifest_path = temp_dir.path().join("Cargo.toml");
+        let content = "[dependencies]\nserde = \"1.0.0\"\n";
+        std::fs::write(&manifest_path, content).unwrap();
+        let path_str = manifest_path.to_str().unwrap();
 
-            let open_uri: Uri = format!("file://localhost{path_str}").parse().unwrap();
-            let hover_uri: Uri = format!("FILE://{path_str}").parse().unwrap();
-            let canonical = crate::lsp_types_interop::canonicalize_uri(&open_uri);
-            assert_eq!(
-                canonical,
-                crate::lsp_types_interop::canonicalize_uri(&hover_uri),
-                "test premise: both raw spellings must canonicalize to the same Uri"
-            );
-            assert_ne!(
-                open_uri, hover_uri,
-                "test premise: the two spellings must differ"
-            );
+        let open_uri: Uri = format!("file://localhost{path_str}").parse().unwrap();
+        let hover_uri: Uri = format!("FILE://{path_str}").parse().unwrap();
+        let canonical = crate::lsp_types_interop::canonicalize_uri(&open_uri);
+        assert_eq!(
+            canonical,
+            crate::lsp_types_interop::canonicalize_uri(&hover_uri),
+            "test premise: both raw spellings must canonicalize to the same Uri"
+        );
+        assert_ne!(
+            open_uri, hover_uri,
+            "test premise: the two spellings must differ"
+        );
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            backend
-                .did_open(DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: open_uri,
-                        language_id: "toml".to_string(),
-                        version: 1,
-                        text: content.to_string(),
-                    },
-                })
-                .await;
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "did_open must store exactly one document, keyed by the canonical Uri"
-            );
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: open_uri,
+                    language_id: "toml".to_string(),
+                    version: 1,
+                    text: content.to_string(),
+                },
+            })
+            .await;
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "did_open must store exactly one document, keyed by the canonical Uri"
+        );
 
-            let hover = backend
-                .hover(HoverParams {
-                    text_document_position_params: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri: hover_uri },
-                        position: Position::new(1, 9), // inside "serde"'s name
-                    },
-                    work_done_progress_params: Default::default(),
-                })
-                .await
-                .unwrap();
-            assert!(
-                hover.is_some(),
-                "hover under a different non-canonical spelling must resolve the document \
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: hover_uri },
+                    position: Position::new(1, 9), // inside "serde"'s name
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            hover.is_some(),
+            "hover under a different non-canonical spelling must resolve the document \
              opened under the first spelling, not miss it as an unknown document"
-            );
-            let HoverContents::Markup(content) = hover.unwrap().contents else {
-                panic!("expected markup hover contents");
-            };
-            assert!(content.value.contains("serde"), "{}", content.value);
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "the hover request must not have created a second document entry"
-            );
-        });
+        );
+        let HoverContents::Markup(content) = hover.unwrap().contents else {
+            panic!("expected markup hover contents");
+        };
+        assert!(content.value.contains("serde"), "{}", content.value);
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "the hover request must not have created a second document entry"
+        );
     }
 
     /// Chokepoint-enforcement regression (issue #1086, US-002, critic S2): proves the
@@ -3671,170 +3641,168 @@ let package = Package(
     /// the URI's spelling — a fixture-portability limit, not a difference in the
     /// canonicalization mechanism under test.
     #[cfg(feature = "cargo")]
-    #[test]
+    #[tokio::test]
     #[cfg(not(windows))]
-    fn test_canonicalize_uri_chokepoint_covers_every_document_reading_entry_point() {
-        deps_core::test_util::block_on_guarded(async {
-            use tower_lsp_server::ls_types::{
-                Position, TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
-            };
+    async fn test_canonicalize_uri_chokepoint_covers_every_document_reading_entry_point() {
+        use tower_lsp_server::ls_types::{
+            Position, TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
+        };
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let manifest_path = temp_dir.path().join("Cargo.toml");
-            let content = "[dependencies]\nserde = \"1.0.0\"\n";
-            std::fs::write(&manifest_path, content).unwrap();
-            let path_str = manifest_path.to_str().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let manifest_path = temp_dir.path().join("Cargo.toml");
+        let content = "[dependencies]\nserde = \"1.0.0\"\n";
+        std::fs::write(&manifest_path, content).unwrap();
+        let path_str = manifest_path.to_str().unwrap();
 
-            let open_uri: Uri = format!("file://localhost{path_str}").parse().unwrap();
-            let other_spelling: Uri = format!("FILE://{path_str}").parse().unwrap();
-            let canonical = crate::lsp_types_interop::canonicalize_uri(&open_uri);
-            assert_eq!(
-                canonical,
-                crate::lsp_types_interop::canonicalize_uri(&other_spelling),
-                "test premise: both raw spellings must canonicalize to the same Uri"
-            );
-            assert_ne!(
-                open_uri, other_spelling,
-                "test premise: the two spellings must differ"
-            );
+        let open_uri: Uri = format!("file://localhost{path_str}").parse().unwrap();
+        let other_spelling: Uri = format!("FILE://{path_str}").parse().unwrap();
+        let canonical = crate::lsp_types_interop::canonicalize_uri(&open_uri);
+        assert_eq!(
+            canonical,
+            crate::lsp_types_interop::canonicalize_uri(&other_spelling),
+            "test premise: both raw spellings must canonicalize to the same Uri"
+        );
+        assert_ne!(
+            open_uri, other_spelling,
+            "test premise: the two spellings must differ"
+        );
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            backend
-                .did_open(DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: open_uri,
-                        language_id: "toml".to_string(),
-                        version: 1,
-                        text: content.to_string(),
-                    },
-                })
-                .await;
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "test premise: did_open stored one document"
-            );
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: open_uri,
+                    language_id: "toml".to_string(),
+                    version: 1,
+                    text: content.to_string(),
+                },
+            })
+            .await;
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "test premise: did_open stored one document"
+        );
 
-            backend
-                .code_action(CodeActionParams {
+        backend
+            .code_action(CodeActionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: other_spelling.clone(),
+                },
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                context: Default::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "code_action must resolve the existing document, not cold-start a second one"
+        );
+
+        backend
+            .code_lens(CodeLensParams {
+                text_document: TextDocumentIdentifier {
+                    uri: other_spelling.clone(),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "code_lens must resolve the existing document, not cold-start a second one"
+        );
+
+        backend
+            .completion(CompletionParams {
+                text_document_position: TextDocumentPositionParams {
                     text_document: TextDocumentIdentifier {
                         uri: other_spelling.clone(),
                     },
-                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                    context: Default::default(),
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "code_action must resolve the existing document, not cold-start a second one"
-            );
+                    position: Position::new(1, 9), // inside "serde"'s name
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "completion must resolve the existing document, not cold-start a second one"
+        );
 
-            backend
-                .code_lens(CodeLensParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: other_spelling.clone(),
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "code_lens must resolve the existing document, not cold-start a second one"
-            );
+        backend
+            .inlay_hint(InlayHintParams {
+                text_document: TextDocumentIdentifier {
+                    uri: other_spelling.clone(),
+                },
+                work_done_progress_params: Default::default(),
+                range: Range::new(Position::new(0, 0), Position::new(100, 0)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "inlay_hint must resolve the existing document, not cold-start a second one"
+        );
 
-            backend
-                .completion(CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier {
-                            uri: other_spelling.clone(),
-                        },
-                        position: Position::new(1, 9), // inside "serde"'s name
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "completion must resolve the existing document, not cold-start a second one"
-            );
+        backend
+            .document_link(DocumentLinkParams {
+                text_document: TextDocumentIdentifier {
+                    uri: other_spelling.clone(),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "document_link must resolve the existing document, not cold-start a second one"
+        );
 
-            backend
-                .inlay_hint(InlayHintParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: other_spelling.clone(),
-                    },
-                    work_done_progress_params: Default::default(),
-                    range: Range::new(Position::new(0, 0), Position::new(100, 0)),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "inlay_hint must resolve the existing document, not cold-start a second one"
-            );
+        backend
+            .diagnostic(DocumentDiagnosticParams {
+                text_document: TextDocumentIdentifier {
+                    uri: other_spelling.clone(),
+                },
+                identifier: None,
+                previous_result_id: None,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.state.document_count(),
+            1,
+            "diagnostic must resolve the existing document, not cold-start a second one"
+        );
 
-            backend
-                .document_link(DocumentLinkParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: other_spelling.clone(),
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "document_link must resolve the existing document, not cold-start a second one"
-            );
-
-            backend
-                .diagnostic(DocumentDiagnosticParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: other_spelling.clone(),
-                    },
-                    identifier: None,
-                    previous_result_id: None,
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                backend.state.document_count(),
-                1,
-                "diagnostic must resolve the existing document, not cold-start a second one"
-            );
-
-            backend
-                .did_close(DidCloseTextDocumentParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: other_spelling,
-                    },
-                })
-                .await;
-            assert_eq!(
-                backend.state.document_count(),
-                0,
-                "did_close under a different non-canonical spelling must remove the document \
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: other_spelling,
+                },
+            })
+            .await;
+        assert_eq!(
+            backend.state.document_count(),
+            0,
+            "did_close under a different non-canonical spelling must remove the document \
              opened under the first spelling, not leave it behind under a mismatched key"
-            );
-        });
+        );
     }
 
     /// Issue #636 impl-critic M1/N2: `handle_lockfile_change`'s diagnostics-refresh loop must
@@ -3843,171 +3811,165 @@ let package = Package(
     /// different ceiling. Uses `DocumentState::loading_started_at`'s public field to simulate
     /// elapsed loading time instead of a real 140s sleep.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_handle_lockfile_change_computes_ceiling_per_uri() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::EcosystemId;
-            use std::time::{Duration, Instant};
+    #[tokio::test]
+    async fn test_handle_lockfile_change_computes_ceiling_per_uri() {
+        use crate::document::DocumentState;
+        use deps_core::EcosystemId;
+        use std::time::{Duration, Instant};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            std::fs::write(
-                &lockfile_path,
-                "# This file is automatically @generated by Cargo.\nversion = 3\n",
-            )
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        std::fs::write(
+            &lockfile_path,
+            "# This file is automatically @generated by Cargo.\nversion = 3\n",
+        )
+        .unwrap();
+
+        let small_dir = temp_dir.path().join("small");
+        std::fs::create_dir(&small_dir).unwrap();
+        let small_manifest_path = small_dir.join("Cargo.toml");
+        let small_uri = Uri::from_file_path(&small_manifest_path).unwrap();
+        let small_content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+
+        let large_dir = temp_dir.path().join("large");
+        std::fs::create_dir(&large_dir).unwrap();
+        let large_manifest_path = large_dir.join("Cargo.toml");
+        let large_uri = Uri::from_file_path(&large_manifest_path).unwrap();
+        // 15 dependencies at the config below (C=1, T=5s) yields ceil(15/1)*2*5s = 150s —
+        // past the 120s floor, unlike the small manifest's ceil(1/1)*2*5s = 10s (floored to
+        // 120s) — so the two documents must diverge under the same 140s elapsed duration.
+        let mut large_content = "[dependencies]\n".to_string();
+        for i in 0..15 {
+            use std::fmt::Write as _;
+            writeln!(large_content, "dep{i} = \"1.0\"").unwrap();
+        }
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        {
+            let mut config = backend.config.write().await;
+            config.policy.cache.fetch_timeout = FetchTimeout::constant::<5>();
+            config.policy.cache.max_concurrent_fetches = FetchConcurrency::constant::<1>();
+        }
+
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
             .unwrap();
-
-            let small_dir = temp_dir.path().join("small");
-            std::fs::create_dir(&small_dir).unwrap();
-            let small_manifest_path = small_dir.join("Cargo.toml");
-            let small_uri = Uri::from_file_path(&small_manifest_path).unwrap();
-            let small_content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-
-            let large_dir = temp_dir.path().join("large");
-            std::fs::create_dir(&large_dir).unwrap();
-            let large_manifest_path = large_dir.join("Cargo.toml");
-            let large_uri = Uri::from_file_path(&large_manifest_path).unwrap();
-            // 15 dependencies at the config below (C=1, T=5s) yields ceil(15/1)*2*5s = 150s —
-            // past the 120s floor, unlike the small manifest's ceil(1/1)*2*5s = 10s (floored to
-            // 120s) — so the two documents must diverge under the same 140s elapsed duration.
-            let mut large_content = "[dependencies]\n".to_string();
-            for i in 0..15 {
-                use std::fmt::Write as _;
-                writeln!(large_content, "dep{i} = \"1.0\"").unwrap();
-            }
-
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            {
-                let mut config = backend.config.write().await;
-                config.policy.cache.fetch_timeout = FetchTimeout::constant::<5>();
-                config.policy.cache.max_concurrent_fetches = FetchConcurrency::constant::<1>();
-            }
-
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
+        for (uri, content) in [(&small_uri, &small_content), (&large_uri, &large_content)] {
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(uri).unwrap(),
+                )
+                .await
                 .unwrap();
-            for (uri, content) in [(&small_uri, &small_content), (&large_uri, &large_content)] {
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        content,
-                        &crate::lsp_types_interop::from_lsp_uri(uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.clone(),
-                    parse_result,
-                );
-                // Simulate 140s of elapsed loading time without a real sleep: past the small
-                // manifest's 120s (floored) ceiling, but short of the large manifest's 150s one.
-                doc_state.set_loading_since(
-                    Instant::now()
-                        .checked_sub(Duration::from_secs(140))
-                        .unwrap(),
-                );
-                backend.state.update_document(uri.clone(), doc_state);
-            }
-
-            backend
-                .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
-                .await;
-
-            assert_eq!(
-                backend
-                    .state
-                    .get_document(&small_uri)
-                    .unwrap()
-                    .loading_state(),
-                deps_core::LoadingState::Failed,
-                "the 1-dependency document's 120s (floored) ceiling should have been exceeded \
-             by 140s of elapsed loading time"
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.clone(),
+                parse_result,
             );
-            assert_eq!(
-                backend
-                    .state
-                    .get_document(&large_uri)
-                    .unwrap()
-                    .loading_state(),
-                deps_core::LoadingState::Loading,
-                "the 15-dependency document's 150s ceiling should NOT yet be exceeded by 140s \
+            // Simulate 140s of elapsed loading time without a real sleep: past the small
+            // manifest's 120s (floored) ceiling, but short of the large manifest's 150s one.
+            doc_state.set_loading_since(
+                Instant::now()
+                    .checked_sub(Duration::from_secs(140))
+                    .unwrap(),
+            );
+            backend.state.update_document(uri.clone(), doc_state);
+        }
+
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
+            .await;
+
+        assert_eq!(
+            backend
+                .state
+                .get_document(&small_uri)
+                .unwrap()
+                .loading_state(),
+            deps_core::LoadingState::Failed,
+            "the 1-dependency document's 120s (floored) ceiling should have been exceeded \
+             by 140s of elapsed loading time"
+        );
+        assert_eq!(
+            backend
+                .state
+                .get_document(&large_uri)
+                .unwrap()
+                .loading_state(),
+            deps_core::LoadingState::Loading,
+            "the 15-dependency document's 150s ceiling should NOT yet be exceeded by 140s \
              of elapsed loading time — if the ceiling were computed once outside the loop \
              (reusing whichever document's dependency count ran first) both documents would \
              reach the same verdict instead of diverging"
-            );
-        });
+        );
     }
 
     /// #2034: a change to `buildscript-gradle.lockfile` (the companion of the located
     /// `gradle.lockfile`) must refresh the open build script, reloading its own located file.
     #[cfg(feature = "gradle")]
-    #[test]
-    fn test_handle_lockfile_change_refreshes_document_on_companion_change() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::EcosystemId;
+    #[tokio::test]
+    async fn test_handle_lockfile_change_refreshes_document_on_companion_change() {
+        use crate::document::DocumentState;
+        use deps_core::EcosystemId;
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                temp_dir.path().join("gradle.lockfile"),
-                "org.slf4j:slf4j-api:2.0.9=runtimeClasspath\n",
-            )
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp_dir.path().join("gradle.lockfile"),
+            "org.slf4j:slf4j-api:2.0.9=runtimeClasspath\n",
+        )
+        .unwrap();
+        let buildscript_lock = temp_dir.path().join("buildscript-gradle.lockfile");
+        std::fs::write(&buildscript_lock, "com.example:plugin:1.2.3=classpath\n").unwrap();
+
+        let manifest = "buildscript {\n    dependencies {\n        classpath(\"com.example:plugin:1.2.3\")\n    }\n}\n";
+        let uri = Uri::from_file_path(temp_dir.path().join("build.gradle.kts")).unwrap();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend
+            .config
+            .write()
+            .await
+            .policy
+            .diagnostics
+            .vulnerabilities_enabled = false;
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(EcosystemId::Gradle)
             .unwrap();
-            let buildscript_lock = temp_dir.path().join("buildscript-gradle.lockfile");
-            std::fs::write(&buildscript_lock, "com.example:plugin:1.2.3=classpath\n").unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                manifest,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        backend.state.update_document(
+            uri.clone(),
+            DocumentState::new_from_parse_result(
+                EcosystemId::Gradle,
+                manifest.to_string(),
+                parse_result,
+            ),
+        );
 
-            let manifest = "buildscript {\n    dependencies {\n        classpath(\"com.example:plugin:1.2.3\")\n    }\n}\n";
-            let uri = Uri::from_file_path(temp_dir.path().join("build.gradle.kts")).unwrap();
+        backend.state.lockfile_cache.invalidate(&buildscript_lock);
+        backend
+            .handle_lockfile_change(&buildscript_lock, EcosystemId::Gradle)
+            .await;
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            backend
-                .config
-                .write()
-                .await
-                .policy
-                .diagnostics
-                .vulnerabilities_enabled = false;
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(EcosystemId::Gradle)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    manifest,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            backend.state.update_document(
-                uri.clone(),
-                DocumentState::new_from_parse_result(
-                    EcosystemId::Gradle,
-                    manifest.to_string(),
-                    parse_result,
-                ),
-            );
-
-            backend.state.lockfile_cache.invalidate(&buildscript_lock);
-            backend
-                .handle_lockfile_change(&buildscript_lock, EcosystemId::Gradle)
-                .await;
-
-            let doc = backend.state.get_document(&uri).unwrap();
-            let candidates = doc
-                .signals
-                .resolved_version_candidates
-                .get(&deps_core::NormalizedName::for_test("com.example:plugin"))
-                .expect(
-                    "the classpath dependency's candidates are loaded from the companion change",
-                );
-            assert!(candidates.has_scope(deps_core::LockScope::BuildScript));
-        });
+        let doc = backend.state.get_document(&uri).unwrap();
+        let candidates = doc
+            .signals
+            .resolved_version_candidates
+            .get(&deps_core::NormalizedName::for_test("com.example:plugin"))
+            .expect("the classpath dependency's candidates are loaded from the companion change");
+        assert!(candidates.has_scope(deps_core::LockScope::BuildScript));
     }
 
     /// Regression coverage for issue #1395: `handle_lockfile_change` must re-run the OSV
@@ -4020,62 +3982,61 @@ let package = Package(
     /// `deps-core`'s own `osv` module, not `pub`, so it isn't visible even from
     /// `deps-core`'s other modules under `cfg(test)`, let alone from `deps-lsp`).
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_handle_lockfile_change_rescans_only_affected_document_without_network() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::EcosystemId;
-            use deps_core::osv::{ScanOutcome, SkipReason};
+    #[tokio::test]
+    async fn test_handle_lockfile_change_rescans_only_affected_document_without_network() {
+        use crate::document::DocumentState;
+        use deps_core::EcosystemId;
+        use deps_core::osv::{ScanOutcome, SkipReason};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            std::fs::write(
-                &lockfile_path,
-                "# This file is automatically @generated by Cargo.\nversion = 3\n",
-            )
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        std::fs::write(
+            &lockfile_path,
+            "# This file is automatically @generated by Cargo.\nversion = 3\n",
+        )
+        .unwrap();
+
+        // `alpha-dep`'s resolved version will change on reload below; `beta-dep`'s will not.
+        let alpha_dir = temp_dir.path().join("alpha");
+        std::fs::create_dir(&alpha_dir).unwrap();
+        let alpha_uri = Uri::from_file_path(alpha_dir.join("Cargo.toml")).unwrap();
+        let alpha_content =
+            "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
+                .to_string();
+
+        let beta_dir = temp_dir.path().join("beta");
+        std::fs::create_dir(&beta_dir).unwrap();
+        let beta_uri = Uri::from_file_path(beta_dir.join("Cargo.toml")).unwrap();
+        let beta_content =
+            "[dependencies]\nbeta-dep = { git = \"https://github.com/example/beta-dep\" }\n"
+                .to_string();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
             .unwrap();
-
-            // `alpha-dep`'s resolved version will change on reload below; `beta-dep`'s will not.
-            let alpha_dir = temp_dir.path().join("alpha");
-            std::fs::create_dir(&alpha_dir).unwrap();
-            let alpha_uri = Uri::from_file_path(alpha_dir.join("Cargo.toml")).unwrap();
-            let alpha_content =
-                "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
-                    .to_string();
-
-            let beta_dir = temp_dir.path().join("beta");
-            std::fs::create_dir(&beta_dir).unwrap();
-            let beta_uri = Uri::from_file_path(beta_dir.join("Cargo.toml")).unwrap();
-            let beta_content =
-                "[dependencies]\nbeta-dep = { git = \"https://github.com/example/beta-dep\" }\n"
-                    .to_string();
-
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
+        for (uri, content) in [(&alpha_uri, &alpha_content), (&beta_uri, &beta_content)] {
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(uri).unwrap(),
+                )
+                .await
                 .unwrap();
-            for (uri, content) in [(&alpha_uri, &alpha_content), (&beta_uri, &beta_content)] {
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        content,
-                        &crate::lsp_types_interop::from_lsp_uri(uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.clone(),
-                    parse_result,
-                );
-                backend.state.update_document(uri.clone(), doc_state);
-            }
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.clone(),
+                parse_result,
+            );
+            backend.state.update_document(uri.clone(), doc_state);
+        }
 
-            // Only `alpha-dep` gains a resolved version.
-            std::fs::write(
+        // Only `alpha-dep` gains a resolved version.
+        std::fs::write(
             &lockfile_path,
             "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
              [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
@@ -4083,46 +4044,45 @@ let package = Package(
         )
         .unwrap();
 
-            backend
-                .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
-                .await;
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
+            .await;
 
-            // The rescan now runs in a detached background task (issue #1395 critic S2), off
-            // the `handle_lockfile_change` future itself, so its commit must be polled for
-            // rather than assumed complete the instant the call above returns.
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if backend.state.get_document(&alpha_uri).is_some_and(|d| {
-                        d.signals
-                            .vulnerabilities
-                            .contains_key(&deps_core::test_util::vuln_key("alpha-dep"))
-                    }) {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // The rescan now runs in a detached background task (issue #1395 critic S2), off
+        // the `handle_lockfile_change` future itself, so its commit must be polled for
+        // rather than assumed complete the instant the call above returns.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if backend.state.get_document(&alpha_uri).is_some_and(|d| {
+                    d.signals
+                        .vulnerabilities
+                        .contains_key(&deps_core::test_util::vuln_key("alpha-dep"))
+                }) {
+                    return;
                 }
-            })
-            .await
-            .expect("rescan background task did not commit within 5s");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("rescan background task did not commit within 5s");
 
-            let alpha_doc = backend.state.get_document(&alpha_uri).unwrap();
-            assert_matches!(
-                alpha_doc
-                    .signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("alpha-dep")),
-                Some(ScanOutcome::Skipped(SkipReason::NonRegistrySource)),
-                "alpha-dep's newly-resolved version must trigger a rescan, which commits its \
+        let alpha_doc = backend.state.get_document(&alpha_uri).unwrap();
+        assert_matches!(
+            alpha_doc
+                .signals
+                .vulnerabilities
+                .get(&deps_core::test_util::vuln_key("alpha-dep")),
+            Some(ScanOutcome::Skipped(SkipReason::NonRegistrySource)),
+            "alpha-dep's newly-resolved version must trigger a rescan, which commits its \
              (network-free) NonRegistrySource skip outcome"
-            );
+        );
 
-            let beta_doc = backend.state.get_document(&beta_uri).unwrap();
-            assert!(
-                beta_doc.signals.vulnerabilities.is_empty(),
-                "beta-dep's own resolved version was unaffected by the lock file change, so its \
+        let beta_doc = backend.state.get_document(&beta_uri).unwrap();
+        assert!(
+            beta_doc.signals.vulnerabilities.is_empty(),
+            "beta-dep's own resolved version was unaffected by the lock file change, so its \
              document must not have been rescanned"
-            );
-        });
+        );
     }
 
     /// Regression guard for issue #1395: when a lock-file-only reload doesn't change any of
@@ -4134,16 +4094,15 @@ let package = Package(
     /// unrelated, concurrently in-flight manifest-edit-triggered scan's staleness guard
     /// with nothing left to re-trigger a fresh commit under the new generation.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_handle_lockfile_change_skips_osv_rescan_when_resolved_versions_unchanged() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
-            use deps_core::{ConcreteVersion, EcosystemId};
+    #[tokio::test]
+    async fn test_handle_lockfile_change_skips_osv_rescan_when_resolved_versions_unchanged() {
+        use crate::document::DocumentState;
+        use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
+        use deps_core::{ConcreteVersion, EcosystemId};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            std::fs::write(
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        std::fs::write(
             &lockfile_path,
             "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
              [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
@@ -4151,68 +4110,64 @@ let package = Package(
         )
         .unwrap();
 
-            let manifest_dir = temp_dir.path().join("crate");
-            std::fs::create_dir(&manifest_dir).unwrap();
-            let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
-            let content =
-                "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
-                    .to_string();
+        let manifest_dir = temp_dir.path().join("crate");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
+        let content =
+            "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
+                .to_string();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Cargo,
-                content.clone(),
-                parse_result,
-            );
-            // Already resolved, matching the lock file above — the reload is a no-op for this name.
-            doc_state.signals.resolved_versions.insert(
-                NormalizedName::for_test("alpha-dep"),
-                ConcreteVersion::from("0.1.0"),
-            );
-            // Deliberately WRONG: if the rescan incorrectly ran, phase B would overwrite this
-            // with the correct `NonRegistrySource` outcome.
-            let mut stale = VulnerabilityMap::new();
-            stale.insert(
-                deps_core::test_util::vuln_key("alpha-dep"),
-                ScanOutcome::Skipped(SkipReason::UnmappableName),
-            );
-            doc_state.update_vulnerabilities(stale);
-            let generation_before = doc_state.signals.resolved_versions_generation;
-            backend.state.update_document(uri.clone(), doc_state);
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                &content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content.clone(), parse_result);
+        // Already resolved, matching the lock file above — the reload is a no-op for this name.
+        doc_state.signals.resolved_versions.insert(
+            NormalizedName::for_test("alpha-dep"),
+            ConcreteVersion::from("0.1.0"),
+        );
+        // Deliberately WRONG: if the rescan incorrectly ran, phase B would overwrite this
+        // with the correct `NonRegistrySource` outcome.
+        let mut stale = VulnerabilityMap::new();
+        stale.insert(
+            deps_core::test_util::vuln_key("alpha-dep"),
+            ScanOutcome::Skipped(SkipReason::UnmappableName),
+        );
+        doc_state.update_vulnerabilities(stale);
+        let generation_before = doc_state.signals.resolved_versions_generation;
+        backend.state.update_document(uri.clone(), doc_state);
 
-            backend
-                .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
-                .await;
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
+            .await;
 
-            let doc = backend.state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("alpha-dep")),
-                Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
-                "an unchanged resolved version must not trigger a rescan — the stale marker \
+        let doc = backend.state.get_document(&uri).unwrap();
+        assert_matches!(
+            doc.signals
+                .vulnerabilities
+                .get(&deps_core::test_util::vuln_key("alpha-dep")),
+            Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
+            "an unchanged resolved version must not trigger a rescan — the stale marker \
              would have been overwritten with NonRegistrySource if it had"
-            );
-            assert_eq!(
-                doc.signals.resolved_versions_generation, generation_before,
-                "resolved_versions_generation must not bump when no rescan is scheduled to \
+        );
+        assert_eq!(
+            doc.signals.resolved_versions_generation, generation_before,
+            "resolved_versions_generation must not bump when no rescan is scheduled to \
              pair with it (critic N2)"
-            );
-        });
+        );
     }
 
     /// Opens `manifest` next to `lockfile`, drives a lock-file change to populate the in-use
@@ -4292,10 +4247,9 @@ let package = Package(
     }
 
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_1989_cargo_lock_deletion_clears_in_use_versions() {
-        deps_core::test_util::block_on_guarded(async {
-            assert_lockfile_deletion_clears_in_use_version(
+    #[tokio::test]
+    async fn test_1989_cargo_lock_deletion_clears_in_use_versions() {
+        assert_lockfile_deletion_clears_in_use_version(
             deps_core::EcosystemId::Cargo,
             (
                 "Cargo.toml",
@@ -4311,14 +4265,12 @@ let package = Package(
             "0.1.0",
         )
         .await;
-        });
     }
 
     #[cfg(feature = "npm")]
-    #[test]
-    fn test_1989_yarn_lock_deletion_clears_in_use_versions() {
-        deps_core::test_util::block_on_guarded(async {
-            assert_lockfile_deletion_clears_in_use_version(
+    #[tokio::test]
+    async fn test_1989_yarn_lock_deletion_clears_in_use_versions() {
+        assert_lockfile_deletion_clears_in_use_version(
             deps_core::EcosystemId::Npm,
             (
                 "package.json",
@@ -4332,7 +4284,6 @@ let package = Package(
             "4.17.11",
         )
         .await;
-        });
     }
 
     /// Regression guard for issue #1395 critic M1: a lock-file reload error falls back to
@@ -4343,153 +4294,144 @@ let package = Package(
     /// result with `Skipped` until the next event, on what may be a transient read of a
     /// lock file mid-write.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_handle_lockfile_change_skips_osv_rescan_on_lockfile_reload_error() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
-            use deps_core::{ConcreteVersion, EcosystemId};
+    #[tokio::test]
+    async fn test_handle_lockfile_change_skips_osv_rescan_on_lockfile_reload_error() {
+        use crate::document::DocumentState;
+        use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
+        use deps_core::{ConcreteVersion, EcosystemId};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            // Present (so the affected-document scan's `locate_lockfile` finds it) but
-            // malformed, so the reload itself fails.
-            std::fs::write(&lockfile_path, "not valid toml [[[\n").unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        // Present (so the affected-document scan's `locate_lockfile` finds it) but
+        // malformed, so the reload itself fails.
+        std::fs::write(&lockfile_path, "not valid toml [[[\n").unwrap();
 
-            let manifest_dir = temp_dir.path().join("crate");
-            std::fs::create_dir(&manifest_dir).unwrap();
-            let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
-            let content =
-                "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
-                    .to_string();
+        let manifest_dir = temp_dir.path().join("crate");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
+        let content =
+            "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
+                .to_string();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Cargo,
-                content.clone(),
-                parse_result,
-            );
-            // A previously-successful resolution/scan, which the reload error's empty-map
-            // fallback would otherwise make look like a lost resolution.
-            doc_state.signals.resolved_versions.insert(
-                NormalizedName::for_test("alpha-dep"),
-                ConcreteVersion::from("0.1.0"),
-            );
-            let mut existing = VulnerabilityMap::new();
-            existing.insert(
-                deps_core::test_util::vuln_key("alpha-dep"),
-                ScanOutcome::Skipped(SkipReason::UnmappableName),
-            );
-            doc_state.update_vulnerabilities(existing);
-            let generation_before = doc_state.signals.resolved_versions_generation;
-            backend.state.update_document(uri.clone(), doc_state);
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                &content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content.clone(), parse_result);
+        // A previously-successful resolution/scan, which the reload error's empty-map
+        // fallback would otherwise make look like a lost resolution.
+        doc_state.signals.resolved_versions.insert(
+            NormalizedName::for_test("alpha-dep"),
+            ConcreteVersion::from("0.1.0"),
+        );
+        let mut existing = VulnerabilityMap::new();
+        existing.insert(
+            deps_core::test_util::vuln_key("alpha-dep"),
+            ScanOutcome::Skipped(SkipReason::UnmappableName),
+        );
+        doc_state.update_vulnerabilities(existing);
+        let generation_before = doc_state.signals.resolved_versions_generation;
+        backend.state.update_document(uri.clone(), doc_state);
 
-            backend
-                .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
-                .await;
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
+            .await;
 
-            let doc = backend.state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.signals
-                    .resolved_versions
-                    .get(&NormalizedName::for_test("alpha-dep")),
-                Some(&ConcreteVersion::from("0.1.0")),
-                "a lock-file reload error must leave previously-resolved versions untouched \
+        let doc = backend.state.get_document(&uri).unwrap();
+        assert_eq!(
+            doc.signals
+                .resolved_versions
+                .get(&NormalizedName::for_test("alpha-dep")),
+            Some(&ConcreteVersion::from("0.1.0")),
+            "a lock-file reload error must leave previously-resolved versions untouched \
              (issue #1424 impl-critic M1), not wipe them with the reload's empty fallback \
              maps"
-            );
-            assert_matches!(
-                doc.signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("alpha-dep")),
-                Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
-                "a lock-file reload error must not trigger an OSV rescan — the stale marker \
+        );
+        assert_matches!(
+            doc.signals
+                .vulnerabilities
+                .get(&deps_core::test_util::vuln_key("alpha-dep")),
+            Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
+            "a lock-file reload error must not trigger an OSV rescan — the stale marker \
              would have been overwritten if it had"
-            );
-            assert_eq!(
-                doc.signals.resolved_versions_generation, generation_before,
-                "resolved_versions_generation must not bump on a reload error either (critic \
+        );
+        assert_eq!(
+            doc.signals.resolved_versions_generation, generation_before,
+            "resolved_versions_generation must not bump on a reload error either (critic \
              N2) — a bump here, paired with no rescan, would invalidate an unrelated \
              in-flight scan's staleness guard with nothing to re-trigger a fresh commit"
-            );
-        });
+        );
     }
 
     /// Config-gated coverage for issue #1395: `vulnerabilities_enabled = false` must
     /// suppress the OSV rescan entirely, even though the resolved version genuinely
     /// changed — `resolved_versions` itself must still update regardless.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_handle_lockfile_change_skips_osv_rescan_when_vulnerabilities_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
-            use deps_core::{ConcreteVersion, EcosystemId};
+    #[tokio::test]
+    async fn test_handle_lockfile_change_skips_osv_rescan_when_vulnerabilities_disabled() {
+        use crate::document::DocumentState;
+        use deps_core::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
+        use deps_core::{ConcreteVersion, EcosystemId};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            std::fs::write(
-                &lockfile_path,
-                "# This file is automatically @generated by Cargo.\nversion = 3\n",
-            )
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        std::fs::write(
+            &lockfile_path,
+            "# This file is automatically @generated by Cargo.\nversion = 3\n",
+        )
+        .unwrap();
+
+        let manifest_dir = temp_dir.path().join("crate");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
+        let content =
+            "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
+                .to_string();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        {
+            let mut config = backend.config.write().await;
+            config.policy.diagnostics.vulnerabilities_enabled = false;
+        }
+
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
             .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                &content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content.clone(), parse_result);
+        let mut stale = VulnerabilityMap::new();
+        stale.insert(
+            deps_core::test_util::vuln_key("alpha-dep"),
+            ScanOutcome::Skipped(SkipReason::UnmappableName),
+        );
+        doc_state.update_vulnerabilities(stale);
+        backend.state.update_document(uri.clone(), doc_state);
 
-            let manifest_dir = temp_dir.path().join("crate");
-            std::fs::create_dir(&manifest_dir).unwrap();
-            let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
-            let content =
-                "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
-                    .to_string();
-
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            {
-                let mut config = backend.config.write().await;
-                config.policy.diagnostics.vulnerabilities_enabled = false;
-            }
-
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Cargo,
-                content.clone(),
-                parse_result,
-            );
-            let mut stale = VulnerabilityMap::new();
-            stale.insert(
-                deps_core::test_util::vuln_key("alpha-dep"),
-                ScanOutcome::Skipped(SkipReason::UnmappableName),
-            );
-            doc_state.update_vulnerabilities(stale);
-            backend.state.update_document(uri.clone(), doc_state);
-
-            // `alpha-dep` newly gains a resolved version — would trigger a rescan if
-            // vulnerability scanning were enabled.
-            std::fs::write(
+        // `alpha-dep` newly gains a resolved version — would trigger a rescan if
+        // vulnerability scanning were enabled.
+        std::fs::write(
             &lockfile_path,
             "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
              [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
@@ -4497,89 +4439,84 @@ let package = Package(
         )
         .unwrap();
 
-            backend
-                .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
-                .await;
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
+            .await;
 
-            let doc = backend.state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.signals
-                    .resolved_versions
-                    .get(&NormalizedName::for_test("alpha-dep"))
-                    .map(ConcreteVersion::as_str),
-                Some("0.1.0"),
-                "resolved_versions must still update regardless of vulnerabilities_enabled"
-            );
-            assert_matches!(
-                doc.signals
-                    .vulnerabilities
-                    .get(&deps_core::test_util::vuln_key("alpha-dep")),
-                Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
-                "vulnerabilities_enabled = false must suppress the rescan even though the \
+        let doc = backend.state.get_document(&uri).unwrap();
+        assert_eq!(
+            doc.signals
+                .resolved_versions
+                .get(&NormalizedName::for_test("alpha-dep"))
+                .map(ConcreteVersion::as_str),
+            Some("0.1.0"),
+            "resolved_versions must still update regardless of vulnerabilities_enabled"
+        );
+        assert_matches!(
+            doc.signals
+                .vulnerabilities
+                .get(&deps_core::test_util::vuln_key("alpha-dep")),
+            Some(ScanOutcome::Skipped(SkipReason::UnmappableName)),
+            "vulnerabilities_enabled = false must suppress the rescan even though the \
              resolved version changed"
-            );
-        });
+        );
     }
 
     /// Issue #1710: `network.offline = true` must suppress the lock-file-triggered OSV rescan
     /// just like the phase A launch gate, even with `vulnerabilities_enabled = true`.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_handle_lockfile_change_skips_osv_rescan_when_offline() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::{ConcreteVersion, EcosystemId};
+    #[tokio::test]
+    async fn test_handle_lockfile_change_skips_osv_rescan_when_offline() {
+        use crate::document::DocumentState;
+        use deps_core::{ConcreteVersion, EcosystemId};
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("Cargo.lock");
-            std::fs::write(
-                &lockfile_path,
-                "# This file is automatically @generated by Cargo.\nversion = 3\n",
-            )
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("Cargo.lock");
+        std::fs::write(
+            &lockfile_path,
+            "# This file is automatically @generated by Cargo.\nversion = 3\n",
+        )
+        .unwrap();
+
+        let manifest_dir = temp_dir.path().join("crate");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
+        let content =
+            "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
+                .to_string();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        {
+            let mut config = backend.config.write().await;
+            config.policy.diagnostics.vulnerabilities_enabled = true;
+            config.policy.network.offline = true;
+        }
+
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
             .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                &content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        let doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content.clone(), parse_result);
+        backend.state.update_document(uri.clone(), doc_state);
+        let generation_before = backend
+            .state
+            .get_document(&uri)
+            .unwrap()
+            .signals
+            .resolved_versions_generation;
 
-            let manifest_dir = temp_dir.path().join("crate");
-            std::fs::create_dir(&manifest_dir).unwrap();
-            let uri = Uri::from_file_path(manifest_dir.join("Cargo.toml")).unwrap();
-            let content =
-                "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
-                    .to_string();
-
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            {
-                let mut config = backend.config.write().await;
-                config.policy.diagnostics.vulnerabilities_enabled = true;
-                config.policy.network.offline = true;
-            }
-
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Cargo,
-                content.clone(),
-                parse_result,
-            );
-            backend.state.update_document(uri.clone(), doc_state);
-            let generation_before = backend
-                .state
-                .get_document(&uri)
-                .unwrap()
-                .signals
-                .resolved_versions_generation;
-
-            // `alpha-dep` newly gains a resolved version — would trigger a rescan if online.
-            std::fs::write(
+        // `alpha-dep` newly gains a resolved version — would trigger a rescan if online.
+        std::fs::write(
             &lockfile_path,
             "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
              [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
@@ -4587,111 +4524,107 @@ let package = Package(
         )
         .unwrap();
 
-            backend
-                .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
-                .await;
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::Cargo)
+            .await;
 
-            let doc = backend.state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.signals
-                    .resolved_versions
-                    .get(&NormalizedName::for_test("alpha-dep"))
-                    .map(ConcreteVersion::as_str),
-                Some("0.1.0"),
-                "resolved_versions must still update regardless of offline"
-            );
-            assert_eq!(
-                doc.signals.resolved_versions_generation, generation_before,
-                "no rescan scheduled offline, so the generation must not bump"
-            );
-        });
+        let doc = backend.state.get_document(&uri).unwrap();
+        assert_eq!(
+            doc.signals
+                .resolved_versions
+                .get(&NormalizedName::for_test("alpha-dep"))
+                .map(ConcreteVersion::as_str),
+            Some("0.1.0"),
+            "resolved_versions must still update regardless of offline"
+        );
+        assert_eq!(
+            doc.signals.resolved_versions_generation, generation_before,
+            "no rescan scheduled offline, so the generation must not bump"
+        );
     }
 
     /// Issue #1750 case (c): offline, with a cold HTTP cache, a lock-file move of a tier-3
     /// (Dart) dependency leaves its license absent — the previous version's license is evicted
     /// and the blocked refresh must not bring a stale one back.
     #[cfg(feature = "dart")]
-    #[test]
-    fn test_offline_lockfile_move_cold_cache_leaves_license_absent_1750() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::{EcosystemId, NetworkMode};
+    #[tokio::test]
+    async fn test_offline_lockfile_move_cold_cache_leaves_license_absent_1750() {
+        use crate::document::DocumentState;
+        use deps_core::{EcosystemId, NetworkMode};
 
-            fn lock(version: &str) -> String {
-                format!(
-                    "packages:\n  http:\n    dependency: \"direct main\"\n    description:\n      \
+        fn lock(version: &str) -> String {
+            format!(
+                "packages:\n  http:\n    dependency: \"direct main\"\n    description:\n      \
                  name: http\n      sha256: \"aa\"\n      url: \"https://pub.dev\"\n    \
                  source: hosted\n    version: \"{version}\"\n"
-                )
-            }
+            )
+        }
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            let lockfile_path = temp_dir.path().join("pubspec.lock");
-            std::fs::write(&lockfile_path, lock("0.13.6")).unwrap();
-            let uri = Uri::from_file_path(temp_dir.path().join("pubspec.yaml")).unwrap();
-            let content = "name: app\ndependencies:\n  http: ^0.13.6\n".to_string();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = temp_dir.path().join("pubspec.lock");
+        std::fs::write(&lockfile_path, lock("0.13.6")).unwrap();
+        let uri = Uri::from_file_path(temp_dir.path().join("pubspec.yaml")).unwrap();
+        let content = "name: app\ndependencies:\n  http: ^0.13.6\n".to_string();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            backend.config.write().await.policy.network.offline = true;
-            backend.state.cache.set_offline(NetworkMode::Offline);
-            backend
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend.config.write().await.policy.network.offline = true;
+        backend.state.cache.set_offline(NetworkMode::Offline);
+        backend
+            .state
+            .set_license_policy(deps_core::LicensePolicy::new(
+                Vec::new(),
+                vec!["BSD-3-Clause".to_string()],
+            ));
+
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(EcosystemId::Dart)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                &content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Dart, content, parse_result);
+        backend.state.update_document(uri.clone(), doc);
+
+        backend
+            .handle_lockfile_change(&lockfile_path, EcosystemId::Dart)
+            .await;
+        let http = NormalizedName::for_test("http");
+        backend
+            .state
+            .documents
+            .get_mut(&uri)
+            .unwrap()
+            .merge_licenses(HashMap::from([(
+                http.clone(),
+                vec!["BSD-3-Clause".to_string()],
+            )]));
+
+        std::fs::write(&lockfile_path, lock("1.1.0")).unwrap();
+        backend
+            .handle_lockfile_change(&lockfile_path, EcosystemId::Dart)
+            .await;
+
+        // Eviction is synchronous; the blocked refresh runs on a detached task, so keep
+        // observing for a bounded window to catch a late stale write.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while tokio::time::Instant::now() < deadline {
+            let present = backend
                 .state
-                .set_license_policy(deps_core::LicensePolicy::new(
-                    Vec::new(),
-                    vec!["BSD-3-Clause".to_string()],
-                ));
-
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(EcosystemId::Dart)
+                .with_document(&uri, |doc| doc.signals.licenses.contains_key(&http))
                 .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let doc =
-                DocumentState::new_from_parse_result(EcosystemId::Dart, content, parse_result);
-            backend.state.update_document(uri.clone(), doc);
-
-            backend
-                .handle_lockfile_change(&lockfile_path, EcosystemId::Dart)
-                .await;
-            let http = NormalizedName::for_test("http");
-            backend
-                .state
-                .documents
-                .get_mut(&uri)
-                .unwrap()
-                .merge_licenses(HashMap::from([(
-                    http.clone(),
-                    vec!["BSD-3-Clause".to_string()],
-                )]));
-
-            std::fs::write(&lockfile_path, lock("1.1.0")).unwrap();
-            backend
-                .handle_lockfile_change(&lockfile_path, EcosystemId::Dart)
-                .await;
-
-            // Eviction is synchronous; the blocked refresh runs on a detached task, so keep
-            // observing for a bounded window to catch a late stale write.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-            while tokio::time::Instant::now() < deadline {
-                let present = backend
-                    .state
-                    .with_document(&uri, |doc| doc.signals.licenses.contains_key(&http))
-                    .unwrap();
-                assert!(
-                    !present,
-                    "a moved dependency's license must stay absent offline with a cold cache"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        });
+            assert!(
+                !present,
+                "a moved dependency's license must stay absent offline with a cold cache"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     #[test]
@@ -5006,163 +4939,147 @@ let package = Package(
             InlayHintWorkspaceClientCapabilities, WorkspaceClientCapabilities,
         };
 
-        #[test]
-        fn test_did_change_configuration_dynamic_registration_supported_true_branch() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_dynamic_registration_supported_true_branch() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                    workspace: Some(WorkspaceClientCapabilities {
-                        did_change_configuration: Some(DynamicRegistrationClientCapabilities {
-                            dynamic_registration: Some(true),
-                        }),
-                        ..Default::default()
+            *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    did_change_configuration: Some(DynamicRegistrationClientCapabilities {
+                        dynamic_registration: Some(true),
                     }),
                     ..Default::default()
-                });
-
-                assert!(
-                    backend
-                        .did_change_configuration_dynamic_registration_supported()
-                        .await
-                );
+                }),
+                ..Default::default()
             });
+
+            assert!(
+                backend
+                    .did_change_configuration_dynamic_registration_supported()
+                    .await
+            );
         }
 
-        #[test]
-        fn test_diagnostic_refresh_supported_true_branch() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_diagnostic_refresh_supported_true_branch() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                    workspace: Some(WorkspaceClientCapabilities {
-                        diagnostics: Some(DiagnosticWorkspaceClientCapabilities {
-                            refresh_support: Some(true),
-                        }),
-                        ..Default::default()
+            *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    diagnostics: Some(DiagnosticWorkspaceClientCapabilities {
+                        refresh_support: Some(true),
                     }),
                     ..Default::default()
-                });
-
-                assert!(backend.diagnostic_refresh_supported().await);
+                }),
+                ..Default::default()
             });
+
+            assert!(backend.diagnostic_refresh_supported().await);
         }
 
         /// Issue #493: `inlay_hint_refresh`/`code_lens_refresh` are now capability-gated
         /// before being fired off, so a wrong reading here would either silently drop a
         /// refresh a client actually wants, or (pre-fix) let a client that never
         /// declared support hang the caller. Pin both branches for each helper.
-        #[test]
-        fn test_inlay_hint_refresh_supported_true_branch() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_inlay_hint_refresh_supported_true_branch() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                    workspace: Some(WorkspaceClientCapabilities {
-                        inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
-                            refresh_support: Some(true),
-                        }),
-                        ..Default::default()
+            *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+                        refresh_support: Some(true),
                     }),
                     ..Default::default()
-                });
-
-                assert!(backend.inlay_hint_refresh_supported().await);
+                }),
+                ..Default::default()
             });
+
+            assert!(backend.inlay_hint_refresh_supported().await);
         }
 
-        #[test]
-        fn test_inlay_hint_refresh_supported_false_when_absent() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_inlay_hint_refresh_supported_false_when_absent() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                assert!(!backend.inlay_hint_refresh_supported().await);
-            });
+            assert!(!backend.inlay_hint_refresh_supported().await);
         }
 
-        #[test]
-        fn test_code_lens_refresh_supported_true_branch() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_code_lens_refresh_supported_true_branch() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                *backend.client_capabilities.write().await = Some(ClientCapabilities {
-                    workspace: Some(WorkspaceClientCapabilities {
-                        code_lens: Some(CodeLensWorkspaceClientCapabilities {
-                            refresh_support: Some(true),
-                        }),
-                        ..Default::default()
+            *backend.client_capabilities.write().await = Some(ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    code_lens: Some(CodeLensWorkspaceClientCapabilities {
+                        refresh_support: Some(true),
                     }),
                     ..Default::default()
-                });
-
-                assert!(backend.code_lens_refresh_supported().await);
+                }),
+                ..Default::default()
             });
+
+            assert!(backend.code_lens_refresh_supported().await);
         }
 
-        #[test]
-        fn test_code_lens_refresh_supported_false_when_absent() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_code_lens_refresh_supported_false_when_absent() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                assert!(!backend.code_lens_refresh_supported().await);
-            });
+            assert!(!backend.code_lens_refresh_supported().await);
         }
 
         /// `initialize` must snapshot both flags into `ServerState` (mirroring
         /// `progress_supported`) so the fire-and-forget call sites in
         /// `document::lifecycle` can read them without an async `ClientCapabilities`
         /// lock (issue #493).
-        #[test]
-        fn test_initialize_propagates_refresh_support_flags_into_state() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_propagates_refresh_support_flags_into_state() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                assert!(!backend.state.inlay_hint_refresh_supported());
-                assert!(!backend.state.code_lens_refresh_supported());
+            assert!(!backend.state.inlay_hint_refresh_supported());
+            assert!(!backend.state.code_lens_refresh_supported());
 
-                let result = backend
-                    .initialize(InitializeParams {
-                        capabilities: ClientCapabilities {
-                            workspace: Some(WorkspaceClientCapabilities {
-                                inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
-                                    refresh_support: Some(true),
-                                }),
-                                code_lens: Some(CodeLensWorkspaceClientCapabilities {
-                                    refresh_support: Some(true),
-                                }),
-                                ..Default::default()
+            let result = backend
+                .initialize(InitializeParams {
+                    capabilities: ClientCapabilities {
+                        workspace: Some(WorkspaceClientCapabilities {
+                            inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
+                                refresh_support: Some(true),
+                            }),
+                            code_lens: Some(CodeLensWorkspaceClientCapabilities {
+                                refresh_support: Some(true),
                             }),
                             ..Default::default()
-                        },
+                        }),
                         ..Default::default()
-                    })
-                    .await;
+                    },
+                    ..Default::default()
+                })
+                .await;
 
-                assert!(result.is_ok());
-                assert!(backend.state.inlay_hint_refresh_supported());
-                assert!(backend.state.code_lens_refresh_supported());
-            });
+            assert!(result.is_ok());
+            assert!(backend.state.inlay_hint_refresh_supported());
+            assert!(backend.state.code_lens_refresh_supported());
         }
 
-        #[test]
-        fn test_initialize_without_refresh_capabilities_keeps_state_flags_false() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_without_refresh_capabilities_keeps_state_flags_false() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let result = backend.initialize(InitializeParams::default()).await;
+            let result = backend.initialize(InitializeParams::default()).await;
 
-                assert!(result.is_ok());
-                assert!(!backend.state.inlay_hint_refresh_supported());
-                assert!(!backend.state.code_lens_refresh_supported());
-            });
+            assert!(result.is_ok());
+            assert!(!backend.state.inlay_hint_refresh_supported());
+            assert!(!backend.state.code_lens_refresh_supported());
         }
     }
 
@@ -5174,40 +5091,37 @@ let package = Package(
         /// `deny_unknown_fields` positive-signal path through `Backend::initialize` itself
         /// — a section-wrapped `initializationOptions` payload must not silently reset the
         /// user's config to defaults.
-        #[test]
-        fn test_initialize_applies_valid_initialization_options() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_applies_valid_initialization_options() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let result = backend
-                    .initialize(InitializeParams {
-                        initialization_options: Some(
-                            serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                        ),
-                        ..Default::default()
-                    })
-                    .await;
+            let result = backend
+                .initialize(InitializeParams {
+                    initialization_options: Some(
+                        serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                    ),
+                    ..Default::default()
+                })
+                .await;
 
-                assert!(result.is_ok());
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    60
-                );
-            });
+            assert!(result.is_ok());
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                60
+            );
         }
 
         /// C2 through `initialize`: a section-wrapped payload (`deny_unknown_fields`
         /// rejects `deps-lsp` as an unrecognized top-level key) must leave the
         /// already-`Default`-constructed config untouched, not reset it to some other
         /// all-defaults value silently.
-        #[test]
-        fn test_initialize_keeps_default_config_on_malformed_initialization_options() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_keeps_default_config_on_malformed_initialization_options() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let result = backend
+            let result = backend
                 .initialize(InitializeParams {
                     initialization_options: Some(
                         serde_json::json!({ "deps-lsp": { "freshness": { "cooldown_secs": 60 } } }),
@@ -5216,26 +5130,23 @@ let package = Package(
                 })
                 .await;
 
-                assert!(result.is_ok());
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    deps_core::DEFAULT_COOLDOWN_SECS,
-                    "malformed initializationOptions must not silently change the config"
-                );
-            });
+            assert!(result.is_ok());
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                deps_core::DEFAULT_COOLDOWN_SECS,
+                "malformed initializationOptions must not silently change the config"
+            );
         }
 
-        #[test]
-        fn test_initialize_without_initialization_options_keeps_defaults() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_without_initialization_options_keeps_defaults() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let result = backend.initialize(InitializeParams::default()).await;
+            let result = backend.initialize(InitializeParams::default()).await;
 
-                assert!(result.is_ok());
-                assert!(backend.config.read().await.policy.freshness.enabled);
-            });
+            assert!(result.is_ok());
+            assert!(backend.config.read().await.policy.freshness.enabled);
         }
 
         /// Tester gap (issue #660/#661): `initializationOptions.license_policy` had no
@@ -5243,13 +5154,12 @@ let package = Package(
         /// deserializer path — existing tests only constructed `LicensePolicyConfig` as a
         /// Rust struct literal. Also proves `initialize` mirrors the parsed policy onto
         /// `ServerState` (critic C1), not just `Backend::config`.
-        #[test]
-        fn test_initialize_applies_valid_license_policy() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_applies_valid_license_policy() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let result = backend
+            let result = backend
                 .initialize(InitializeParams {
                     initialization_options: Some(serde_json::json!({
                         "license_policy": { "allow": ["MIT", "Apache-2.0"], "deny": ["GPL-3.0"] }
@@ -5258,114 +5168,107 @@ let package = Package(
                 })
                 .await;
 
-                assert!(result.is_ok());
-                let config = backend.config.read().await;
-                assert_eq!(
-                    config.policy.license_policy.allow,
-                    vec!["MIT".to_string(), "Apache-2.0".to_string()]
-                );
-                assert_eq!(
-                    config.policy.license_policy.deny,
-                    vec!["GPL-3.0".to_string()]
-                );
-                drop(config);
+            assert!(result.is_ok());
+            let config = backend.config.read().await;
+            assert_eq!(
+                config.policy.license_policy.allow,
+                vec!["MIT".to_string(), "Apache-2.0".to_string()]
+            );
+            assert_eq!(
+                config.policy.license_policy.deny,
+                vec!["GPL-3.0".to_string()]
+            );
+            drop(config);
 
-                let mirrored = backend.state.license_policy();
-                assert_eq!(
-                    mirrored.allow,
-                    vec!["MIT".to_string(), "Apache-2.0".to_string()]
-                );
-                assert_eq!(mirrored.deny, vec!["GPL-3.0".to_string()]);
-            });
+            let mirrored = backend.state.license_policy();
+            assert_eq!(
+                mirrored.allow,
+                vec!["MIT".to_string(), "Apache-2.0".to_string()]
+            );
+            assert_eq!(mirrored.deny, vec!["GPL-3.0".to_string()]);
         }
 
         /// Issue #1437, mirroring `test_initialize_applies_valid_license_policy`: proves the
         /// real JSON -> `parse_config` -> `TyposquatConfig` deserializer path, and that
         /// `initialize` mirrors the parsed flag onto `ServerState` (not just `Backend::config`).
-        #[test]
-        fn test_initialize_applies_valid_typosquat_config() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_applies_valid_typosquat_config() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                assert!(
-                    !backend.state.typosquat_checks().is_active(),
-                    "must default to disabled before any config is applied"
-                );
+            assert!(
+                !backend.state.typosquat_checks().is_active(),
+                "must default to disabled before any config is applied"
+            );
 
-                let result = backend
-                    .initialize(InitializeParams {
-                        initialization_options: Some(serde_json::json!({
-                            "typosquat": { "enabled": true }
-                        })),
-                        ..Default::default()
-                    })
-                    .await;
+            let result = backend
+                .initialize(InitializeParams {
+                    initialization_options: Some(serde_json::json!({
+                        "typosquat": { "enabled": true }
+                    })),
+                    ..Default::default()
+                })
+                .await;
 
-                assert!(result.is_ok());
-                assert!(backend.config.read().await.policy.typosquat.enabled);
-                assert!(backend.state.typosquat_checks().is_active());
-            });
+            assert!(result.is_ok());
+            assert!(backend.config.read().await.policy.typosquat.enabled);
+            assert!(backend.state.typosquat_checks().is_active());
         }
 
         /// Issue #1456, spec 072, mirroring `test_initialize_applies_valid_typosquat_config`.
-        #[test]
-        fn test_initialize_applies_valid_gossip_config() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_applies_valid_gossip_config() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                assert!(
-                    !backend.state.gossip_checks().is_active(),
-                    "must default to disabled before any config is applied"
-                );
+            assert!(
+                !backend.state.gossip_checks().is_active(),
+                "must default to disabled before any config is applied"
+            );
 
-                let result = backend
-                    .initialize(InitializeParams {
-                        initialization_options: Some(serde_json::json!({
-                            "gossip": { "enabled": true }
-                        })),
-                        ..Default::default()
-                    })
-                    .await;
+            let result = backend
+                .initialize(InitializeParams {
+                    initialization_options: Some(serde_json::json!({
+                        "gossip": { "enabled": true }
+                    })),
+                    ..Default::default()
+                })
+                .await;
 
-                assert!(result.is_ok());
-                assert!(backend.config.read().await.policy.gossip.enabled);
-                assert!(backend.state.gossip_checks().is_active());
-            });
+            assert!(result.is_ok());
+            assert!(backend.config.read().await.policy.gossip.enabled);
+            assert!(backend.state.gossip_checks().is_active());
         }
 
         /// Tester gap: an invalid SPDX entry must be dropped (with a warning) rather than
         /// rejecting the whole `initializationOptions` payload — `deserialize_spdx_list`
         /// filters at deserialize time, not `deny_unknown_fields`-style hard rejection.
-        #[test]
-        fn test_initialize_drops_invalid_spdx_entry_keeps_rest_of_config() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_initialize_drops_invalid_spdx_entry_keeps_rest_of_config() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let result = backend
-                    .initialize(InitializeParams {
-                        initialization_options: Some(serde_json::json!({
-                            "license_policy": { "allow": ["MIT", "not a valid spdx expression"] },
-                            "freshness": { "cooldown_secs": 60 }
-                        })),
-                        ..Default::default()
-                    })
-                    .await;
+            let result = backend
+                .initialize(InitializeParams {
+                    initialization_options: Some(serde_json::json!({
+                        "license_policy": { "allow": ["MIT", "not a valid spdx expression"] },
+                        "freshness": { "cooldown_secs": 60 }
+                    })),
+                    ..Default::default()
+                })
+                .await;
 
-                assert!(result.is_ok());
-                let config = backend.config.read().await;
-                assert_eq!(
-                    config.policy.license_policy.allow,
-                    vec!["MIT".to_string()],
-                    "the invalid entry must be dropped, not reject the whole payload"
-                );
-                assert_eq!(
-                    config.policy.freshness.cooldown_secs, 60,
-                    "the rest of the config must still apply"
-                );
-            });
+            assert!(result.is_ok());
+            let config = backend.config.read().await;
+            assert_eq!(
+                config.policy.license_policy.allow,
+                vec!["MIT".to_string()],
+                "the invalid entry must be dropped, not reject the whole payload"
+            );
+            assert_eq!(
+                config.policy.freshness.cooldown_secs, 60,
+                "the rest of the config must still apply"
+            );
         }
     }
 
@@ -5397,59 +5300,54 @@ let package = Package(
         }
 
         /// #1798: the repository-controllable setting alone must never reach a private host.
-        #[test]
-        fn test_all_setting_without_allowlist_cannot_reach_private_hosts() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = unset_allowlist_service();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_all_setting_without_allowlist_cannot_reach_private_hosts() {
+            let (service, _socket) = unset_allowlist_service();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(all_registries_settings())
-                    .await;
+            backend
+                .did_change_configuration(all_registries_settings())
+                .await;
 
-                let policy = &backend.state.registry_policy;
-                assert_eq!(
-                    policy.get(),
-                    deps_core::net_policy::WorkspaceRegistryAccess::All
-                );
-                assert!(!policy.permits_url(&private_url("10.0.0.1")));
-                assert!(policy.permits_url(&private_url("index.crates.io")));
-            });
+            let policy = &backend.state.registry_policy;
+            assert_eq!(
+                policy.get(),
+                deps_core::net_policy::WorkspaceRegistryAccess::All
+            );
+            assert!(!policy.permits_url(&private_url("10.0.0.1")));
+            assert!(policy.permits_url(&private_url("index.crates.io")));
         }
 
         /// #1798: with the environment allowlist, `"all"` reaches exactly the listed hosts, and a
         /// later settings change cannot widen or narrow the allowlist itself.
-        #[test]
-        fn test_all_setting_reaches_only_allowlisted_hosts() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::from_env_source(
-                    &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
-                );
-                let (service, _socket) = tower_lsp_server::LspService::build(|client| {
-                    Backend::with_state(client, state)
-                })
-                .finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_all_setting_reaches_only_allowlisted_hosts() {
+            let state = ServerState::from_env_source(
+                &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
+            );
+            let (service, _socket) =
+                tower_lsp_server::LspService::build(|client| Backend::with_state(client, state))
+                    .finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(all_registries_settings())
-                    .await;
-                let policy = &backend.state.registry_policy;
-                assert!(policy.permits_url(&private_url("10.1.2.3")));
-                assert!(!policy.permits_url(&private_url("192.168.0.1")));
+            backend
+                .did_change_configuration(all_registries_settings())
+                .await;
+            let policy = &backend.state.registry_policy;
+            assert!(policy.permits_url(&private_url("10.1.2.3")));
+            assert!(!policy.permits_url(&private_url("192.168.0.1")));
 
-                backend
+            backend
                 .did_change_configuration(DidChangeConfigurationParams {
                     settings: serde_json::json!({ "registries": { "workspace_registries": "off" } }),
                 })
                 .await;
-                assert!(!policy.permits_url(&private_url("10.1.2.3")));
-                backend
-                    .did_change_configuration(all_registries_settings())
-                    .await;
-                assert!(policy.permits_url(&private_url("10.1.2.3")));
-                assert!(!policy.permits_url(&private_url("192.168.0.1")));
-            });
+            assert!(!policy.permits_url(&private_url("10.1.2.3")));
+            backend
+                .did_change_configuration(all_registries_settings())
+                .await;
+            assert!(policy.permits_url(&private_url("10.1.2.3")));
+            assert!(!policy.permits_url(&private_url("192.168.0.1")));
         }
 
         /// #1811: the allowlist and the egress opt-in read from the environment source reach the
@@ -5478,303 +5376,286 @@ let package = Package(
         /// `initialize` is silent, an operator-owned-only setup never connects directly, and
         /// opting in silences it.
         #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
-        #[test]
-        fn test_bypassed_system_proxy_is_announced_after_guarded_traffic() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::HttpCache;
-                use deps_core::net_policy::{SystemProxy, WORKSPACE_REGISTRY_PROXY_ENV};
-                use futures::StreamExt as _;
+        #[tokio::test]
+        async fn test_bypassed_system_proxy_is_announced_after_guarded_traffic() {
+            use deps_core::HttpCache;
+            use deps_core::net_policy::{SystemProxy, WORKSPACE_REGISTRY_PROXY_ENV};
+            use futures::StreamExt as _;
 
-                let proxied = || {
-                    MapEnv::new()
-                        .with_proxy(SystemProxy::for_test(Some("http://proxy.corp:3128"), None))
-                };
-                let mut server = mockito::Server::new_async().await;
-                let _mock = server
-                    .mock("GET", "/pkg")
-                    .with_status(200)
-                    .with_body("ok")
-                    .expect_at_least(1)
-                    .create_async()
-                    .await;
-                let url = format!("{}/pkg", server.url());
+            let proxied = || {
+                MapEnv::new()
+                    .with_proxy(SystemProxy::for_test(Some("http://proxy.corp:3128"), None))
+            };
+            let mut server = mockito::Server::new_async().await;
+            let _mock = server
+                .mock("GET", "/pkg")
+                .with_status(200)
+                .with_body("ok")
+                .expect_at_least(1)
+                .create_async()
+                .await;
+            let url = format!("{}/pkg", server.url());
 
-                let source = proxied();
-                let (service, mut socket) = tower_lsp_server::LspService::build(move |client| {
-                    Backend::with_state(client, ServerState::from_env_source(&source))
-                })
-                .finish();
-                service
-                    .inner()
-                    .initialize(InitializeParams::default())
+            let source = proxied();
+            let (service, mut socket) = tower_lsp_server::LspService::build(move |client| {
+                Backend::with_state(client, ServerState::from_env_source(&source))
+            })
+            .finish();
+            service
+                .inner()
+                .initialize(InitializeParams::default())
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
                     .await
-                    .unwrap();
-                assert!(
-                    tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
-                        .await
-                        .is_err(),
-                    "initialize must not announce a proxy nothing has bypassed yet"
-                );
+                    .is_err(),
+                "initialize must not announce a proxy nothing has bypassed yet"
+            );
 
-                let state = ServerState::from_env_source(&proxied());
-                assert!(state.take_egress_notice().is_none());
-                let cache = HttpCache::with_policy(Arc::clone(&state.registry_policy));
-                cache.get_cached(&url).await.unwrap();
-                assert!(
-                    state.take_egress_notice().is_none(),
-                    "an operator-owned or public request does not connect directly"
-                );
-                cache.get_cached_workspace(&url).await.unwrap();
-                let notice = state
-                    .take_egress_notice()
-                    .expect("a guarded request went out");
-                assert!(notice.message().contains(WORKSPACE_REGISTRY_PROXY_ENV));
-                assert!(state.take_egress_notice().is_none(), "announced once");
+            let state = ServerState::from_env_source(&proxied());
+            assert!(state.take_egress_notice().is_none());
+            let cache = HttpCache::with_policy(Arc::clone(&state.registry_policy));
+            cache.get_cached(&url).await.unwrap();
+            assert!(
+                state.take_egress_notice().is_none(),
+                "an operator-owned or public request does not connect directly"
+            );
+            cache.get_cached_workspace(&url).await.unwrap();
+            let notice = state
+                .take_egress_notice()
+                .expect("a guarded request went out");
+            assert!(notice.message().contains(WORKSPACE_REGISTRY_PROXY_ENV));
+            assert!(state.take_egress_notice().is_none(), "announced once");
 
-                let opted_in = ServerState::from_env_source(
-                    &proxied().with_var(WORKSPACE_REGISTRY_PROXY_ENV, "proxy"),
-                );
-                let cache = HttpCache::with_policy(Arc::clone(&opted_in.registry_policy));
-                cache.get_cached_workspace(&url).await.unwrap();
-                assert!(
-                    opted_in.take_egress_notice().is_none(),
-                    "an opted-in proxy must not warn"
-                );
-            });
+            let opted_in = ServerState::from_env_source(
+                &proxied().with_var(WORKSPACE_REGISTRY_PROXY_ENV, "proxy"),
+            );
+            let cache = HttpCache::with_policy(Arc::clone(&opted_in.registry_policy));
+            cache.get_cached_workspace(&url).await.unwrap();
+            assert!(
+                opted_in.take_egress_notice().is_none(),
+                "an opted-in proxy must not warn"
+            );
         }
 
         /// #1798: the user is warned once on the transition into an ineffective `"all"`, not on
         /// every later change that leaves it ineffective, and again after it was left and re-entered.
         #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
-        #[test]
-        fn test_ineffective_all_setting_warns_once_per_transition() {
-            deps_core::test_util::block_on_guarded(async {
-                use futures::StreamExt as _;
+        #[tokio::test]
+        async fn test_ineffective_all_setting_warns_once_per_transition() {
+            use futures::StreamExt as _;
 
-                let (service, mut socket) = unset_allowlist_service();
-                let backend = service.inner();
+            let (service, mut socket) = unset_allowlist_service();
+            let backend = service.inner();
 
-                for _ in 0..2 {
-                    backend
-                        .did_change_configuration(all_registries_settings())
-                        .await;
-                }
-                let first = next_client_message(&mut socket).await;
-                assert!(show_message_text(&first).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
-                assert!(
-                    tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
-                        .await
-                        .is_err(),
-                    "an unchanged ineffective setting must not warn again"
-                );
-
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({}),
-                    })
-                    .await;
+            for _ in 0..2 {
                 backend
                     .did_change_configuration(all_registries_settings())
                     .await;
-                let again = next_client_message(&mut socket).await;
-                assert!(show_message_text(&again).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
-            });
+            }
+            let first = next_client_message(&mut socket).await;
+            assert!(show_message_text(&first).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
+                    .await
+                    .is_err(),
+                "an unchanged ineffective setting must not warn again"
+            );
+
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({}),
+                })
+                .await;
+            backend
+                .did_change_configuration(all_registries_settings())
+                .await;
+            let again = next_client_message(&mut socket).await;
+            assert!(show_message_text(&again).contains("DEPS_LSP_PRIVATE_REGISTRY_HOSTS"));
         }
 
         /// #1798: an effective `"all"` (non-empty allowlist) shows no warning.
         #[cfg(all(not(windows), any(feature = "cargo", feature = "github-actions")))]
-        #[test]
-        fn test_effective_all_setting_does_not_warn() {
-            deps_core::test_util::block_on_guarded(async {
-                use futures::StreamExt as _;
+        #[tokio::test]
+        async fn test_effective_all_setting_does_not_warn() {
+            use futures::StreamExt as _;
 
-                let state = ServerState::from_env_source(
-                    &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
-                );
-                let (service, mut socket) = tower_lsp_server::LspService::build(|client| {
-                    Backend::with_state(client, state)
-                })
-                .finish();
-                service
-                    .inner()
-                    .did_change_configuration(all_registries_settings())
-                    .await;
-                assert!(
-                    tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
-                        .await
-                        .is_err()
-                );
-            });
+            let state = ServerState::from_env_source(
+                &MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8"),
+            );
+            let (service, mut socket) =
+                tower_lsp_server::LspService::build(|client| Backend::with_state(client, state))
+                    .finish();
+            service
+                .inner()
+                .did_change_configuration(all_registries_settings())
+                .await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), socket.next())
+                    .await
+                    .is_err()
+            );
         }
 
         /// A render-time-only config change (here `diagnostics.ignore`) must make the client
         /// re-request inlay hints, which now depend on package suppression.
-        #[test]
-        fn test_did_change_configuration_without_reparse_refreshes_inlay_hints() {
-            deps_core::test_util::block_on_guarded(async {
-                use futures::StreamExt as _;
-                use tower::Service as _;
+        #[tokio::test]
+        async fn test_did_change_configuration_without_reparse_refreshes_inlay_hints() {
+            use futures::StreamExt as _;
+            use tower::Service as _;
 
-                let (mut service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
-                let init = tower_lsp_server::jsonrpc::Request::build("initialize")
-                    .id(1_i64)
-                    .params(serde_json::to_value(InitializeParams::default()).unwrap())
-                    .finish();
-                assert!(service.call(init).await.unwrap().is_some_and(|r| r.is_ok()));
-                let backend = service.inner();
-                backend.state.set_inlay_hint_refresh_supported(true);
+            let (mut service, mut socket) =
+                tower_lsp_server::LspService::build(Backend::new).finish();
+            let init = tower_lsp_server::jsonrpc::Request::build("initialize")
+                .id(1_i64)
+                .params(serde_json::to_value(InitializeParams::default()).unwrap())
+                .finish();
+            assert!(service.call(init).await.unwrap().is_some_and(|r| r.is_ok()));
+            let backend = service.inner();
+            backend.state.set_inlay_hint_refresh_supported(true);
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "diagnostics": { "ignore": ["serde"] } }),
-                    })
-                    .await;
-
-                let methods = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    let mut methods = Vec::new();
-                    while let Some(message) = socket.next().await {
-                        methods.push(message.method().to_owned());
-                        if message.method() == "workspace/inlayHint/refresh" {
-                            break;
-                        }
-                    }
-                    methods
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "diagnostics": { "ignore": ["serde"] } }),
                 })
-                .await
-                .expect("no inlay hint refresh request within the timeout");
-                let request = methods.last().map(String::as_str);
-                assert_eq!(request, Some("workspace/inlayHint/refresh"), "{methods:?}");
-            });
+                .await;
+
+            let methods = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let mut methods = Vec::new();
+                while let Some(message) = socket.next().await {
+                    methods.push(message.method().to_owned());
+                    if message.method() == "workspace/inlayHint/refresh" {
+                        break;
+                    }
+                }
+                methods
+            })
+            .await
+            .expect("no inlay hint refresh request within the timeout");
+            let request = methods.last().map(String::as_str);
+            assert_eq!(request, Some("workspace/inlayHint/refresh"), "{methods:?}");
         }
 
-        #[test]
-        fn test_did_change_configuration_applies_valid_payload() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_applies_valid_payload() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                    })
-                    .await;
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                })
+                .await;
 
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    60
-                );
-            });
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                60
+            );
         }
 
         /// #1830: a configuration change (fixed proxy, token, network mode) empties the
         /// interactive-fetch failure memo instead of waiting out its TTL.
-        #[test]
-        fn test_did_change_configuration_empties_interactive_fetch_gate() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::lsp_helpers::{
-                    FetchContext, InteractiveFetchRequest, await_interactive_fetch,
-                };
-                use deps_core::{DependencySource, PackageName, VersionData};
-                use std::collections::HashMap;
+        #[tokio::test]
+        async fn test_did_change_configuration_empties_interactive_fetch_gate() {
+            use deps_core::lsp_helpers::{
+                FetchContext, InteractiveFetchRequest, await_interactive_fetch,
+            };
+            use deps_core::{DependencySource, PackageName, VersionData};
+            use std::collections::HashMap;
 
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let gate = &backend.state.interactive_fetch;
-                let (cached, resolved) = (HashMap::new(), HashMap::new());
-                let package = PackageName::new("serde");
-                let source = DependencySource::Registry;
-                let manifest = url::Url::parse("file:///project/Cargo.toml").unwrap();
-                let request = InteractiveFetchRequest::from_parts(
-                    VersionData::new(&cached, &resolved)
-                        .with_ecosystem(deps_core::EcosystemId::Cargo)
-                        .with_interactive_fetch_gate(gate),
-                    &manifest,
-                    deps_core::test_util::package_key(package.as_str()),
-                    source,
-                    FetchContext::Hover,
-                );
-                await_interactive_fetch(
-                    &deps_core::test_util::MockRegistry::new(),
-                    async { Err::<(), _>(deps_core::DepsError::Io(std::io::Error::other("down"))) },
-                    request,
-                    deps_core::lsp_helpers::AuxiliaryLookup::PinResolution,
-                )
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let gate = &backend.state.interactive_fetch;
+            let (cached, resolved) = (HashMap::new(), HashMap::new());
+            let package = PackageName::new("serde");
+            let source = DependencySource::Registry;
+            let manifest = url::Url::parse("file:///project/Cargo.toml").unwrap();
+            let request = InteractiveFetchRequest::from_parts(
+                VersionData::new(&cached, &resolved)
+                    .with_ecosystem(deps_core::EcosystemId::Cargo)
+                    .with_interactive_fetch_gate(gate),
+                &manifest,
+                deps_core::test_util::package_key(package.as_str()),
+                source,
+                FetchContext::Hover,
+            );
+            await_interactive_fetch(
+                &deps_core::test_util::MockRegistry::new(),
+                async { Err::<(), _>(deps_core::DepsError::Io(std::io::Error::other("down"))) },
+                request,
+                deps_core::lsp_helpers::AuxiliaryLookup::PinResolution,
+            )
+            .await;
+            assert_eq!(gate.len(), 1);
+
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                })
                 .await;
-                assert_eq!(gate.len(), 1);
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                    })
-                    .await;
-
-                assert!(gate.is_empty());
-            });
+            assert!(gate.is_empty());
         }
 
         /// C2 end-to-end: a section-wrapped payload must never wipe the previously
         /// stored configuration back to defaults.
-        #[test]
-        fn test_did_change_configuration_keeps_previous_on_malformed_payload() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_keeps_previous_on_malformed_payload() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                    })
-                    .await;
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    60
-                );
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                })
+                .await;
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                60
+            );
 
-                backend
+            backend
                 .did_change_configuration(DidChangeConfigurationParams {
                     settings: serde_json::json!({ "deps-lsp": { "freshness": { "cooldown_secs": 999 } } }),
                 })
                 .await;
 
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    60,
-                    "a malformed/unrecognized payload must not overwrite the previous configuration"
-                );
-            });
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                60,
+                "a malformed/unrecognized payload must not overwrite the previous configuration"
+            );
         }
 
         /// §2.1 point 4: `null` settings mean the client expects the pull form
         /// (`workspace/configuration`), which v1 does not implement — must be a no-op,
         /// not a reset to defaults.
-        #[test]
-        fn test_did_change_configuration_null_settings_is_noop() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_null_settings_is_noop() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
-                    })
-                    .await;
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    60
-                );
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "freshness": { "cooldown_secs": 60 } }),
+                })
+                .await;
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                60
+            );
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::Value::Null,
-                    })
-                    .await;
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::Value::Null,
+                })
+                .await;
 
-                assert_eq!(
-                    backend.config.read().await.policy.freshness.cooldown_secs,
-                    60
-                );
-            });
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                60
+            );
         }
 
         /// Tester gap (issue #660/#661): mirrors `initialize_tests::
@@ -5783,35 +5664,33 @@ let package = Package(
         /// reach the same `parse_config`/`LicensePolicyConfig` deserializer and both
         /// mirror the result onto `ServerState` (critic C1) — not just one of the two
         /// entry points.
-        #[test]
-        fn test_did_change_configuration_applies_valid_license_policy() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_applies_valid_license_policy() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({
-                            "license_policy": { "allow": ["MIT"], "deny": ["GPL-3.0", "AGPL-3.0"] }
-                        }),
-                    })
-                    .await;
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({
+                        "license_policy": { "allow": ["MIT"], "deny": ["GPL-3.0", "AGPL-3.0"] }
+                    }),
+                })
+                .await;
 
-                let config = backend.config.read().await;
-                assert_eq!(config.policy.license_policy.allow, vec!["MIT".to_string()]);
-                assert_eq!(
-                    config.policy.license_policy.deny,
-                    vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
-                );
-                drop(config);
+            let config = backend.config.read().await;
+            assert_eq!(config.policy.license_policy.allow, vec!["MIT".to_string()]);
+            assert_eq!(
+                config.policy.license_policy.deny,
+                vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
+            );
+            drop(config);
 
-                let mirrored = backend.state.license_policy();
-                assert_eq!(mirrored.allow, vec!["MIT".to_string()]);
-                assert_eq!(
-                    mirrored.deny,
-                    vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
-                );
-            });
+            let mirrored = backend.state.license_policy();
+            assert_eq!(mirrored.allow, vec!["MIT".to_string()]);
+            assert_eq!(
+                mirrored.deny,
+                vec!["GPL-3.0".to_string(), "AGPL-3.0".to_string()]
+            );
         }
 
         /// Issue #1517 critique S5: `osv_checks` must start `Active` (the
@@ -5819,273 +5698,252 @@ let package = Package(
         /// disable, and track a re-enable — the transition
         /// `did_change_configuration` actually watches for before triggering
         /// `trigger_osv_rescan_for_open_documents`.
-        #[test]
-        fn test_did_change_configuration_tracks_osv_checks_transitions() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_tracks_osv_checks_transitions() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                assert!(
-                    backend.state.osv_checks().is_active(),
-                    "must start true, matching DepsConfig::default()'s own \
+            assert!(
+                backend.state.osv_checks().is_active(),
+                "must start true, matching DepsConfig::default()'s own \
                  vulnerabilities_enabled: true / offline: false"
-                );
+            );
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({
-                            "diagnostics": { "vulnerabilities_enabled": false }
-                        }),
-                    })
-                    .await;
-                assert!(!backend.state.osv_checks().is_active());
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({
+                        "diagnostics": { "vulnerabilities_enabled": false }
+                    }),
+                })
+                .await;
+            assert!(!backend.state.osv_checks().is_active());
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({
-                            "diagnostics": { "vulnerabilities_enabled": true }
-                        }),
-                    })
-                    .await;
-                assert!(backend.state.osv_checks().is_active());
-            });
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({
+                        "diagnostics": { "vulnerabilities_enabled": true }
+                    }),
+                })
+                .await;
+            assert!(backend.state.osv_checks().is_active());
         }
 
         /// Same transition, driven by `network.offline` instead of `vulnerabilities_enabled` —
         /// both flags must degrade the effective state identically (issue #1517 critique S3).
-        #[test]
-        fn test_did_change_configuration_tracks_osv_checks_via_offline() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_tracks_osv_checks_via_offline() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "network": { "offline": true } }),
-                    })
-                    .await;
-                assert!(!backend.state.osv_checks().is_active());
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "network": { "offline": true } }),
+                })
+                .await;
+            assert!(!backend.state.osv_checks().is_active());
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "network": { "offline": false } }),
-                    })
-                    .await;
-                assert!(backend.state.osv_checks().is_active());
-            });
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "network": { "offline": false } }),
+                })
+                .await;
+            assert!(backend.state.osv_checks().is_active());
         }
 
         /// Typosquat and GOSSIP gates fold in network reachability, so an enabled feature goes
         /// `Inactive` while offline and its offline -> online edge is observable — the edge
         /// `did_change_configuration` uses to trigger the catch-up prefetch.
-        #[test]
-        fn test_did_change_configuration_typosquat_gossip_gates_follow_network() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_typosquat_gossip_gates_follow_network() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({
-                            "typosquat": { "enabled": true },
-                            "gossip": { "enabled": true },
-                            "network": { "offline": true }
-                        }),
-                    })
-                    .await;
-                let offline_typosquat = backend.state.typosquat_checks();
-                let offline_gossip = backend.state.gossip_checks();
-                assert!(!offline_typosquat.is_active());
-                assert!(!offline_gossip.is_active());
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({
+                        "typosquat": { "enabled": true },
+                        "gossip": { "enabled": true },
+                        "network": { "offline": true }
+                    }),
+                })
+                .await;
+            let offline_typosquat = backend.state.typosquat_checks();
+            let offline_gossip = backend.state.gossip_checks();
+            assert!(!offline_typosquat.is_active());
+            assert!(!offline_gossip.is_active());
 
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({
+                        "typosquat": { "enabled": true },
+                        "gossip": { "enabled": true },
+                        "network": { "offline": false }
+                    }),
+                })
+                .await;
+            assert!(
                 backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({
-                            "typosquat": { "enabled": true },
-                            "gossip": { "enabled": true },
-                            "network": { "offline": false }
-                        }),
-                    })
-                    .await;
-                assert!(
-                    backend
-                        .state
-                        .typosquat_checks()
-                        .activated_since(offline_typosquat)
-                );
-                assert!(
-                    backend
-                        .state
-                        .gossip_checks()
-                        .activated_since(offline_gossip)
-                );
-            });
+                    .state
+                    .typosquat_checks()
+                    .activated_since(offline_typosquat)
+            );
+            assert!(
+                backend
+                    .state
+                    .gossip_checks()
+                    .activated_since(offline_gossip)
+            );
         }
 
         /// Issue #1437, mirroring `initialize_tests::test_initialize_applies_valid_typosquat_config`:
         /// proves `workspace/didChangeConfiguration` reaches the same `parse_config` ->
         /// `TyposquatConfig` deserializer path and mirrors the result onto `ServerState`.
-        #[test]
-        fn test_did_change_configuration_applies_valid_typosquat_config() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_applies_valid_typosquat_config() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "typosquat": { "enabled": true } }),
-                    })
-                    .await;
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "typosquat": { "enabled": true } }),
+                })
+                .await;
 
-                assert!(backend.config.read().await.policy.typosquat.enabled);
-                assert!(backend.state.typosquat_checks().is_active());
-            });
+            assert!(backend.config.read().await.policy.typosquat.enabled);
+            assert!(backend.state.typosquat_checks().is_active());
         }
 
         /// #1799: notifications run concurrently, so two overlapping applies must never leave
         /// one config's mirrored `ServerState` flags next to the other's `DepsConfig`.
-        #[test]
-        fn test_concurrent_did_change_configuration_keeps_mirrors_consistent() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_multi_thread().worker_threads(4),
-                async {
-                    let (service, _socket) =
-                        tower_lsp_server::LspService::build(Backend::new).finish();
-                    let backend = service.inner();
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn test_concurrent_did_change_configuration_keeps_mirrors_consistent() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                    for round in 0..20 {
-                        let changes = (0..16).map(|i| {
-                            let on = i % 2 == 0;
-                            backend.did_change_configuration(DidChangeConfigurationParams {
-                                settings: serde_json::json!({
-                                    "typosquat": { "enabled": on },
-                                    "network": { "offline": on },
-                                }),
-                            })
-                        });
-                        futures::future::join_all(changes).await;
+            for round in 0..20 {
+                let changes = (0..16).map(|i| {
+                    let on = i % 2 == 0;
+                    backend.did_change_configuration(DidChangeConfigurationParams {
+                        settings: serde_json::json!({
+                            "typosquat": { "enabled": on },
+                            "network": { "offline": on },
+                        }),
+                    })
+                });
+                futures::future::join_all(changes).await;
 
-                        let config = backend.config.read().await;
-                        assert_eq!(
-                            backend.state.typosquat_checks(),
-                            config.policy.typosquat_checks(),
-                            "round {round}: typosquat mirror diverged from the final config"
-                        );
-                        assert_eq!(
-                            backend.state.cache.is_offline(),
-                            config.policy.network.offline,
-                            "round {round}: offline mirror diverged from the final config"
-                        );
-                        assert!(backend.state.config_epoch().is_settled());
-                    }
-                },
-            );
+                let config = backend.config.read().await;
+                assert_eq!(
+                    backend.state.typosquat_checks(),
+                    config.policy.typosquat_checks(),
+                    "round {round}: typosquat mirror diverged from the final config"
+                );
+                assert_eq!(
+                    backend.state.cache.is_offline(),
+                    config.policy.network.offline,
+                    "round {round}: offline mirror diverged from the final config"
+                );
+                assert!(backend.state.config_epoch().is_settled());
+            }
         }
 
         /// Issue #1456, spec 072, mirroring
         /// `test_did_change_configuration_applies_valid_typosquat_config`.
-        #[test]
-        fn test_did_change_configuration_applies_valid_gossip_config() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_applies_valid_gossip_config() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "gossip": { "enabled": true } }),
-                    })
-                    .await;
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "gossip": { "enabled": true } }),
+                })
+                .await;
 
-                assert!(backend.config.read().await.policy.gossip.enabled);
-                assert!(backend.state.gossip_checks().is_active());
-            });
+            assert!(backend.config.read().await.policy.gossip.enabled);
+            assert!(backend.state.gossip_checks().is_active());
         }
 
         /// Issue #483 (critic M6a): the primary UX of the flag — a live
         /// `workspace/didChangeConfiguration` toggle must both block fetches immediately
         /// when turned on and let them resume immediately when turned back off, with no
         /// editor restart.
-        #[test]
-        fn test_did_change_configuration_offline_to_online_transition_resumes_fetching() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+        #[tokio::test]
+        async fn test_did_change_configuration_offline_to_online_transition_resumes_fetching() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let mut server = mockito::Server::new_async().await;
-                let url = format!("{}/api/data", server.url());
+            let mut server = mockito::Server::new_async().await;
+            let url = format!("{}/api/data", server.url());
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "network": { "offline": true } }),
-                    })
-                    .await;
-                assert!(backend.state.cache.is_offline());
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "network": { "offline": true } }),
+                })
+                .await;
+            assert!(backend.state.cache.is_offline());
 
-                let blocked_mock = server
-                    .mock("GET", "/api/data")
-                    .with_status(200)
-                    .with_body("must not be fetched")
-                    .expect(0)
-                    .create_async()
-                    .await;
-                let result = backend.state.cache.get_cached(&url).await;
-                assert_matches!(result, Err(deps_core::DepsError::Offline { .. }));
-                blocked_mock.assert_async().await;
+            let blocked_mock = server
+                .mock("GET", "/api/data")
+                .with_status(200)
+                .with_body("must not be fetched")
+                .expect(0)
+                .create_async()
+                .await;
+            let result = backend.state.cache.get_cached(&url).await;
+            assert_matches!(result, Err(deps_core::DepsError::Offline { .. }));
+            blocked_mock.assert_async().await;
 
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "network": { "offline": false } }),
-                    })
-                    .await;
-                assert!(!backend.state.cache.is_offline());
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "network": { "offline": false } }),
+                })
+                .await;
+            assert!(!backend.state.cache.is_offline());
 
-                let resumed_mock = server
-                    .mock("GET", "/api/data")
-                    .with_status(200)
-                    .with_body("fetched after returning online")
-                    .expect(1)
-                    .create_async()
-                    .await;
-                let result = backend.state.cache.get_cached(&url).await.unwrap();
-                assert_eq!(result.as_ref(), b"fetched after returning online");
-                resumed_mock.assert_async().await;
-            });
+            let resumed_mock = server
+                .mock("GET", "/api/data")
+                .with_status(200)
+                .with_body("fetched after returning online")
+                .expect(1)
+                .create_async()
+                .await;
+            let result = backend.state.cache.get_cached(&url).await.unwrap();
+            assert_eq!(result.as_ref(), b"fetched after returning online");
+            resumed_mock.assert_async().await;
         }
 
         /// Issue #499: `cold_start.rate_limit_ms` was parsed into `DepsConfig` but
         /// never reached the live `ColdStartLimiter`, which always used the
         /// hardcoded 100ms interval it was constructed with. A live-reloaded,
         /// shorter interval must actually change rate-limiting behavior.
-        #[test]
-        fn test_did_change_configuration_updates_cold_start_rate_limit() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test.toml",
-                ));
+        #[tokio::test]
+        async fn test_did_change_configuration_updates_cold_start_rate_limit() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri =
+                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-                assert!(backend.state.cold_start_limiter.allow_cold_start(&uri));
-                assert!(
-                    !backend.state.cold_start_limiter.allow_cold_start(&uri),
-                    "second immediate request blocked under the default 100ms interval"
-                );
+            assert!(backend.state.cold_start_limiter.allow_cold_start(&uri));
+            assert!(
+                !backend.state.cold_start_limiter.allow_cold_start(&uri),
+                "second immediate request blocked under the default 100ms interval"
+            );
 
-                // `rate_limit_ms: 0` disables rate limiting entirely (`elapsed < ZERO` is
-                // never true), so the assertion below is deterministic regardless of
-                // scheduling jitter — no sleep, unlike a short nonzero interval would need.
-                backend
-                    .did_change_configuration(DidChangeConfigurationParams {
-                        settings: serde_json::json!({ "cold_start": { "rate_limit_ms": 0 } }),
-                    })
-                    .await;
-                assert_eq!(backend.config.read().await.cold_start.rate_limit_ms, 0);
+            // `rate_limit_ms: 0` disables rate limiting entirely (`elapsed < ZERO` is
+            // never true), so the assertion below is deterministic regardless of
+            // scheduling jitter — no sleep, unlike a short nonzero interval would need.
+            backend
+                .did_change_configuration(DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "cold_start": { "rate_limit_ms": 0 } }),
+                })
+                .await;
+            assert_eq!(backend.config.read().await.cold_start.rate_limit_ms, 0);
 
-                assert!(
-                    backend.state.cold_start_limiter.allow_cold_start(&uri),
-                    "rate_limit_ms: 0 should allow a cold start immediately, with no wait"
-                );
-            });
+            assert!(
+                backend.state.cold_start_limiter.allow_cold_start(&uri),
+                "rate_limit_ms: 0 should allow a cold start immediately, with no wait"
+            );
         }
 
         /// C1 regression: `did_change_configuration` makes a concurrent `config.write()`
@@ -6104,102 +5962,93 @@ let package = Package(
         /// poll order), and lining hover/diagnostics/the config write up on a `Barrier` so
         /// all three contend for the lock at essentially the same instant every run.
         #[cfg(feature = "cargo")]
-        #[test]
-        fn test_no_deadlock_between_config_write_and_concurrent_hover_and_diagnostics() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_multi_thread().worker_threads(4),
-                async {
-                    use crate::document::DocumentState;
-                    use crate::handlers::{diagnostics, hover};
-                    use deps_core::EcosystemId;
-                    use tokio::sync::Barrier;
-                    use tower_lsp_server::ls_types::{
-                        HoverParams, Position, TextDocumentIdentifier, TextDocumentPositionParams,
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn test_no_deadlock_between_config_write_and_concurrent_hover_and_diagnostics() {
+            use crate::document::DocumentState;
+            use crate::handlers::{diagnostics, hover};
+            use deps_core::EcosystemId;
+            use tokio::sync::Barrier;
+            use tower_lsp_server::ls_types::{
+                HoverParams, Position, TextDocumentIdentifier, TextDocumentPositionParams,
+            };
+
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+
+            // Seed the document so `ensure_document_loaded`'s fast path (already loaded)
+            // returns immediately, letting both handlers reach their own config reads.
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            backend.state.update_document(uri.clone(), doc_state);
+
+            let barrier = Arc::new(Barrier::new(3));
+
+            let hover_task = tokio::spawn({
+                let state = Arc::clone(&backend.state);
+                let config = Arc::clone(&backend.config);
+                let client = backend.client.clone();
+                let uri = uri.clone();
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    barrier.wait().await;
+                    // Cursor position outside any dependency's span — `generate_hover`
+                    // returns immediately without a registry round trip, so this stays
+                    // offline and fast while still exercising hover's own config read.
+                    let params = HoverParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position: Position::new(99, 0),
+                        },
+                        work_done_progress_params: Default::default(),
                     };
+                    hover::handle_hover(state, params, client, config).await
+                }
+            });
 
-                    let (service, _socket) =
-                        tower_lsp_server::LspService::build(Backend::new).finish();
-                    let backend = service.inner();
-                    let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                    let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let diagnostics_task = tokio::spawn({
+                let state = Arc::clone(&backend.state);
+                let config = Arc::clone(&backend.config);
+                let client = backend.client.clone();
+                let uri = uri.clone();
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    barrier.wait().await;
+                    diagnostics::handle_diagnostics(state, &uri, client, config).await
+                }
+            });
 
-                    // Seed the document so `ensure_document_loaded`'s fast path (already loaded)
-                    // returns immediately, letting both handlers reach their own config reads.
-                    let ecosystem = backend
-                        .state
-                        .ecosystem_registry
-                        .get(deps_core::EcosystemId::Cargo)
-                        .unwrap();
-                    let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                    let parse_result = Arc::clone(&ecosystem)
-                        .parse_manifest(&content, &url)
-                        .await
-                        .unwrap();
-                    let doc_state = DocumentState::new_from_parse_result(
-                        EcosystemId::Cargo,
-                        content,
-                        parse_result,
-                    );
-                    backend.state.update_document(uri.clone(), doc_state);
-
-                    let barrier = Arc::new(Barrier::new(3));
-
-                    let hover_task = tokio::spawn({
-                        let state = Arc::clone(&backend.state);
-                        let config = Arc::clone(&backend.config);
-                        let client = backend.client.clone();
-                        let uri = uri.clone();
-                        let barrier = Arc::clone(&barrier);
-                        async move {
-                            barrier.wait().await;
-                            // Cursor position outside any dependency's span — `generate_hover`
-                            // returns immediately without a registry round trip, so this stays
-                            // offline and fast while still exercising hover's own config read.
-                            let params = HoverParams {
-                                text_document_position_params: TextDocumentPositionParams {
-                                    text_document: TextDocumentIdentifier { uri },
-                                    position: Position::new(99, 0),
-                                },
-                                work_done_progress_params: Default::default(),
-                            };
-                            hover::handle_hover(state, params, client, config).await
-                        }
-                    });
-
-                    let diagnostics_task = tokio::spawn({
-                        let state = Arc::clone(&backend.state);
-                        let config = Arc::clone(&backend.config);
-                        let client = backend.client.clone();
-                        let uri = uri.clone();
-                        let barrier = Arc::clone(&barrier);
-                        async move {
-                            barrier.wait().await;
-                            diagnostics::handle_diagnostics(state, &uri, client, config).await
-                        }
-                    });
-
-                    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        barrier.wait().await;
-                        backend
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                barrier.wait().await;
+                backend
                     .did_change_configuration(DidChangeConfigurationParams {
                         settings: serde_json::json!({ "freshness": { "cooldown_secs": 42 } }),
                     })
                     .await;
-                        tokio::join!(hover_task, diagnostics_task)
-                    })
-                    .await
-                    .expect(
-                        "hover/diagnostics must not deadlock against a concurrent \
+                tokio::join!(hover_task, diagnostics_task)
+            })
+            .await
+            .expect(
+                "hover/diagnostics must not deadlock against a concurrent \
                  did_change_configuration write (issue #227 C1)",
-                    );
+            );
 
-                    outcome.0.expect("hover task panicked");
-                    outcome.1.expect("diagnostics task panicked");
-                    assert_eq!(
-                        backend.config.read().await.policy.freshness.cooldown_secs,
-                        42
-                    );
-                },
+            outcome.0.expect("hover task panicked");
+            outcome.1.expect("diagnostics task panicked");
+            assert_eq!(
+                backend.config.read().await.policy.freshness.cooldown_secs,
+                42
             );
         }
 
@@ -6207,106 +6056,100 @@ let package = Package(
         /// the same value leaves the generation alone, and a payload without a `registries`
         /// section (replace-whole-config semantics) resets the setting to `Disabled`, which is a
         /// real change that bumps the generation and so drops memoized credentials.
-        #[test]
-        fn test_apply_resolved_config_drives_the_keychain_handle_and_generation() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::policy_config::KeychainCredentials;
+        #[tokio::test]
+        async fn test_apply_resolved_config_drives_the_keychain_handle_and_generation() {
+            use deps_core::policy_config::KeychainCredentials;
 
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let handle = Arc::clone(&backend.state.keychain_credentials);
-                let mut enabled = DepsConfig::default();
-                enabled.policy.registries.swift_keychain_credentials = KeychainCredentials::Enabled;
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let handle = Arc::clone(&backend.state.keychain_credentials);
+            let mut enabled = DepsConfig::default();
+            enabled.policy.registries.swift_keychain_credentials = KeychainCredentials::Enabled;
 
-                assert_eq!(handle.get(), KeychainCredentials::Disabled);
-                let initial = handle.generation();
-                backend.apply_resolved_config(ConfigSideEffects::from_config(
-                    &enabled,
-                    backend.state.private_registries(),
-                ));
-                assert_eq!(handle.get(), KeychainCredentials::Enabled);
-                let after_enable = handle.generation();
-                assert_ne!(after_enable, initial);
+            assert_eq!(handle.get(), KeychainCredentials::Disabled);
+            let initial = handle.generation();
+            backend.apply_resolved_config(ConfigSideEffects::from_config(
+                &enabled,
+                backend.state.private_registries(),
+            ));
+            assert_eq!(handle.get(), KeychainCredentials::Enabled);
+            let after_enable = handle.generation();
+            assert_ne!(after_enable, initial);
 
-                backend.apply_resolved_config(ConfigSideEffects::from_config(
-                    &enabled,
-                    backend.state.private_registries(),
-                ));
-                assert_eq!(handle.generation(), after_enable);
+            backend.apply_resolved_config(ConfigSideEffects::from_config(
+                &enabled,
+                backend.state.private_registries(),
+            ));
+            assert_eq!(handle.generation(), after_enable);
 
-                backend.apply_resolved_config(ConfigSideEffects::from_config(
-                    &DepsConfig::default(),
-                    backend.state.private_registries(),
-                ));
-                assert_eq!(handle.get(), KeychainCredentials::Disabled);
-                assert_ne!(handle.generation(), after_enable);
-            });
+            backend.apply_resolved_config(ConfigSideEffects::from_config(
+                &DepsConfig::default(),
+                backend.state.private_registries(),
+            ));
+            assert_eq!(handle.get(), KeychainCredentials::Disabled);
+            assert_ne!(handle.generation(), after_enable);
         }
 
         /// #2208: `cache.persistence` is applied live, and returning to the default restores the
         /// directory resolved at construction.
-        #[test]
-        fn cache_persistence_setting_toggles_the_disk_tier() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::cache::PersistenceTarget;
-                use deps_core::net_policy::MapEnv;
-                use deps_core::policy_config::CachePersistence;
+        #[tokio::test]
+        async fn cache_persistence_setting_toggles_the_disk_tier() {
+            use deps_core::cache::PersistenceTarget;
+            use deps_core::net_policy::MapEnv;
+            use deps_core::policy_config::CachePersistence;
 
-                let home = tempfile::tempdir().expect("temp home");
-                let path = home.path().display().to_string();
-                let env = MapEnv::new()
-                    .with_var("HOME", &path)
-                    .with_var("LOCALAPPDATA", &path);
-                let (service, _socket) = tower_lsp_server::LspService::build(|client| {
-                    Backend::with_state(client, ServerState::from_env_source(&env))
-                })
-                .finish();
-                let backend = service.inner();
-                let disk = PersistenceTarget::from_config(CachePersistence::Disk, &env);
-                assert_eq!(backend.state.cache.persistence_target(), disk);
+            let home = tempfile::tempdir().expect("temp home");
+            let path = home.path().display().to_string();
+            let env = MapEnv::new()
+                .with_var("HOME", &path)
+                .with_var("LOCALAPPDATA", &path);
+            let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                Backend::with_state(client, ServerState::from_env_source(&env))
+            })
+            .finish();
+            let backend = service.inner();
+            let disk = PersistenceTarget::from_config(CachePersistence::Disk, &env);
+            assert_eq!(backend.state.cache.persistence_target(), disk);
 
-                let mut memory = DepsConfig::default();
-                memory.policy.cache.persistence = CachePersistence::Memory;
-                for (config, expected) in [
-                    (memory, PersistenceTarget::Memory),
-                    (DepsConfig::default(), disk),
-                ] {
-                    backend.apply_resolved_config(ConfigSideEffects::from_config(
-                        &config,
-                        backend.state.private_registries(),
-                    ));
-                    assert_eq!(backend.state.cache.persistence_target(), expected);
-                }
-            });
+            let mut memory = DepsConfig::default();
+            memory.policy.cache.persistence = CachePersistence::Memory;
+            for (config, expected) in [
+                (memory, PersistenceTarget::Memory),
+                (DepsConfig::default(), disk),
+            ] {
+                backend.apply_resolved_config(ConfigSideEffects::from_config(
+                    &config,
+                    backend.state.private_registries(),
+                ));
+                assert_eq!(backend.state.cache.persistence_target(), expected);
+            }
         }
 
         /// #2208: `shutdown` waits for queued disk cache writes.
-        #[test]
-        fn shutdown_flushes_the_disk_cache() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::net_policy::MapEnv;
+        #[tokio::test]
+        async fn shutdown_flushes_the_disk_cache() {
+            use deps_core::net_policy::MapEnv;
 
-                let home = tempfile::tempdir().expect("temp home");
-                let path = home.path().display().to_string();
-                let env = MapEnv::new()
-                    .with_var("HOME", &path)
-                    .with_var("LOCALAPPDATA", &path);
-                let (service, _socket) = tower_lsp_server::LspService::build(|client| {
-                    Backend::with_state(client, ServerState::from_env_source(&env))
-                })
-                .finish();
+            let home = tempfile::tempdir().expect("temp home");
+            let path = home.path().display().to_string();
+            let env = MapEnv::new()
+                .with_var("HOME", &path)
+                .with_var("LOCALAPPDATA", &path);
+            let (service, _socket) = tower_lsp_server::LspService::build(|client| {
+                Backend::with_state(client, ServerState::from_env_source(&env))
+            })
+            .finish();
 
-                let output = deps_core::test_util::capture_tracing_output_async_at(
-                    tracing::Level::DEBUG,
-                    async {
-                        service.inner().shutdown().await.expect("shutdown");
-                    },
-                )
-                .await;
+            let output = deps_core::test_util::capture_tracing_output_async_at(
+                tracing::Level::DEBUG,
+                async {
+                    service.inner().shutdown().await.expect("shutdown");
+                },
+            )
+            .await;
 
-                assert!(output.contains("flushed the disk cache"), "{output}");
-                assert!(output.contains("Drained"), "{output}");
-            });
+            assert!(output.contains("flushed the disk cache"), "{output}");
+            assert!(output.contains("Drained"), "{output}");
         }
 
         /// Issue #592 S1 regression: two rapid `didChangeConfiguration` notifications, each
@@ -6334,15 +6177,8 @@ let package = Package(
         /// test environment expected-to-fail) fetch, so an empty map is proof the document's
         /// scope was actually reparsed, regardless of whether the fetch itself succeeds.
         #[cfg(all(feature = "cargo", feature = "nuget"))]
-        #[test]
-        fn test_rapid_config_changes_coalesce_into_a_union_scope_reparse() {
-            deps_core::test_util::block_on_guarded(
-                rapid_config_changes_coalesce_into_a_union_scope_reparse(),
-            );
-        }
-
-        #[cfg(all(feature = "cargo", feature = "nuget"))]
-        async fn rapid_config_changes_coalesce_into_a_union_scope_reparse() {
+        #[tokio::test]
+        async fn test_rapid_config_changes_coalesce_into_a_union_scope_reparse() {
             use crate::document::DocumentState;
             use deps_core::{EcosystemId, PackageVersions};
 
@@ -6473,150 +6309,142 @@ let package = Package(
             );
         }
 
-        #[test]
-        fn test_execute_command_update_all_outdated_closed_document_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_closed_document_no_op() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
 
-                // Pin the precondition the refusal actually depends on: no document at all.
-                assert!(backend.state.get_document(&uri).is_none());
+            // Pin the precondition the refusal actually depends on: no document at all.
+            assert!(backend.state.get_document(&uri).is_none());
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-                assert!(
-                    backend.state.get_document(&uri).is_none(),
-                    "a refused command must not create a document"
-                );
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
+            assert!(
+                backend.state.get_document(&uri).is_none(),
+                "a refused command must not create a document"
+            );
         }
 
-        #[test]
-        fn test_execute_command_update_all_outdated_loading_document_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_loading_document_no_op() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        &content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.clone(),
-                    parse_result,
-                );
-                doc_state.set_version(Some(1));
-                doc_state.set_loading();
-                // Pin the precondition directly: this fixture must actually be "not ready"
-                // per the same predicate `execute_command` consults, not just assumed to be.
-                assert!(!doc_state.is_ready_for_batch_update());
-                backend.state.update_document(uri.clone(), doc_state);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    &content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.clone(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loading();
+            // Pin the precondition directly: this fixture must actually be "not ready"
+            // per the same predicate `execute_command` consults, not just assumed to be.
+            assert!(!doc_state.is_ready_for_batch_update());
+            backend.state.update_document(uri.clone(), doc_state);
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-                assert_eq!(
-                    backend.state.get_document(&uri).unwrap().content,
-                    content,
-                    "a refused command must not touch document content"
-                );
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
+            assert_eq!(
+                backend.state.get_document(&uri).unwrap().content,
+                content,
+                "a refused command must not touch document content"
+            );
         }
 
-        #[test]
-        fn test_execute_command_update_all_outdated_no_version_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                // `version: None` mirrors a document populated from disk after a missed
-                // didOpen (server restart/crash) — must be refused even though loaded and
-                // not `Loading`.
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_no_version_no_op() {
+            // `version: None` mirrors a document populated from disk after a missed
+            // didOpen (server restart/crash) — must be refused even though loaded and
+            // not `Loading`.
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        &content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_loaded();
-                // `version` deliberately left as `None`.
-                assert!(!doc_state.is_ready_for_batch_update());
-                backend.state.update_document(uri.clone(), doc_state);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    &content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_loaded();
+            // `version` deliberately left as `None`.
+            assert!(!doc_state.is_ready_for_batch_update());
+            backend.state.update_document(uri.clone(), doc_state);
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
         }
 
-        #[test]
-        fn test_execute_command_update_all_outdated_apply_edit_failure_does_not_panic() {
-            deps_core::test_util::block_on_guarded(async {
-                // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
-                // (per its documented behavior) — exercises the failure/warning path.
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_apply_edit_failure_does_not_panic() {
+            // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
+            // (per its documented behavior) — exercises the failure/warning path.
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        &content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                // This fixture must actually pass the readiness gate — the failure below is
-                // from `apply_edit`, not from the refusal predicate this pins as satisfied.
-                assert!(doc_state.is_ready_for_batch_update());
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::latest_only("1.2.0"),
-                );
-                doc_state.update_cached_versions(cached);
-                backend.state.update_document(uri.clone(), doc_state);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    &content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            // This fixture must actually pass the readiness gate — the failure below is
+            // from `apply_edit`, not from the refusal predicate this pins as satisfied.
+            assert!(doc_state.is_ready_for_batch_update());
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::latest_only("1.2.0"),
+            );
+            doc_state.update_cached_versions(cached);
+            backend.state.update_document(uri.clone(), doc_state);
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
         }
 
         /// Message-capture regression (issue #1199): `updateAllOutdated` has no
@@ -6638,212 +6466,204 @@ let package = Package(
         /// Unix-only: `deps_core::test_util::test_uri` prefixes a `C:` drive letter on
         /// Windows, which the `FILE://{path}` non-canonical spelling below does not
         /// account for — matches the adjacent chokepoint test's own platform gate.
-        #[test]
+        #[tokio::test]
         #[cfg(not(windows))]
-        fn test_execute_command_update_all_outdated_canonicalizes_uri_before_lookup() {
-            deps_core::test_util::block_on_guarded(async {
-                let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
-                let non_canonical_uri: Uri =
-                    format!("FILE://{}", canonical_url.path()).parse().unwrap();
-                assert_eq!(
-                    crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
-                    canonical_uri,
-                    "test premise: both spellings must canonicalize to the same Uri"
-                );
-                assert_ne!(
-                    canonical_uri, non_canonical_uri,
-                    "test premise: the command-argument spelling must be non-canonical"
-                );
+        async fn test_execute_command_update_all_outdated_canonicalizes_uri_before_lookup() {
+            let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
+            let non_canonical_uri: Uri =
+                format!("FILE://{}", canonical_url.path()).parse().unwrap();
+            assert_eq!(
+                crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
+                canonical_uri,
+                "test premise: both spellings must canonicalize to the same Uri"
+            );
+            assert_ne!(
+                canonical_uri, non_canonical_uri,
+                "test premise: the command-argument spelling must be non-canonical"
+            );
 
-                let (service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
+            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &canonical_url)
-                    .await
-                    .unwrap();
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::latest_only("1.2.0"),
-                );
-                // Pin the precondition this test actually exercises (impl-critic M2): without
-                // this, the test below cannot distinguish "applied a non-empty edit batch"
-                // from "refused for an unrelated reason" (both would fail the same
-                // `assert_eq!` on the message text, just with a less informative diff).
-                let empty_resolved = HashMap::new();
-                assert_eq!(
-                    parse_result
-                        .collect_update_all_edits(
-                            &content,
-                            deps_core::VersionData::new(&cached, &empty_resolved),
-                            deps_core::FreshnessSettings::Disabled,
-                            deps_core::edit::UpdateScope::All,
-                        )
-                        .len(),
-                    1,
-                    "fixture must have exactly one outdated, safely-editable dependency for \
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &canonical_url)
+                .await
+                .unwrap();
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::latest_only("1.2.0"),
+            );
+            // Pin the precondition this test actually exercises (impl-critic M2): without
+            // this, the test below cannot distinguish "applied a non-empty edit batch"
+            // from "refused for an unrelated reason" (both would fail the same
+            // `assert_eq!` on the message text, just with a less informative diff).
+            let empty_resolved = HashMap::new();
+            assert_eq!(
+                parse_result
+                    .collect_update_all_edits(
+                        &content,
+                        deps_core::VersionData::new(&cached, &empty_resolved),
+                        deps_core::FreshnessSettings::Disabled,
+                        deps_core::edit::UpdateScope::All,
+                    )
+                    .len(),
+                1,
+                "fixture must have exactly one outdated, safely-editable dependency for \
                  this to test the apply-edit path, not the no-outdated-dependencies refusal"
-                );
+            );
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                doc_state.update_cached_versions(cached);
-                verify_latest(&mut doc_state, "serde", "1.2.0");
-                assert!(doc_state.is_ready_for_batch_update());
-                backend.state.update_document(canonical_uri, doc_state);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            doc_state.update_cached_versions(cached);
+            verify_latest(&mut doc_state, "serde", "1.2.0");
+            assert!(doc_state.is_ready_for_batch_update());
+            backend.state.update_document(canonical_uri, doc_state);
 
-                let result = backend
-                    .execute_command(ExecuteCommandParams {
-                        command: commands::UPDATE_ALL_OUTDATED.to_string(),
-                        arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
-                        work_done_progress_params: Default::default(),
-                    })
-                    .await;
-                assert_eq!(
-                    result,
-                    Ok(None),
-                    "execute_command must succeed and return no LSP response for this command"
-                );
+            let result = backend
+                .execute_command(ExecuteCommandParams {
+                    command: commands::UPDATE_ALL_OUTDATED.to_string(),
+                    arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
+                    work_done_progress_params: Default::default(),
+                })
+                .await;
+            assert_eq!(
+                result,
+                Ok(None),
+                "execute_command must succeed and return no LSP response for this command"
+            );
 
-                let message = next_client_message(&mut socket).await;
-                assert_eq!(
-                    show_message_text(&message),
-                    "deps-lsp: failed to apply dependency updates",
-                    "a non-canonical uri argument must resolve the document stored under its \
+            let message = next_client_message(&mut socket).await;
+            assert_eq!(
+                show_message_text(&message),
+                "deps-lsp: failed to apply dependency updates",
+                "a non-canonical uri argument must resolve the document stored under its \
                  canonical form and reach the apply-edit path — the 'not ready' refusal \
                  would instead mean canonicalize_uri was skipped before the \
                  ServerState::documents lookup"
-                );
-            });
+            );
         }
 
         /// #2013: `did_close` sends its clearing `publishDiagnostics` to the canonical `Uri`
         /// the document was published under, not to the raw spelling the client closed it with.
         /// Reads the notification off `LspService`'s loopback `ClientSocket`.
-        #[test]
+        #[tokio::test]
         #[cfg(not(windows))]
-        fn test_did_close_clears_diagnostics_on_the_canonical_uri() {
-            deps_core::test_util::block_on_guarded(async {
-                let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
-                let non_canonical_uri: Uri =
-                    format!("FILE://{}", canonical_url.path()).parse().unwrap();
-                assert_eq!(
-                    crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
-                    canonical_uri,
-                    "test premise: both spellings must canonicalize to the same Uri"
-                );
-                assert_ne!(
-                    canonical_uri, non_canonical_uri,
-                    "test premise: the close spelling must be non-canonical"
-                );
+        async fn test_did_close_clears_diagnostics_on_the_canonical_uri() {
+            let canonical_url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
+            let non_canonical_uri: Uri =
+                format!("FILE://{}", canonical_url.path()).parse().unwrap();
+            assert_eq!(
+                crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
+                canonical_uri,
+                "test premise: both spellings must canonicalize to the same Uri"
+            );
+            assert_ne!(
+                canonical_uri, non_canonical_uri,
+                "test premise: the close spelling must be non-canonical"
+            );
 
-                // `Client::publish_diagnostics` is gated on `State::Initialized`.
-                use tower::Service as _;
-                let (mut service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
-                let init_request = tower_lsp_server::jsonrpc::Request::build("initialize")
-                    .id(1_i64)
-                    .params(serde_json::to_value(InitializeParams::default()).unwrap())
-                    .finish();
-                let init_response = service.call(init_request).await.unwrap();
-                assert!(init_response.is_some_and(|response| response.is_ok()));
-                let backend = service.inner();
-                backend.state.update_document(
-                    canonical_uri.clone(),
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new()),
-                );
+            // `Client::publish_diagnostics` is gated on `State::Initialized`.
+            use tower::Service as _;
+            let (mut service, mut socket) =
+                tower_lsp_server::LspService::build(Backend::new).finish();
+            let init_request = tower_lsp_server::jsonrpc::Request::build("initialize")
+                .id(1_i64)
+                .params(serde_json::to_value(InitializeParams::default()).unwrap())
+                .finish();
+            let init_response = service.call(init_request).await.unwrap();
+            assert!(init_response.is_some_and(|response| response.is_ok()));
+            let backend = service.inner();
+            backend.state.update_document(
+                canonical_uri.clone(),
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new()),
+            );
 
-                backend
-                    .did_close(tower_lsp_server::ls_types::DidCloseTextDocumentParams {
-                        text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
-                            uri: non_canonical_uri,
-                        },
-                    })
-                    .await;
+            backend
+                .did_close(tower_lsp_server::ls_types::DidCloseTextDocumentParams {
+                    text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
+                        uri: non_canonical_uri,
+                    },
+                })
+                .await;
 
-                let message = next_client_message(&mut socket).await;
-                assert_eq!(message.method(), "textDocument/publishDiagnostics");
-                let params: tower_lsp_server::ls_types::PublishDiagnosticsParams =
-                    serde_json::from_value(message.params().expect("params").clone()).unwrap();
-                assert_eq!(params.uri, canonical_uri);
-                assert!(params.diagnostics.is_empty());
-            });
+            let message = next_client_message(&mut socket).await;
+            assert_eq!(message.method(), "textDocument/publishDiagnostics");
+            let params: tower_lsp_server::ls_types::PublishDiagnosticsParams =
+                serde_json::from_value(message.params().expect("params").clone()).unwrap();
+            assert_eq!(params.uri, canonical_uri);
+            assert!(params.diagnostics.is_empty());
         }
 
         /// A `didChange` landing while the edits are planned must abort the command: the plain
         /// `changes` map carries no version, so a client without `documentChanges` would apply
         /// edits planned for another buffer.
-        #[test]
-        fn test_execute_command_update_all_outdated_aborts_when_the_document_moved() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_aborts_when_the_document_moved() {
+            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            doc_state.update_cached_versions(
+                std::iter::once((
+                    NormalizedName::for_test("serde"),
+                    deps_core::PackageVersions::latest_only("2.0.0"),
+                ))
+                .collect(),
+            );
+            verify_latest(&mut doc_state, "serde", "2.0.0");
+            backend.state.update_document(uri.clone(), doc_state);
+
+            // The command reads the client capabilities after planning, so holding them for
+            // writing parks it exactly between the plan and the apply.
+            let capabilities = backend.client_capabilities.write().await;
+            let params = command_params(&uri);
+            let command = backend.execute_command(params);
+            tokio::pin!(command);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut command)
                     .await
-                    .unwrap();
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                doc_state.update_cached_versions(
-                    std::iter::once((
-                        NormalizedName::for_test("serde"),
-                        deps_core::PackageVersions::latest_only("2.0.0"),
-                    ))
-                    .collect(),
-                );
-                verify_latest(&mut doc_state, "serde", "2.0.0");
-                backend.state.update_document(uri.clone(), doc_state);
+                    .is_err(),
+                "the command must be waiting for the capabilities"
+            );
+            backend
+                .state
+                .documents
+                .get_mut(&uri)
+                .unwrap()
+                .set_version(Some(2));
+            drop(capabilities);
+            assert_eq!(command.await, Ok(None));
 
-                // The command reads the client capabilities after planning, so holding them for
-                // writing parks it exactly between the plan and the apply.
-                let capabilities = backend.client_capabilities.write().await;
-                let params = command_params(&uri);
-                let command = backend.execute_command(params);
-                tokio::pin!(command);
-                assert!(
-                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut command)
-                        .await
-                        .is_err(),
-                    "the command must be waiting for the capabilities"
-                );
-                backend
-                    .state
-                    .documents
-                    .get_mut(&uri)
-                    .unwrap()
-                    .set_version(Some(2));
-                drop(capabilities);
-                assert_eq!(command.await, Ok(None));
-
-                let message = next_client_message(&mut socket).await;
-                assert_eq!(
-                    show_message_text(&message),
-                    "deps-lsp: the document changed, no dependency updates were applied; run the command again"
-                );
-            });
+            let message = next_client_message(&mut socket).await;
+            assert_eq!(
+                show_message_text(&message),
+                "deps-lsp: the document changed, no dependency updates were applied; run the command again"
+            );
         }
 
         /// A loaded version 1 `Cargo.toml` whose one dependency has a verified newer release.
@@ -6877,16 +6697,14 @@ let package = Package(
         /// unchanged, so the command must compare against the received one.
         #[test]
         fn test_execute_command_update_all_outdated_refuses_while_a_change_is_pending() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().max_blocking_threads(1),
-                async {
-                    let (service, mut methods) = answering_client(Default::default()).await;
-                    let backend = service.inner();
-                    let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                    let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                    let doc_state = outdated_serde_document(backend, &url).await;
+            deps_core::test_util::run_with_one_blocking_thread(async {
+                let (service, mut methods) = answering_client(Default::default()).await;
+                let backend = service.inner();
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let doc_state = outdated_serde_document(backend, &url).await;
 
-                    assert_pending_change_refuses_command(
+                assert_pending_change_refuses_command(
                     backend,
                     &mut methods,
                     &uri,
@@ -6899,39 +6717,36 @@ let package = Package(
                     },
                 )
                 .await;
-                },
-            );
+            });
         }
 
         /// #2211: a client that could reject a stale versioned edit itself is refused the same
         /// way, so the user gets one behaviour and one message.
         #[test]
         fn test_execute_command_update_all_outdated_refuses_a_document_changes_client() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().max_blocking_threads(1),
-                async {
-                    use tower_lsp_server::ls_types::{
-                        ClientCapabilities, WorkspaceClientCapabilities,
-                        WorkspaceEditClientCapabilities,
-                    };
+            deps_core::test_util::run_with_one_blocking_thread(async {
+                use tower_lsp_server::ls_types::{
+                    ClientCapabilities, WorkspaceClientCapabilities,
+                    WorkspaceEditClientCapabilities,
+                };
 
-                    let (service, mut methods) = answering_client(ClientCapabilities {
-                        workspace: Some(WorkspaceClientCapabilities {
-                            workspace_edit: Some(WorkspaceEditClientCapabilities {
-                                document_changes: Some(true),
-                                ..Default::default()
-                            }),
+                let (service, mut methods) = answering_client(ClientCapabilities {
+                    workspace: Some(WorkspaceClientCapabilities {
+                        workspace_edit: Some(WorkspaceEditClientCapabilities {
+                            document_changes: Some(true),
                             ..Default::default()
                         }),
                         ..Default::default()
-                    })
-                    .await;
-                    let backend = service.inner();
-                    let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                    let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                    let doc_state = outdated_serde_document(backend, &url).await;
+                    }),
+                    ..Default::default()
+                })
+                .await;
+                let backend = service.inner();
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let doc_state = outdated_serde_document(backend, &url).await;
 
-                    assert_pending_change_refuses_command(
+                assert_pending_change_refuses_command(
                     backend,
                     &mut methods,
                     &uri,
@@ -6944,55 +6759,51 @@ let package = Package(
                     },
                 )
                 .await;
-                },
-            );
+            });
         }
 
         /// #2211: `didOpen` records its version too, so a command refuses while the opened text
         /// is still parsing over an older committed state.
         #[test]
         fn test_execute_command_update_all_outdated_refuses_while_an_open_is_pending() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().max_blocking_threads(1),
-                async {
-                    use tower_lsp_server::ls_types::{DidOpenTextDocumentParams, TextDocumentItem};
+            deps_core::test_util::run_with_one_blocking_thread(async {
+                use tower_lsp_server::ls_types::{DidOpenTextDocumentParams, TextDocumentItem};
 
-                    let (service, mut methods) = answering_client(Default::default()).await;
-                    let backend = service.inner();
-                    let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                    let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                    let doc_state = outdated_serde_document(backend, &url).await;
-                    let content = doc_state.content.clone();
-                    backend.state.update_document(uri.clone(), doc_state);
+                let (service, mut methods) = answering_client(Default::default()).await;
+                let backend = service.inner();
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let doc_state = outdated_serde_document(backend, &url).await;
+                let content = doc_state.content.clone();
+                backend.state.update_document(uri.clone(), doc_state);
 
-                    let parse_held = hold_blocking_pool();
+                let parse_held = hold_blocking_pool();
 
-                    let mut open = Box::pin(backend.did_open(DidOpenTextDocumentParams {
-                        text_document: TextDocumentItem {
-                            uri: uri.clone(),
-                            language_id: "toml".into(),
-                            version: 2,
-                            text: format!("\n\n{content}"),
-                        },
-                    }));
-                    assert_matches!(futures::poll!(open.as_mut()), std::task::Poll::Pending);
-                    drop(parse_held);
-                    assert_eq!(
-                        backend.state.get_document(&uri).unwrap().version,
-                        Some(1),
-                        "premise: the open is not committed"
-                    );
+                let mut open = Box::pin(backend.did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: "toml".into(),
+                        version: 2,
+                        text: format!("\n\n{content}"),
+                    },
+                }));
+                assert_matches!(futures::poll!(open.as_mut()), std::task::Poll::Pending);
+                drop(parse_held);
+                assert_eq!(
+                    backend.state.get_document(&uri).unwrap().version,
+                    Some(1),
+                    "premise: the open is not committed"
+                );
 
-                    assert_eq!(
-                        backend.execute_command(command_params(&uri)).await,
-                        Ok(None)
-                    );
-                    assert_eq!(
-                        methods.recv().await.unwrap(),
-                        "deps-lsp: the document changed, no dependency updates were applied; run the command again"
-                    );
-                },
-            );
+                assert_eq!(
+                    backend.execute_command(command_params(&uri)).await,
+                    Ok(None)
+                );
+                assert_eq!(
+                    methods.recv().await.unwrap(),
+                    "deps-lsp: the document changed, no dependency updates were applied; run the command again"
+                );
+            });
         }
 
         /// Regression coverage for issue #1382: `apply_batch_edit`'s
@@ -7010,143 +6821,140 @@ let package = Package(
         /// `deps-lsp.updateAllOutdated`'s bulk edit path (`Backend::apply_batch_edit`)
         /// instead of the removed `deps-lsp.updateVersion` command's own inline
         /// `apply_edit` call (#1378).
-        #[test]
-        fn test_execute_command_update_all_outdated_times_out_on_unanswered_apply_edit() {
-            deps_core::test_util::block_on_guarded(async {
-                use futures::StreamExt as _;
-                use tower::Service as _;
+        #[tokio::test]
+        async fn test_execute_command_update_all_outdated_times_out_on_unanswered_apply_edit() {
+            use futures::StreamExt as _;
+            use tower::Service as _;
 
-                let (mut service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
+            let (mut service, mut socket) =
+                tower_lsp_server::LspService::build(Backend::new).finish();
 
-                let init_request = tower_lsp_server::jsonrpc::Request::build("initialize")
-                    .id(1_i64)
-                    .params(serde_json::to_value(InitializeParams::default()).unwrap())
-                    .finish();
-                let init_response = service.call(init_request).await.unwrap();
-                assert!(
-                    init_response.is_some_and(|response| response.is_ok()),
-                    "initialize must succeed for the shared ServerState to reach `Initialized` \
+            let init_request = tower_lsp_server::jsonrpc::Request::build("initialize")
+                .id(1_i64)
+                .params(serde_json::to_value(InitializeParams::default()).unwrap())
+                .finish();
+            let init_response = service.call(init_request).await.unwrap();
+            assert!(
+                init_response.is_some_and(|response| response.is_ok()),
+                "initialize must succeed for the shared ServerState to reach `Initialized` \
                  — without it, `Client::apply_edit` fails fast instead of ever waiting"
-                );
+            );
 
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        &content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                let mut cached = HashMap::new();
-                cached.insert(
-                    NormalizedName::for_test("serde"),
-                    deps_core::PackageVersions::latest_only("1.2.0"),
-                );
-                doc_state.update_cached_versions(cached);
-                verify_latest(&mut doc_state, "serde", "1.2.0");
-                assert!(doc_state.is_ready_for_batch_update());
-                backend.state.update_document(uri.clone(), doc_state);
-
-                // Drains outgoing server-to-client messages without ever feeding a `Response`
-                // back into the socket — simulating issue #496's exact reproduction (a client
-                // that never answers `workspace/applyEdit`), this time reaching it through
-                // `apply_batch_edit` rather than the removed `updateVersion` command's own
-                // inline `apply_edit` call. Run concurrently with `execute_command` via
-                // `tokio::join!`: draining the first (`applyEdit`) message frees the loopback
-                // channel's single buffer slot, which the later `showMessage` warning needs
-                // room for.
-                let drain_two_messages = async {
-                    let mut messages = Vec::new();
-                    while messages.len() < 2 {
-                        match socket.next().await {
-                            Some(message) => messages.push(message),
-                            None => break,
-                        }
-                    }
-                    messages
-                };
-
-                // Bounded from the outside too, so a regressed-away internal timeout fails
-                // with the `.expect()` message below instead of hanging.
-                let start = std::time::Instant::now();
-                let (result, messages) = tokio::time::timeout(
-                    CLIENT_REFRESH_TIMEOUT + std::time::Duration::from_secs(4),
-                    async {
-                        tokio::join!(
-                            backend.execute_command(command_params(&uri)),
-                            drain_two_messages
-                        )
-                    },
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    &content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
                 )
                 .await
-                .expect(
-                    "execute_command did not return within CLIENT_REFRESH_TIMEOUT + 4s — \
-                 apply_batch_edit's internal timeout appears to be broken or removed",
-                );
-                let elapsed = start.elapsed();
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                deps_core::PackageVersions::latest_only("1.2.0"),
+            );
+            doc_state.update_cached_versions(cached);
+            verify_latest(&mut doc_state, "serde", "1.2.0");
+            assert!(doc_state.is_ready_for_batch_update());
+            backend.state.update_document(uri.clone(), doc_state);
 
-                assert_eq!(
-                    result,
-                    Ok(None),
-                    "execute_command must still succeed even after apply_edit times out"
-                );
-                assert_eq!(
-                    messages.len(),
-                    2,
-                    "expected exactly the timed-out workspace/applyEdit request and the \
+            // Drains outgoing server-to-client messages without ever feeding a `Response`
+            // back into the socket — simulating issue #496's exact reproduction (a client
+            // that never answers `workspace/applyEdit`), this time reaching it through
+            // `apply_batch_edit` rather than the removed `updateVersion` command's own
+            // inline `apply_edit` call. Run concurrently with `execute_command` via
+            // `tokio::join!`: draining the first (`applyEdit`) message frees the loopback
+            // channel's single buffer slot, which the later `showMessage` warning needs
+            // room for.
+            let drain_two_messages = async {
+                let mut messages = Vec::new();
+                while messages.len() < 2 {
+                    match socket.next().await {
+                        Some(message) => messages.push(message),
+                        None => break,
+                    }
+                }
+                messages
+            };
+
+            // Bounded from the outside too, so a regressed-away internal timeout fails
+            // with the `.expect()` message below instead of hanging.
+            let start = std::time::Instant::now();
+            let (result, messages) = tokio::time::timeout(
+                CLIENT_REFRESH_TIMEOUT + std::time::Duration::from_secs(4),
+                async {
+                    tokio::join!(
+                        backend.execute_command(command_params(&uri)),
+                        drain_two_messages
+                    )
+                },
+            )
+            .await
+            .expect(
+                "execute_command did not return within CLIENT_REFRESH_TIMEOUT + 4s — \
+                 apply_batch_edit's internal timeout appears to be broken or removed",
+            );
+            let elapsed = start.elapsed();
+
+            assert_eq!(
+                result,
+                Ok(None),
+                "execute_command must still succeed even after apply_edit times out"
+            );
+            assert_eq!(
+                messages.len(),
+                2,
+                "expected exactly the timed-out workspace/applyEdit request and the \
                  follow-up window/showMessage warning, got {messages:?}"
-                );
-                assert_eq!(
-                    messages[0].method(),
-                    "workspace/applyEdit",
-                    "server must have actually attempted the batch edit (proving the timeout, \
+            );
+            assert_eq!(
+                messages[0].method(),
+                "workspace/applyEdit",
+                "server must have actually attempted the batch edit (proving the timeout, \
                  not some other short-circuit, is why execute_command returned) even though \
                  this harness never answers it"
-                );
-                assert_eq!(messages[1].method(), "window/showMessage");
-                let warning: tower_lsp_server::ls_types::ShowMessageParams =
-                    serde_json::from_value(
-                        messages[1]
-                            .params()
-                            .expect("window/showMessage must carry params")
-                            .clone(),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    warning.message,
-                    format!(
-                        "deps-lsp: the editor did not respond to the dependency updates within \
+            );
+            assert_eq!(messages[1].method(), "window/showMessage");
+            let warning: tower_lsp_server::ls_types::ShowMessageParams = serde_json::from_value(
+                messages[1]
+                    .params()
+                    .expect("window/showMessage must carry params")
+                    .clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                warning.message,
+                format!(
+                    "deps-lsp: the editor did not respond to the dependency updates within \
                      {CLIENT_REFRESH_TIMEOUT:?}"
-                    ),
-                    "expected apply_batch_edit's own timeout warning, not some other refusal"
-                );
+                ),
+                "expected apply_batch_edit's own timeout warning, not some other refusal"
+            );
 
-                assert!(
-                    elapsed >= CLIENT_REFRESH_TIMEOUT,
-                    "expected apply_batch_edit to wait out the full {CLIENT_REFRESH_TIMEOUT:?} \
+            assert!(
+                elapsed >= CLIENT_REFRESH_TIMEOUT,
+                "expected apply_batch_edit to wait out the full {CLIENT_REFRESH_TIMEOUT:?} \
                  before giving up, took only {elapsed:?} instead"
-                );
-                assert!(
-                    elapsed < CLIENT_REFRESH_TIMEOUT + std::time::Duration::from_secs(4),
-                    "expected apply_batch_edit's timeout branch to return promptly after \
+            );
+            assert!(
+                elapsed < CLIENT_REFRESH_TIMEOUT + std::time::Duration::from_secs(4),
+                "expected apply_batch_edit's timeout branch to return promptly after \
                  {CLIENT_REFRESH_TIMEOUT:?}, took {elapsed:?} instead (possible regression: \
                  an unbounded await here would hang until the test harness itself times out)"
-                );
-            });
+            );
         }
     }
 
@@ -7180,225 +6988,214 @@ let package = Package(
                 .len()
         }
 
-        #[test]
-        fn test_execute_command_pin_all_to_sha_closed_document_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/repo/.github/workflows/ci.yml",
-                ));
+        #[tokio::test]
+        async fn test_execute_command_pin_all_to_sha_closed_document_no_op() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.github/workflows/ci.yml",
+            ));
 
-                assert!(backend.state.get_document(&uri).is_none());
+            assert!(backend.state.get_document(&uri).is_none());
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-                assert!(
-                    backend.state.get_document(&uri).is_none(),
-                    "a refused command must not create a document"
-                );
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
+            assert!(
+                backend.state.get_document(&uri).is_none(),
+                "a refused command must not create a document"
+            );
         }
 
         /// Mirrors `execute_update_all_outdated`'s own
         /// `test_execute_command_update_all_outdated_loading_document_no_op`: the
         /// readiness-gate refusal branch (`!doc.is_ready_for_batch_update()`) had zero
         /// test coverage for this command before this test (tester finding).
-        #[test]
+        #[tokio::test]
         #[cfg(not(windows))]
-        fn test_execute_command_pin_all_to_sha_loading_document_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/repo/.github/workflows/ci.yml",
-                ));
+        async fn test_execute_command_pin_all_to_sha_loading_document_no_op() {
+            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.github/workflows/ci.yml",
+            ));
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        &content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content.clone(),
-                    parse_result,
-                );
-                doc_state.set_version(Some(1));
-                doc_state.set_loading();
-                // Pin the precondition directly: this fixture must actually be "not ready"
-                // per the same predicate `execute_command` consults, not just assumed to be.
-                assert!(!doc_state.is_ready_for_batch_update());
-                backend.state.update_document(uri.clone(), doc_state);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let content = "steps:\n  - uses: actions/checkout@v4\n".to_string();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    &content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.clone(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loading();
+            // Pin the precondition directly: this fixture must actually be "not ready"
+            // per the same predicate `execute_command` consults, not just assumed to be.
+            assert!(!doc_state.is_ready_for_batch_update());
+            backend.state.update_document(uri.clone(), doc_state);
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-                assert_eq!(
-                    show_message_text(&next_client_message(&mut socket).await),
-                    "deps-lsp: this document is not ready for SHA pinning"
-                );
-                assert_eq!(
-                    backend.state.get_document(&uri).unwrap().content,
-                    content,
-                    "a refused command must not touch document content"
-                );
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
+            assert_eq!(
+                show_message_text(&next_client_message(&mut socket).await),
+                "deps-lsp: this document is not ready for SHA pinning"
+            );
+            assert_eq!(
+                backend.state.get_document(&uri).unwrap().content,
+                content,
+                "a refused command must not touch document content"
+            );
         }
 
         /// Mirrors `execute_update_all_outdated`'s own
         /// `test_execute_command_update_all_outdated_no_version_no_op` (tester finding).
-        #[test]
-        fn test_execute_command_pin_all_to_sha_no_version_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                // `version: None` mirrors a document populated from disk after a missed
-                // didOpen (server restart/crash) — must be refused even though loaded and
-                // not `Loading`.
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/repo/.github/workflows/ci.yml",
-                ));
+        #[tokio::test]
+        async fn test_execute_command_pin_all_to_sha_no_version_no_op() {
+            // `version: None` mirrors a document populated from disk after a missed
+            // didOpen (server restart/crash) — must be refused even though loaded and
+            // not `Loading`.
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.github/workflows/ci.yml",
+            ));
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let content = "steps:\n  - uses: actions/checkout@v4\n";
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content.to_string(),
-                    parse_result,
-                );
-                doc_state.set_loaded();
-                // `version` deliberately left as `None`.
-                assert!(!doc_state.is_ready_for_batch_update());
-                backend.state.update_document(uri.clone(), doc_state);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let content = "steps:\n  - uses: actions/checkout@v4\n";
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.to_string(),
+                parse_result,
+            );
+            doc_state.set_loaded();
+            // `version` deliberately left as `None`.
+            assert!(!doc_state.is_ready_for_batch_update());
+            backend.state.update_document(uri.clone(), doc_state);
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
         }
 
-        #[test]
-        fn test_execute_command_pin_all_to_sha_no_resolvable_step_shows_info_message() {
-            deps_core::test_util::block_on_guarded(async {
-                // No `TagIndex` seeded: the one Tag-pinned step is a cache miss, so
-                // `collect_pin_all_to_sha_edits` returns empty and the command must be a
-                // no-op (informational message, not a warning/panic).
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/repo/.github/workflows/ci.yml",
-                ));
-                let content = "steps:\n  - uses: actions/checkout@v4\n";
+        #[tokio::test]
+        async fn test_execute_command_pin_all_to_sha_no_resolvable_step_shows_info_message() {
+            // No `TagIndex` seeded: the one Tag-pinned step is a cache miss, so
+            // `collect_pin_all_to_sha_edits` returns empty and the command must be a
+            // no-op (informational message, not a warning/panic).
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.github/workflows/ci.yml",
+            ));
+            let content = "steps:\n  - uses: actions/checkout@v4\n";
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                // Pin the precondition the refusal actually depends on: a genuine `TagIndex`
-                // cache miss, not e.g. a wrong downcast or an empty method body.
-                assert_eq!(
-                    gha_edit_count(parse_result.as_ref()),
-                    0,
-                    "fixture must have zero resolvable edits for this to test the no-op path"
-                );
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content.to_string(),
-                    parse_result,
-                );
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                backend.state.update_document(uri.clone(), doc_state);
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            // Pin the precondition the refusal actually depends on: a genuine `TagIndex`
+            // cache miss, not e.g. a wrong downcast or an empty method body.
+            assert_eq!(
+                gha_edit_count(parse_result.as_ref()),
+                0,
+                "fixture must have zero resolvable edits for this to test the no-op path"
+            );
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.to_string(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            backend.state.update_document(uri.clone(), doc_state);
 
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-            });
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
         }
 
-        #[test]
-        fn test_execute_command_pin_all_to_sha_applies_edit_for_resolvable_steps() {
-            deps_core::test_util::block_on_guarded(async {
-                let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/repo/.github/workflows/ci.yml",
-                ));
-                let content = "steps:\n\
+        #[tokio::test]
+        async fn test_execute_command_pin_all_to_sha_applies_edit_for_resolvable_steps() {
+            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/repo/.github/workflows/ci.yml",
+            ));
+            let content = "steps:\n\
                  \x20 - uses: actions/checkout@v4\n\
                  \x20 - uses: actions/setup-node@v3\n";
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                seed_gha_tag_index(
-                    ecosystem.as_ref(),
-                    "actions/checkout",
-                    "v4",
-                    &"a".repeat(40),
-                );
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(
-                        content,
-                        &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                // Pin the precondition this test actually exercises: exactly one of the two
-                // steps is resolvable (the other has no seeded `TagIndex` entry) — without
-                // this, the test below cannot distinguish "applied 1 edit" from "refused,
-                // showed an info message" (both return `Ok(None)`, critic S2).
-                assert_eq!(
-                    gha_edit_count(parse_result.as_ref()),
-                    1,
-                    "fixture must have exactly one resolvable edit for this to test the \
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            seed_gha_tag_index(
+                ecosystem.as_ref(),
+                "actions/checkout",
+                "v4",
+                &"a".repeat(40),
+            );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(
+                    content,
+                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+                )
+                .await
+                .unwrap();
+            // Pin the precondition this test actually exercises: exactly one of the two
+            // steps is resolvable (the other has no seeded `TagIndex` entry) — without
+            // this, the test below cannot distinguish "applied 1 edit" from "refused,
+            // showed an info message" (both return `Ok(None)`, critic S2).
+            assert_eq!(
+                gha_edit_count(parse_result.as_ref()),
+                1,
+                "fixture must have exactly one resolvable edit for this to test the \
                  apply-edit path, not the no-resolvable-step refusal"
-                );
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content.to_string(),
-                    parse_result,
-                );
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                backend.state.update_document(uri.clone(), doc_state);
+            );
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.to_string(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            backend.state.update_document(uri.clone(), doc_state);
 
-                // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
-                // (documented `apply_edit` behavior) — exercises the same not-a-panic
-                // apply-failure path `execute_update_all_outdated`'s own test covers,
-                // proving the command reaches (and survives) the apply step rather than
-                // being refused earlier.
-                let result = backend.execute_command(command_params(&uri)).await;
-                assert!(result.is_ok());
-            });
+            // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
+            // (documented `apply_edit` behavior) — exercises the same not-a-panic
+            // apply-failure path `execute_update_all_outdated`'s own test covers,
+            // proving the command reaches (and survives) the apply step rather than
+            // being refused earlier.
+            let result = backend.execute_command(command_params(&uri)).await;
+            assert!(result.is_ok());
         }
 
         /// #2211: same as the update-all case, for the command that had no re-check at all.
@@ -7469,83 +7266,79 @@ let package = Package(
         /// Unix-only: `deps_core::test_util::test_uri` prefixes a `C:` drive letter on
         /// Windows, which the `FILE://{path}` non-canonical spelling below does not
         /// account for — matches the adjacent chokepoint test's own platform gate.
-        #[test]
+        #[tokio::test]
         #[cfg(not(windows))]
-        fn test_execute_command_pin_all_to_sha_canonicalizes_uri_before_lookup() {
-            deps_core::test_util::block_on_guarded(async {
-                let canonical_url =
-                    deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-                let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
-                let non_canonical_uri: Uri =
-                    format!("FILE://{}", canonical_url.path()).parse().unwrap();
-                assert_eq!(
-                    crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
-                    canonical_uri,
-                    "test premise: both spellings must canonicalize to the same Uri"
-                );
-                assert_ne!(
-                    canonical_uri, non_canonical_uri,
-                    "test premise: the command-argument spelling must be non-canonical"
-                );
+        async fn test_execute_command_pin_all_to_sha_canonicalizes_uri_before_lookup() {
+            let canonical_url = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let canonical_uri = crate::lsp_types_interop::to_lsp_uri(&canonical_url);
+            let non_canonical_uri: Uri =
+                format!("FILE://{}", canonical_url.path()).parse().unwrap();
+            assert_eq!(
+                crate::lsp_types_interop::canonicalize_uri(&non_canonical_uri),
+                canonical_uri,
+                "test premise: both spellings must canonicalize to the same Uri"
+            );
+            assert_ne!(
+                canonical_uri, non_canonical_uri,
+                "test premise: the command-argument spelling must be non-canonical"
+            );
 
-                let (service, mut socket) =
-                    tower_lsp_server::LspService::build(Backend::new).finish();
-                let backend = service.inner();
-                let content = "steps:\n  - uses: actions/checkout@v4\n";
+            let (service, mut socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+            let backend = service.inner();
+            let content = "steps:\n  - uses: actions/checkout@v4\n";
 
-                let ecosystem = backend
-                    .state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::GithubActions)
-                    .unwrap();
-                seed_gha_tag_index(
-                    ecosystem.as_ref(),
-                    "actions/checkout",
-                    "v4",
-                    &"a".repeat(40),
-                );
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &canonical_url)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    gha_edit_count(parse_result.as_ref()),
-                    1,
-                    "fixture must have exactly one resolvable edit for this to test the \
+            let ecosystem = backend
+                .state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::GithubActions)
+                .unwrap();
+            seed_gha_tag_index(
+                ecosystem.as_ref(),
+                "actions/checkout",
+                "v4",
+                &"a".repeat(40),
+            );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &canonical_url)
+                .await
+                .unwrap();
+            assert_eq!(
+                gha_edit_count(parse_result.as_ref()),
+                1,
+                "fixture must have exactly one resolvable edit for this to test the \
                  apply-edit path, not the no-resolvable-step refusal"
-                );
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::GithubActions,
-                    content.to_string(),
-                    parse_result,
-                );
-                doc_state.set_version(Some(1));
-                doc_state.set_loaded();
-                backend.state.update_document(canonical_uri, doc_state);
+            );
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.to_string(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.set_loaded();
+            backend.state.update_document(canonical_uri, doc_state);
 
-                let result = backend
-                    .execute_command(ExecuteCommandParams {
-                        command: commands::PIN_ALL_TO_SHA.to_string(),
-                        arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
-                        work_done_progress_params: Default::default(),
-                    })
-                    .await;
-                assert_eq!(
-                    result,
-                    Ok(None),
-                    "execute_command must succeed and return no LSP response for this command"
-                );
+            let result = backend
+                .execute_command(ExecuteCommandParams {
+                    command: commands::PIN_ALL_TO_SHA.to_string(),
+                    arguments: vec![serde_json::json!({ "uri": non_canonical_uri.as_str() })],
+                    work_done_progress_params: Default::default(),
+                })
+                .await;
+            assert_eq!(
+                result,
+                Ok(None),
+                "execute_command must succeed and return no LSP response for this command"
+            );
 
-                let message = next_client_message(&mut socket).await;
-                assert_eq!(
-                    show_message_text(&message),
-                    "deps-lsp: failed to apply SHA pins",
-                    "a non-canonical uri argument must resolve the document stored under its \
+            let message = next_client_message(&mut socket).await;
+            assert_eq!(
+                show_message_text(&message),
+                "deps-lsp: failed to apply SHA pins",
+                "a non-canonical uri argument must resolve the document stored under its \
                  canonical form and reach the apply-edit path — the 'not ready' refusal \
                  would instead mean canonicalize_uri was skipped before the \
                  ServerState::documents lookup"
-                );
-            });
+            );
         }
     }
 
@@ -7561,67 +7354,60 @@ let package = Package(
     /// "reached the INFO path" from "was refused earlier for an unrelated reason" — assert
     /// the M1 `tracing::debug!("pinAllToSha: no edits")` line actually fired instead.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_execute_command_pin_all_to_sha_non_pin_ecosystem_document_no_op() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::EcosystemId;
+    #[tokio::test]
+    async fn test_execute_command_pin_all_to_sha_non_pin_ecosystem_document_no_op() {
+        use crate::document::DocumentState;
+        use deps_core::EcosystemId;
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    &content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::Cargo,
-                content.clone(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
-            backend.state.update_document(uri.clone(), doc_state);
-
-            let output = deps_core::test_util::capture_tracing_output_async_at(
-                tracing::Level::DEBUG,
-                async {
-                    let result = backend
-                        .execute_command(ExecuteCommandParams {
-                            command: commands::PIN_ALL_TO_SHA.to_string(),
-                            arguments: vec![serde_json::json!({ "uri": uri.as_str() })],
-                            work_done_progress_params: Default::default(),
-                        })
-                        .await;
-                    assert!(result.is_ok());
-                },
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                &content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
             )
+            .await
+            .unwrap();
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content.clone(), parse_result);
+        doc_state.set_version(Some(1));
+        doc_state.set_loaded();
+        backend.state.update_document(uri.clone(), doc_state);
+
+        let output =
+            deps_core::test_util::capture_tracing_output_async_at(tracing::Level::DEBUG, async {
+                let result = backend
+                    .execute_command(ExecuteCommandParams {
+                        command: commands::PIN_ALL_TO_SHA.to_string(),
+                        arguments: vec![serde_json::json!({ "uri": uri.as_str() })],
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await;
+                assert!(result.is_ok());
+            })
             .await;
 
-            assert!(
-                output.contains("pinAllToSha: no edits"),
-                "expected the M1 debug! log confirming the INFO 'nothing to pin' path fired \
+        assert!(
+            output.contains("pinAllToSha: no edits"),
+            "expected the M1 debug! log confirming the INFO 'nothing to pin' path fired \
              (proving the generic dispatch reached the empty-edits branch, not some other \
              refusal): {output}"
-            );
-            assert_eq!(
-                backend.state.get_document(&uri).unwrap().content,
-                content,
-                "a no-op command must not touch document content"
-            );
-        });
+        );
+        assert_eq!(
+            backend.state.get_document(&uri).unwrap().content,
+            content,
+            "a no-op command must not touch document content"
+        );
     }
 
     /// #640: end-to-end mirror of
@@ -7630,84 +7416,82 @@ let package = Package(
     /// downcast) reaches a non-GitHub-Actions ecosystem's own
     /// `collect_pin_all_to_sha_edits` override.
     #[cfg(feature = "gitlab-ci")]
-    #[test]
-    fn test_execute_command_pin_all_to_sha_gitlab_ci_applies_edit_for_resolvable_tag_pin() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::document::DocumentState;
-            use deps_core::EcosystemId;
-            use std::sync::Arc;
+    #[tokio::test]
+    async fn test_execute_command_pin_all_to_sha_gitlab_ci_applies_edit_for_resolvable_tag_pin() {
+        use crate::document::DocumentState;
+        use deps_core::EcosystemId;
+        use std::sync::Arc;
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/repo/.gitlab-ci.yml",
-            ));
-            let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/repo/.gitlab-ci.yml",
+        ));
+        let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n";
 
-            let ecosystem = backend
-                .state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::GitlabCi)
-                .unwrap();
-            let registry = ecosystem.registry();
-            let gitlab_registry = registry
-                .as_any()
-                .downcast_ref::<deps_gitlab_ci::GitlabCiRegistry>()
-                .expect("gitlab-ci ecosystem must back onto a GitlabCiRegistry");
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(
-                    content,
-                    &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
-                )
-                .await
-                .unwrap();
-            let name = deps_core::ParseResult::dependencies(parse_result.as_ref())[0]
-                .name()
-                .clone();
-            let index = deps_core::lsp_helpers::TagIndex::from_tags([(
-                "v1.0.0",
-                &deps_core::lsp_helpers::CommitSha::parse(&"a".repeat(40)).unwrap(),
-            )]);
-            gitlab_registry
-                .tag_index()
-                .insert((deps_gitlab_ci::EndpointKind::Tags, name), Arc::new(index));
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::GitlabCi)
+            .unwrap();
+        let registry = ecosystem.registry();
+        let gitlab_registry = registry
+            .as_any()
+            .downcast_ref::<deps_gitlab_ci::GitlabCiRegistry>()
+            .expect("gitlab-ci ecosystem must back onto a GitlabCiRegistry");
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(
+                content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        let name = deps_core::ParseResult::dependencies(parse_result.as_ref())[0]
+            .name()
+            .clone();
+        let index = deps_core::lsp_helpers::TagIndex::from_tags([(
+            "v1.0.0",
+            &deps_core::lsp_helpers::CommitSha::parse(&"a".repeat(40)).unwrap(),
+        )]);
+        gitlab_registry
+            .tag_index()
+            .insert((deps_gitlab_ci::EndpointKind::Tags, name), Arc::new(index));
 
-            // S4 (impl-critic re-review): pin the precondition this test actually depends on —
-            // an empty-edit run also returns `Ok`, so without this the test cannot prove the
-            // generic dispatch actually reached GitLab CI's `collect_pin_all_to_sha_edits`
-            // override, only that *some* no-op-or-not path completed without erroring.
-            let empty_cached = std::collections::HashMap::new();
-            let empty_resolved = std::collections::HashMap::new();
-            let versions = deps_core::VersionData::new(&empty_cached, &empty_resolved);
-            assert_eq!(
-                parse_result.collect_pin_all_to_sha_edits(versions).len(),
-                1,
-                "fixture must have exactly one resolvable edit for this to test the \
+        // S4 (impl-critic re-review): pin the precondition this test actually depends on —
+        // an empty-edit run also returns `Ok`, so without this the test cannot prove the
+        // generic dispatch actually reached GitLab CI's `collect_pin_all_to_sha_edits`
+        // override, only that *some* no-op-or-not path completed without erroring.
+        let empty_cached = std::collections::HashMap::new();
+        let empty_resolved = std::collections::HashMap::new();
+        let versions = deps_core::VersionData::new(&empty_cached, &empty_resolved);
+        assert_eq!(
+            parse_result.collect_pin_all_to_sha_edits(versions).len(),
+            1,
+            "fixture must have exactly one resolvable edit for this to test the \
              apply-edit path, not an empty-edits no-op"
-            );
+        );
 
-            let mut doc_state = DocumentState::new_from_parse_result(
-                EcosystemId::GitlabCi,
-                content.to_string(),
-                parse_result,
-            );
-            doc_state.set_version(Some(1));
-            doc_state.set_loaded();
-            backend.state.update_document(uri.clone(), doc_state);
+        let mut doc_state = DocumentState::new_from_parse_result(
+            EcosystemId::GitlabCi,
+            content.to_string(),
+            parse_result,
+        );
+        doc_state.set_version(Some(1));
+        doc_state.set_loaded();
+        backend.state.update_document(uri.clone(), doc_state);
 
-            // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
-            // (documented `apply_edit` behavior) — exercises the same not-a-panic
-            // apply-failure path the GitHub Actions equivalent covers, proving the command
-            // reaches (and survives) the apply step for a non-GitHub-Actions ecosystem too.
-            let result = backend
-                .execute_command(ExecuteCommandParams {
-                    command: commands::PIN_ALL_TO_SHA.to_string(),
-                    arguments: vec![serde_json::json!({ "uri": uri.as_str() })],
-                    work_done_progress_params: Default::default(),
-                })
-                .await;
-            assert!(result.is_ok());
-        });
+        // This test `Backend` is never `initialize`d, so `apply_edit` returns `Err`
+        // (documented `apply_edit` behavior) — exercises the same not-a-panic
+        // apply-failure path the GitHub Actions equivalent covers, proving the command
+        // reaches (and survives) the apply step for a non-GitHub-Actions ecosystem too.
+        let result = backend
+            .execute_command(ExecuteCommandParams {
+                command: commands::PIN_ALL_TO_SHA.to_string(),
+                arguments: vec![serde_json::json!({ "uri": uri.as_str() })],
+                work_done_progress_params: Default::default(),
+            })
+            .await;
+        assert!(result.is_ok());
     }
 
     /// Issue #808 (critic S1 follow-up): the `window/showMessage` warning for a rejected
@@ -7815,59 +7599,57 @@ mod gradle_legacy_watch_tests {
             .await;
     }
 
-    #[test]
-    fn legacy_lock_set_follows_edit_create_and_delete_of_an_open_manifest() {
-        deps_core::test_util::block_on_guarded(async {
-            let dir = tempfile::tempdir().unwrap();
-            // A canonical Windows path is verbatim (`\\?\C:\...`), which `Uri::from_file_path` cannot round-trip.
-            let root = if cfg!(windows) {
-                dir.path().to_path_buf()
-            } else {
-                dir.path().canonicalize().unwrap()
-            };
-            let locks = root.join("gradle/dependency-locks");
-            let compile = write_lock(
-                &locks,
-                "compileClasspath.lockfile",
-                "org.slf4j:slf4j-api:2.0.9\n",
-            );
-            let manifest = root.join("build.gradle.kts");
-            std::fs::write(&manifest, MANIFEST).unwrap();
-            let uri = Uri::from_file_path(&manifest).unwrap();
+    #[tokio::test]
+    async fn legacy_lock_set_follows_edit_create_and_delete_of_an_open_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        // A canonical Windows path is verbatim (`\\?\C:\...`), which `Uri::from_file_path` cannot round-trip.
+        let root = if cfg!(windows) {
+            dir.path().to_path_buf()
+        } else {
+            dir.path().canonicalize().unwrap()
+        };
+        let locks = root.join("gradle/dependency-locks");
+        let compile = write_lock(
+            &locks,
+            "compileClasspath.lockfile",
+            "org.slf4j:slf4j-api:2.0.9\n",
+        );
+        let manifest = root.join("build.gradle.kts");
+        std::fs::write(&manifest, MANIFEST).unwrap();
+        let uri = Uri::from_file_path(&manifest).unwrap();
 
-            let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
-            let backend = service.inner();
-            backend
-                .did_open(DidOpenTextDocumentParams {
-                    text_document: TextDocumentItem {
-                        uri: uri.clone(),
-                        language_id: "kotlin".to_string(),
-                        version: 1,
-                        text: MANIFEST.to_string(),
-                    },
-                })
-                .await;
-            resolved_until(backend, &uri, SLF4J, Some("2.0.9")).await;
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "kotlin".to_string(),
+                    version: 1,
+                    text: MANIFEST.to_string(),
+                },
+            })
+            .await;
+        resolved_until(backend, &uri, SLF4J, Some("2.0.9")).await;
 
-            std::fs::write(&compile, "org.slf4j:slf4j-api:2.0.10\n").unwrap();
-            bump_mtime(&compile, 3600);
-            notify(backend, &compile, FileChangeType::CHANGED).await;
-            resolved_until(backend, &uri, SLF4J, Some("2.0.10")).await;
+        std::fs::write(&compile, "org.slf4j:slf4j-api:2.0.10\n").unwrap();
+        bump_mtime(&compile, 3600);
+        notify(backend, &compile, FileChangeType::CHANGED).await;
+        resolved_until(backend, &uri, SLF4J, Some("2.0.10")).await;
 
-            let runtime = write_lock(
-                &locks,
-                "runtimeClasspath.lockfile",
-                "ch.qos.logback:logback-classic:1.4.11\n",
-            );
-            bump_mtime(&locks, 7200);
-            notify(backend, &runtime, FileChangeType::CREATED).await;
-            resolved_until(backend, &uri, LOGBACK, Some("1.4.11")).await;
+        let runtime = write_lock(
+            &locks,
+            "runtimeClasspath.lockfile",
+            "ch.qos.logback:logback-classic:1.4.11\n",
+        );
+        bump_mtime(&locks, 7200);
+        notify(backend, &runtime, FileChangeType::CREATED).await;
+        resolved_until(backend, &uri, LOGBACK, Some("1.4.11")).await;
 
-            std::fs::remove_file(&runtime).unwrap();
-            bump_mtime(&locks, 10_800);
-            notify(backend, &runtime, FileChangeType::DELETED).await;
-            resolved_until(backend, &uri, LOGBACK, None).await;
-            assert_eq!(resolved(backend, &uri, SLF4J).as_deref(), Some("2.0.10"));
-        });
+        std::fs::remove_file(&runtime).unwrap();
+        bump_mtime(&locks, 10_800);
+        notify(backend, &runtime, FileChangeType::DELETED).await;
+        resolved_until(backend, &uri, LOGBACK, None).await;
+        assert_eq!(resolved(backend, &uri, SLF4J).as_deref(), Some("2.0.10"));
     }
 }

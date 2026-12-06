@@ -14,7 +14,6 @@
     feature = "pre-commit"
 ))]
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use serde_json::Value;
 

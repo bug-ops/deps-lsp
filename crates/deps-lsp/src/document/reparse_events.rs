@@ -406,45 +406,41 @@ mod tests {
     /// Document A references repository X and B references Y: an announcement for X concerns
     /// only A, one for both concerns both, and a lag or a missing parse result is handled.
     #[cfg(feature = "swift")]
-    #[test]
-    fn an_announcement_concerns_only_documents_referencing_its_inputs() {
-        deps_core::test_util::block_on_guarded(async {
-            let ecosystem = swift_ecosystem();
-            let a = swift_document(&ecosystem, "https://github.com/apple/swift-nio.git").await;
-            let b = swift_document(&ecosystem, "https://github.com/apple/swift-log").await;
-            let nio = "https://github.com/apple/swift-nio";
-            let log = "https://github.com/apple/swift-log";
+    #[tokio::test]
+    async fn an_announcement_concerns_only_documents_referencing_its_inputs() {
+        let ecosystem = swift_ecosystem();
+        let a = swift_document(&ecosystem, "https://github.com/apple/swift-nio.git").await;
+        let b = swift_document(&ecosystem, "https://github.com/apple/swift-log").await;
+        let nio = "https://github.com/apple/swift-nio";
+        let log = "https://github.com/apple/swift-log";
 
-            let for_nio = inputs(1, &[nio]);
-            assert!(for_nio.concerns(Some(&*a)));
-            assert!(!for_nio.concerns(Some(&*b)));
+        let for_nio = inputs(1, &[nio]);
+        assert!(for_nio.concerns(Some(&*a)));
+        assert!(!for_nio.concerns(Some(&*b)));
 
-            let for_both = inputs(1, &[nio, log]);
-            assert!(for_both.concerns(Some(&*a)));
-            assert!(for_both.concerns(Some(&*b)));
+        let for_both = inputs(1, &[nio, log]);
+        assert!(for_both.concerns(Some(&*a)));
+        assert!(for_both.concerns(Some(&*b)));
 
-            assert!(!for_nio.concerns(None), "no parse result");
-            assert!(Announced::Lagged.concerns(Some(&*b)));
-            assert!(Announced::Lagged.concerns(None));
-            assert!(!Announced::Nothing.concerns(Some(&*a)));
-        });
+        assert!(!for_nio.concerns(None), "no parse result");
+        assert!(Announced::Lagged.concerns(Some(&*b)));
+        assert!(Announced::Lagged.concerns(None));
+        assert!(!Announced::Nothing.concerns(Some(&*a)));
     }
 
     /// An ecosystem without a `parse_depends_on` override re-parses every document.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn an_ecosystem_without_an_override_concerns_every_document() {
-        deps_core::test_util::block_on_guarded(async {
-            let ecosystem = ServerState::new()
-                .ecosystem_registry
-                .get(EcosystemId::Cargo)
-                .unwrap();
-            let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let parsed = Arc::clone(&ecosystem)
-                .parse_manifest("[dependencies]\nserde = \"1\"\n", &uri)
-                .await
-                .unwrap();
-            assert!(inputs(1, &["unrelated"]).concerns(Some(&*parsed)));
-        });
+    #[tokio::test]
+    async fn an_ecosystem_without_an_override_concerns_every_document() {
+        let ecosystem = ServerState::new()
+            .ecosystem_registry
+            .get(EcosystemId::Cargo)
+            .unwrap();
+        let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let parsed = Arc::clone(&ecosystem)
+            .parse_manifest("[dependencies]\nserde = \"1\"\n", &uri)
+            .await
+            .unwrap();
+        assert!(inputs(1, &["unrelated"]).concerns(Some(&*parsed)));
     }
 }

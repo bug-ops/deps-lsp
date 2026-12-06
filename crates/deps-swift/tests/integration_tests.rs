@@ -17,7 +17,10 @@ use url::Url;
 // `position_to_byte_offset` returns char-boundary offsets by construction (same guarantee
 // `parse_package_swift` itself relies on for its own slicing).
 #[expect(clippy::unwrap_used, reason = "test code")]
-#[allow(clippy::string_slice)]
+#[expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 fn version_range_text<'a>(content: &'a str, dep: &dyn Dependency) -> &'a str {
     let range = dep.version_range().unwrap();
     let table = LineOffsetTable::new(content);

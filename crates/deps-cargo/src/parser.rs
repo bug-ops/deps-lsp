@@ -1179,8 +1179,6 @@ b = 2
 
     #[test]
     fn test_parse_cargo_toml_rejects_excessive_nesting() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // Well past MAX_TOML_NESTING_DEPTH (64) and toml-span's native limit (128);
         // the pre-scan rejects it first, so it is what's exercised here.
         let content = format!("a = {}1{}", "[".repeat(300), "]".repeat(300));
@@ -1198,8 +1196,6 @@ b = 2
     /// `Cargo.toml` so a pre-fix (unguarded) `to_file_path` would have resolved it fine.
     #[test]
     fn test_find_workspace_root_rejects_non_file_uri() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         std::fs::write(&manifest_path, "[package]\nname = \"test\"").unwrap();
@@ -1234,9 +1230,6 @@ b = 2
     #[cfg(unix)]
     #[test]
     fn test_find_workspace_root_rejects_remote_host_file_uri() {
-        // See the comment in `test_find_workspace_root_rejects_non_file_uri` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         std::fs::write(&manifest_path, "[package]\nname = \"test\"").unwrap();
@@ -1252,8 +1245,6 @@ b = 2
 
     #[test]
     fn test_parse_inline_dependency() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 serde = "1.0""#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1265,8 +1256,6 @@ serde = "1.0""#;
 
     #[test]
     fn test_parse_table_dependency() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 serde = { version = "1.0", features = ["derive"] }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1281,8 +1270,6 @@ serde = { version = "1.0", features = ["derive"] }"#;
     /// completion/code-actions key off the crate that actually exists on crates.io.
     #[test]
     fn test_parse_table_dependency_with_package_rename_resolves_registry_name() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         use deps_core::Dependency as _;
 
         let toml = r#"[dependencies]
@@ -1311,8 +1298,6 @@ totally-nonexistent-alias-xyz123 = { package = "serde", version = "1" }"#;
     /// be empty" diagnostic anchored on an otherwise-valid alias).
     #[test]
     fn test_parse_table_dependency_with_empty_package_string_is_ignored() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         use deps_core::Dependency as _;
 
         let toml = r#"[dependencies]
@@ -1329,8 +1314,6 @@ foo = { package = "", version = "1.0" }"#;
     /// `Dependency::name()` to the TOML table key, exactly as before this fix.
     #[test]
     fn test_parse_table_dependency_without_package_resolves_table_key() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         use deps_core::Dependency as _;
 
         let toml = r#"[dependencies]
@@ -1347,8 +1330,6 @@ serde = { version = "1.0", features = ["derive"] }"#;
     /// the rename, but the registry-lookup name must still resolve to the real crate.
     #[test]
     fn test_parse_git_dependency_with_package_rename() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         use deps_core::Dependency as _;
 
         let toml = r#"[dependencies]
@@ -1365,8 +1346,6 @@ my-fork = { package = "tower-lsp", git = "https://github.com/ebkalderon/tower-ls
     /// `package = "..."` combined with `path`.
     #[test]
     fn test_parse_path_dependency_with_package_rename() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         use deps_core::Dependency as _;
 
         let toml = r#"[dependencies]
@@ -1388,8 +1367,6 @@ local-alias = { package = "local-crate", path = "../local" }"#;
     /// here rather than resolve to a value Cargo itself never looks up.
     #[test]
     fn test_parse_workspace_dependency_with_package_rename_is_ignored() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         use deps_core::Dependency as _;
 
         let toml = r#"[dependencies]
@@ -1406,8 +1383,6 @@ ws-alias = { package = "ws-crate", workspace = true }"#;
 
     #[test]
     fn test_parse_workspace_inheritance() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r"[dependencies]
 serde = { workspace = true }";
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1417,8 +1392,6 @@ serde = { workspace = true }";
 
     #[test]
     fn test_parse_git_dependency() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 tower-lsp = { git = "https://github.com/ebkalderon/tower-lsp", branch = "main" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1431,8 +1404,6 @@ tower-lsp = { git = "https://github.com/ebkalderon/tower-lsp", branch = "main" }
 
     #[test]
     fn test_parse_git_dependency_with_tag() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 helix-core = { git = "https://github.com/helix-editor/helix", tag = "25.07.1" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1445,8 +1416,6 @@ helix-core = { git = "https://github.com/helix-editor/helix", tag = "25.07.1" }"
 
     #[test]
     fn test_parse_git_dependency_with_rev() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 example = { git = "https://github.com/example/example", rev = "abc123" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1459,8 +1428,6 @@ example = { git = "https://github.com/example/example", rev = "abc123" }"#;
 
     #[test]
     fn test_parse_git_dependency_without_rev_stays_none() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 example = { git = "https://github.com/example/example" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1473,8 +1440,6 @@ example = { git = "https://github.com/example/example" }"#;
 
     #[test]
     fn test_parse_path_dependency() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 local = { path = "../local" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1484,8 +1449,6 @@ local = { path = "../local" }"#;
 
     #[test]
     fn test_parse_custom_registry_dependency() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 internal-crate = { version = "1.0", registry = "my-corp" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1499,8 +1462,6 @@ internal-crate = { version = "1.0", registry = "my-corp" }"#;
 
     #[test]
     fn test_parse_registry_crates_io_alias_stays_registry() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 serde = { version = "1.0", registry = "crates-io" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1511,8 +1472,6 @@ serde = { version = "1.0", registry = "crates-io" }"#;
 
     #[test]
     fn test_parse_registry_index_custom_url() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // A literal `registry-index` URL is already a concrete, fetchable index — it
         // resolves to `AlternateRegistry` directly, with no `.cargo/config.toml` lookup
         // needed (spec FR-002).
@@ -1532,8 +1491,6 @@ internal-crate = { version = "1.0", registry-index = "https://gitlab.mycorp.com/
 
     #[test]
     fn test_parse_registry_index_invalid_url_stays_custom_registry() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // An http:// registry-index URL fails `RegistryIndex` validation, so it must stay
         // unresolved rather than silently downgrading to an insecure fetch.
         let toml = r#"[dependencies]
@@ -1555,8 +1512,6 @@ internal-crate = { version = "1.0", registry-index = "http://insecure.mycorp.com
     /// can name it), not just leaving the dependency unresolved with no trace.
     #[test]
     fn test_parse_registry_index_literal_blocked_by_policy_populates_blocked_registries() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 internal-crate = { version = "1.0", registry-index = "https://169.254.169.254/index" }"#;
         let ctx = CargoParseContext::default(); // default policy is PublicOnly
@@ -1594,8 +1549,6 @@ internal-crate = { version = "1.0", registry-index = "https://169.254.169.254/in
     /// alias name (not the resolved URL) since that is what the dependency itself declared.
     #[test]
     fn test_parse_custom_registry_alias_blocked_by_policy_populates_blocked_registries() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -1631,8 +1584,6 @@ internal-crate = { version = "1.0", registry-index = "https://169.254.169.254/in
     /// `test_parse_registry_index_userinfo_alias_fallback_redacts_credential_in_log` below).
     #[test]
     fn test_parse_registry_index_userinfo_populates_rejected_registries() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 tokio = { version = "1", registry-index = "sparse+https://user:pass@index.crates.io/" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1665,8 +1616,6 @@ tokio = { version = "1", registry-index = "sparse+https://user:pass@index.crates
     /// `tracing::warn!` because it also looks like an alias attempt.
     #[test]
     fn test_parse_registry_index_malformed_url_populates_rejected_registries() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 anyhow = { version = "1", registry-index = "not-a-valid-url" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1686,8 +1635,6 @@ anyhow = { version = "1", registry-index = "not-a-valid-url" }"#;
     /// unresolved.
     #[test]
     fn test_parse_registry_index_non_https_populates_rejected_registries() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 internal-crate = { version = "1.0", registry-index = "http://insecure.mycorp.com/index" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1709,8 +1656,6 @@ internal-crate = { version = "1.0", registry-index = "http://insecure.mycorp.com
     /// ambiguous with "just not configured yet", so it always surfaces.
     #[test]
     fn test_parse_custom_registry_alias_rejected_by_config_index_populates_rejected_registries() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -1749,8 +1694,6 @@ internal-crate = { version = "1.0", registry-index = "http://insecure.mycorp.com
     #[test]
     fn test_parse_custom_registry_alias_unresolved_without_config_does_not_populate_rejected_registries()
      {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 internal-crate = { version = "1.0", registry = "my-corp" }"#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -1766,8 +1709,6 @@ internal-crate = { version = "1.0", registry = "my-corp" }"#;
     /// alias-fallback safety net from succeeding when a real match exists.
     #[test]
     fn test_parse_registry_index_alias_shaped_value_still_resolves_via_matching_config() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -1802,8 +1743,6 @@ internal-crate = { version = "1.0", registry = "my-corp" }"#;
     /// alias-origin dependency's own, independent trace — this asserts it does not.
     #[test]
     fn test_parse_shared_raw_value_across_origins_keeps_alias_fallback_warn() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 a = { version = "1.0", registry-index = "my-corp" }
 b = { version = "1.0", registry = "my-corp" }"#;
@@ -1837,8 +1776,6 @@ b = { version = "1.0", registry = "my-corp" }"#;
     /// already explains it.
     #[test]
     fn test_parse_registry_index_userinfo_rejection_never_logs_credential() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 internal-crate = { version = "1.0", registry-index = "sparse+https://user:hunter2@index.crates.io/?token=super-secret-value" }"#;
 
@@ -1876,8 +1813,6 @@ internal-crate = { version = "1.0", registry-index = "sparse+https://user:hunter
     /// `tracing::warn!`, so that log line's redaction must still be exercised.
     #[test]
     fn test_parse_custom_registry_alias_credential_shaped_name_redacts_in_log() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 internal-crate = { version = "1.0", registry = "sparse+https://user:hunter2@index.crates.io/?token=super-secret-value" }"#;
 
@@ -1922,8 +1857,6 @@ internal-crate = { version = "1.0", registry = "sparse+https://user:hunter2@inde
     /// code-review follow-up on #767: `redact_userinfo` alone preserves the query string).
     #[test]
     fn test_parse_registry_index_env_collision_redacts_credential_in_log() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 a = { version = "1.0", registry-index = "sparse+https://user:hunter2@index.mycorp.dev/?token=super-secret-value" }
 b = { version = "1.0", registry-index = "sparse+https://USER:hunter2@index.mycorp.dev/?token=super-secret-value" }"#;
@@ -1957,8 +1890,6 @@ b = { version = "1.0", registry-index = "sparse+https://USER:hunter2@index.mycor
 
     #[test]
     fn test_parse_custom_registry_alias_unresolved_without_config() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // No `.cargo/config.toml` exists anywhere above the test fixture path, so the
         // alias stays unresolved (spec FR-003) — this is the pre-existing
         // `test_parse_custom_registry_dependency` scenario, additionally asserting the
@@ -1976,8 +1907,6 @@ internal-crate = { version = "1.0", registry = "my-corp" }"#;
 
     #[test]
     fn test_parse_custom_registry_alias_resolves_via_workspace_config() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2009,8 +1938,6 @@ internal-crate = { version = "1.0", registry = "my-corp" }"#;
 
     #[test]
     fn test_parse_no_custom_registry_dependency_resolves_nothing() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // With no CustomRegistry source and no `[source.crates-io] replace-with` chain
         // anywhere in scope (no `.cargo/config.toml` exists above the fixture path, and
         // `$CARGO_HOME` is either unset or has no such override), nothing resolves. Unlike
@@ -2029,8 +1956,6 @@ serde = "1.0""#;
     /// itself.
     #[test]
     fn test_parse_plain_dependency_rewritten_via_source_replace_with_mirror() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2065,8 +1990,6 @@ serde = "1.0""#;
     /// fallback behavior, byte-identical.
     #[test]
     fn test_parse_plain_dependency_unchanged_when_source_replace_with_is_vendored() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2089,8 +2012,6 @@ serde = "1.0""#;
 
     #[test]
     fn test_parse_registry_index_public_crates_io_stays_registry() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 serde = { version = "1.0", registry-index = "https://github.com/rust-lang/crates.io-index" }
 serde_json = { version = "1.0", registry-index = "sparse+https://index.crates.io/" }"#;
@@ -2103,8 +2024,6 @@ serde_json = { version = "1.0", registry-index = "sparse+https://index.crates.io
 
     #[test]
     fn test_parse_multiple_sections() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"
 [dependencies]
 serde = "1.0"
@@ -2134,8 +2053,6 @@ cc = "1.0"
 
     #[test]
     fn test_parse_target_cfg_dependencies() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = "[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"";
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
@@ -2154,8 +2071,6 @@ cc = "1.0"
 
     #[test]
     fn test_parse_target_cfg_dev_dependencies() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = "[target.'cfg(windows)'.dev-dependencies]\nwinapi = \"0.3\"";
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
@@ -2168,8 +2083,6 @@ cc = "1.0"
 
     #[test]
     fn test_parse_target_triple_build_dependencies() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = "[target.x86_64-unknown-linux-gnu.build-dependencies]\ncc = \"1.0\"";
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
@@ -2182,8 +2095,6 @@ cc = "1.0"
 
     #[test]
     fn test_parse_target_dependencies_alongside_top_level() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"
 [dependencies]
 serde = "1.0"
@@ -2229,8 +2140,6 @@ cc = "1.0"
 
     #[test]
     fn test_malformed_toml() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies
 serde = "1.0"#;
         let result = parse_cargo_toml(toml, &test_url());
@@ -2239,8 +2148,6 @@ serde = "1.0"#;
 
     #[test]
     fn test_empty_dependencies() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r"[dependencies]";
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
         assert_eq!(result.dependencies.len(), 0);
@@ -2248,8 +2155,6 @@ serde = "1.0"#;
 
     #[test]
     fn test_position_tracking() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 serde = "1.0""#;
         let result = parse_cargo_toml(toml, &test_url()).unwrap();
@@ -2265,8 +2170,6 @@ serde = "1.0""#;
 
     #[test]
     fn test_name_range_tracking() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"[dependencies]
 serde = "1.0"
 tokio = { version = "1.0", features = ["full"] }"#;
@@ -2287,8 +2190,6 @@ tokio = { version = "1.0", features = ["full"] }"#;
 
     #[test]
     fn test_parse_workspace_dependencies() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"
 [workspace]
 members = ["crates/*"]
@@ -2326,8 +2227,6 @@ tokio = { version = "1.0", features = ["full"] }
 
     #[test]
     fn test_parse_workspace_and_regular_dependencies() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let toml = r#"
 [workspace]
 members = ["crates/*"]
@@ -2355,8 +2254,6 @@ tokio = "1.0"
 
     #[test]
     fn test_find_workspace_root_skips_over_depth_ancestor() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // Directory layout:
         //   <root>/workspace/Cargo.toml        - valid, has [workspace]
         //   <root>/workspace/mid/Cargo.toml     - malicious: over MAX_TOML_NESTING_DEPTH
@@ -2402,8 +2299,6 @@ tokio = "1.0"
     /// way (naive or correct).
     #[test]
     fn test_discover_workspace_config_above_workspace_root_still_resolves() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let workspace_dir = root.path().join("workspace");
         std::fs::create_dir_all(&workspace_dir).unwrap();
@@ -2448,8 +2343,6 @@ tokio = "1.0"
     /// work per parse.
     #[test]
     fn test_discover_workspace_stops_at_max_ancestor_depth() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
 
         // A chain deeper than MAX_CONFIG_ANCESTOR_DEPTH, with a `[workspace]`-carrying
@@ -2516,18 +2409,15 @@ tokio = "1.0"
         std::fs::write(&opened_path, opened_content).unwrap();
         let doc_uri = Url::from_file_path(&opened_path).unwrap();
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let (_, reads_before) = deps_core::fs_probe::snapshot();
-        let discovery = discover_workspace(&doc_uri).unwrap();
-        let (_, reads_after) = deps_core::fs_probe::snapshot();
+        let (discovery, probes) =
+            deps_core::fs_probe::measure(|| discover_workspace(&doc_uri).unwrap());
 
         assert_eq!(
             discovery.workspace_root, None,
             "an oversized ancestor Cargo.toml must never be treated as the workspace root"
         );
         assert_eq!(
-            reads_after - reads_before,
-            1,
+            probes.reads, 1,
             "expected exactly one read: the opened document's own directory Cargo.toml — the \
              oversized ancestor two levels up must be rejected by the stat-based pre-filter \
              without ever being opened for a read"
@@ -2559,14 +2449,12 @@ tokio = "1.0"
         // Calls `discover_workspace` directly, not `parse_cargo_toml` — bounds the merged
         // ancestor walk itself, independent of the downstream config resolution's own
         // (unrelated) `$CARGO_HOME/config.toml` stat.
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let discovery = discover_workspace(&doc_uri).unwrap();
-        let (stats_after, _) = deps_core::fs_probe::snapshot();
+        let (discovery, probes) =
+            deps_core::fs_probe::measure(|| discover_workspace(&doc_uri).unwrap());
 
         assert_eq!(discovery.workspace_root, None);
         assert_eq!(
-            stats_after - stats_before,
+            probes.stats,
             2 * MAX_CONFIG_ANCESTOR_DEPTH,
             "expected exactly two stats per ancestor for all MAX_CONFIG_ANCESTOR_DEPTH levels"
         );
@@ -2578,8 +2466,6 @@ tokio = "1.0"
     #[test]
     fn test_discover_workspace_logs_warn_on_unreadable_ancestor_cargo_toml() {
         use std::os::unix::fs::PermissionsExt;
-
-        let _guard = deps_core::fs_probe::snapshot_guard();
 
         let root = tempfile::tempdir().unwrap();
         let project_dir = root.path().join("proj");
@@ -2623,8 +2509,6 @@ tokio = "1.0"
     /// `tracing::warn!` this function logs — a separate site from `parse_cargo_toml`'s own.
     #[test]
     fn test_discover_workspace_redacts_credential_in_ancestor_cargo_toml_parse_error() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
-
         let root = tempfile::tempdir().unwrap();
         let project_dir = root.path().join("proj");
         std::fs::create_dir_all(&project_dir).unwrap();

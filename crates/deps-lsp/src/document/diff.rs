@@ -429,108 +429,106 @@ mod tests {
     mod incremental_fetch_tests {
         use super::*;
 
-        #[test]
-        fn test_preserve_cached_versions_on_change() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cached_versions_on_change() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 tokio = "1.0"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals.cached_versions.insert(
+                    NormalizedName::for_test("serde"),
+                    PackageVersions::latest_only("1.0.210"),
                 );
-                state.update_document(uri.clone(), doc_state1);
+                doc.signals.cached_versions.insert(
+                    NormalizedName::for_test("tokio"),
+                    PackageVersions::latest_only("1.40.0"),
+                );
+                doc.signals
+                    .resolved_versions
+                    .insert(NormalizedName::for_test("serde"), "1.0.195".into());
+                doc.signals
+                    .resolved_versions
+                    .insert(NormalizedName::for_test("tokio"), "1.35.0".into());
+            }
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals.cached_versions.insert(
-                        NormalizedName::for_test("serde"),
-                        PackageVersions::latest_only("1.0.210"),
-                    );
-                    doc.signals.cached_versions.insert(
-                        NormalizedName::for_test("tokio"),
-                        PackageVersions::latest_only("1.40.0"),
-                    );
-                    doc.signals
-                        .resolved_versions
-                        .insert(NormalizedName::for_test("serde"), "1.0.195".into());
-                    doc.signals
-                        .resolved_versions
-                        .insert(NormalizedName::for_test("tokio"), "1.35.0".into());
-                }
+            {
+                let doc = state.get_document(&uri).unwrap();
+                assert_eq!(doc.signals.cached_versions.len(), 2);
+                assert_eq!(doc.signals.resolved_versions.len(), 2);
+            }
 
-                {
-                    let doc = state.get_document(&uri).unwrap();
-                    assert_eq!(doc.signals.cached_versions.len(), 2);
-                    assert_eq!(doc.signals.resolved_versions.len(), 2);
-                }
-
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 serde = "1.0.210"
 tokio = "1.0"
 "#;
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
+
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+
+            state.update_document(uri.clone(), doc_state2);
+
+            {
+                let doc = state.get_document(&uri).unwrap();
+                assert_eq!(
+                    doc.signals.cached_versions.len(),
+                    2,
+                    "Cached versions should be preserved"
                 );
-
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-
-                state.update_document(uri.clone(), doc_state2);
-
-                {
-                    let doc = state.get_document(&uri).unwrap();
-                    assert_eq!(
-                        doc.signals.cached_versions.len(),
-                        2,
-                        "Cached versions should be preserved"
-                    );
-                    assert_eq!(
-                        doc.signals
-                            .cached_versions
-                            .get(&NormalizedName::for_test("serde"))
-                            .map(|v| v.latest.as_str()),
-                        Some("1.0.210"),
-                        "serde cache preserved"
-                    );
-                    assert_eq!(
-                        doc.signals
-                            .cached_versions
-                            .get(&NormalizedName::for_test("tokio"))
-                            .map(|v| v.latest.as_str()),
-                        Some("1.40.0"),
-                        "tokio cache preserved"
-                    );
-                    assert_eq!(
-                        doc.signals.resolved_versions.len(),
-                        2,
-                        "Resolved versions should be preserved"
-                    );
-                }
-            });
+                assert_eq!(
+                    doc.signals
+                        .cached_versions
+                        .get(&NormalizedName::for_test("serde"))
+                        .map(|v| v.latest.as_str()),
+                    Some("1.0.210"),
+                    "serde cache preserved"
+                );
+                assert_eq!(
+                    doc.signals
+                        .cached_versions
+                        .get(&NormalizedName::for_test("tokio"))
+                        .map(|v| v.latest.as_str()),
+                    Some("1.40.0"),
+                    "tokio cache preserved"
+                );
+                assert_eq!(
+                    doc.signals.resolved_versions.len(),
+                    2,
+                    "Resolved versions should be preserved"
+                );
+            }
         }
 
         /// Regression guard for issue #649 critic finding S1: `resolved_version_candidates`
@@ -538,77 +536,75 @@ tokio = "1.0"
         /// on every keystroke — a desync here would silently reintroduce #649's
         /// mis-attribution bug for the debounce + lockfile-reload window between each edit
         /// and `run_document_change_task`'s repopulation of the candidates map.
-        #[test]
-        fn test_preserve_cache_carries_resolved_version_candidates_across_edit() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cache_carries_resolved_version_candidates_across_edit() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 serde_old = { package = "serde", version = "0.9" }
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            // Manually populate the candidates map (simulating a completed lockfile load).
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals
+                    .resolved_versions
+                    .insert(NormalizedName::for_test("serde"), "1.0.219".into());
+                Arc::make_mut(&mut doc.signals.resolved_version_candidates).insert(
+                    NormalizedName::for_test("serde"),
+                    LockCandidates::from(vec!["0.9.15".into(), "1.0.219".into()]),
                 );
-                state.update_document(uri.clone(), doc_state1);
+            }
 
-                // Manually populate the candidates map (simulating a completed lockfile load).
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals
-                        .resolved_versions
-                        .insert(NormalizedName::for_test("serde"), "1.0.219".into());
-                    Arc::make_mut(&mut doc.signals.resolved_version_candidates).insert(
-                        NormalizedName::for_test("serde"),
-                        LockCandidates::from(vec!["0.9.15".into(), "1.0.219".into()]),
-                    );
-                }
-
-                // Trivial re-edit (whitespace-only) — this must not reset the candidates map.
-                let content2 = r#"[dependencies]
+            // Trivial re-edit (whitespace-only) — this must not reset the candidates map.
+            let content2 = r#"[dependencies]
 serde = "1.0"
 serde_old = { package = "serde", version = "0.9" }
 
 "#;
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                assert_eq!(
-                    doc_state2
-                        .signals
-                        .resolved_version_candidates
-                        .get(&NormalizedName::for_test("serde")),
-                    Some(&LockCandidates::from(vec![
-                        ConcreteVersion::from("0.9.15"),
-                        ConcreteVersion::from("1.0.219")
-                    ])),
-                    "resolved_version_candidates must survive preserve_cache alongside resolved_versions"
-                );
-            });
+            assert_eq!(
+                doc_state2
+                    .signals
+                    .resolved_version_candidates
+                    .get(&NormalizedName::for_test("serde")),
+                Some(&LockCandidates::from(vec![
+                    ConcreteVersion::from("0.9.15"),
+                    ConcreteVersion::from("1.0.219")
+                ])),
+                "resolved_version_candidates must survive preserve_cache alongside resolved_versions"
+            );
         }
 
         /// Regression guard for issue #1395's bidirectional-generation-race finding:
@@ -617,530 +613,516 @@ serde_old = { package = "serde", version = "0.9" }
         /// it to 0 on every keystroke-triggered `DocumentState` rebuild would desync it
         /// from the value it's meant to guard, undermining `run_osv_phase_b_and_commit`'s
         /// staleness check across an edit.
-        #[test]
-        fn test_preserve_cache_carries_resolved_versions_generation_across_edit() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cache_carries_resolved_versions_generation_across_edit() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                let generation_before = {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.update_resolved_versions(
-                        HashMap::from([(
-                            NormalizedName::for_test("serde"),
-                            ConcreteVersion::from("1.0.210"),
-                        )]),
-                        HashMap::new(),
-                        state.next_resolved_versions_generation(),
-                    );
-                    doc.signals.resolved_versions_generation
-                };
-                assert!(
-                    !generation_before.is_initial(),
-                    "the bump above must have taken effect"
+            let generation_before = {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.update_resolved_versions(
+                    HashMap::from([(
+                        NormalizedName::for_test("serde"),
+                        ConcreteVersion::from("1.0.210"),
+                    )]),
+                    HashMap::new(),
+                    state.next_resolved_versions_generation(),
                 );
+                doc.signals.resolved_versions_generation
+            };
+            assert!(
+                !generation_before.is_initial(),
+                "the bump above must have taken effect"
+            );
 
-                // Trivial re-edit (whitespace-only) — this must not reset the generation counter.
-                let content2 = r#"[dependencies]
+            // Trivial re-edit (whitespace-only) — this must not reset the generation counter.
+            let content2 = r#"[dependencies]
 serde = "1.0"
 
 "#;
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                assert_eq!(
-                    doc_state2.signals.resolved_versions_generation, generation_before,
-                    "resolved_versions_generation must survive preserve_cache alongside \
+            assert_eq!(
+                doc_state2.signals.resolved_versions_generation, generation_before,
+                "resolved_versions_generation must survive preserve_cache alongside \
                  resolved_versions, not reset to 0 on every rebuild"
-                );
-            });
+            );
         }
 
-        #[test]
-        fn test_preserve_cache_carries_vulnerabilities_across_edit() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::osv::{ScanOutcome, VulnerabilityMap};
+        #[tokio::test]
+        async fn test_preserve_cache_carries_vulnerabilities_across_edit() {
+            use deps_core::osv::{ScanOutcome, VulnerabilityMap};
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                let mut vulns = VulnerabilityMap::new();
-                vulns.insert(deps_core::test_util::vuln_key("time"), ScanOutcome::Clean);
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.update_vulnerabilities(vulns);
-                }
+            let mut vulns = VulnerabilityMap::new();
+            vulns.insert(deps_core::test_util::vuln_key("time"), ScanOutcome::Clean);
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.update_vulnerabilities(vulns);
+            }
 
-                // A whitespace-only edit: DocumentState is rebuilt from scratch,
-                // which would silently wipe `vulnerabilities` on every keystroke
-                // without preserve_cache carrying it through (§4).
-                let content2 = r#"[dependencies]
+            // A whitespace-only edit: DocumentState is rebuilt from scratch,
+            // which would silently wipe `vulnerabilities` on every keystroke
+            // without preserve_cache carrying it through (§4).
+            let content2 = r#"[dependencies]
 time = "0.1.43"
 
 "#;
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-                state.update_document(uri.clone(), doc_state2);
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_matches!(
-                    doc.signals
-                        .vulnerabilities
-                        .get(&deps_core::test_util::vuln_key("time")),
-                    Some(ScanOutcome::Clean)
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_matches!(
+                doc.signals
+                    .vulnerabilities
+                    .get(&deps_core::test_util::vuln_key("time")),
+                Some(ScanOutcome::Clean)
+            );
         }
 
-        #[test]
-        fn test_preserve_cache_carries_yanked_versions_across_edit() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cache_carries_yanked_versions_across_edit() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
-                        deps_core::NormalizedName::for_test("time"),
-                        (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
-                    ));
-                }
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
+                    deps_core::NormalizedName::for_test("time"),
+                    (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
+                ));
+            }
 
-                // A whitespace-only edit: DocumentState is rebuilt from scratch,
-                // which would silently flicker the yanked diagnostic off on
-                // every keystroke without preserve_cache carrying it through.
-                let content2 = r#"[dependencies]
+            // A whitespace-only edit: DocumentState is rebuilt from scratch,
+            // which would silently flicker the yanked diagnostic off on
+            // every keystroke without preserve_cache carrying it through.
+            let content2 = r#"[dependencies]
 time = "0.1.43"
 
 "#;
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-                state.update_document(uri.clone(), doc_state2);
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals
-                        .outcomes
-                        .yanked(&deps_core::NormalizedName::for_test("time")),
-                    Some(&(ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked))
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals
+                    .outcomes
+                    .yanked(&deps_core::NormalizedName::for_test("time")),
+                Some(&(ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked))
+            );
         }
 
-        #[test]
-        fn test_preserve_cache_carries_deprecations_across_edit() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cache_carries_deprecations_across_edit() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_deprecation(
-                        deps_core::NormalizedName::for_test("time"),
-                        Deprecation {
-                            reason: Some("archived".to_string()),
-                            replacement: None,
-                        },
-                    ));
-                }
-
-                // A whitespace-only edit: DocumentState is rebuilt from scratch, which
-                // would silently flicker the deprecation diagnostic off on every keystroke
-                // without preserve_cache carrying it through.
-                let content2 = r#"[dependencies]
-time = "0.1.43"
-
-"#;
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
-
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-                state.update_document(uri.clone(), doc_state2);
-
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals
-                        .outcomes
-                        .deprecation(&deps_core::NormalizedName::for_test("time")),
-                    Some(&Deprecation {
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_deprecation(
+                    deps_core::NormalizedName::for_test("time"),
+                    Deprecation {
                         reason: Some("archived".to_string()),
                         replacement: None,
-                    })
-                );
-            });
+                    },
+                ));
+            }
+
+            // A whitespace-only edit: DocumentState is rebuilt from scratch, which
+            // would silently flicker the deprecation diagnostic off on every keystroke
+            // without preserve_cache carrying it through.
+            let content2 = r#"[dependencies]
+time = "0.1.43"
+
+"#;
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
+
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+            state.update_document(uri.clone(), doc_state2);
+
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals
+                    .outcomes
+                    .deprecation(&deps_core::NormalizedName::for_test("time")),
+                Some(&Deprecation {
+                    reason: Some("archived".to_string()),
+                    replacement: None,
+                })
+            );
         }
 
-        #[test]
-        fn test_deprecations_pruned_on_dependency_removal_by_normalized_name() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_deprecations_pruned_on_dependency_removal_by_normalized_name() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_deprecation(
-                        deps_core::NormalizedName::for_test("time"),
-                        Deprecation {
-                            reason: Some("archived".to_string()),
-                            replacement: None,
-                        },
-                    ));
-                }
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_deprecation(
+                    deps_core::NormalizedName::for_test("time"),
+                    Deprecation {
+                        reason: Some("archived".to_string()),
+                        replacement: None,
+                    },
+                ));
+            }
 
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 serde = "1.0"
 "#;
-                let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    [("serde", None), ("time", None)]
-                        .into_iter()
-                        .map(|(n, r)| (NormalizedName::for_test(n), vec![r]))
-                        .collect();
-                let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("time")]);
+            let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                [("serde", None), ("time", None)]
+                    .into_iter()
+                    .map(|(n, r)| (NormalizedName::for_test(n), vec![r]))
+                    .collect();
+            let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("time")]);
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                for removed_dep in diff.removed.as_slice() {
-                    doc_state2.signals.outcomes.remove(removed_dep);
-                }
+            for removed_dep in diff.removed.as_slice() {
+                doc_state2.signals.outcomes.remove(removed_dep);
+            }
 
-                state.update_document(uri.clone(), doc_state2);
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .deprecation(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "removed dependency's deprecation entry must be pruned"
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
+                    .outcomes
+                    .deprecation(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "removed dependency's deprecation entry must be pruned"
+            );
         }
 
         /// Regression guard for issue #649 critic finding S1: `resolved_version_candidates`
         /// is normalized-name-keyed exactly like `resolved_versions`, so it must be pruned
         /// on dependency removal the same way, not left holding a stale candidates list for
         /// a name no longer in the manifest.
-        #[test]
-        fn test_resolved_version_candidates_pruned_on_dependency_removal() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_resolved_version_candidates_pruned_on_dependency_removal() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 serde_old = { package = "serde", version = "0.9" }
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals
+                    .resolved_versions
+                    .insert(NormalizedName::for_test("serde"), "1.0.219".into());
+                Arc::make_mut(&mut doc.signals.resolved_version_candidates).insert(
+                    NormalizedName::for_test("serde"),
+                    LockCandidates::from(vec!["0.9.15".into(), "1.0.219".into()]),
                 );
-                state.update_document(uri.clone(), doc_state1);
+            }
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals
-                        .resolved_versions
-                        .insert(NormalizedName::for_test("serde"), "1.0.219".into());
-                    Arc::make_mut(&mut doc.signals.resolved_version_candidates).insert(
-                        NormalizedName::for_test("serde"),
-                        LockCandidates::from(vec!["0.9.15".into(), "1.0.219".into()]),
-                    );
-                }
+            // Both manifest entries removed — `serde`'s candidates must be pruned along
+            // with `resolved_versions`, not left behind as stale data.
+            let content2 = "[dependencies]\n";
+            let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
+            let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> = HashMap::new();
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("serde")]);
 
-                // Both manifest entries removed — `serde`'s candidates must be pruned along
-                // with `resolved_versions`, not left behind as stale data.
-                let content2 = "[dependencies]\n";
-                let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
-                let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> = HashMap::new();
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("serde")]);
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+            for removed_dep in diff.removed.as_slice() {
+                doc_state2.signals.cached_versions.remove(removed_dep);
+                doc_state2.signals.resolved_versions.remove(removed_dep);
+                Arc::make_mut(&mut doc_state2.signals.resolved_version_candidates)
+                    .remove(removed_dep);
+            }
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-                for removed_dep in diff.removed.as_slice() {
-                    doc_state2.signals.cached_versions.remove(removed_dep);
-                    doc_state2.signals.resolved_versions.remove(removed_dep);
-                    Arc::make_mut(&mut doc_state2.signals.resolved_version_candidates)
-                        .remove(removed_dep);
-                }
-
-                assert!(
-                    !doc_state2
-                        .signals
-                        .resolved_version_candidates
-                        .contains_key(&NormalizedName::for_test("serde")),
-                    "removed dependency's candidates entry must be pruned"
-                );
-            });
+            assert!(
+                !doc_state2
+                    .signals
+                    .resolved_version_candidates
+                    .contains_key(&NormalizedName::for_test("serde")),
+                "removed dependency's candidates entry must be pruned"
+            );
         }
 
         /// D2 invariant: unlike `yanked_versions`, a #205 finding is package-level, not
         /// tied to the declared version — editing which version is pinned must NOT
         /// drop it, mirroring the deliberate absence of a
         /// `diff.version_changed`-triggered prune in `handle_document_change`.
-        #[test]
-        fn test_deprecations_survive_version_change_unlike_yanked_versions() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_deprecations_survive_version_change_unlike_yanked_versions() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.44"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(
+                    DependencyOutcomes::new()
+                        .with_yanked(
+                            deps_core::NormalizedName::for_test("time"),
+                            ("0.1.44".into(), RemovalStatus::Yanked),
+                        )
+                        .with_deprecation(
+                            deps_core::NormalizedName::for_test("time"),
+                            Deprecation {
+                                reason: Some("archived".to_string()),
+                                replacement: None,
+                            },
+                        ),
                 );
-                state.update_document(uri.clone(), doc_state1);
+            }
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(
-                        DependencyOutcomes::new()
-                            .with_yanked(
-                                deps_core::NormalizedName::for_test("time"),
-                                ("0.1.44".into(), RemovalStatus::Yanked),
-                            )
-                            .with_deprecation(
-                                deps_core::NormalizedName::for_test("time"),
-                                Deprecation {
-                                    reason: Some("archived".to_string()),
-                                    replacement: None,
-                                },
-                            ),
-                    );
-                }
-
-                // Edit the pin from a yanked version to a safe one — the *version-level*
-                // yanked finding is stale and must be dropped, but the *package-level*
-                // deprecation finding is not tied to which version is pinned.
-                let content2 = r#"[dependencies]
+            // Edit the pin from a yanked version to a safe one — the *version-level*
+            // yanked finding is stale and must be dropped, but the *package-level*
+            // deprecation finding is not tied to which version is pinned.
+            let content2 = r#"[dependencies]
 time = "0.1.43"
 "#;
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-                doc_state2
-                    .signals
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+            doc_state2
+                .signals
+                .outcomes
+                .clear_yanked(&deps_core::NormalizedName::for_test("time"));
+
+            state.update_document(uri.clone(), doc_state2);
+
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
                     .outcomes
-                    .clear_yanked(&deps_core::NormalizedName::for_test("time"));
-
-                state.update_document(uri.clone(), doc_state2);
-
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .yanked(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "the stale version-level yanked finding must be dropped"
-                );
-                assert_eq!(
-                    doc.signals
-                        .outcomes
-                        .deprecation(&deps_core::NormalizedName::for_test("time")),
-                    Some(&Deprecation {
-                        reason: Some("archived".to_string()),
-                        replacement: None,
-                    }),
-                    "the package-level deprecation finding must survive a version-only edit"
-                );
-            });
+                    .yanked(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "the stale version-level yanked finding must be dropped"
+            );
+            assert_eq!(
+                doc.signals
+                    .outcomes
+                    .deprecation(&deps_core::NormalizedName::for_test("time")),
+                Some(&Deprecation {
+                    reason: Some("archived".to_string()),
+                    replacement: None,
+                }),
+                "the package-level deprecation finding must survive a version-only edit"
+            );
         }
 
         /// Mirrors `test_deprecations_survive_version_change_unlike_yanked_versions` for
@@ -1149,390 +1131,382 @@ time = "0.1.43"
         /// `deps_to_fetch.extend`), never `deprecation`. With all three channels set on
         /// the same normalized name, a version-only edit must clear the first two and
         /// leave the deprecation finding untouched.
-        #[test]
-        fn test_fetch_failed_and_yanked_cleared_but_deprecation_survives_version_change() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_fetch_failed_and_yanked_cleared_but_deprecation_survives_version_change() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.44"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(
+                    DependencyOutcomes::new()
+                        .with_yanked(
+                            deps_core::NormalizedName::for_test("time"),
+                            ("0.1.44".into(), RemovalStatus::Yanked),
+                        )
+                        .with_fetch_failure(
+                            deps_core::NormalizedName::for_test("time"),
+                            FetchFailure::Transient,
+                        )
+                        .with_deprecation(
+                            deps_core::NormalizedName::for_test("time"),
+                            Deprecation {
+                                reason: Some("archived".to_string()),
+                                replacement: None,
+                            },
+                        ),
                 );
-                state.update_document(uri.clone(), doc_state1);
+            }
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(
-                        DependencyOutcomes::new()
-                            .with_yanked(
-                                deps_core::NormalizedName::for_test("time"),
-                                ("0.1.44".into(), RemovalStatus::Yanked),
-                            )
-                            .with_fetch_failure(
-                                deps_core::NormalizedName::for_test("time"),
-                                FetchFailure::Transient,
-                            )
-                            .with_deprecation(
-                                deps_core::NormalizedName::for_test("time"),
-                                Deprecation {
-                                    reason: Some("archived".to_string()),
-                                    replacement: None,
-                                },
-                            ),
-                    );
-                }
-
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 time = "0.1.43"
 "#;
-                let old_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content1, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
-                let new_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content2, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert_eq!(diff.version_changed, vec![NormalizedName::for_test("time")]);
-
-                let parse_result2 = Arc::clone(&ecosystem)
+            let old_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content1, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
+            let new_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
                     .parse_manifest(content2, &url)
                     .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert_eq!(diff.version_changed, vec![NormalizedName::for_test("time")]);
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                for changed_dep in &diff.version_changed {
-                    doc_state2.signals.outcomes.clear_yanked(changed_dep);
-                    doc_state2.signals.outcomes.clear_fetch_failure(changed_dep);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                state.update_document(uri.clone(), doc_state2);
+            for changed_dep in &diff.version_changed {
+                doc_state2.signals.outcomes.clear_yanked(changed_dep);
+                doc_state2.signals.outcomes.clear_fetch_failure(changed_dep);
+            }
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .yanked(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "the stale version-level yanked finding must be dropped"
-                );
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .fetch_failure(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "the stale fetch-failure finding must be dropped"
-                );
-                assert_eq!(
-                    doc.signals
-                        .outcomes
-                        .deprecation(&deps_core::NormalizedName::for_test("time")),
-                    Some(&Deprecation {
-                        reason: Some("archived".to_string()),
-                        replacement: None,
-                    }),
-                    "the package-level deprecation finding must survive a version-only edit"
-                );
-            });
+            state.update_document(uri.clone(), doc_state2);
+
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
+                    .outcomes
+                    .yanked(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "the stale version-level yanked finding must be dropped"
+            );
+            assert!(
+                doc.signals
+                    .outcomes
+                    .fetch_failure(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "the stale fetch-failure finding must be dropped"
+            );
+            assert_eq!(
+                doc.signals
+                    .outcomes
+                    .deprecation(&deps_core::NormalizedName::for_test("time")),
+                Some(&Deprecation {
+                    reason: Some("archived".to_string()),
+                    replacement: None,
+                }),
+                "the package-level deprecation finding must survive a version-only edit"
+            );
         }
 
-        #[test]
-        fn test_yanked_versions_pruned_on_dependency_removal_by_normalized_name() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_yanked_versions_pruned_on_dependency_removal_by_normalized_name() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
-                        deps_core::NormalizedName::for_test("time"),
-                        (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
-                    ));
-                }
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
+                    deps_core::NormalizedName::for_test("time"),
+                    (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
+                ));
+            }
 
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 serde = "1.0"
 "#;
-                let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    [("serde", None), ("time", None)]
-                        .into_iter()
-                        .map(|(n, r)| (NormalizedName::for_test(n), vec![r]))
-                        .collect();
-                let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("time")]);
+            let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                [("serde", None), ("time", None)]
+                    .into_iter()
+                    .map(|(n, r)| (NormalizedName::for_test(n), vec![r]))
+                    .collect();
+            let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("time")]);
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                for removed_dep in diff.removed.as_slice() {
-                    doc_state2.signals.outcomes.remove(removed_dep);
-                }
+            for removed_dep in diff.removed.as_slice() {
+                doc_state2.signals.outcomes.remove(removed_dep);
+            }
 
-                state.update_document(uri.clone(), doc_state2);
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .yanked(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "removed dependency's yanked entry must be pruned"
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
+                    .outcomes
+                    .yanked(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "removed dependency's yanked entry must be pruned"
+            );
         }
 
-        #[test]
-        fn test_yanked_versions_pruned_on_version_change_by_normalized_name() {
-            deps_core::test_util::block_on_guarded(async {
-                // Security F1 / impl-critic S1 (false positive direction):
-                // editing a dependency from a yanked pin to a safe one, with no
-                // lock file, must not leave the stale yanked diagnostic
-                // anchored on the new version's range. Editing in place (not
-                // add+remove) means the pruning loop for `diff.removed` alone
-                // would miss this — the name never leaves `diff.removed`, it's
-                // in `diff.version_changed` instead.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_yanked_versions_pruned_on_version_change_by_normalized_name() {
+            // Security F1 / impl-critic S1 (false positive direction):
+            // editing a dependency from a yanked pin to a safe one, with no
+            // lock file, must not leave the stale yanked diagnostic
+            // anchored on the new version's range. Editing in place (not
+            // add+remove) means the pruning loop for `diff.removed` alone
+            // would miss this — the name never leaves `diff.removed`, it's
+            // in `diff.version_changed` instead.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "=0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                // `time` was found yanked at its old pin, "=0.1.43".
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
-                        deps_core::NormalizedName::for_test("time"),
-                        (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
-                    ));
-                }
+            // `time` was found yanked at its old pin, "=0.1.43".
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
+                    deps_core::NormalizedName::for_test("time"),
+                    (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
+                ));
+            }
 
-                // Edited to a different, safe pin — same dependency, in place.
-                let content2 = r#"[dependencies]
+            // Edited to a different, safe pin — same dependency, in place.
+            let content2 = r#"[dependencies]
 time = "=0.1.44"
 "#;
-                let old_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content1, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
-                let new_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content2, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert!(diff.added.is_empty());
-                assert!(diff.removed.is_empty());
-                assert_eq!(diff.version_changed, vec![NormalizedName::for_test("time")]);
-
-                let parse_result2 = Arc::clone(&ecosystem)
+            let old_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content1, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
+            let new_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
                     .parse_manifest(content2, &url)
                     .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert!(diff.added.is_empty());
+            assert!(diff.removed.is_empty());
+            assert_eq!(diff.version_changed, vec![NormalizedName::for_test("time")]);
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                for changed_dep in &diff.version_changed {
-                    doc_state2.signals.outcomes.clear_yanked(changed_dep);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                state.update_document(uri.clone(), doc_state2);
+            for changed_dep in &diff.version_changed {
+                doc_state2.signals.outcomes.clear_yanked(changed_dep);
+            }
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .yanked(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "stale yanked entry against the OLD version must not survive an in-place edit"
-                );
-            });
+            state.update_document(uri.clone(), doc_state2);
+
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
+                    .outcomes
+                    .yanked(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "stale yanked entry against the OLD version must not survive an in-place edit"
+            );
         }
 
-        #[test]
-        fn test_fetch_failed_pruned_on_dependency_removal_by_normalized_name() {
-            deps_core::test_util::block_on_guarded(async {
-                // Mirrors `test_yanked_versions_pruned_on_dependency_removal_by_normalized_name`
-                // for `fetch_failed` (#267): a stale fetch-error marker for a
-                // dependency the user has since deleted must not linger.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_fetch_failed_pruned_on_dependency_removal_by_normalized_name() {
+            // Mirrors `test_yanked_versions_pruned_on_dependency_removal_by_normalized_name`
+            // for `fetch_failed` (#267): a stale fetch-error marker for a
+            // dependency the user has since deleted must not linger.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_fetch_failure(
-                        deps_core::NormalizedName::for_test("time"),
-                        FetchFailure::Transient,
-                    ));
-                }
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_fetch_failure(
+                    deps_core::NormalizedName::for_test("time"),
+                    FetchFailure::Transient,
+                ));
+            }
 
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 serde = "1.0"
 "#;
-                let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    [("serde", None), ("time", None)]
-                        .into_iter()
-                        .map(|(n, r)| (NormalizedName::for_test(n), vec![r]))
-                        .collect();
-                let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("time")]);
+            let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                [("serde", None), ("time", None)]
+                    .into_iter()
+                    .map(|(n, r)| (NormalizedName::for_test(n), vec![r]))
+                    .collect();
+            let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                std::iter::once((NormalizedName::for_test("serde"), vec![None])).collect();
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert_eq!(diff.removed.as_slice(), [NormalizedName::for_test("time")]);
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                // Preserved before pruning: proves `preserve_cache` itself
-                // carries `fetch_failed` across the edit, not just the final
-                // (already-pruned) state below.
-                assert!(
-                    doc_state2
-                        .signals
-                        .outcomes
-                        .fetch_failure(&deps_core::NormalizedName::for_test("time"))
-                        .is_some(),
-                    "preserve_cache must carry fetch_failed across an edit"
-                );
+            // Preserved before pruning: proves `preserve_cache` itself
+            // carries `fetch_failed` across the edit, not just the final
+            // (already-pruned) state below.
+            assert!(
+                doc_state2
+                    .signals
+                    .outcomes
+                    .fetch_failure(&deps_core::NormalizedName::for_test("time"))
+                    .is_some(),
+                "preserve_cache must carry fetch_failed across an edit"
+            );
 
-                for removed_dep in diff.removed.as_slice() {
-                    doc_state2.signals.outcomes.remove(removed_dep);
-                }
+            for removed_dep in diff.removed.as_slice() {
+                doc_state2.signals.outcomes.remove(removed_dep);
+            }
 
-                state.update_document(uri.clone(), doc_state2);
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .outcomes
-                        .fetch_failure(&deps_core::NormalizedName::for_test("time"))
-                        .is_none(),
-                    "removed dependency's fetch_failed entry must be pruned"
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
+                    .outcomes
+                    .fetch_failure(&deps_core::NormalizedName::for_test("time"))
+                    .is_none(),
+                "removed dependency's fetch_failed entry must be pruned"
+            );
         }
 
         #[test]
@@ -1565,186 +1539,178 @@ serde = "1.0"
             );
         }
 
-        #[test]
-        fn test_preserve_cache_yanked_versions_stale_after_lockfile_only_change() {
-            deps_core::test_util::block_on_guarded(async {
-                // R3 (accepted, not fixed): the yanked map is computed during the
-                // registry fetch. A didChange that adds no dependencies skips the
-                // fetch entirely, so `preserve_cache` carries the *old* yanked
-                // map forward verbatim even if a lockfile edited underneath (e.g.
-                // `cargo update` pulling in a newly-yanked release) would have
-                // changed the answer. This documents the existing behavior,
-                // identical to `cached_versions`' staleness.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cache_yanked_versions_stale_after_lockfile_only_change() {
+            // R3 (accepted, not fixed): the yanked map is computed during the
+            // registry fetch. A didChange that adds no dependencies skips the
+            // fetch entirely, so `preserve_cache` carries the *old* yanked
+            // map forward verbatim even if a lockfile edited underneath (e.g.
+            // `cargo update` pulling in a newly-yanked release) would have
+            // changed the answer. This documents the existing behavior,
+            // identical to `cached_versions`' staleness.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content = r#"[dependencies]
+            let content = r#"[dependencies]
 time = "0.1.43"
 "#;
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
 
-                // Stale: `time` was yanked as of the last fetch.
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
-                        deps_core::NormalizedName::for_test("time"),
-                        (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
-                    ));
-                }
+            // Stale: `time` was yanked as of the last fetch.
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.replace_outcomes(DependencyOutcomes::new().with_yanked(
+                    deps_core::NormalizedName::for_test("time"),
+                    (ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked),
+                ));
+            }
 
-                // Identical manifest content re-parsed (as happens on a
-                // didChangeWatchedFiles-less lockfile edit that doesn't touch the
-                // manifest text) — no dependency added or removed, so the real
-                // handler would skip the registry fetch and never re-run the
-                // yanked probe.
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result2,
-                );
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
-                state.update_document(uri.clone(), doc_state2);
+            // Identical manifest content re-parsed (as happens on a
+            // didChangeWatchedFiles-less lockfile edit that doesn't touch the
+            // manifest text) — no dependency added or removed, so the real
+            // handler would skip the registry fetch and never re-run the
+            // yanked probe.
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result2,
+            );
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
+            state.update_document(uri.clone(), doc_state2);
 
-                // The stale entry survives verbatim — even if `time` were
-                // un-yanked (or a different version newly yanked) in the
-                // lockfile in the meantime, nothing here would know.
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals
-                        .outcomes
-                        .yanked(&deps_core::NormalizedName::for_test("time")),
-                    Some(&(ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked))
-                );
-            });
+            // The stale entry survives verbatim — even if `time` were
+            // un-yanked (or a different version newly yanked) in the
+            // lockfile in the meantime, nothing here would know.
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals
+                    .outcomes
+                    .yanked(&deps_core::NormalizedName::for_test("time")),
+                Some(&(ConcreteVersion::new("0.1.43"), RemovalStatus::Yanked))
+            );
         }
 
-        #[test]
-        fn test_first_open_has_empty_cache() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_first_open_has_empty_cache() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content = r#"[dependencies]
+            let content = r#"[dependencies]
 serde = "1.0"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result,
-                );
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result,
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals.cached_versions.len(),
-                    0,
-                    "First open should have empty cache"
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals.cached_versions.len(),
+                0,
+                "First open should have empty cache"
+            );
         }
 
-        #[test]
-        fn test_preserve_cache_on_parse_failure() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_preserve_cache_on_parse_failure() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals.cached_versions.insert(
+                    NormalizedName::for_test("serde"),
+                    PackageVersions::latest_only("1.0.210"),
                 );
-                state.update_document(uri.clone(), doc_state1);
+            }
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals.cached_versions.insert(
-                        NormalizedName::for_test("serde"),
-                        PackageVersions::latest_only("1.0.210"),
-                    );
-                }
-
-                let content2 = r#"[dependencies
+            let content2 = r#"[dependencies
 serde = "1.0"
 "#;
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .ok();
-                assert!(
-                    parse_result2.is_none(),
-                    "Parse should fail for invalid TOML"
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .ok();
+            assert!(
+                parse_result2.is_none(),
+                "Parse should fail for invalid TOML"
+            );
 
-                let mut doc_state2 = DocumentState::new_without_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                );
+            let mut doc_state2 =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, content2.to_string());
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                state.update_document(uri.clone(), doc_state2);
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals.cached_versions.len(),
-                    1,
-                    "Cache should be preserved on parse failure"
-                );
-                assert_eq!(
-                    doc.signals
-                        .cached_versions
-                        .get(&NormalizedName::for_test("serde"))
-                        .map(|v| v.latest.as_str()),
-                    Some("1.0.210")
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals.cached_versions.len(),
+                1,
+                "Cache should be preserved on parse failure"
+            );
+            assert_eq!(
+                doc.signals
+                    .cached_versions
+                    .get(&NormalizedName::for_test("serde"))
+                    .map(|v| v.latest.as_str()),
+                Some("1.0.210")
+            );
         }
 
         fn versions(
@@ -1846,346 +1812,335 @@ serde = "1.0"
             );
         }
 
-        #[test]
-        fn test_dependency_version_map_tracks_both_occurrences_of_duplicate_name() {
-            deps_core::test_util::block_on_guarded(async {
-                // Regression guard for #394: `time` appears under both
-                // `[dependencies]` and `[dev-dependencies]` with different
-                // requirements. A name-keyed `HashMap<NormalizedName, Option<VersionReq>>`
-                // would silently collapse this to one entry (whichever section's
-                // entry iterates last); `dependency_version_map` must instead
-                // keep one requirement per occurrence.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
+        #[tokio::test]
+        async fn test_dependency_version_map_tracks_both_occurrences_of_duplicate_name() {
+            // Regression guard for #394: `time` appears under both
+            // `[dependencies]` and `[dev-dependencies]` with different
+            // requirements. A name-keyed `HashMap<NormalizedName, Option<VersionReq>>`
+            // would silently collapse this to one entry (whichever section's
+            // entry iterates last); `dependency_version_map` must instead
+            // keep one requirement per occurrence.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
 
-                let content = r#"[dependencies]
+            let content = r#"[dependencies]
 time = "0.1.43"
 
 [dev-dependencies]
 time = "0.1.44"
 "#;
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    parse_result.dependencies().len(),
-                    2,
-                    "both `[dependencies]` and `[dev-dependencies]` occurrences of `time` must parse"
-                );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            assert_eq!(
+                parse_result.dependencies().len(),
+                2,
+                "both `[dependencies]` and `[dev-dependencies]` occurrences of `time` must parse"
+            );
 
-                let deps = dependency_version_map(parse_result.as_ref(), ecosystem.formatter());
-                let time_reqs = deps
-                    .get(&NormalizedName::for_test("time"))
-                    .expect("duplicated name must still be present in the map");
-                assert_eq!(
-                    time_reqs,
-                    &vec![
-                        Some(VersionReq::new("0.1.43")),
-                        Some(VersionReq::new("0.1.44")),
-                    ],
-                    "both occurrences' version requirements must be tracked, not just the last one"
-                );
-            });
+            let deps = dependency_version_map(parse_result.as_ref(), ecosystem.formatter());
+            let time_reqs = deps
+                .get(&NormalizedName::for_test("time"))
+                .expect("duplicated name must still be present in the map");
+            assert_eq!(
+                time_reqs,
+                &vec![
+                    Some(VersionReq::new("0.1.43")),
+                    Some(VersionReq::new("0.1.44")),
+                ],
+                "both occurrences' version requirements must be tracked, not just the last one"
+            );
         }
 
-        #[test]
-        fn test_dependency_diff_detects_edit_to_first_occurrence_of_duplicate_name() {
-            deps_core::test_util::block_on_guarded(async {
-                // Regression guard for #394: editing the *first* (`[dependencies]`)
-                // occurrence of a duplicated name, while the second
-                // (`[dev-dependencies]`) occurrence stays unchanged, must still
-                // produce a non-empty diff. Under the pre-fix name-only HashMap,
-                // the unchanged second occurrence "won" the collapse in both the
-                // old and new maps, so this edit was silently invisible to
-                // `DependencyDiff` — the registry fetch and OSV rescan never ran.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
+        #[tokio::test]
+        async fn test_dependency_diff_detects_edit_to_first_occurrence_of_duplicate_name() {
+            // Regression guard for #394: editing the *first* (`[dependencies]`)
+            // occurrence of a duplicated name, while the second
+            // (`[dev-dependencies]`) occurrence stays unchanged, must still
+            // produce a non-empty diff. Under the pre-fix name-only HashMap,
+            // the unchanged second occurrence "won" the collapse in both the
+            // old and new maps, so this edit was silently invisible to
+            // `DependencyDiff` — the registry fetch and OSV rescan never ran.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.43"
 
 [dev-dependencies]
 time = "0.1.44"
 "#;
-                let old_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content1, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
+            let old_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content1, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
 
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 time = "0.1.50"
 
 [dev-dependencies]
 time = "0.1.44"
 "#;
-                let new_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content2, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
+            let new_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content2, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
 
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert!(diff.added.is_empty());
-                assert!(diff.removed.is_empty());
-                assert_eq!(
-                    diff.version_changed,
-                    vec![NormalizedName::for_test("time")],
-                    "editing the losing (first) occurrence of a duplicated name must be detected"
-                );
-                assert!(diff.needs_fetch());
-                assert!(diff.needs_osv_rescan());
-            });
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert!(diff.added.is_empty());
+            assert!(diff.removed.is_empty());
+            assert_eq!(
+                diff.version_changed,
+                vec![NormalizedName::for_test("time")],
+                "editing the losing (first) occurrence of a duplicated name must be detected"
+            );
+            assert!(diff.needs_fetch());
+            assert!(diff.needs_osv_rescan());
         }
 
-        #[test]
-        fn test_dependency_diff_detects_edit_to_second_occurrence_of_duplicate_name() {
-            deps_core::test_util::block_on_guarded(async {
-                // Mirrors the previous test in the opposite direction: editing
-                // the *second* (`[dev-dependencies]`) occurrence, with the first
-                // (`[dependencies]`) occurrence unchanged, must also be detected
-                // — confirming the fix is not merely order-dependent.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
+        #[tokio::test]
+        async fn test_dependency_diff_detects_edit_to_second_occurrence_of_duplicate_name() {
+            // Mirrors the previous test in the opposite direction: editing
+            // the *second* (`[dev-dependencies]`) occurrence, with the first
+            // (`[dependencies]`) occurrence unchanged, must also be detected
+            // — confirming the fix is not merely order-dependent.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 time = "0.1.43"
 
 [dev-dependencies]
 time = "0.1.44"
 "#;
-                let old_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content1, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
+            let old_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content1, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
 
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 time = "0.1.43"
 
 [dev-dependencies]
 time = "0.1.60"
 "#;
-                let new_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content2, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
+            let new_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content2, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
 
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert!(diff.added.is_empty());
-                assert!(diff.removed.is_empty());
-                assert_eq!(
-                    diff.version_changed,
-                    vec![NormalizedName::for_test("time")],
-                    "editing the winning (second) occurrence of a duplicated name must be detected"
-                );
-                assert!(diff.needs_fetch());
-                assert!(diff.needs_osv_rescan());
-            });
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert!(diff.added.is_empty());
+            assert!(diff.removed.is_empty());
+            assert_eq!(
+                diff.version_changed,
+                vec![NormalizedName::for_test("time")],
+                "editing the winning (second) occurrence of a duplicated name must be detected"
+            );
+            assert!(diff.needs_fetch());
+            assert!(diff.needs_osv_rescan());
         }
 
-        #[test]
-        fn test_dependency_diff_detects_edit_to_duplicate_name_across_target_blocks() {
-            deps_core::test_util::block_on_guarded(async {
-                // #394's own headline reproduction: `time` declared under two
-                // different `[target.'cfg(...)'.dependencies]` blocks (reachable
-                // since #396's target-table parsing fix), pinned to different
-                // versions. Also the only scenario that exercises the ordering
-                // nuance noted on `dependency_version_map`'s doc: `deps-cargo`
-                // walks a `BTreeMap`, so `cfg(unix)` (declared second, below)
-                // sorts *before* `cfg(windows)` (declared first, above) in
-                // `pr.dependencies()` — the fix must not depend on occurrences
-                // appearing in source order to detect the edit correctly.
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
+        #[tokio::test]
+        async fn test_dependency_diff_detects_edit_to_duplicate_name_across_target_blocks() {
+            // #394's own headline reproduction: `time` declared under two
+            // different `[target.'cfg(...)'.dependencies]` blocks (reachable
+            // since #396's target-table parsing fix), pinned to different
+            // versions. Also the only scenario that exercises the ordering
+            // nuance noted on `dependency_version_map`'s doc: `deps-cargo`
+            // walks a `BTreeMap`, so `cfg(unix)` (declared second, below)
+            // sorts *before* `cfg(windows)` (declared first, above) in
+            // `pr.dependencies()` — the fix must not depend on occurrences
+            // appearing in source order to detect the edit correctly.
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
 
-                let content1 = r#"[target.'cfg(windows)'.dependencies]
+            let content1 = r#"[target.'cfg(windows)'.dependencies]
 time = "0.1.44"
 
 [target.'cfg(unix)'.dependencies]
 time = "0.1.43"
 "#;
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    parse_result1.dependencies().len(),
-                    2,
-                    "both target-block occurrences of `time` must parse"
-                );
-                let old_deps =
-                    dependency_version_map(parse_result1.as_ref(), ecosystem.formatter());
-                assert_eq!(
-                    old_deps
-                        .get(&NormalizedName::for_test("time"))
-                        .map(Vec::len),
-                    Some(2),
-                    "duplicate-name occurrences under different target blocks must be tracked \
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            assert_eq!(
+                parse_result1.dependencies().len(),
+                2,
+                "both target-block occurrences of `time` must parse"
+            );
+            let old_deps = dependency_version_map(parse_result1.as_ref(), ecosystem.formatter());
+            assert_eq!(
+                old_deps
+                    .get(&NormalizedName::for_test("time"))
+                    .map(Vec::len),
+                Some(2),
+                "duplicate-name occurrences under different target blocks must be tracked \
                  per-occurrence, not collapsed to one entry"
-                );
+            );
 
-                // Edit only the `cfg(unix)` occurrence's version.
-                let content2 = r#"[target.'cfg(windows)'.dependencies]
+            // Edit only the `cfg(unix)` occurrence's version.
+            let content2 = r#"[target.'cfg(windows)'.dependencies]
 time = "0.1.44"
 
 [target.'cfg(unix)'.dependencies]
 time = "0.1.50"
 "#;
-                let new_deps = dependency_version_map(
-                    Arc::clone(&ecosystem)
-                        .parse_manifest(content2, &url)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    ecosystem.formatter(),
-                );
+            let new_deps = dependency_version_map(
+                Arc::clone(&ecosystem)
+                    .parse_manifest(content2, &url)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                ecosystem.formatter(),
+            );
 
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
-                assert!(diff.added.is_empty());
-                assert!(diff.removed.is_empty());
-                assert_eq!(
-                    diff.version_changed,
-                    vec![NormalizedName::for_test("time")],
-                    "editing one target-block occurrence of a duplicated name must still \
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            assert!(diff.added.is_empty());
+            assert!(diff.removed.is_empty());
+            assert_eq!(
+                diff.version_changed,
+                vec![NormalizedName::for_test("time")],
+                "editing one target-block occurrence of a duplicated name must still \
                  produce a non-empty diff, even though the other occurrence's \
                  requirement (\"0.1.44\") is unchanged"
-                );
-                assert!(diff.needs_fetch());
-                assert!(diff.needs_osv_rescan());
-            });
+            );
+            assert!(diff.needs_fetch());
+            assert!(diff.needs_osv_rescan());
         }
 
-        #[test]
-        fn test_cache_pruned_on_dependency_removal() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_cache_pruned_on_dependency_removal() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content1 = r#"[dependencies]
+            let content1 = r#"[dependencies]
 serde = "1.0"
 tokio = "1.0"
 anyhow = "1.0"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content1, &url)
-                    .await
-                    .unwrap();
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content1.to_string(),
-                    parse_result1,
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content1, &url)
+                .await
+                .unwrap();
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content1.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals.cached_versions.insert(
+                    NormalizedName::for_test("serde"),
+                    PackageVersions::latest_only("1.0.210"),
                 );
-                state.update_document(uri.clone(), doc_state1);
+                doc.signals.cached_versions.insert(
+                    NormalizedName::for_test("tokio"),
+                    PackageVersions::latest_only("1.40.0"),
+                );
+                doc.signals.cached_versions.insert(
+                    NormalizedName::for_test("anyhow"),
+                    PackageVersions::latest_only("1.0.89"),
+                );
+            }
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals.cached_versions.insert(
-                        NormalizedName::for_test("serde"),
-                        PackageVersions::latest_only("1.0.210"),
-                    );
-                    doc.signals.cached_versions.insert(
-                        NormalizedName::for_test("tokio"),
-                        PackageVersions::latest_only("1.40.0"),
-                    );
-                    doc.signals.cached_versions.insert(
-                        NormalizedName::for_test("anyhow"),
-                        PackageVersions::latest_only("1.0.89"),
-                    );
-                }
-
-                let content2 = r#"[dependencies]
+            let content2 = r#"[dependencies]
 serde = "1.0"
 tokio = "1.0"
 "#;
 
-                let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
-                    ["serde", "tokio", "anyhow"]
-                        .iter()
-                        .map(|s| (NormalizedName::for_test(*s), vec![None]))
-                        .collect();
-                let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> = ["serde", "tokio"]
+            let old_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> =
+                ["serde", "tokio", "anyhow"]
                     .iter()
                     .map(|s| (NormalizedName::for_test(*s), vec![None]))
                     .collect();
-                let diff = DependencyDiff::compute(&old_deps, &new_deps);
+            let new_deps: HashMap<NormalizedName, Vec<Option<VersionReq>>> = ["serde", "tokio"]
+                .iter()
+                .map(|s| (NormalizedName::for_test(*s), vec![None]))
+                .collect();
+            let diff = DependencyDiff::compute(&old_deps, &new_deps);
 
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content2, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content2.to_string(),
-                    parse_result2,
-                );
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content2, &url)
+                .await
+                .unwrap();
+            let mut doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content2.to_string(),
+                parse_result2,
+            );
 
-                if let Some(old_doc) = state.get_document(&uri) {
-                    preserve_cache(&mut doc_state2, &old_doc);
-                }
+            if let Some(old_doc) = state.get_document(&uri) {
+                preserve_cache(&mut doc_state2, &old_doc);
+            }
 
-                doc_state2.signals.prune_removed(&diff.removed);
+            doc_state2.signals.prune_removed(&diff.removed);
 
-                state.update_document(uri.clone(), doc_state2);
+            state.update_document(uri.clone(), doc_state2);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals.cached_versions.len(),
-                    2,
-                    "anyhow should be removed from cache"
-                );
-                assert!(
-                    doc.signals
-                        .cached_versions
-                        .contains_key(&NormalizedName::for_test("serde"))
-                );
-                assert!(
-                    doc.signals
-                        .cached_versions
-                        .contains_key(&NormalizedName::for_test("tokio"))
-                );
-                assert!(
-                    !doc.signals
-                        .cached_versions
-                        .contains_key(&NormalizedName::for_test("anyhow"))
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals.cached_versions.len(),
+                2,
+                "anyhow should be removed from cache"
+            );
+            assert!(
+                doc.signals
+                    .cached_versions
+                    .contains_key(&NormalizedName::for_test("serde"))
+            );
+            assert!(
+                doc.signals
+                    .cached_versions
+                    .contains_key(&NormalizedName::for_test("tokio"))
+            );
+            assert!(
+                !doc.signals
+                    .cached_versions
+                    .contains_key(&NormalizedName::for_test("anyhow"))
+            );
         }
 
         /// Issue #1424 (impl-critic round 2, S1): for a `RegistryDeclaredSpdx` ecosystem
@@ -2193,71 +2148,69 @@ tokio = "1.0"
         /// license source is the registry's latest-matching pick, not tied to the resolved
         /// version, and is never re-fetched on a lock-file-only reload, so evicting it here
         /// would just delete valid, still-displayable data with nothing to repopulate it.
-        #[test]
-        fn test_reload_resolved_versions_keeps_license_for_non_tier3_ecosystem() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_reload_resolved_versions_keeps_license_for_non_tier3_ecosystem() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content = r#"[dependencies]
+            let content = r#"[dependencies]
 time = "0.1"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result,
-                );
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result,
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals.resolved_versions.insert(
-                        NormalizedName::for_test("time"),
-                        ConcreteVersion::from("0.1.43"),
-                    );
-                    doc.merge_licenses(HashMap::from([(
-                        NormalizedName::for_test("time"),
-                        vec!["MIT".to_string()],
-                    )]));
-                }
-
-                // `cargo update` moves `time` to a new resolved version.
-                let new_resolved: HashMap<NormalizedName, ConcreteVersion> = std::iter::once((
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals.resolved_versions.insert(
                     NormalizedName::for_test("time"),
-                    ConcreteVersion::from("0.1.44"),
-                ))
-                .collect();
-                let no_candidates = ResolvedCandidatesMap::new();
-
-                let changed = reload_resolved_versions(
-                    &uri,
-                    &state,
-                    ecosystem.as_ref(),
-                    &new_resolved,
-                    &no_candidates,
+                    ConcreteVersion::from("0.1.43"),
                 );
+                doc.merge_licenses(HashMap::from([(
+                    NormalizedName::for_test("time"),
+                    vec!["MIT".to_string()],
+                )]));
+            }
 
-                assert!(changed, "the version move must be detected");
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    doc.signals
-                        .licenses
-                        .contains_key(&NormalizedName::for_test("time")),
-                    "Cargo's registry-declared license must survive a resolved-version move, \
+            // `cargo update` moves `time` to a new resolved version.
+            let new_resolved: HashMap<NormalizedName, ConcreteVersion> = std::iter::once((
+                NormalizedName::for_test("time"),
+                ConcreteVersion::from("0.1.44"),
+            ))
+            .collect();
+            let no_candidates = ResolvedCandidatesMap::new();
+
+            let changed = reload_resolved_versions(
+                &uri,
+                &state,
+                ecosystem.as_ref(),
+                &new_resolved,
+                &no_candidates,
+            );
+
+            assert!(changed, "the version move must be detected");
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                doc.signals
+                    .licenses
+                    .contains_key(&NormalizedName::for_test("time")),
+                "Cargo's registry-declared license must survive a resolved-version move, \
                  since it isn't tied to the resolved version and nothing would repopulate \
                  it if evicted here"
-                );
-            });
+            );
         }
 
         /// Issue #1424 (impl-critic round 2, S1): for a tier-3, dedicated-fetch ecosystem
@@ -2267,72 +2220,70 @@ time = "0.1"
         /// version's license visibly misattributed to the new one (the prior
         /// `TODO(critic)` on `DocumentState::merge_licenses`).
         #[cfg(feature = "dart")]
-        #[test]
-        fn test_reload_resolved_versions_evicts_stale_license_for_tier3_ecosystem() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/pubspec.yaml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_reload_resolved_versions_evicts_stale_license_for_tier3_ecosystem() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/pubspec.yaml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let content = "dependencies:\n  http: ^1.0.0\n";
+            let content = "dependencies:\n  http: ^1.0.0\n";
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Dart)
-                    .unwrap();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Dart,
-                    content.to_string(),
-                    parse_result,
-                );
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Dart)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Dart,
+                content.to_string(),
+                parse_result,
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                {
-                    let mut doc = state.documents.get_mut(&uri).unwrap();
-                    doc.signals.resolved_versions.insert(
-                        NormalizedName::for_test("http"),
-                        ConcreteVersion::from("1.2.0"),
-                    );
-                    doc.merge_licenses(HashMap::from([(
-                        NormalizedName::for_test("http"),
-                        vec!["BSD-3-Clause".to_string()],
-                    )]));
-                }
-
-                // A `pubspec.lock` update moves `http` to a new resolved version. The tier-3
-                // license re-fetch this move would trigger is never simulated here (and, in
-                // particular, never called again) — exactly the "re-fetch fails/doesn't run
-                // this round" half of the bug.
-                let new_resolved: HashMap<NormalizedName, ConcreteVersion> = std::iter::once((
+            {
+                let mut doc = state.documents.get_mut(&uri).unwrap();
+                doc.signals.resolved_versions.insert(
                     NormalizedName::for_test("http"),
-                    ConcreteVersion::from("1.3.0"),
-                ))
-                .collect();
-                let no_candidates = ResolvedCandidatesMap::new();
-
-                let changed = reload_resolved_versions(
-                    &uri,
-                    &state,
-                    ecosystem.as_ref(),
-                    &new_resolved,
-                    &no_candidates,
+                    ConcreteVersion::from("1.2.0"),
                 );
+                doc.merge_licenses(HashMap::from([(
+                    NormalizedName::for_test("http"),
+                    vec!["BSD-3-Clause".to_string()],
+                )]));
+            }
 
-                assert!(changed, "the version move must be detected");
-                let doc = state.get_document(&uri).unwrap();
-                assert!(
-                    !doc.signals
-                        .licenses
-                        .contains_key(&NormalizedName::for_test("http")),
-                    "a moved dependency's stale license must be evicted for a tier-3 \
+            // A `pubspec.lock` update moves `http` to a new resolved version. The tier-3
+            // license re-fetch this move would trigger is never simulated here (and, in
+            // particular, never called again) — exactly the "re-fetch fails/doesn't run
+            // this round" half of the bug.
+            let new_resolved: HashMap<NormalizedName, ConcreteVersion> = std::iter::once((
+                NormalizedName::for_test("http"),
+                ConcreteVersion::from("1.3.0"),
+            ))
+            .collect();
+            let no_candidates = ResolvedCandidatesMap::new();
+
+            let changed = reload_resolved_versions(
+                &uri,
+                &state,
+                ecosystem.as_ref(),
+                &new_resolved,
+                &no_candidates,
+            );
+
+            assert!(changed, "the version move must be detected");
+            let doc = state.get_document(&uri).unwrap();
+            assert!(
+                !doc.signals
+                    .licenses
+                    .contains_key(&NormalizedName::for_test("http")),
+                "a moved dependency's stale license must be evicted for a tier-3 \
                  (dedicated-fetch) ecosystem, not left misattributed to its new resolved \
                  version"
-                );
-            });
+            );
         }
 
         struct StubDependency {

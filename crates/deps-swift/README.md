@@ -42,7 +42,7 @@ deps-swift = "7.0"
 ```rust
 use deps_swift::{parse_package_swift, SwiftRegistry};
 
-let result = parse_package_swift(content)?;
+let result = parse_package_swift(content, &uri);
 let registry = SwiftRegistry::new(cache);
 let versions = registry.get_versions("apple/swift-nio").await?;
 ```

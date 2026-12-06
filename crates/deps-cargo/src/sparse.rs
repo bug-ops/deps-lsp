@@ -106,7 +106,6 @@ fn sparse_index_path(name: &str) -> String {
 
     // Each arm's indexing is safe by construction: the `3` arm only runs when
     // `chars.len() == 3`, and `_` only when `chars.len() >= 4` (0/1/2/3 handled above).
-    #[allow(clippy::indexing_slicing)]
     match chars.len() {
         0 => name_lower,
         1 => {
@@ -124,6 +123,10 @@ fn sparse_index_path(name: &str) -> String {
         3 => {
             let mut path = String::with_capacity(4 + name_lower.len());
             path.push_str("3/");
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the match arm fixes the length of `chars`"
+            )]
             path.push(chars[0]);
             path.push('/');
             path.push_str(&name_lower);
@@ -131,8 +134,16 @@ fn sparse_index_path(name: &str) -> String {
         }
         _ => {
             let mut path = String::with_capacity(6 + name_lower.len());
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the match arm fixes the length of `chars`"
+            )]
             path.extend(chars[0..2].iter());
             path.push('/');
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the match arm fixes the length of `chars`"
+            )]
             path.extend(chars[2..4].iter());
             path.push('/');
             path.push_str(&name_lower);

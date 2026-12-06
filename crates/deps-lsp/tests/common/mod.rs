@@ -125,7 +125,6 @@ fn spawn_reader_thread(stdout: ChildStdout, tx: mpsc::Sender<ReaderMessage>) {
 
 /// A captured notification with timing and ordering information.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Fields used in notification_ordering tests, not all tests
 pub(crate) struct CapturedNotification {
     /// The LSP method name (e.g., "window/workDoneProgress/create").
     pub method: String,
@@ -206,13 +205,11 @@ impl LspClient {
     }
 
     /// Number of `workspace/diagnostic/refresh` requests auto-answered so far.
-    #[allow(dead_code)] // Used by the #1794 pull-client test
     pub(crate) fn diagnostic_refresh_request_count(&self) -> u64 {
         self.diagnostic_refresh_requests
     }
 
     /// Number of `window/workDoneProgress/create` requests auto-answered so far.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn progress_create_request_count(&self) -> u64 {
         self.progress_create_requests
     }
@@ -223,7 +220,6 @@ impl LspClient {
     /// reply, simulating issue #493's exact reproduction — a client that declares
     /// refresh support during `initialize` but never answers the request. Must be
     /// called before the request that is expected to trigger a refresh.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn stop_responding_to_refresh_requests(&mut self) {
         self.respond_to_refresh_requests = false;
     }
@@ -231,13 +227,11 @@ impl LspClient {
     /// Number of `workspace/inlayHint/refresh` / `workspace/codeLens/refresh`
     /// requests received (and deliberately left unanswered) since
     /// [`Self::stop_responding_to_refresh_requests`] was called.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn unanswered_refresh_request_count(&self) -> u64 {
         self.unanswered_refresh_requests
     }
 
     /// Get all captured notifications.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn get_notifications(&self) -> Vec<CapturedNotification> {
         self.notifications
             .read()
@@ -246,7 +240,6 @@ impl LspClient {
     }
 
     /// Clear all captured notifications.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn clear_notifications(&self) {
         self.notifications
             .write()
@@ -260,7 +253,6 @@ impl LspClient {
     /// This forces `read_response()` to be called, which captures any pending
     /// notifications as a side effect. Use this after sending notifications
     /// (like `did_open`) to capture server-sent notifications.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn flush_notifications(&mut self) {
         let _ = self.workspace_symbol(999, "");
     }
@@ -281,7 +273,6 @@ impl LspClient {
     /// the default budget here (10 attempts, ~100ms apart) leaves ample headroom.
     /// Intended for positive waits only — a `None` result after exhausting
     /// `max_attempts` does not prove the notification will never arrive.
-    #[allow(dead_code)] // Used in size-bound integration tests
     pub(crate) fn wait_for_notification(
         &mut self,
         max_attempts: u32,
@@ -304,7 +295,6 @@ impl LspClient {
     ///
     /// Replaces a fixed sleep: a late background publish (a slow registry fetch finishing after
     /// the first publish) would otherwise land inside a later assertion window (#2169).
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn wait_for_quiescence(
         &mut self,
         uri: &str,
@@ -342,7 +332,6 @@ impl LspClient {
     }
 
     /// Find a notification by method name from already captured notifications.
-    #[allow(dead_code)] // Used in notification_ordering tests
     pub(crate) fn find_notification(&self, method: &str) -> Option<CapturedNotification> {
         self.notifications
             .read()
@@ -490,20 +479,17 @@ impl LspClient {
     ///
     /// Used to test that the server does not send `window/workDoneProgress/create`
     /// requests to a client that declined the capability (see #290).
-    #[allow(dead_code)] // Used by the #290 capability-gating regression test
     pub(crate) fn initialize_with_progress_support(&mut self, work_done_progress: bool) -> Value {
         self.initialize_with_capabilities(work_done_progress, false, None)
     }
 
     /// Initialize the LSP session declaring `workspace.diagnostics.refreshSupport`, i.e. a
     /// pull-diagnostics-capable client (#1794).
-    #[allow(dead_code)] // Used by the #1794 pull-client test
     pub(crate) fn initialize_with_diagnostic_refresh_support(&mut self) -> Value {
         self.initialize_with_capabilities(true, true, None)
     }
 
     /// Initialize the LSP session with the given capabilities and `initializationOptions`.
-    #[allow(dead_code)] // Used by the #1794 notification tests
     pub(crate) fn initialize_with_capabilities(
         &mut self,
         work_done_progress: bool,
@@ -561,7 +547,6 @@ impl LspClient {
     }
 
     /// Open a text document.
-    #[allow(dead_code)] // Used in lsp_integration tests; only cargo-gated in notification_ordering
     pub(crate) fn did_open(&mut self, uri: &str, language_id: &str, text: &str) {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -578,7 +563,6 @@ impl LspClient {
     }
 
     /// Closes a text document.
-    #[allow(dead_code)] // Used by the parse-failure diagnostics close test
     pub(crate) fn did_close(&mut self, uri: &str) {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -588,7 +572,6 @@ impl LspClient {
     }
 
     /// Sends a `workspace/didChangeConfiguration` notification carrying `settings`.
-    #[allow(dead_code)] // Used by the #1794 push-only republish regression test
     pub(crate) fn did_change_configuration(&mut self, settings: Value) {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -598,7 +581,6 @@ impl LspClient {
     }
 
     /// Sends a full-document change (matches the server's negotiated `FULL` sync kind).
-    #[allow(dead_code)] // Used in size-bound integration tests
     pub(crate) fn did_change(&mut self, uri: &str, version: i64, text: &str) {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -616,7 +598,6 @@ impl LspClient {
     }
 
     /// Request hover information.
-    #[allow(dead_code)] // Not used in all tests
     pub(crate) fn hover(&mut self, id: i64, uri: &str, line: u32, character: u32) -> Value {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -631,7 +612,6 @@ impl LspClient {
     }
 
     /// Request inlay hints.
-    #[allow(dead_code)] // Not used in all tests
     pub(crate) fn inlay_hints(&mut self, id: i64, uri: &str) -> Value {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -649,7 +629,6 @@ impl LspClient {
     }
 
     /// Request completions.
-    #[allow(dead_code)] // Not used in all tests
     pub(crate) fn completion(&mut self, id: i64, uri: &str, line: u32, character: u32) -> Value {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -664,7 +643,6 @@ impl LspClient {
     }
 
     /// Request workspace symbols.
-    #[allow(dead_code)] // Used for flushing notifications
     pub(crate) fn workspace_symbol(&mut self, id: i64, query: &str) -> Value {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -693,6 +671,32 @@ impl Drop for LspClient {
         let _ = self.process.kill();
     }
 }
+
+// Test binaries each use a subset of these helpers; naming them all here keeps `dead_code` quiet without suppressing it.
+const _: () = {
+    let _ = LspClient::diagnostic_refresh_request_count;
+    let _ = LspClient::progress_create_request_count;
+    let _ = LspClient::stop_responding_to_refresh_requests;
+    let _ = LspClient::unanswered_refresh_request_count;
+    let _ = LspClient::get_notifications;
+    let _ = LspClient::clear_notifications;
+    let _ = LspClient::flush_notifications;
+    let _ = LspClient::wait_for_quiescence;
+    let _ = LspClient::find_notification;
+    let _ = LspClient::initialize_with_progress_support;
+    let _ = LspClient::initialize_with_diagnostic_refresh_support;
+    let _ = LspClient::initialize_with_capabilities;
+    let _ = LspClient::did_open;
+    let _ = LspClient::did_close;
+    let _ = LspClient::did_change_configuration;
+    let _ = LspClient::did_change;
+    let _ = LspClient::hover;
+    let _ = LspClient::inlay_hints;
+    let _ = LspClient::completion;
+    let _ = LspClient::workspace_symbol;
+    let _ = |n: &CapturedNotification| (n.timestamp, n.sequence);
+    let _ = |client: &mut LspClient| client.wait_for_notification(1, |_| true);
+};
 
 #[cfg(test)]
 mod tests {

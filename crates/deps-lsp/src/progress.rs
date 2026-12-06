@@ -360,38 +360,34 @@ mod tests {
         "file:///tmp/abort-marker/Cargo.toml".parse().unwrap()
     }
 
-    #[test]
-    fn replacing_a_background_task_marks_the_old_one_aborted() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = test_uri();
-            let (first, marker) = parked_progress_task(&state).await;
-            state.spawn_background_task(uri.clone(), first).await;
-            assert!(!marker.is_set());
+    #[tokio::test]
+    async fn replacing_a_background_task_marks_the_old_one_aborted() {
+        let state = Arc::new(ServerState::new());
+        let uri = test_uri();
+        let (first, marker) = parked_progress_task(&state).await;
+        state.spawn_background_task(uri.clone(), first).await;
+        assert!(!marker.is_set());
 
-            let (second, second_marker) = parked_progress_task(&state).await;
-            state.spawn_background_task(uri.clone(), second).await;
+        let (second, second_marker) = parked_progress_task(&state).await;
+        state.spawn_background_task(uri.clone(), second).await;
 
-            assert!(marker.is_set(), "the superseded task must be marked");
-            assert!(
-                !second_marker.is_set(),
-                "the replacement must stay unmarked"
-            );
-        });
+        assert!(marker.is_set(), "the superseded task must be marked");
+        assert!(
+            !second_marker.is_set(),
+            "the replacement must stay unmarked"
+        );
     }
 
-    #[test]
-    fn cancelling_a_background_task_marks_it_aborted() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = test_uri();
-            let (task, marker) = parked_progress_task(&state).await;
-            state.spawn_background_task(uri.clone(), task).await;
+    #[tokio::test]
+    async fn cancelling_a_background_task_marks_it_aborted() {
+        let state = Arc::new(ServerState::new());
+        let uri = test_uri();
+        let (task, marker) = parked_progress_task(&state).await;
+        state.spawn_background_task(uri.clone(), task).await;
 
-            state.cancel_background_task(&uri).await;
+        state.cancel_background_task(&uri).await;
 
-            assert!(marker.is_set());
-        });
+        assert!(marker.is_set());
     }
 
     fn progress_holding(abort: Option<AbortRegistration>) -> RegistryProgress {
@@ -405,42 +401,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dropping_progress_after_a_deliberate_abort_logs_at_debug_only() {
-        deps_core::test_util::block_on_guarded(async {
-            let registry = Arc::new(AbortRegistry::default());
-            let registration = registry.register_current();
-            registration.marker.set();
+    #[tokio::test]
+    async fn dropping_progress_after_a_deliberate_abort_logs_at_debug_only() {
+        let registry = Arc::new(AbortRegistry::default());
+        let registration = registry.register_current();
+        registration.marker.set();
 
-            let log = deps_core::test_util::capture_tracing_output_async_at(
-                tracing::Level::DEBUG,
-                async {
-                    drop(progress_holding(Some(registration)));
-                },
-            )
+        let log =
+            deps_core::test_util::capture_tracing_output_async_at(tracing::Level::DEBUG, async {
+                drop(progress_holding(Some(registration)));
+            })
             .await;
 
-            assert!(log.contains("aborted by a newer task"), "{log}");
-            assert!(!log.contains("dropped without explicit end()"), "{log}");
-        });
+        assert!(log.contains("aborted by a newer task"), "{log}");
+        assert!(!log.contains("dropped without explicit end()"), "{log}");
     }
 
-    #[test]
-    fn dropping_unmarked_progress_still_warns() {
-        deps_core::test_util::block_on_guarded(async {
-            let registry = Arc::new(AbortRegistry::default());
+    #[tokio::test]
+    async fn dropping_unmarked_progress_still_warns() {
+        let registry = Arc::new(AbortRegistry::default());
 
-            let log = deps_core::test_util::capture_tracing_output_async_at(
-                tracing::Level::DEBUG,
-                async {
-                    drop(progress_holding(Some(registry.register_current())));
-                },
-            )
+        let log =
+            deps_core::test_util::capture_tracing_output_async_at(tracing::Level::DEBUG, async {
+                drop(progress_holding(Some(registry.register_current())));
+            })
             .await;
 
-            assert!(log.contains("dropped without explicit end()"), "{log}");
-            assert!(!log.contains("aborted by a newer task"), "{log}");
-        });
+        assert!(log.contains("dropped without explicit end()"), "{log}");
+        assert!(!log.contains("aborted by a newer task"), "{log}");
     }
 
     #[tokio::test]

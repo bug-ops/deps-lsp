@@ -6,7 +6,6 @@
 //! (`refresh_events`, `lockfile_filenames`) stay identical.
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::sync::Arc;
 

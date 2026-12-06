@@ -10,7 +10,6 @@
 //! private ones.
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::assert_matches;
 

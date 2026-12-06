@@ -43,8 +43,26 @@ with a wrong or destructive edit, in three cases:
 
 **Out of scope for GitHub Actions this iteration:** branch pins (`@main`) get no diagnostic yet — no
 tag-to-SHA-style index exists for branches, and adding one would require a new network call per
-branch; reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) and `./local`/
-`docker://` references are not resolvable refs and get no diagnostic either.
+branch; `./local` and `docker://` references get no diagnostic either.
+
+**Reusable workflows (GitHub Actions).** A job-level `uses:` that calls a remote reusable workflow
+with anything other than a full commit SHA is flagged, whether the ref is a tag, a branch or an
+abbreviated SHA:
+
+```yaml
+jobs:
+  build:
+    uses: org/repo/.github/workflows/ci.yml@main
+```
+
+```text
+org/repo reusable workflow is pinned to the mutable ref `main`; pin to a full commit SHA to guard against ref mutation (manual edit — no automated fix available for this ref)
+```
+
+The editor and `deps-cli check` (category `mutable-ref`) report it with the same severity and on/off
+settings as step pins, and `--offline` runs report it too, since no lookup is involved. Edit the ref
+by hand: reusable workflows get no quick fix, no "Pin N" lens entry, and no version, vulnerability or
+`update` handling. Local calls (`./.github/workflows/x.yml`) are not flagged.
 
 **GitLab CI/CD:** The diagnostic fires for:
 - **`include: - project:`** pins to a mutable tag or branch ref — the ref is resolved against the GitLab

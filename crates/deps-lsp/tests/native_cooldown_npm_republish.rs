@@ -7,7 +7,6 @@
 
 #![cfg(feature = "npm")]
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

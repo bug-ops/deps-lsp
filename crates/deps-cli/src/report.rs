@@ -1136,7 +1136,7 @@ fn advisory_index(
 /// its [`Category`] (see [`classify`]) and, when its range matches a manifest occurrence
 /// (from [`DependencyIndex`]), its `dependency_name`/`requirement`. `advisory_facts` and
 /// `vuln_keys` together resolve [`CheckFinding::advisory`] — see [`advisory_index`].
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "internal (non-pub) call-site-controlled classification/attribution inputs; \
               grouping into a struct would only move, not reduce, the single production \

@@ -63,7 +63,6 @@ async fn hover_markdown(
 
 #[tokio::test]
 async fn bun_workspaces_catalog_hover_shows_usage_counts() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
 
@@ -103,7 +102,6 @@ async fn bun_workspaces_catalog_hover_shows_usage_counts() {
 
 #[tokio::test]
 async fn bun_top_level_catalog_hover_scans_root_and_omits_usage_when_shadowed() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
 
@@ -159,7 +157,6 @@ async fn bun_top_level_catalog_hover_scans_root_and_omits_usage_when_shadowed() 
 
 #[tokio::test]
 async fn yarn_rc_hover_reads_sibling_package_json_and_invalidates_immediately_on_edit() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
 
@@ -220,7 +217,6 @@ async fn yarn_rc_hover_reads_sibling_package_json_and_invalidates_immediately_on
 
 #[tokio::test]
 async fn bun_workspaces_glob_array_is_bounded_and_still_counts_within_bound() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
 

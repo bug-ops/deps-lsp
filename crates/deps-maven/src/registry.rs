@@ -998,7 +998,6 @@ pub fn fuzz_parse_metadata_xml(data: &[u8]) {
 // `date_str` is `find_date_time`'s output: an `is_date_time_shape`-validated all-ASCII
 // 16-byte window (`registry.rs:764`), so its `[..10]`/`[11..16]` sub-slices are always char
 // boundaries.
-#[allow(clippy::string_slice)]
 fn parse_publish_times(html: &[u8]) -> HashMap<String, PublishTime> {
     let mut map = HashMap::new();
     let text = String::from_utf8_lossy(html);
@@ -1023,6 +1022,10 @@ fn parse_publish_times(html: &[u8]) -> HashMap<String, PublishTime> {
         let Some(date_str) = find_date_time(line) else {
             continue;
         };
+        #[expect(
+            clippy::string_slice,
+            reason = "`find_date_time` returns an all-ASCII 16-byte window"
+        )]
         let rfc3339 = format!("{}T{}:00Z", &date_str[..10], &date_str[11..16]);
         if let Some(published) = PublishTime::parse_rfc3339(&rfc3339) {
             map.insert(version.to_string(), published);
@@ -1038,23 +1041,43 @@ fn parse_publish_times(html: &[u8]) -> HashMap<String, PublishTime> {
 /// empty map rather than scanning arbitrary HTML for anchor-shaped text.
 // All offsets come from `find` of ASCII tokens (`"<pre"`, `'>'`, `"</pre"`), so every slice
 // bound is always a char boundary.
-#[allow(clippy::string_slice)]
 fn extract_pre_block(html: &str) -> Option<&str> {
     let open = html.find("<pre")?;
+    #[expect(
+        clippy::string_slice,
+        reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+    )]
     let content_start = html[open..].find('>')? + open + 1;
+    #[expect(
+        clippy::string_slice,
+        reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+    )]
     let close = html[content_start..].find("</pre")?;
-    Some(&html[content_start..content_start + close])
+    #[expect(
+        clippy::string_slice,
+        reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+    )]
+    let block = &html[content_start..content_start + close];
+    Some(block)
 }
 
 /// Extracts an anchor's `href` attribute value from a listing line, ignoring display text.
 // Both offsets come from `find` of ASCII tokens (`"href=\""`, `'"'`), so both slice bounds
 // are always char boundaries.
-#[allow(clippy::string_slice)]
 fn extract_href(line: &str) -> Option<&str> {
     let idx = line.find("href=\"")?;
+    #[expect(
+        clippy::string_slice,
+        reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+    )]
     let rest = &line[idx + 6..];
     let end = rest.find('"')?;
-    Some(&rest[..end])
+    #[expect(
+        clippy::string_slice,
+        reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+    )]
+    let href = &rest[..end];
+    Some(href)
 }
 
 /// Finds the first `YYYY-MM-DD HH:MM` substring anywhere in `line`, independent of column
@@ -1062,7 +1085,6 @@ fn extract_href(line: &str) -> Option<&str> {
 /// are always valid `str` char boundaries.
 // All matched bytes are ASCII (per doc comment above), so this slice's byte offsets are
 // always valid char boundaries.
-#[allow(clippy::string_slice)]
 fn find_date_time(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
     let window = 16; // "YYYY-MM-DD HH:MM"
@@ -1071,7 +1093,9 @@ fn find_date_time(line: &str) -> Option<&str> {
     }
     for (start, candidate) in bytes.windows(window).enumerate() {
         if is_date_time_shape(candidate) {
-            return Some(&line[start..start + window]);
+            #[expect(clippy::string_slice, reason = "the matched window is ASCII")]
+            let date_time = &line[start..start + window];
+            return Some(date_time);
         }
     }
     None

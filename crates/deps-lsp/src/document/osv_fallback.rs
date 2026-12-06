@@ -163,78 +163,70 @@ mod tests {
             .await
     }
 
-    #[test]
-    fn a_clean_eligible_version_is_reported_clean() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let batch = batch_for_eligible(&mut server, 200, r#"{"results":[{}]}"#).await;
-            let (state, uri, inputs) = held_serde(&server).await;
+    #[tokio::test]
+    async fn a_clean_eligible_version_is_reported_clean() {
+        let mut server = mockito::Server::new_async().await;
+        let batch = batch_for_eligible(&mut server, 200, r#"{"results":[{}]}"#).await;
+        let (state, uri, inputs) = held_serde(&server).await;
 
-            let status = check(&state, &uri, &inputs).await.expect("held");
+        let status = check(&state, &uri, &inputs).await.expect("held");
 
-            batch.assert_async().await;
-            assert_matches!(
-                status.values().collect::<Vec<_>>().as_slice(),
-                [UpgradeStatus::CandidateClean { version }] if version == "2.0.0"
-            );
-        });
+        batch.assert_async().await;
+        assert_matches!(
+            status.values().collect::<Vec<_>>().as_slice(),
+            [UpgradeStatus::CandidateClean { version }] if version == "2.0.0"
+        );
     }
 
-    #[test]
-    fn a_flagged_eligible_version_is_reported_vulnerable() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let body = format!(
-                r#"{{"results":[{{"vulns":[{{"id":"{ADVISORY}","modified":"2026-01-01T00:00:00Z"}}]}}]}}"#
-            );
-            let batch = batch_for_eligible(&mut server, 200, &body).await;
-            let _record = server
-                .mock("GET", format!("/v1/vulns/{ADVISORY}").as_str())
-                .with_status(200)
-                .with_body(format!(
-                    r#"{{"id":"{ADVISORY}","modified":"2026-01-01T00:00:00Z","summary":"s",
+    #[tokio::test]
+    async fn a_flagged_eligible_version_is_reported_vulnerable() {
+        let mut server = mockito::Server::new_async().await;
+        let body = format!(
+            r#"{{"results":[{{"vulns":[{{"id":"{ADVISORY}","modified":"2026-01-01T00:00:00Z"}}]}}]}}"#
+        );
+        let batch = batch_for_eligible(&mut server, 200, &body).await;
+        let _record = server
+            .mock("GET", format!("/v1/vulns/{ADVISORY}").as_str())
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"id":"{ADVISORY}","modified":"2026-01-01T00:00:00Z","summary":"s",
                 "affected":[{{"package":{{"name":"serde","ecosystem":"crates.io"}},
                 "ranges":[{{"type":"SEMVER","events":[{{"introduced":"2.0.0"}}]}}]}}]}}"#
-                ))
-                .create_async()
-                .await;
-            let (state, uri, inputs) = held_serde(&server).await;
+            ))
+            .create_async()
+            .await;
+        let (state, uri, inputs) = held_serde(&server).await;
 
-            let status = check(&state, &uri, &inputs).await.expect("held");
+        let status = check(&state, &uri, &inputs).await.expect("held");
 
-            batch.assert_async().await;
-            assert_matches!(
-                status.values().collect::<Vec<_>>().as_slice(),
-                [UpgradeStatus::CandidateVulnerable { version, .. }] if version == "2.0.0"
-            );
-        });
+        batch.assert_async().await;
+        assert_matches!(
+            status.values().collect::<Vec<_>>().as_slice(),
+            [UpgradeStatus::CandidateVulnerable { version, .. }] if version == "2.0.0"
+        );
     }
 
-    #[test]
-    fn an_unavailable_osv_leaves_the_eligible_version_unverified() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let batch = batch_for_eligible(&mut server, 500, "").await;
-            let (state, uri, inputs) = held_serde(&server).await;
+    #[tokio::test]
+    async fn an_unavailable_osv_leaves_the_eligible_version_unverified() {
+        let mut server = mockito::Server::new_async().await;
+        let batch = batch_for_eligible(&mut server, 500, "").await;
+        let (state, uri, inputs) = held_serde(&server).await;
 
-            let status = check(&state, &uri, &inputs).await.expect("held");
+        let status = check(&state, &uri, &inputs).await.expect("held");
 
-            batch.assert_async().await;
-            assert_matches!(
-                status.values().collect::<Vec<_>>().as_slice(),
-                [UpgradeStatus::CandidateUnverified { version, .. }] if version == "2.0.0"
-            );
-        });
+        batch.assert_async().await;
+        assert_matches!(
+            status.values().collect::<Vec<_>>().as_slice(),
+            [UpgradeStatus::CandidateUnverified { version, .. }] if version == "2.0.0"
+        );
     }
 
-    #[test]
-    fn nothing_held_runs_no_round() {
-        deps_core::test_util::block_on_guarded(async {
-            let server = mockito::Server::new_async().await;
-            let (state, uri, inputs) = held_serde(&server).await;
-            state.set_freshness(FreshnessSettings::Disabled);
+    #[tokio::test]
+    async fn nothing_held_runs_no_round() {
+        let server = mockito::Server::new_async().await;
+        let (state, uri, inputs) = held_serde(&server).await;
+        state.set_freshness(FreshnessSettings::Disabled);
 
-            assert!(check(&state, &uri, &inputs).await.is_none());
-        });
+        assert!(check(&state, &uri, &inputs).await.is_none());
     }
 }

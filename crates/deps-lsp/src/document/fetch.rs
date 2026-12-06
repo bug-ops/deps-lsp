@@ -98,7 +98,10 @@ type SubsetFetchInputs = (
 /// same-name collisions across different resolved sources), and fetches latest versions in
 /// parallel. Returns everything the caller needs to merge the result and end the progress
 /// notification, without exposing the intermediate `in_use`/`dep_sources` bookkeeping.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is independent call-site state"
+)]
 pub(crate) async fn fetch_registry_versions_for_change(
     uri: &Uri,
     state: &ServerState,
@@ -486,34 +489,32 @@ mod tests {
             assert!(state.ecosystem_registry.for_uri(&pypi_uri).is_some());
         }
 
-        #[test]
-        fn test_document_parsing() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/pyproject.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[project]
+        #[tokio::test]
+        async fn test_document_parsing() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/pyproject.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[project]
 dependencies = ["requests>=2.0.0"]
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("pypi ecosystem not found");
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("pypi ecosystem not found");
 
-                let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
-                assert!(parse_result.is_ok());
+            let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
+            assert!(parse_result.is_ok());
 
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Pypi,
-                    content.to_string(),
-                    parse_result.unwrap(),
-                );
-                state.update_document(uri.clone(), doc_state);
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Pypi,
+                content.to_string(),
+                parse_result.unwrap(),
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.ecosystem, EcosystemId::Pypi);
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.ecosystem, EcosystemId::Pypi);
         }
     }
 
@@ -717,39 +718,34 @@ dependencies = ["requests>=2.0.0"]
             (diagnostics, yanked_versions)
         }
 
-        #[test]
-        fn typing_extensions_underscore_name_resolves_via_normalized_key() {
-            deps_core::test_util::block_on_guarded(async {
-                let (diagnostics, yanked_versions) =
-                    run_pipeline("typing_extensions", "4.9.0").await;
+        #[tokio::test]
+        async fn typing_extensions_underscore_name_resolves_via_normalized_key() {
+            let (diagnostics, yanked_versions) = run_pipeline("typing_extensions", "4.9.0").await;
 
-                assert_eq!(
-                    yanked_versions.get(&deps_core::NormalizedName::for_test("typing-extensions")),
-                    Some(&(ConcreteVersion::new("4.9.0"), RemovalStatus::Yanked)),
-                    "must be keyed by the normalized (dash) name, not the raw manifest name"
-                );
-                assert!(
-                    diagnostics.iter().any(|d| d.message().contains("4.9.0")),
-                    "yanked diagnostic must reach the generated output: {diagnostics:?}"
-                );
-            });
+            assert_eq!(
+                yanked_versions.get(&deps_core::NormalizedName::for_test("typing-extensions")),
+                Some(&(ConcreteVersion::new("4.9.0"), RemovalStatus::Yanked)),
+                "must be keyed by the normalized (dash) name, not the raw manifest name"
+            );
+            assert!(
+                diagnostics.iter().any(|d| d.message().contains("4.9.0")),
+                "yanked diagnostic must reach the generated output: {diagnostics:?}"
+            );
         }
 
-        #[test]
-        fn zope_interface_dotted_name_resolves_via_normalized_key() {
-            deps_core::test_util::block_on_guarded(async {
-                let (diagnostics, yanked_versions) = run_pipeline("zope.interface", "5.0.0").await;
+        #[tokio::test]
+        async fn zope_interface_dotted_name_resolves_via_normalized_key() {
+            let (diagnostics, yanked_versions) = run_pipeline("zope.interface", "5.0.0").await;
 
-                assert_eq!(
-                    yanked_versions.get(&deps_core::NormalizedName::for_test("zope-interface")),
-                    Some(&(ConcreteVersion::new("5.0.0"), RemovalStatus::Yanked)),
-                    "must be keyed by the normalized (dotted -> dash) name"
-                );
-                assert!(
-                    diagnostics.iter().any(|d| d.message().contains("5.0.0")),
-                    "yanked diagnostic must reach the generated output: {diagnostics:?}"
-                );
-            });
+            assert_eq!(
+                yanked_versions.get(&deps_core::NormalizedName::for_test("zope-interface")),
+                Some(&(ConcreteVersion::new("5.0.0"), RemovalStatus::Yanked)),
+                "must be keyed by the normalized (dotted -> dash) name"
+            );
+            assert!(
+                diagnostics.iter().any(|d| d.message().contains("5.0.0")),
+                "yanked diagnostic must reach the generated output: {diagnostics:?}"
+            );
         }
     }
 }

@@ -205,12 +205,6 @@ mod tests {
         let padding = "#".repeat(deps_core::MAX_CACHED_FILE_BYTES as usize);
         std::fs::write(&props_file, format!("key=value\n{padding}\n")).unwrap();
 
-        // Held even though this test does not itself diff a snapshot: it still calls
-        // `load_gradle_properties`, which bumps the same process-global fs_probe counters
-        // `test_load_gradle_properties_stats_exactly_once_per_ancestor` diffs elsewhere in
-        // this module — without the guard here, a concurrently running `cargo test` thread
-        // could corrupt that test's count mid-diff.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = load_gradle_properties(dir.path(), &GradlePropertiesCache::new());
 
         assert!(
@@ -236,9 +230,6 @@ mod tests {
 
         std::fs::write(root.path().join("gradle.properties"), "beyondCap=true\n").unwrap();
 
-        // See the comment in `test_load_gradle_properties_rejects_oversized_file` on why a
-        // non-diffing test still needs this guard.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = load_gradle_properties(&current, &GradlePropertiesCache::new());
 
         assert!(
@@ -265,9 +256,6 @@ mod tests {
 
         std::fs::write(root.path().join("gradle.properties"), "atCap=true\n").unwrap();
 
-        // See the comment in `test_load_gradle_properties_rejects_oversized_file` on why a
-        // non-diffing test still needs this guard.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = load_gradle_properties(&current, &GradlePropertiesCache::new());
 
         assert_eq!(
@@ -292,15 +280,13 @@ mod tests {
         }
         std::fs::create_dir_all(&current).unwrap();
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let result = load_gradle_properties(&current, &GradlePropertiesCache::new());
-        let (stats_after, _) = deps_core::fs_probe::snapshot();
+        let (result, probes) = deps_core::fs_probe::measure(|| {
+            load_gradle_properties(&current, &GradlePropertiesCache::new())
+        });
 
         assert!(result.is_empty());
         assert_eq!(
-            stats_after - stats_before,
-            MAX_CONFIG_ANCESTOR_DEPTH,
+            probes.stats, MAX_CONFIG_ANCESTOR_DEPTH,
             "expected exactly one stat per ancestor for all MAX_CONFIG_ANCESTOR_DEPTH levels"
         );
     }
@@ -315,18 +301,17 @@ mod tests {
         std::fs::write(dir.path().join("gradle.properties"), "key=value\n").unwrap();
 
         let cache = GradlePropertiesCache::new();
-        let _guard = deps_core::fs_probe::snapshot_guard();
 
-        let first = load_gradle_properties(dir.path(), &cache);
+        let (first, miss) =
+            deps_core::fs_probe::measure(|| load_gradle_properties(dir.path(), &cache));
+        assert_eq!(miss.reads, 1);
         assert_eq!(first.get("key").map(PropertyValue::as_str), Some("value"));
 
-        let (_, reads_before) = deps_core::fs_probe::snapshot();
-        let second = load_gradle_properties(dir.path(), &cache);
-        let (_, reads_after) = deps_core::fs_probe::snapshot();
+        let (second, probes) =
+            deps_core::fs_probe::measure(|| load_gradle_properties(dir.path(), &cache));
 
         assert_eq!(
-            reads_after - reads_before,
-            0,
+            probes.reads, 0,
             "a second call through the same cache with an unchanged mtime must not re-read \
              the file"
         );

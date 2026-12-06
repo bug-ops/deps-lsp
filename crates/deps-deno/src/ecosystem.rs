@@ -401,7 +401,6 @@ mod tests {
     async fn test_parse_manifest_registers_resolved_alternate_registries_1227() {
         use deps_core::net_policy::{RegistryAccessPolicy, WorkspaceRegistryAccess};
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
 
         let mut alt_server = mockito::Server::new_async().await;

@@ -35,7 +35,6 @@ fn assert_all_workspace(result: &NpmParseResult, label: &str) {
 
 #[test]
 fn patch_and_exec_specifiers_classify_as_workspace_across_all_npm_manifests() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
     let ctx = NpmParseContext::default();
@@ -93,7 +92,6 @@ catalogs:
 
 #[tokio::test]
 async fn patch_and_exec_emit_no_outdated_diagnostic_and_no_bulk_update_edit() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
     let pkg_path = root.join("package.json");

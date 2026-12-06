@@ -725,10 +725,6 @@ mod tests {
         async fn test_package_name_completion_context_has_real_range() {
             // Regression test for #232: the textEdit range for a package-name completion
             // must be the real name token span, not the (0,0)-(0,0) placeholder.
-            //
-            // `parse_manifest` transitively touches fs_probe (via `discover_workspace`); see
-            // `fs_probe::snapshot_guard`'s doc.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = CargoEcosystem::new(cache);
             let content = "[dependencies]\nserd = \"1.0\"\n";
@@ -1451,7 +1447,6 @@ mod credential_binding_tests {
         }
 
         async fn parse(&self, ecosystem: &CargoEcosystem, dependencies: &str) {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let content = format!("[dependencies]\n{dependencies}\n");
             let path = self.project.path().join("Cargo.toml");
             std::fs::write(&path, &content).unwrap();

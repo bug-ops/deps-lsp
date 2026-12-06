@@ -549,6 +549,22 @@ mod tests {
     /// `composer_version_stability` on exactly these forms (see that function's rank
     /// test `test_is_prerelease_marker_separatorless_suffix_agrees_with_rank` below).
     #[test]
+    fn test_is_prerelease_marker_follows_composer_stability_words_only() {
+        for (s, expected) in [
+            ("1.0.0-pre", false),
+            ("1.0.0-snapshot", false),
+            ("1.0.0-canary", false),
+            ("dev-main", true),
+            ("2.x-dev", true),
+            ("^1.0 || 2.0.0beta1", true),
+            (">=1.0,<2.0", false),
+            ("^1.0 | 2.0.0-RC1", true),
+        ] {
+            assert_eq!(is_prerelease_marker(s), expected, "{s}");
+        }
+    }
+
+    #[test]
     fn test_is_prerelease_marker_separatorless_short_alias_and_dev() {
         for (s, expected) in [
             ("1.0.0a1", true),

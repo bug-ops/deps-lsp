@@ -59,12 +59,6 @@ impl GradleConfiguration {
     }
 }
 
-impl PartialEq<&str> for GradleConfiguration {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
 /// A single dependency declaration parsed from a Gradle build script.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, deps_core::redact_debug::RedactingDebug)]

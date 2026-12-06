@@ -267,7 +267,15 @@ async fn open_with_reservation(
 /// [`open_document`] for tests that drive the spawned task themselves: the task is returned
 /// unregistered, and an open that lost a race fails the test.
 #[cfg(test)]
-#[allow(dead_code, reason = "used only by feature-gated test modules")]
+#[cfg_attr(
+    not(any(
+        feature = "cargo",
+        feature = "github-actions",
+        feature = "gradle",
+        feature = "npm"
+    )),
+    expect(dead_code, reason = "its callers are feature-gated test modules")
+)]
 pub(crate) async fn open_document_task(
     uri: Uri,
     content: String,
@@ -287,13 +295,6 @@ pub(crate) async fn open_document_task(
 /// Phase A scan concurrently with the registry fetch, runs the registry fetch,
 /// commits its results (cached versions, outcomes, loading state), then refreshes
 /// inlay hints, joins OSV Phase B, and publishes diagnostics.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors the async move closure this was extracted from — every parameter \
-              is config already read (and thus fixed) before the task was spawned in \
-              handle_document_open, so a config struct here would only relocate, not \
-              reduce, the parameter list"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "one linear open sequence (probe, load locks, fetch, commit, publish); the \
@@ -972,12 +973,23 @@ pub(crate) enum CommitGuard {
     /// so no version check applies, but an edit whose document was closed meanwhile must not
     /// resurrect it.
     #[cfg(test)]
-    #[allow(dead_code, reason = "constructed only by feature-gated test modules")]
+    #[cfg_attr(
+        not(any(
+            feature = "cargo",
+            feature = "composer",
+            feature = "dart",
+            feature = "pypi"
+        )),
+        expect(dead_code, reason = "only feature-gated test modules construct it")
+    )]
     IfTracked,
     /// Commit only if the document is still tracked and its *current* version in `state` still
     /// equals this value; otherwise skip the commit entirely (impl-critic S1).
     #[cfg(test)]
-    #[allow(dead_code, reason = "constructed only by feature-gated test modules")]
+    #[cfg_attr(
+        not(any(feature = "cargo", feature = "npm")),
+        expect(dead_code, reason = "only feature-gated test modules construct it")
+    )]
     ExpectVersion(Option<i32>),
     /// Commit only if the document is still the same open as `epoch` and the incoming version
     /// is not older than the stored one (#2166): parses of consecutive edits can finish in any
@@ -1362,11 +1374,14 @@ async fn wait_for_open_to_land(state: &Arc<ServerState>, uri: &Uri, epoch: OpenE
 
 /// [`commit_document_change`] without the epoch, for tests that spawn the task themselves.
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors `commit_document_change`'s parameter list"
 )]
-#[allow(dead_code, reason = "called only by feature-gated test modules")]
+#[cfg_attr(
+    not(any(feature = "cargo", feature = "gradle", feature = "npm")),
+    expect(dead_code, reason = "its callers are feature-gated test modules")
+)]
 pub(crate) async fn handle_document_change_guarded(
     uri: Uri,
     content: String,
@@ -1405,7 +1420,7 @@ pub(crate) async fn handle_document_change_guarded(
 /// commit never creates an untracked document. [`handle_document_change`] passes
 /// [`CommitGuard::SameOpen`], so it observes `Dropped` only for a close, a reopen or a newer
 /// version.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "issue #592 added `refetch: RefetchPolicy` alongside the pre-existing `guard: \
               CommitGuard` — both are commit/fetch-behavior switches the caller must set \
@@ -1801,14 +1816,6 @@ async fn spawn_and_track_gossip(
 /// been committed: reloads lock-file-resolved versions, then runs the OSV rescan
 /// concurrently with any registry fetch the diff calls for, and finally publishes the
 /// resulting diagnostics.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "issue #1437 added `live_config` alongside the pre-existing, already-bundled \
-              `config: ChangeTaskConfig` — it must stay a separate parameter (not folded into \
-              that struct) specifically so `ChangeTaskConfig`'s own \"the task never needs to \
-              hold the config lock itself\" property keeps holding for every other read in \
-              this task; bundling it in would just relocate, not reduce, the parameter list"
-)]
 #[tracing::instrument(skip_all, fields(uri = ?uri, ecosystem = ecosystem.id()))]
 async fn run_document_change_task(
     uri: Uri,
@@ -3014,39 +3021,37 @@ mod tests {
     /// Issue #1831: the empty->non-empty license-policy catch-up must target only open
     /// documents of tier-3 (dedicated-fetch) ecosystems, never e.g. Cargo.
     #[cfg(all(feature = "cargo", feature = "dart"))]
-    #[test]
-    fn open_tier3_license_documents_selects_only_dedicated_fetch_ecosystems() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            for (path, content, id) in [
-                (
-                    "/test/pubspec.yaml",
-                    "dependencies:\n  http: ^1.0.0\n",
-                    EcosystemId::Dart,
-                ),
-                (
-                    "/test/Cargo.toml",
-                    "[dependencies]\nserde = \"1\"\n",
-                    EcosystemId::Cargo,
-                ),
-            ] {
-                let url = deps_core::test_util::test_uri(path);
-                let ecosystem = state.ecosystem_registry.for_uri(&url).expect("ecosystem");
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .expect("parse");
-                state.update_document(
-                    crate::lsp_types_interop::to_lsp_uri(&url),
-                    DocumentState::new_from_parse_result(id, content.to_string(), parse_result),
-                );
-            }
+    #[tokio::test]
+    async fn open_tier3_license_documents_selects_only_dedicated_fetch_ecosystems() {
+        let state = Arc::new(ServerState::new());
+        for (path, content, id) in [
+            (
+                "/test/pubspec.yaml",
+                "dependencies:\n  http: ^1.0.0\n",
+                EcosystemId::Dart,
+            ),
+            (
+                "/test/Cargo.toml",
+                "[dependencies]\nserde = \"1\"\n",
+                EcosystemId::Cargo,
+            ),
+        ] {
+            let url = deps_core::test_util::test_uri(path);
+            let ecosystem = state.ecosystem_registry.for_uri(&url).expect("ecosystem");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .expect("parse");
+            state.update_document(
+                crate::lsp_types_interop::to_lsp_uri(&url),
+                DocumentState::new_from_parse_result(id, content.to_string(), parse_result),
+            );
+        }
 
-            let selected = open_tier3_license_documents(&state);
+        let selected = open_tier3_license_documents(&state);
 
-            assert_eq!(selected.len(), 1);
-            assert_eq!(selected[0].1.ecosystem_id(), EcosystemId::Dart);
-        });
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].1.ecosystem_id(), EcosystemId::Dart);
     }
 
     fn both_osv_checks() -> [OsvChecks; 2] {
@@ -3154,86 +3159,81 @@ mod tests {
     /// regardless, which `commit_document_change` escalates to
     /// `RefetchPolicy::AllDependencies` on (see that function's own comment at the call site).
     #[cfg(feature = "composer")]
-    #[test]
-    fn test_parse_and_commit_detects_minimum_stability_only_change() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/composer.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Composer)
-                .expect("composer ecosystem registered under the composer feature");
+    #[tokio::test]
+    async fn test_parse_and_commit_detects_minimum_stability_only_change() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/composer.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Composer)
+            .expect("composer ecosystem registered under the composer feature");
 
-            let content1 = r#"{"require": {"symfony/console": "^6.0"}}"#;
-            let parse_result1 = Arc::clone(&ecosystem)
-                .parse_manifest(content1, &url)
-                .await
-                .unwrap();
-            let doc_state1 = DocumentState::new_from_parse_result(
-                EcosystemId::Composer,
-                content1.to_string(),
-                parse_result1,
-            );
-            state.update_document(uri.clone(), doc_state1);
+        let content1 = r#"{"require": {"symfony/console": "^6.0"}}"#;
+        let parse_result1 = Arc::clone(&ecosystem)
+            .parse_manifest(content1, &url)
+            .await
+            .unwrap();
+        let doc_state1 = DocumentState::new_from_parse_result(
+            EcosystemId::Composer,
+            content1.to_string(),
+            parse_result1,
+        );
+        state.update_document(uri.clone(), doc_state1);
 
-            // Same single dependency, same requirement — only `minimum-stability` is new.
-            let content2 =
-                r#"{"minimum-stability": "alpha", "require": {"symfony/console": "^6.0"}}"#;
-            let (diff, selection_context_changed) =
-                parse_and_commit(&state, &uri, &ecosystem, content2).await;
+        // Same single dependency, same requirement — only `minimum-stability` is new.
+        let content2 = r#"{"minimum-stability": "alpha", "require": {"symfony/console": "^6.0"}}"#;
+        let (diff, selection_context_changed) =
+            parse_and_commit(&state, &uri, &ecosystem, content2).await;
 
-            assert!(diff.added.is_empty());
-            assert!(diff.removed.is_empty());
-            assert!(diff.version_changed.is_empty());
-            assert!(
-                selection_context_changed,
-                "a minimum-stability-only edit must be detected as a selection-context change \
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert!(diff.version_changed.is_empty());
+        assert!(
+            selection_context_changed,
+            "a minimum-stability-only edit must be detected as a selection-context change \
              even though the dependency diff itself is empty"
-            );
-        });
+        );
     }
 
     /// impl-critic S1 (#1433) mirror case: an edit that touches neither `minimum-stability`
     /// nor any dependency must not spuriously report a selection-context change (which would
     /// force an unnecessary `RefetchPolicy::AllDependencies` on every keystroke).
     #[cfg(feature = "composer")]
-    #[test]
-    fn test_parse_and_commit_no_selection_context_change_for_unrelated_edit() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/composer.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Composer)
-                .expect("composer ecosystem registered under the composer feature");
+    #[tokio::test]
+    async fn test_parse_and_commit_no_selection_context_change_for_unrelated_edit() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/composer.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Composer)
+            .expect("composer ecosystem registered under the composer feature");
 
-            let content1 = r#"{"name": "acme/app", "require": {"symfony/console": "^6.0"}}"#;
-            let parse_result1 = Arc::clone(&ecosystem)
-                .parse_manifest(content1, &url)
-                .await
-                .unwrap();
-            let doc_state1 = DocumentState::new_from_parse_result(
-                EcosystemId::Composer,
-                content1.to_string(),
-                parse_result1,
-            );
-            state.update_document(uri.clone(), doc_state1);
+        let content1 = r#"{"name": "acme/app", "require": {"symfony/console": "^6.0"}}"#;
+        let parse_result1 = Arc::clone(&ecosystem)
+            .parse_manifest(content1, &url)
+            .await
+            .unwrap();
+        let doc_state1 = DocumentState::new_from_parse_result(
+            EcosystemId::Composer,
+            content1.to_string(),
+            parse_result1,
+        );
+        state.update_document(uri.clone(), doc_state1);
 
-            // `name` changes, `minimum-stability` stays absent, the dependency is untouched.
-            let content2 = r#"{"name": "acme/renamed", "require": {"symfony/console": "^6.0"}}"#;
-            let (diff, selection_context_changed) =
-                parse_and_commit(&state, &uri, &ecosystem, content2).await;
+        // `name` changes, `minimum-stability` stays absent, the dependency is untouched.
+        let content2 = r#"{"name": "acme/renamed", "require": {"symfony/console": "^6.0"}}"#;
+        let (diff, selection_context_changed) =
+            parse_and_commit(&state, &uri, &ecosystem, content2).await;
 
-            assert!(diff.added.is_empty());
-            assert!(diff.removed.is_empty());
-            assert!(diff.version_changed.is_empty());
-            assert!(
-                !selection_context_changed,
-                "an edit unrelated to minimum-stability must not report a selection-context change"
-            );
-        });
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert!(diff.version_changed.is_empty());
+        assert!(
+            !selection_context_changed,
+            "an edit unrelated to minimum-stability must not report a selection-context change"
+        );
     }
 
     /// Issue #1407 R1 regression case (a)/(c): a pure manifest edit
@@ -3283,91 +3283,89 @@ mod tests {
     /// returns before any network call — this test only needs the generation bump that
     /// precedes that call, not the fetch itself.
     #[cfg(feature = "gradle")]
-    #[test]
-    fn test_gradle_manifest_edit_bumps_generation_with_vulnerabilities_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::test_utils::test_helpers::create_test_client_and_config;
-            use std::time::Duration;
+    #[tokio::test]
+    async fn test_gradle_manifest_edit_bumps_generation_with_vulnerabilities_disabled() {
+        use crate::test_utils::test_helpers::create_test_client_and_config;
+        use std::time::Duration;
 
-            let state = Arc::new(ServerState::new());
-            state.set_license_policy(deps_core::LicensePolicy::new(
-                vec!["MIT".to_string()],
-                vec![],
-            ));
+        let state = Arc::new(ServerState::new());
+        state.set_license_policy(deps_core::LicensePolicy::new(
+            vec!["MIT".to_string()],
+            vec![],
+        ));
 
-            let url = deps_core::test_util::test_uri("/test/build.gradle.kts");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let original_content = "dependencies {\n}\n".to_string();
+        let url = deps_core::test_util::test_uri("/test/build.gradle.kts");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let original_content = "dependencies {\n}\n".to_string();
 
-            let (client, config) = create_test_client_and_config();
-            config
-                .write()
-                .await
-                .policy
-                .diagnostics
-                .vulnerabilities_enabled = false;
-            open_document_task(
-                uri.clone(),
-                original_content,
-                Some(1),
-                state.clone(),
-                client,
-                config,
-            )
+        let (client, config) = create_test_client_and_config();
+        config
+            .write()
             .await
-            .expect("initial open should succeed")
+            .policy
+            .diagnostics
+            .vulnerabilities_enabled = false;
+        open_document_task(
+            uri.clone(),
+            original_content,
+            Some(1),
+            state.clone(),
+            client,
+            config,
+        )
+        .await
+        .expect("initial open should succeed")
+        .await
+        .expect("initial open's background task must not panic");
+
+        let generation_before = state
+            .get_document(&uri)
+            .unwrap()
+            .signals
+            .resolved_versions_generation;
+
+        let edited_content =
+            "dependencies {\n    implementation(\"com.squareup.okhttp3:okhttp:4.+\")\n}\n"
+                .to_string();
+        let (client, config) = create_test_client_and_config();
+        config
+            .write()
             .await
-            .expect("initial open's background task must not panic");
+            .policy
+            .diagnostics
+            .vulnerabilities_enabled = false;
+        let task = handle_document_change(
+            uri.clone(),
+            edited_content,
+            Some(2),
+            state.clone(),
+            client,
+            config,
+        )
+        .await
+        .expect("manifest edit adding a dependency should be accepted")
+        .expect("document is open");
 
-            let generation_before = state
-                .get_document(&uri)
-                .unwrap()
-                .signals
-                .resolved_versions_generation;
-
-            let edited_content =
-                "dependencies {\n    implementation(\"com.squareup.okhttp3:okhttp:4.+\")\n}\n"
-                    .to_string();
-            let (client, config) = create_test_client_and_config();
-            config
-                .write()
-                .await
-                .policy
-                .diagnostics
-                .vulnerabilities_enabled = false;
-            let task = handle_document_change(
-                uri.clone(),
-                edited_content,
-                Some(2),
-                state.clone(),
-                client,
-                config,
-            )
+        tokio::time::timeout(Duration::from_secs(10), task)
             .await
-            .expect("manifest edit adding a dependency should be accepted")
-            .expect("document is open");
-
-            tokio::time::timeout(Duration::from_secs(10), task)
-                .await
-                .expect(
-                    "background task must complete promptly (network-free: the dynamic \
+            .expect(
+                "background task must complete promptly (network-free: the dynamic \
                  version resolves no license target)",
-                )
-                .expect("background task must not panic");
+            )
+            .expect("background task must not panic");
 
-            let generation_after = state
-                .get_document(&uri)
-                .unwrap()
-                .signals
-                .resolved_versions_generation;
-            assert_ne!(
-                generation_before, generation_after,
-                "a manifest edit adding a dependency to a lockless Gradle document, with \
+        let generation_after = state
+            .get_document(&uri)
+            .unwrap()
+            .signals
+            .resolved_versions_generation;
+        assert_ne!(
+            generation_before, generation_after,
+            "a manifest edit adding a dependency to a lockless Gradle document, with \
              vulnerabilities disabled, must still bump resolved_versions_generation for \
              its license refresh (issue #1407 R1) — even though the OSV rescan itself \
              stays off and the Gradle document has no lock file to resolve from"
-            );
-        });
+        );
     }
 
     /// #796: the dependency-count ceiling applies through the full `deps-lsp`
@@ -3376,59 +3374,57 @@ mod tests {
     /// `DocumentState` only ever tracks the capped subset, and the informational ceiling
     /// diagnostic is published alongside it.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_document_over_dependency_ceiling_is_capped_and_reports_a_diagnostic() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/over-ceiling/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_document_over_dependency_ceiling_is_capped_and_reports_a_diagnostic() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/over-ceiling/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let cap = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
-            let mut content = String::from("[dependencies]\n");
-            for i in 0..=cap {
-                content.push_str(&format!("dep-{i} = \"1.0.0\"\n"));
-            }
+        let cap = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
+        let mut content = String::from("[dependencies]\n");
+        for i in 0..=cap {
+            content.push_str(&format!("dep-{i} = \"1.0.0\"\n"));
+        }
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = deps_core::parse_manifest_blocking(&ecosystem, &content, &url)
-                .await
-                .unwrap();
-            assert_eq!(
-                parse_result.dependencies().len(),
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = deps_core::parse_manifest_blocking(&ecosystem, &content, &url)
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_result.dependencies().len(),
+            cap,
+            "a manifest declaring cap + 1 dependencies must be truncated to the cap"
+        );
+
+        let doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        state.update_document(uri.clone(), doc_state);
+
+        let diags = diagnostics::generate_diagnostics_internal(
+            Arc::clone(&state),
+            &uri,
+            &diagnostics::DiagnosticsSnapshot::for_test(
+                deps_core::FreshnessSettings::default(),
+                deps_core::DiagnosticSeverities::default(),
+                deps_core::NetworkMode::Online,
+            ),
+            diagnostics::loading_ceiling(
+                crate::config::CacheConfig::default().fetch_timeout,
                 cap,
-                "a manifest declaring cap + 1 dependencies must be truncated to the cap"
-            );
+                crate::config::CacheConfig::default().max_concurrent_fetches,
+            ),
+        )
+        .await;
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
-
-            let diags = diagnostics::generate_diagnostics_internal(
-                Arc::clone(&state),
-                &uri,
-                &diagnostics::DiagnosticsSnapshot::for_test(
-                    deps_core::FreshnessSettings::default(),
-                    deps_core::DiagnosticSeverities::default(),
-                    deps_core::NetworkMode::Online,
-                ),
-                diagnostics::loading_ceiling(
-                    crate::config::CacheConfig::default().fetch_timeout,
-                    cap,
-                    crate::config::CacheConfig::default().max_concurrent_fetches,
-                ),
-            )
-            .await;
-
-            assert!(
-                diags.iter().any(|d| d
-                    .message
-                    .contains("exceeding deps-lsp's per-document limit")),
-                "expected the dependency-ceiling informational diagnostic, got: {diags:?}"
-            );
-        });
+        assert!(
+            diags.iter().any(|d| d
+                .message
+                .contains("exceeding deps-lsp's per-document limit")),
+            "expected the dependency-ceiling informational diagnostic, got: {diags:?}"
+        );
     }
 
     /// #796 (impl-critic M3): a manifest declaring exactly the ceiling — not `cap + 1` —
@@ -3437,128 +3433,123 @@ mod tests {
     /// was previously covered only by `deps_core::dependency_cap`'s stub-based unit test,
     /// never through a real parser's own dependency-collecting loop.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_document_at_exactly_the_dependency_ceiling_is_not_truncated() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/at-ceiling/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_document_at_exactly_the_dependency_ceiling_is_not_truncated() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/at-ceiling/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let cap = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
-            let mut content = String::from("[dependencies]\n");
-            for i in 0..cap {
-                content.push_str(&format!("dep-{i} = \"1.0.0\"\n"));
-            }
+        let cap = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
+        let mut content = String::from("[dependencies]\n");
+        for i in 0..cap {
+            content.push_str(&format!("dep-{i} = \"1.0.0\"\n"));
+        }
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = deps_core::parse_manifest_blocking(&ecosystem, &content, &url)
-                .await
-                .unwrap();
-            assert_eq!(
-                parse_result.dependencies().len(),
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = deps_core::parse_manifest_blocking(&ecosystem, &content, &url)
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_result.dependencies().len(),
+            cap,
+            "a manifest declaring exactly the cap must not lose any dependency"
+        );
+        assert_eq!(
+            parse_result.dependency_truncation(),
+            None,
+            "a manifest declaring exactly the cap must not be reported as truncated"
+        );
+
+        let doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        state.update_document(uri.clone(), doc_state);
+
+        let diags = diagnostics::generate_diagnostics_internal(
+            Arc::clone(&state),
+            &uri,
+            &diagnostics::DiagnosticsSnapshot::for_test(
+                deps_core::FreshnessSettings::default(),
+                deps_core::DiagnosticSeverities::default(),
+                deps_core::NetworkMode::Online,
+            ),
+            diagnostics::loading_ceiling(
+                crate::config::CacheConfig::default().fetch_timeout,
                 cap,
-                "a manifest declaring exactly the cap must not lose any dependency"
-            );
-            assert_eq!(
-                parse_result.dependency_truncation(),
-                None,
-                "a manifest declaring exactly the cap must not be reported as truncated"
-            );
+                crate::config::CacheConfig::default().max_concurrent_fetches,
+            ),
+        )
+        .await;
 
-            let doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc_state);
-
-            let diags = diagnostics::generate_diagnostics_internal(
-                Arc::clone(&state),
-                &uri,
-                &diagnostics::DiagnosticsSnapshot::for_test(
-                    deps_core::FreshnessSettings::default(),
-                    deps_core::DiagnosticSeverities::default(),
-                    deps_core::NetworkMode::Online,
-                ),
-                diagnostics::loading_ceiling(
-                    crate::config::CacheConfig::default().fetch_timeout,
-                    cap,
-                    crate::config::CacheConfig::default().max_concurrent_fetches,
-                ),
-            )
-            .await;
-
-            assert!(
-                !diags.iter().any(|d| d
-                    .message
-                    .contains("exceeding deps-lsp's per-document limit")),
-                "a manifest at exactly the ceiling must get no ceiling diagnostic, got: {diags:?}"
-            );
-        });
+        assert!(
+            !diags.iter().any(|d| d
+                .message
+                .contains("exceeding deps-lsp's per-document limit")),
+            "a manifest at exactly the ceiling must get no ceiling diagnostic, got: {diags:?}"
+        );
     }
 
     /// #2034 S4: a project with only `buildscript-gradle.lockfile` has an empty collapsed
     /// map (it holds Project entries only) but non-empty candidates; the cold open must still
     /// store the candidates so a `classpath(...)` dependency resolves before any edit.
     #[cfg(feature = "gradle")]
-    #[test]
-    fn test_cold_open_stores_candidates_of_a_buildscript_only_lock() {
-        deps_core::test_util::block_on_guarded(async {
-            use crate::test_utils::test_helpers::create_test_client_and_config;
-            use deps_core::NormalizedName;
+    #[tokio::test]
+    async fn test_cold_open_stores_candidates_of_a_buildscript_only_lock() {
+        use crate::test_utils::test_helpers::create_test_client_and_config;
+        use deps_core::NormalizedName;
 
-            let temp_dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                temp_dir.path().join("buildscript-gradle.lockfile"),
-                "com.example:plugin:1.2.3=classpath\n",
-            )
-            .unwrap();
-            let manifest_path = temp_dir.path().join("build.gradle.kts");
-            let content =
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp_dir.path().join("buildscript-gradle.lockfile"),
+            "com.example:plugin:1.2.3=classpath\n",
+        )
+        .unwrap();
+        let manifest_path = temp_dir.path().join("build.gradle.kts");
+        let content =
             "buildscript {\n    dependencies {\n        classpath(\"com.example:plugin:1.2.3\")\n    }\n}\n"
                 .to_string();
-            std::fs::write(&manifest_path, &content).unwrap();
-            let uri = Uri::from_file_path(&manifest_path).unwrap();
+        std::fs::write(&manifest_path, &content).unwrap();
+        let uri = Uri::from_file_path(&manifest_path).unwrap();
 
-            let state = Arc::new(ServerState::new());
-            let (client, config) = create_test_client_and_config();
-            config
-                .write()
-                .await
-                .policy
-                .diagnostics
-                .vulnerabilities_enabled = false;
-            let task =
-                open_document_task(uri.clone(), content, Some(1), state.clone(), client, config)
-                    .await
-                    .expect("open should succeed");
+        let state = Arc::new(ServerState::new());
+        let (client, config) = create_test_client_and_config();
+        config
+            .write()
+            .await
+            .policy
+            .diagnostics
+            .vulnerabilities_enabled = false;
+        let task = open_document_task(uri.clone(), content, Some(1), state.clone(), client, config)
+            .await
+            .expect("open should succeed");
 
-            let key = NormalizedName::for_test("com.example:plugin");
-            let mut stored = false;
-            for _ in 0..100 {
-                stored = state
-                    .with_document(&uri, |doc| {
-                        doc.signals.resolved_version_candidates.contains_key(&key)
-                    })
-                    .unwrap_or(false);
-                if stored {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let key = NormalizedName::for_test("com.example:plugin");
+        let mut stored = false;
+        for _ in 0..100 {
+            stored = state
+                .with_document(&uri, |doc| {
+                    doc.signals.resolved_version_candidates.contains_key(&key)
+                })
+                .unwrap_or(false);
+            if stored {
+                break;
             }
-            task.abort();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        task.abort();
 
-            assert!(
-                stored,
-                "the buildscript-only candidates must be stored on a cold open"
-            );
-            assert!(
-                state
-                    .with_document(&uri, |doc| doc.signals.resolved_versions.is_empty())
-                    .unwrap(),
-                "the collapsed map holds Project entries only"
-            );
-        });
+        assert!(
+            stored,
+            "the buildscript-only candidates must be stored on a cold open"
+        );
+        assert!(
+            state
+                .with_document(&uri, |doc| doc.signals.resolved_versions.is_empty())
+                .unwrap(),
+            "the collapsed map holds Project entries only"
+        );
     }
 
     /// Issue #592: `RefetchPolicy::AllDependencies`'s cache-drop mechanism, and the
@@ -3655,96 +3646,94 @@ mod tests {
         /// "Registry lookup failed" for the affected dependency, never "Unknown
         /// package" — an empty cache must not be conflated with "genuinely not found".
         #[cfg(feature = "cargo")]
-        #[test]
-        fn test_forced_refetch_total_failure_renders_lookup_failed_not_unknown_package() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+        #[tokio::test]
+        async fn test_forced_refetch_total_failure_renders_lookup_failed_not_unknown_package() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                doc_state.set_version(Some(1));
-                // Stale cache from before the forced refetch — must not survive to be
-                // conflated with fresh data, and must not leak into the "not found" path
-                // either once dropped.
-                doc_state.update_cached_versions(HashMap::from([(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.0.999"),
-                )]));
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .unwrap();
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            doc_state.set_version(Some(1));
+            // Stale cache from before the forced refetch — must not survive to be
+            // conflated with fresh data, and must not leak into the "not found" path
+            // either once dropped.
+            doc_state.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.0.999"),
+            )]));
+            state.update_document(uri.clone(), doc_state);
 
-                // Simulate `fetch_registry_versions_for_change`'s `AllDependencies` drop.
-                if let Some(mut doc) = state.documents.get_mut(&uri) {
-                    drop_cache_for_forced_refetch(&mut doc, &[NormalizedName::for_test("serde")]);
-                }
+            // Simulate `fetch_registry_versions_for_change`'s `AllDependencies` drop.
+            if let Some(mut doc) = state.documents.get_mut(&uri) {
+                drop_cache_for_forced_refetch(&mut doc, &[NormalizedName::for_test("serde")]);
+            }
 
-                // Simulate a total registry outage: the one dependency in the manifest failed,
-                // nothing was fetched — exactly what `ErrorRegistry` produces in
-                // `fetch_latest_versions_parallel`'s own tests.
-                let fetch_result = FetchResult::new(
-                    HashMap::new(),
-                    HashMap::new(),
-                    HashMap::new(),
-                    HashMap::from([(NormalizedName::for_test("serde"), FetchFailure::Transient)]),
-                    HashMap::new(),
-                    Some(FailureSummary::new(
-                        std::num::NonZeroUsize::new(1).unwrap(),
-                        "network down".to_string(),
-                    )),
-                    HashMap::new(),
-                );
+            // Simulate a total registry outage: the one dependency in the manifest failed,
+            // nothing was fetched — exactly what `ErrorRegistry` produces in
+            // `fetch_latest_versions_parallel`'s own tests.
+            let fetch_result = FetchResult::new(
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::from([(NormalizedName::for_test("serde"), FetchFailure::Transient)]),
+                HashMap::new(),
+                Some(FailureSummary::new(
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    "network down".to_string(),
+                )),
+                HashMap::new(),
+            );
 
-                let failure_summary = merge_registry_fetch_result(
-                    &state,
-                    &uri,
-                    ChangeFetch {
-                        fetch_result,
-                        attempted_names: vec![NormalizedName::for_test("serde")],
-                        collided_names: HashSet::new(),
-                        requested: HashMap::new(),
-                    },
-                    false,
-                );
-                assert_eq!(failure_summary.map(|f| f.count()), Some(1));
+            let failure_summary = merge_registry_fetch_result(
+                &state,
+                &uri,
+                ChangeFetch {
+                    fetch_result,
+                    attempted_names: vec![NormalizedName::for_test("serde")],
+                    collided_names: HashSet::new(),
+                    requested: HashMap::new(),
+                },
+                false,
+            );
+            assert_eq!(failure_summary.map(|f| f.count()), Some(1));
 
-                let diags = diagnostics::generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &diagnostics::DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    ),
-                    diagnostics::loading_ceiling(
-                        crate::config::CacheConfig::default().fetch_timeout,
-                        1,
-                        crate::config::CacheConfig::default().max_concurrent_fetches,
-                    ),
-                )
-                .await;
+            let diags = diagnostics::generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &diagnostics::DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
+                ),
+                diagnostics::loading_ceiling(
+                    crate::config::CacheConfig::default().fetch_timeout,
+                    1,
+                    crate::config::CacheConfig::default().max_concurrent_fetches,
+                ),
+            )
+            .await;
 
-                assert!(
-                    diags
-                        .iter()
-                        .any(|d| d.message.contains("Registry lookup failed")),
-                    "expected a 'Registry lookup failed' diagnostic, got: {diags:?}"
-                );
-                assert!(
-                    diags.iter().all(|d| !d.message.contains("Unknown package")),
-                    "must never render 'Unknown package' when the cache was dropped by a \
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.message.contains("Registry lookup failed")),
+                "expected a 'Registry lookup failed' diagnostic, got: {diags:?}"
+            );
+            assert!(
+                diags.iter().all(|d| !d.message.contains("Unknown package")),
+                "must never render 'Unknown package' when the cache was dropped by a \
                  forced refetch, got: {diags:?}"
-                );
-            });
+            );
         }
 
         /// Critic S1 (blocking): the gap this fix actually closes, not just the drop
@@ -3761,89 +3750,87 @@ mod tests {
         /// refetch's own task eventually completes and overwrites it — an unbounded window
         /// for a document with no lockfile, since the `in_lockfile` guard doesn't apply).
         #[cfg(feature = "cargo")]
-        #[test]
-        fn test_concurrent_diff_edit_after_forced_refetch_drop_does_not_render_unknown_package() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                // No lock file for this manifest path — the `in_lockfile` guard in
-                // `handlers::diagnostics` must not be what's saving this test; it's specifically
-                // exercising the case that guard cannot help with (NuGet `.csproj`, a fresh
-                // Cargo checkout without `Cargo.lock`, a lock-less `package.json`/`pyproject.toml`).
-                let url = deps_core::test_util::test_uri("/test/no-lockfile/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+        #[tokio::test]
+        async fn test_concurrent_diff_edit_after_forced_refetch_drop_does_not_render_unknown_package()
+         {
+            let state = Arc::new(ServerState::new());
+            // No lock file for this manifest path — the `in_lockfile` guard in
+            // `handlers::diagnostics` must not be what's saving this test; it's specifically
+            // exercising the case that guard cannot help with (NuGet `.csproj`, a fresh
+            // Cargo checkout without `Cargo.lock`, a lock-less `package.json`/`pyproject.toml`).
+            let url = deps_core::test_util::test_uri("/test/no-lockfile/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .unwrap();
-                let mut doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.clone(),
-                    parse_result,
-                );
-                doc_state.set_version(Some(1));
-                doc_state.update_cached_versions(HashMap::from([(
-                    NormalizedName::for_test("serde"),
-                    PackageVersions::latest_only("1.0.999"),
-                )]));
-                state.update_document(uri.clone(), doc_state);
-
-                // Step 1: the forced refetch's drop has run, but (in this test) its own fetch
-                // never gets a chance to complete before step 2 lands — the exact race S1
-                // describes.
-                if let Some(mut doc) = state.documents.get_mut(&uri) {
-                    drop_cache_for_forced_refetch(&mut doc, &[NormalizedName::for_test("serde")]);
-                }
-
-                // Step 2: a plain edit with unchanged content commits — empty diff, so
-                // `RefetchPolicy::Diff`'s `deps_to_fetch` stays empty and the early-return path
-                // runs, never touching `outcomes` itself; only `preserve_cache` decides what
-                // carries forward.
-                let (client, config) =
-                    crate::test_utils::test_helpers::create_test_client_and_config();
-                let task = handle_document_change_guarded(
-                    uri.clone(),
-                    content,
-                    Some(2),
-                    CommitGuard::IfTracked,
-                    ParseTrigger::Config,
-                    RefetchPolicy::Diff,
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
                 .await
-                .unwrap()
-                .expect("document is open");
-                task.await.unwrap();
+                .unwrap();
+            let mut doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.clone(),
+                parse_result,
+            );
+            doc_state.set_version(Some(1));
+            doc_state.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.0.999"),
+            )]));
+            state.update_document(uri.clone(), doc_state);
 
-                let diags = diagnostics::generate_diagnostics_internal(
-                    Arc::clone(&state),
-                    &uri,
-                    &diagnostics::DiagnosticsSnapshot::for_test(
-                        deps_core::FreshnessSettings::default(),
-                        deps_core::DiagnosticSeverities::default(),
-                        deps_core::NetworkMode::Online,
-                    ),
-                    diagnostics::loading_ceiling(
-                        crate::config::CacheConfig::default().fetch_timeout,
-                        1,
-                        crate::config::CacheConfig::default().max_concurrent_fetches,
-                    ),
-                )
-                .await;
+            // Step 1: the forced refetch's drop has run, but (in this test) its own fetch
+            // never gets a chance to complete before step 2 lands — the exact race S1
+            // describes.
+            if let Some(mut doc) = state.documents.get_mut(&uri) {
+                drop_cache_for_forced_refetch(&mut doc, &[NormalizedName::for_test("serde")]);
+            }
 
-                assert!(
-                    diags.iter().all(|d| !d.message.contains("Unknown package")),
-                    "S1 regression: a dropped-cache entry surviving preserve_cache into an \
+            // Step 2: a plain edit with unchanged content commits — empty diff, so
+            // `RefetchPolicy::Diff`'s `deps_to_fetch` stays empty and the early-return path
+            // runs, never touching `outcomes` itself; only `preserve_cache` decides what
+            // carries forward.
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+            let task = handle_document_change_guarded(
+                uri.clone(),
+                content,
+                Some(2),
+                CommitGuard::IfTracked,
+                ParseTrigger::Config,
+                RefetchPolicy::Diff,
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap()
+            .expect("document is open");
+            task.await.unwrap();
+
+            let diags = diagnostics::generate_diagnostics_internal(
+                Arc::clone(&state),
+                &uri,
+                &diagnostics::DiagnosticsSnapshot::for_test(
+                    deps_core::FreshnessSettings::default(),
+                    deps_core::DiagnosticSeverities::default(),
+                    deps_core::NetworkMode::Online,
+                ),
+                diagnostics::loading_ceiling(
+                    crate::config::CacheConfig::default().fetch_timeout,
+                    1,
+                    crate::config::CacheConfig::default().max_concurrent_fetches,
+                ),
+            )
+            .await;
+
+            assert!(
+                diags.iter().all(|d| !d.message.contains("Unknown package")),
+                "S1 regression: a dropped-cache entry surviving preserve_cache into an \
                  empty-diff commit must never render as 'Unknown package', got: {diags:?}"
-                );
-            });
+            );
         }
     }
 
@@ -3888,147 +3875,132 @@ mod tests {
 
         /// #2009: a `did_change` whose document was closed before its commit must not
         /// resurrect the document or leave an escalation behind.
-        #[test]
-        fn guarded_change_to_a_closed_document_commits_nothing() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
-                let (client, config) =
-                    crate::test_utils::test_helpers::create_test_client_and_config();
+        #[tokio::test]
+        async fn guarded_change_to_a_closed_document_commits_nothing() {
+            let state = Arc::new(ServerState::new());
+            let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-                let skipped = handle_document_change_guarded(
-                    uri.clone(),
-                    "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".to_string(),
-                    Some(2),
-                    CommitGuard::IfTracked,
-                    ParseTrigger::Content,
-                    RefetchPolicy::AllDependencies,
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
-                .await
-                .unwrap();
+            let skipped = handle_document_change_guarded(
+                uri.clone(),
+                "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".to_string(),
+                Some(2),
+                CommitGuard::IfTracked,
+                ParseTrigger::Content,
+                RefetchPolicy::AllDependencies,
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap();
 
-                assert!(skipped.is_none());
-                assert!(state.get_document(&uri).is_none());
-                assert_eq!(state.pending_refetch_escalation(&uri), None);
-            });
+            assert!(skipped.is_none());
+            assert!(state.get_document(&uri).is_none());
+            assert_eq!(state.pending_refetch_escalation(&uri), None);
         }
 
-        #[test]
-        fn change_to_a_closed_document_returns_no_task() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
-                let (client, config) =
-                    crate::test_utils::test_helpers::create_test_client_and_config();
+        #[tokio::test]
+        async fn change_to_a_closed_document_returns_no_task() {
+            let state = Arc::new(ServerState::new());
+            let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-                let task = handle_document_change(
-                    uri.clone(),
-                    "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".to_string(),
-                    Some(2),
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
-                .await
-                .unwrap();
+            let task = handle_document_change(
+                uri.clone(),
+                "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".to_string(),
+                Some(2),
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap();
 
-                assert!(task.is_none());
-                assert!(state.get_document(&uri).is_none());
-                assert_eq!(state.pending_refetch_escalation(&uri), None);
-            });
+            assert!(task.is_none());
+            assert!(state.get_document(&uri).is_none());
+            assert_eq!(state.pending_refetch_escalation(&uri), None);
         }
 
-        #[test]
-        fn aborted_escalation_is_served_by_the_next_change() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
-                open_empty_cargo_document(&state, &uri);
+        #[tokio::test]
+        async fn aborted_escalation_is_served_by_the_next_change() {
+            let state = Arc::new(ServerState::new());
+            let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
+            open_empty_cargo_document(&state, &uri);
 
-                let first = change(&state, &uri, 1, RefetchPolicy::AllDependencies).await;
-                first.abort();
-                let raised = state
-                    .pending_refetch_escalation(&uri)
-                    .expect("an escalating change records its request");
+            let first = change(&state, &uri, 1, RefetchPolicy::AllDependencies).await;
+            first.abort();
+            let raised = state
+                .pending_refetch_escalation(&uri)
+                .expect("an escalating change records its request");
 
-                let second = change(&state, &uri, 2, RefetchPolicy::Diff).await;
-                assert_eq!(
-                    state.pending_refetch_escalation(&uri),
-                    Some(raised),
-                    "a non-escalating change must inherit, not replace or drop, the request"
-                );
+            let second = change(&state, &uri, 2, RefetchPolicy::Diff).await;
+            assert_eq!(
+                state.pending_refetch_escalation(&uri),
+                Some(raised),
+                "a non-escalating change must inherit, not replace or drop, the request"
+            );
 
-                second.await.unwrap();
-                assert_eq!(
-                    state.pending_refetch_escalation(&uri),
-                    None,
-                    "the task that served the escalation clears it"
-                );
-            });
+            second.await.unwrap();
+            assert_eq!(
+                state.pending_refetch_escalation(&uri),
+                None,
+                "the task that served the escalation clears it"
+            );
         }
 
-        #[test]
-        fn newer_escalation_survives_an_older_tasks_clear() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
+        #[tokio::test]
+        async fn newer_escalation_survives_an_older_tasks_clear() {
+            let state = ServerState::new();
+            let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
 
-                let older = state.escalate_refetch(&uri);
-                let newer = state.escalate_refetch(&uri);
-                state.clear_refetch_escalation(&uri, older);
+            let older = state.escalate_refetch(&uri);
+            let newer = state.escalate_refetch(&uri);
+            state.clear_refetch_escalation(&uri, older);
 
-                assert_eq!(state.pending_refetch_escalation(&uri), Some(newer));
-                state.clear_refetch_escalation(&uri, newer);
-                assert_eq!(state.pending_refetch_escalation(&uri), None);
-            });
+            assert_eq!(state.pending_refetch_escalation(&uri), Some(newer));
+            state.clear_refetch_escalation(&uri, newer);
+            assert_eq!(state.pending_refetch_escalation(&uri), None);
         }
 
         /// M5: an escalation recorded for a document that closed meanwhile (here: never
         /// tracked, so the guarded commit is skipped) must not leave an entry behind.
-        #[test]
-        fn escalation_racing_a_close_leaves_no_entry() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
-                let (client, config) =
-                    crate::test_utils::test_helpers::create_test_client_and_config();
+        #[tokio::test]
+        async fn escalation_racing_a_close_leaves_no_entry() {
+            let state = Arc::new(ServerState::new());
+            let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-                let skipped = handle_document_change_guarded(
-                    uri.clone(),
-                    "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".to_string(),
-                    Some(2),
-                    CommitGuard::ExpectVersion(Some(1)),
-                    ParseTrigger::Config,
-                    RefetchPolicy::AllDependencies,
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
-                .await
-                .unwrap();
+            let skipped = handle_document_change_guarded(
+                uri.clone(),
+                "[package]\nname = \"t\"\nversion = \"0.1.0\"\n".to_string(),
+                Some(2),
+                CommitGuard::ExpectVersion(Some(1)),
+                ParseTrigger::Config,
+                RefetchPolicy::AllDependencies,
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap();
 
-                assert!(
-                    skipped.is_none(),
-                    "the commit guard skips an untracked document"
-                );
-                assert_eq!(state.pending_refetch_escalation(&uri), None);
-            });
+            assert!(
+                skipped.is_none(),
+                "the commit guard skips an untracked document"
+            );
+            assert_eq!(state.pending_refetch_escalation(&uri), None);
         }
 
-        #[test]
-        fn closing_a_document_drops_its_pending_escalation() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
+        #[tokio::test]
+        async fn closing_a_document_drops_its_pending_escalation() {
+            let state = ServerState::new();
+            let uri: Uri = "file:///tmp/sticky-escalation/Cargo.toml".parse().unwrap();
 
-                state.escalate_refetch(&uri);
-                state.remove_document(&uri);
+            state.escalate_refetch(&uri);
+            state.remove_document(&uri);
 
-                assert_eq!(state.pending_refetch_escalation(&uri), None);
-            });
+            assert_eq!(state.pending_refetch_escalation(&uri), None);
         }
     }
 
@@ -4225,236 +4197,214 @@ mod tests {
             }
         }
 
-        #[test]
-        #[allow(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+        #[expect(
             clippy::async_yields_async,
             reason = "each spawned task deliberately returns handle_document_open's own \
                       JoinHandle so the test can await the outer spawn (proving the burst was \
                       actually launched) and the inner background task (its real fetch) \
                       separately, in two passes below"
         )]
-        fn test_fetch_permits_bound_holds_through_open_entry_point_with_no_premature_loading() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_multi_thread().worker_threads(8),
-                async {
-                    const N: usize = 8;
-                    const FETCH_PERMITS: usize = 4; // mirrors document::state's private FETCH_PERMITS
+        async fn test_fetch_permits_bound_holds_through_open_entry_point_with_no_premature_loading()
+        {
+            const N: usize = 8;
+            const FETCH_PERMITS: usize = 4; // mirrors document::state's private FETCH_PERMITS
 
-                    let state = Arc::new(ServerState::new());
-                    let current = Arc::new(AtomicUsize::new(0));
-                    let max_seen = Arc::new(AtomicUsize::new(0));
-                    let registry = Arc::new(SlowRegistry {
-                        current: Arc::clone(&current),
-                        max_seen: Arc::clone(&max_seen),
-                        delay: Duration::from_millis(80),
-                    });
-                    // Overrides the real "cargo" registration (same id) with one whose registry is
-                    // slow-but-observable, so the burst below actually contends on `fetch_permits`
-                    // instead of resolving before any two calls could overlap.
-                    state
-                        .ecosystem_registry
-                        .register(Arc::new(SlowFetchEcosystem { registry }));
+            let state = Arc::new(ServerState::new());
+            let current = Arc::new(AtomicUsize::new(0));
+            let max_seen = Arc::new(AtomicUsize::new(0));
+            let registry = Arc::new(SlowRegistry {
+                current: Arc::clone(&current),
+                max_seen: Arc::clone(&max_seen),
+                delay: Duration::from_millis(80),
+            });
+            // Overrides the real "cargo" registration (same id) with one whose registry is
+            // slow-but-observable, so the burst below actually contends on `fetch_permits`
+            // instead of resolving before any two calls could overlap.
+            state
+                .ecosystem_registry
+                .register(Arc::new(SlowFetchEcosystem { registry }));
 
-                    let (client, config) =
-                        crate::test_utils::test_helpers::create_test_client_and_config();
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-                    let uris: Vec<Uri> = (0..N)
-                        .map(|i| {
-                            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                                &format!("/test/pkg{i}/Cargo.toml"),
-                            ))
-                        })
-                        .collect();
+            let uris: Vec<Uri> = (0..N)
+                .map(|i| {
+                    crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(&format!(
+                        "/test/pkg{i}/Cargo.toml"
+                    )))
+                })
+                .collect();
 
-                    // Polls `state.documents` for as long as fetches are in flight, tracking the
-                    // peak number simultaneously `Loading`. A violation of M1 (permit acquired only
-                    // around the fetch, not before `set_loading`) would flip every one of the N
-                    // documents to `Loading` immediately, well before any permit is granted.
-                    let max_loading = Arc::new(AtomicUsize::new(0));
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let poller = tokio::spawn({
-                        let state = Arc::clone(&state);
-                        let uris = uris.clone();
-                        let max_loading = Arc::clone(&max_loading);
-                        let stop = Arc::clone(&stop);
-                        async move {
-                            while !stop.load(Ordering::SeqCst) {
-                                let loading_now = uris
-                                    .iter()
-                                    .filter(|uri| {
-                                        state.get_document(uri).is_some_and(|d| {
-                                            d.loading_state() == deps_core::LoadingState::Loading
-                                        })
-                                    })
-                                    .count();
-                                max_loading.fetch_max(loading_now, Ordering::SeqCst);
-                                tokio::time::sleep(Duration::from_millis(2)).await;
-                            }
-                        }
-                    });
-
-                    let barrier = Arc::new(Barrier::new(N));
-                    let mut handles = Vec::new();
-                    for uri in &uris {
-                        let uri = uri.clone();
-                        let state = Arc::clone(&state);
-                        let client = client.clone();
-                        let config = Arc::clone(&config);
-                        let barrier = Arc::clone(&barrier);
-                        handles.push(tokio::spawn(async move {
-                            barrier.wait().await;
-                            open_document_task(
-                                uri,
-                                "irrelevant-content".to_string(),
-                                Some(1),
-                                state,
-                                client,
-                                config,
-                            )
-                            .await
-                            .unwrap()
-                        }));
+            // Polls `state.documents` for as long as fetches are in flight, tracking the
+            // peak number simultaneously `Loading`. A violation of M1 (permit acquired only
+            // around the fetch, not before `set_loading`) would flip every one of the N
+            // documents to `Loading` immediately, well before any permit is granted.
+            let max_loading = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let poller = tokio::spawn({
+                let state = Arc::clone(&state);
+                let uris = uris.clone();
+                let max_loading = Arc::clone(&max_loading);
+                let stop = Arc::clone(&stop);
+                async move {
+                    while !stop.load(Ordering::SeqCst) {
+                        let loading_now = uris
+                            .iter()
+                            .filter(|uri| {
+                                state.get_document(uri).is_some_and(|d| {
+                                    d.loading_state() == deps_core::LoadingState::Loading
+                                })
+                            })
+                            .count();
+                        max_loading.fetch_max(loading_now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
                     }
+                }
+            });
 
-                    let mut bg_tasks = Vec::new();
-                    for handle in handles {
-                        bg_tasks.push(handle.await.unwrap());
-                    }
-                    for task in bg_tasks {
-                        task.await.unwrap();
-                    }
+            let barrier = Arc::new(Barrier::new(N));
+            let mut handles = Vec::new();
+            for uri in &uris {
+                let uri = uri.clone();
+                let state = Arc::clone(&state);
+                let client = client.clone();
+                let config = Arc::clone(&config);
+                let barrier = Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    open_document_task(
+                        uri,
+                        "irrelevant-content".to_string(),
+                        Some(1),
+                        state,
+                        client,
+                        config,
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
 
-                    stop.store(true, Ordering::SeqCst);
-                    poller.await.unwrap();
+            let mut bg_tasks = Vec::new();
+            for handle in handles {
+                bg_tasks.push(handle.await.unwrap());
+            }
+            for task in bg_tasks {
+                task.await.unwrap();
+            }
 
-                    assert_eq!(
-                        max_seen.load(Ordering::SeqCst),
-                        FETCH_PERMITS,
-                        "fetch_permits must bound real concurrent registry calls through \
+            stop.store(true, Ordering::SeqCst);
+            poller.await.unwrap();
+
+            assert_eq!(
+                max_seen.load(Ordering::SeqCst),
+                FETCH_PERMITS,
+                "fetch_permits must bound real concurrent registry calls through \
                  run_document_open_background_task to exactly P=4, neither more (unbounded) \
                  nor less (under-contended, meaning this test isn't exercising the bound)"
-                    );
-                    assert!(
-                        max_loading.load(Ordering::SeqCst) <= FETCH_PERMITS,
-                        "M1 regression: at most FETCH_PERMITS documents may be Loading at once — a \
+            );
+            assert!(
+                max_loading.load(Ordering::SeqCst) <= FETCH_PERMITS,
+                "M1 regression: at most FETCH_PERMITS documents may be Loading at once — a \
                  cold-start burst must not flip every queued document to Loading before its \
                  permit arrives (observed peak: {})",
-                        max_loading.load(Ordering::SeqCst)
-                    );
-                    for uri in &uris {
-                        let doc = state.get_document(uri).unwrap();
-                        assert_ne!(
-                            doc.loading_state(),
-                            deps_core::LoadingState::Loading,
-                            "no document may be left stuck in Loading once every fetch has completed"
-                        );
-                    }
-                },
+                max_loading.load(Ordering::SeqCst)
             );
+            for uri in &uris {
+                let doc = state.get_document(uri).unwrap();
+                assert_ne!(
+                    doc.loading_state(),
+                    deps_core::LoadingState::Loading,
+                    "no document may be left stuck in Loading once every fetch has completed"
+                );
+            }
         }
 
         /// #1863: the open path's background fetch must feed the endpoint breaker, so hovers
         /// that only wait on its request count it. Drives the real `handle_document_open`.
-        #[test]
-        fn the_open_path_background_fetch_feeds_the_endpoint_breaker() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let state = Arc::new(ServerState::new());
-                    let stalled = Arc::new(deps_core::test_util::StalledCoalescingRegistry::new());
-                    state
-                        .ecosystem_registry
-                        .register(Arc::new(SlowFetchEcosystem {
-                            registry: Arc::clone(&stalled) as Arc<dyn Registry>,
-                        }));
-                    let (client, config) =
-                        crate::test_utils::test_helpers::create_test_client_and_config();
-                    let uri = crate::lsp_types_interop::to_lsp_uri(
-                        &deps_core::test_util::test_uri("/test/stalled-open/Cargo.toml"),
-                    );
+        #[tokio::test(start_paused = true)]
+        async fn the_open_path_background_fetch_feeds_the_endpoint_breaker() {
+            let state = Arc::new(ServerState::new());
+            let stalled = Arc::new(deps_core::test_util::StalledCoalescingRegistry::new());
+            state
+                .ecosystem_registry
+                .register(Arc::new(SlowFetchEcosystem {
+                    registry: Arc::clone(&stalled) as Arc<dyn Registry>,
+                }));
+            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/stalled-open/Cargo.toml",
+            ));
 
-                    let background = async {
-                        open_document_task(uri, "x".to_string(), Some(1), state, client, config)
-                            .await
-                            .unwrap()
-                            .await
-                            .unwrap();
-                    };
+            let background = async {
+                open_document_task(uri, "x".to_string(), Some(1), state, client, config)
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+            };
 
-                    assert!(
-                        stalled
-                            .waiters_open_the_breaker_while(
-                                deps_core::EcosystemId::Cargo,
-                                background
-                            )
-                            .await
-                    );
-                },
+            assert!(
+                stalled
+                    .waiters_open_the_breaker_while(deps_core::EcosystemId::Cargo, background)
+                    .await
             );
         }
 
         /// #1863: the change path's background fetch feeds the endpoint breaker too. Drives the
         /// real `fetch_registry_versions_for_change`.
-        #[test]
-        fn the_change_path_background_fetch_feeds_the_endpoint_breaker() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let state = ServerState::new();
-                    let stalled = Arc::new(deps_core::test_util::StalledCoalescingRegistry::new());
-                    let ecosystem = SlowFetchEcosystem {
-                        registry: Arc::clone(&stalled) as Arc<dyn Registry>,
-                    };
-                    let (client, _config) =
-                        crate::test_utils::test_helpers::create_test_client_and_config();
-                    let url = deps_core::test_util::test_uri("/test/stalled-change/Cargo.toml");
-                    let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                    let manifest = deps_core::test_util::stub_document_with(
-                        FakeParseResult {
-                            uri: url,
-                            dep: FakeDependency {
-                                name: PackageName::new("pkg"),
-                                version_requirement: VersionReq::new("*"),
-                            },
-                        },
-                        FAKE_FORMATTER,
-                        deps_core::EcosystemId::Cargo,
-                    );
-                    state.update_document(
-                        uri.clone(),
-                        DocumentState::new_from_parse_result(
-                            deps_core::EcosystemId::Cargo,
-                            "x".to_string(),
-                            manifest,
-                        ),
-                    );
-
-                    let background = async {
-                        let _ = fetch_registry_versions_for_change(
-                            &uri,
-                            &state,
-                            &client,
-                            &ecosystem,
-                            &HashMap::new(),
-                            &HashMap::new(),
-                            vec![NormalizedName::for_test("pkg")],
-                            FreshnessSettings::Disabled,
-                            FetchTimeout::constant::<60>(),
-                            deps_core::policy_config::FetchConcurrency::constant::<4>(),
-                            RefetchPolicy::Diff,
-                        )
-                        .await;
-                    };
-
-                    assert!(
-                        stalled
-                            .waiters_open_the_breaker_while(
-                                deps_core::EcosystemId::Cargo,
-                                background
-                            )
-                            .await
-                    );
+        #[tokio::test(start_paused = true)]
+        async fn the_change_path_background_fetch_feeds_the_endpoint_breaker() {
+            let state = ServerState::new();
+            let stalled = Arc::new(deps_core::test_util::StalledCoalescingRegistry::new());
+            let ecosystem = SlowFetchEcosystem {
+                registry: Arc::clone(&stalled) as Arc<dyn Registry>,
+            };
+            let (client, _config) =
+                crate::test_utils::test_helpers::create_test_client_and_config();
+            let url = deps_core::test_util::test_uri("/test/stalled-change/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let manifest = deps_core::test_util::stub_document_with(
+                FakeParseResult {
+                    uri: url,
+                    dep: FakeDependency {
+                        name: PackageName::new("pkg"),
+                        version_requirement: VersionReq::new("*"),
+                    },
                 },
+                FAKE_FORMATTER,
+                deps_core::EcosystemId::Cargo,
+            );
+            state.update_document(
+                uri.clone(),
+                DocumentState::new_from_parse_result(
+                    deps_core::EcosystemId::Cargo,
+                    "x".to_string(),
+                    manifest,
+                ),
+            );
+
+            let background = async {
+                let _ = fetch_registry_versions_for_change(
+                    &uri,
+                    &state,
+                    &client,
+                    &ecosystem,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    vec![NormalizedName::for_test("pkg")],
+                    FreshnessSettings::Disabled,
+                    FetchTimeout::constant::<60>(),
+                    deps_core::policy_config::FetchConcurrency::constant::<4>(),
+                    RefetchPolicy::Diff,
+                )
+                .await;
+            };
+
+            assert!(
+                stalled
+                    .waiters_open_the_breaker_while(deps_core::EcosystemId::Cargo, background)
+                    .await
             );
         }
     }
@@ -4499,106 +4449,100 @@ mod tests {
     /// pruning loop, unlike the sibling tests above) so this actually exercises the
     /// fixed function, not a re-implementation of it.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_licenses_pruned_on_dependency_removal() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_licenses_pruned_on_dependency_removal() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content1 = r#"[dependencies]
+        let content1 = r#"[dependencies]
 serde = "1.0"
 anyhow = "1.0"
 "#;
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result1 = Arc::clone(&ecosystem)
-                .parse_manifest(content1, &url)
-                .await
-                .unwrap();
-            let doc_state1 = DocumentState::new_from_parse_result(
-                EcosystemId::Cargo,
-                content1.to_string(),
-                parse_result1,
-            );
-            state.update_document(uri.clone(), doc_state1);
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result1 = Arc::clone(&ecosystem)
+            .parse_manifest(content1, &url)
+            .await
+            .unwrap();
+        let doc_state1 = DocumentState::new_from_parse_result(
+            EcosystemId::Cargo,
+            content1.to_string(),
+            parse_result1,
+        );
+        state.update_document(uri.clone(), doc_state1);
 
-            {
-                let mut doc = state.documents.get_mut(&uri).unwrap();
-                doc.signals
-                    .licenses
-                    .insert(NormalizedName::for_test("serde"), vec!["MIT".to_string()]);
-                doc.signals.licenses.insert(
-                    NormalizedName::for_test("anyhow"),
-                    vec!["Apache-2.0".to_string()],
-                );
-            }
+        {
+            let mut doc = state.documents.get_mut(&uri).unwrap();
+            doc.signals
+                .licenses
+                .insert(NormalizedName::for_test("serde"), vec!["MIT".to_string()]);
+            doc.signals.licenses.insert(
+                NormalizedName::for_test("anyhow"),
+                vec!["Apache-2.0".to_string()],
+            );
+        }
 
-            // `anyhow` removed from the manifest — its license entry must be pruned
-            // along with it, not left behind as an orphaned entry.
-            let content2 = "[dependencies]\nserde = \"1.0\"\n";
-            let parse_result2 = Arc::clone(&ecosystem)
-                .parse_manifest(content2, &url)
-                .await
-                .unwrap();
-            let committed = commit_parsed_document(
-                &uri,
-                ecosystem.as_ref(),
-                content2.to_string(),
-                Ok(parse_result2),
-                None,
-                &state,
-                CommitOptions {
-                    guard: CommitGuard::IfTracked,
-                    position: CommitPosition::Advance,
-                },
-            );
-            assert!(committed.is_ok());
+        // `anyhow` removed from the manifest — its license entry must be pruned
+        // along with it, not left behind as an orphaned entry.
+        let content2 = "[dependencies]\nserde = \"1.0\"\n";
+        let parse_result2 = Arc::clone(&ecosystem)
+            .parse_manifest(content2, &url)
+            .await
+            .unwrap();
+        let committed = commit_parsed_document(
+            &uri,
+            ecosystem.as_ref(),
+            content2.to_string(),
+            Ok(parse_result2),
+            None,
+            &state,
+            CommitOptions {
+                guard: CommitGuard::IfTracked,
+                position: CommitPosition::Advance,
+            },
+        );
+        assert!(committed.is_ok());
 
-            let doc = state.get_document(&uri).unwrap();
-            assert!(
-                !doc.signals
-                    .licenses
-                    .contains_key(&NormalizedName::for_test("anyhow")),
-                "removed dependency's license entry must be pruned, got: {:?}",
-                doc.signals.licenses
-            );
-            assert_eq!(
-                doc.signals.licenses.get(&NormalizedName::for_test("serde")),
-                Some(&vec!["MIT".to_string()]),
-                "surviving dependency's license entry must be preserved"
-            );
-        });
+        let doc = state.get_document(&uri).unwrap();
+        assert!(
+            !doc.signals
+                .licenses
+                .contains_key(&NormalizedName::for_test("anyhow")),
+            "removed dependency's license entry must be pruned, got: {:?}",
+            doc.signals.licenses
+        );
+        assert_eq!(
+            doc.signals.licenses.get(&NormalizedName::for_test("serde")),
+            Some(&vec!["MIT".to_string()]),
+            "surviving dependency's license entry must be preserved"
+        );
     }
 
-    #[test]
-    fn test_ensure_document_loaded_unsupported_file_check() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/README.md");
+    #[tokio::test]
+    async fn test_ensure_document_loaded_unsupported_file_check() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/README.md");
 
-            assert!(
-                state.ecosystem_registry.for_uri(&url).is_none(),
-                "README.md should not have an ecosystem handler"
-            );
+        assert!(
+            state.ecosystem_registry.for_uri(&url).is_none(),
+            "README.md should not have an ecosystem handler"
+        );
 
-            // ensure_document_loaded itself needs a Client, so this only exercises the
-            // underlying condition it would check.
-        });
+        // ensure_document_loaded itself needs a Client, so this only exercises the
+        // underlying condition it would check.
     }
 
-    #[test]
-    fn test_ensure_document_loaded_file_not_found_check() {
+    #[tokio::test]
+    async fn test_ensure_document_loaded_file_not_found_check() {
         use super::load_document_from_disk;
 
-        deps_core::test_util::block_on_guarded(async {
-            let url = deps_core::test_util::test_uri("/nonexistent/Cargo.toml");
-            let result = load_document_from_disk(&url).await;
+        let url = deps_core::test_util::test_uri("/nonexistent/Cargo.toml");
+        let result = load_document_from_disk(&url).await;
 
-            assert!(result.is_err(), "Should fail for missing files");
-        });
+        assert!(result.is_err(), "Should fail for missing files");
     }
 
     #[cfg(feature = "cargo")]
@@ -4613,362 +4557,335 @@ anyhow = "1.0"
             assert!(state.ecosystem_registry.for_uri(&cargo_uri).is_some());
         }
 
-        #[test]
-        fn test_document_parsing() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[dependencies]
+        #[tokio::test]
+        async fn test_document_parsing() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[dependencies]
 serde = "1.0"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("Cargo ecosystem not found");
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("Cargo ecosystem not found");
 
-                let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
-                assert!(parse_result.is_ok());
+            let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
+            assert!(parse_result.is_ok());
 
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result.unwrap(),
-                );
-                state.update_document(uri.clone(), doc_state);
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result.unwrap(),
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                assert_eq!(state.document_count(), 1);
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.ecosystem, EcosystemId::Cargo);
-            });
+            assert_eq!(state.document_count(), 1);
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.ecosystem, EcosystemId::Cargo);
         }
 
-        #[test]
-        fn test_document_stored_even_when_parsing_fails() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[dependencies
+        #[tokio::test]
+        async fn test_document_stored_even_when_parsing_fails() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[dependencies
 serde = "1.0"
 "#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("Cargo ecosystem not found");
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("Cargo ecosystem not found");
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .ok();
-                assert!(
-                    parse_result.is_none(),
-                    "Parsing should fail for invalid TOML"
-                );
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .ok();
+            assert!(
+                parse_result.is_none(),
+                "Parsing should fail for invalid TOML"
+            );
 
-                let doc_state = if let Some(pr) = parse_result {
-                    DocumentState::new_from_parse_result(
-                        EcosystemId::Cargo,
-                        content.to_string(),
-                        pr,
-                    )
-                } else {
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, content.to_string())
-                };
+            let doc_state = if let Some(pr) = parse_result {
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content.to_string(), pr)
+            } else {
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, content.to_string())
+            };
 
-                state.update_document(uri.clone(), doc_state);
+            state.update_document(uri.clone(), doc_state);
 
-                let doc = state.get_document(&uri);
-                assert!(
-                    doc.is_some(),
-                    "Document should be stored even when parsing fails"
-                );
+            let doc = state.get_document(&uri);
+            assert!(
+                doc.is_some(),
+                "Document should be stored even when parsing fails"
+            );
 
-                let doc = doc.unwrap();
-                assert_eq!(doc.ecosystem, EcosystemId::Cargo);
-                assert_eq!(doc.content, content);
-                assert!(
-                    doc.parse_result().is_none(),
-                    "Parse result should be None for failed parse"
-                );
-            });
+            let doc = doc.unwrap();
+            assert_eq!(doc.ecosystem, EcosystemId::Cargo);
+            assert_eq!(doc.content, content);
+            assert!(
+                doc.parse_result().is_none(),
+                "Parse result should be None for failed parse"
+            );
         }
 
-        #[test]
-        fn test_ensure_document_loaded_fast_path() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[dependencies]
+        #[tokio::test]
+        async fn test_ensure_document_loaded_fast_path() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[dependencies]
 serde = "1.0""#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("Cargo ecosystem");
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result,
-                );
-                state.update_document(uri.clone(), doc_state);
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("Cargo ecosystem");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result,
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                assert!(
-                    state.get_document(&uri).is_some(),
-                    "Document should exist in state"
-                );
-                assert_eq!(state.document_count(), 1, "Document count should be 1");
+            assert!(
+                state.get_document(&uri).is_some(),
+                "Document should exist in state"
+            );
+            assert_eq!(state.document_count(), 1, "Document count should be 1");
 
-                // ensure_document_loaded's fast path would return true here; tested directly
-                // since a test Client needs complex tower-lsp-server internals.
-            });
+            // ensure_document_loaded's fast path would return true here; tested directly
+            // since a test Client needs complex tower-lsp-server internals.
         }
 
-        #[test]
-        fn test_ensure_document_loaded_successful_disk_load() {
+        #[tokio::test]
+        async fn test_ensure_document_loaded_successful_disk_load() {
             use super::super::load_document_from_disk;
             use std::fs;
             use tempfile::TempDir;
 
-            deps_core::test_util::block_on_guarded(async {
-                let temp_dir = TempDir::new().unwrap();
-                let cargo_toml_path = temp_dir.path().join("Cargo.toml");
-                let content = r#"[package]
+            let temp_dir = TempDir::new().unwrap();
+            let cargo_toml_path = temp_dir.path().join("Cargo.toml");
+            let content = r#"[package]
 name = "test"
 version = "0.1.0"
 
 [dependencies]
 serde = "1.0"
 "#;
-                fs::write(&cargo_toml_path, content).unwrap();
+            fs::write(&cargo_toml_path, content).unwrap();
 
-                let uri = Uri::from_file_path(&cargo_toml_path).unwrap();
-                let url = crate::lsp_types_interop::from_lsp_uri(&uri).unwrap();
+            let uri = Uri::from_file_path(&cargo_toml_path).unwrap();
+            let url = crate::lsp_types_interop::from_lsp_uri(&uri).unwrap();
 
-                let loaded_content = load_document_from_disk(&url).await.unwrap();
-                assert_eq!(loaded_content, content);
+            let loaded_content = load_document_from_disk(&url).await.unwrap();
+            assert_eq!(loaded_content, content);
 
-                let state = Arc::new(ServerState::new());
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("Cargo ecosystem");
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&loaded_content, &url)
-                    .await;
-                assert!(parse_result.is_ok(), "Should parse successfully");
+            let state = Arc::new(ServerState::new());
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("Cargo ecosystem");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&loaded_content, &url)
+                .await;
+            assert!(parse_result.is_ok(), "Should parse successfully");
 
-                // These are the same building blocks ensure_document_loaded's disk path uses.
-            });
+            // These are the same building blocks ensure_document_loaded's disk path uses.
         }
 
-        #[test]
-        fn test_ensure_document_loaded_idempotent_check() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[dependencies]
+        #[tokio::test]
+        async fn test_ensure_document_loaded_idempotent_check() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[dependencies]
 serde = "1.0""#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("Cargo ecosystem");
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("Cargo ecosystem");
 
-                let parse_result1 = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-                let parse_result2 = Arc::clone(&ecosystem)
-                    .parse_manifest(content, &url)
-                    .await
-                    .unwrap();
-
-                let doc_state1 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result1,
-                );
-                state.update_document(uri.clone(), doc_state1);
-                assert_eq!(state.document_count(), 1);
-
-                let doc_state2 = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    content.to_string(),
-                    parse_result2,
-                );
-                state.update_document(uri.clone(), doc_state2);
-                assert_eq!(
-                    state.document_count(),
-                    1,
-                    "Should still have only 1 document"
-                );
-            });
-        }
-
-        #[test]
-        fn test_handle_document_open_rejects_oversized_content() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let oversized_content = "a".repeat(MAX_FILE_SIZE as usize + 1);
-                let (client, config) = create_test_client_and_config();
-
-                let result = handle_document_open(
-                    uri.clone(),
-                    oversized_content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await;
-
-                assert!(result.is_err(), "Oversized content should be rejected");
-                match result {
-                    Err(deps_core::error::DepsError::Io(error)) => {
-                        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
-                    }
-                    other => panic!("Expected an Io error for oversized content, got {other:?}"),
-                }
-                assert_eq!(
-                    state.document_count(),
-                    0,
-                    "Oversized content must not be stored/parsed"
-                );
-            });
-        }
-
-        #[test]
-        fn test_handle_document_open_accepts_normal_sized_content() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[dependencies]
-serde = "1.0"
-"#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-
-                let result = handle_document_open(
-                    uri.clone(),
-                    content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await;
-
-                assert!(result.is_ok(), "Normal-sized content should be accepted");
-                assert_eq!(state.document_count(), 1);
-            });
-        }
-
-        #[test]
-        fn test_handle_document_change_rejects_oversized_content() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let oversized_content = "a".repeat(MAX_FILE_SIZE as usize + 1);
-                let (client, config) = create_test_client_and_config();
-
-                let result = handle_document_change(
-                    uri.clone(),
-                    oversized_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await;
-
-                assert!(result.is_err(), "Oversized content should be rejected");
-                match result {
-                    Err(deps_core::error::DepsError::Io(error)) => {
-                        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
-                    }
-                    other => panic!("Expected an Io error for oversized content, got {other:?}"),
-                }
-                assert_eq!(
-                    state.document_count(),
-                    0,
-                    "Oversized content must not be stored/parsed"
-                );
-            });
-        }
-
-        #[test]
-        fn test_handle_document_change_rejects_oversized_content_preserves_existing_document() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"[dependencies]
-serde = "1.0"
-"#
-                .to_string();
-
-                // Open a valid document first (mirrors an already-open editor buffer).
-                let (client, config) = create_test_client_and_config();
-                handle_document_open(
-                    uri.clone(),
-                    original_content.clone(),
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
+            let parse_result1 = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
                 .await
-                .expect("initial open should succeed");
-                assert_eq!(state.document_count(), 1);
+                .unwrap();
+            let parse_result2 = Arc::clone(&ecosystem)
+                .parse_manifest(content, &url)
+                .await
+                .unwrap();
 
-                // An oversized didChange must be rejected without touching the stored document.
-                let oversized_content = "a".repeat(MAX_FILE_SIZE as usize + 1);
-                let (client, config) = create_test_client_and_config();
-                let result = handle_document_change(
-                    uri.clone(),
-                    oversized_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await;
+            let doc_state1 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result1,
+            );
+            state.update_document(uri.clone(), doc_state1);
+            assert_eq!(state.document_count(), 1);
 
-                assert!(result.is_err(), "Oversized change should be rejected");
-                assert_eq!(
-                    state.document_count(),
-                    1,
-                    "The previously stored document must survive a rejected change"
-                );
-                let doc = state
-                    .get_document(&uri)
-                    .expect("original document should still be present");
-                assert_eq!(
-                    doc.content, original_content,
-                    "Document content must be unchanged by the rejected change"
-                );
-            });
+            let doc_state2 = DocumentState::new_from_parse_result(
+                EcosystemId::Cargo,
+                content.to_string(),
+                parse_result2,
+            );
+            state.update_document(uri.clone(), doc_state2);
+            assert_eq!(
+                state.document_count(),
+                1,
+                "Should still have only 1 document"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_handle_document_open_rejects_oversized_content() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let oversized_content = "a".repeat(MAX_FILE_SIZE as usize + 1);
+            let (client, config) = create_test_client_and_config();
+
+            let result = handle_document_open(
+                uri.clone(),
+                oversized_content,
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await;
+
+            assert!(result.is_err(), "Oversized content should be rejected");
+            match result {
+                Err(deps_core::error::DepsError::Io(error)) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+                }
+                other => panic!("Expected an Io error for oversized content, got {other:?}"),
+            }
+            assert_eq!(
+                state.document_count(),
+                0,
+                "Oversized content must not be stored/parsed"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_handle_document_open_accepts_normal_sized_content() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[dependencies]
+serde = "1.0"
+"#
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+
+            let result =
+                handle_document_open(uri.clone(), content, Some(1), state.clone(), client, config)
+                    .await;
+
+            assert!(result.is_ok(), "Normal-sized content should be accepted");
+            assert_eq!(state.document_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn test_handle_document_change_rejects_oversized_content() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let oversized_content = "a".repeat(MAX_FILE_SIZE as usize + 1);
+            let (client, config) = create_test_client_and_config();
+
+            let result = handle_document_change(
+                uri.clone(),
+                oversized_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await;
+
+            assert!(result.is_err(), "Oversized content should be rejected");
+            match result {
+                Err(deps_core::error::DepsError::Io(error)) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+                }
+                other => panic!("Expected an Io error for oversized content, got {other:?}"),
+            }
+            assert_eq!(
+                state.document_count(),
+                0,
+                "Oversized content must not be stored/parsed"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_handle_document_change_rejects_oversized_content_preserves_existing_document()
+        {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"[dependencies]
+serde = "1.0"
+"#
+            .to_string();
+
+            // Open a valid document first (mirrors an already-open editor buffer).
+            let (client, config) = create_test_client_and_config();
+            handle_document_open(
+                uri.clone(),
+                original_content.clone(),
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed");
+            assert_eq!(state.document_count(), 1);
+
+            // An oversized didChange must be rejected without touching the stored document.
+            let oversized_content = "a".repeat(MAX_FILE_SIZE as usize + 1);
+            let (client, config) = create_test_client_and_config();
+            let result = handle_document_change(
+                uri.clone(),
+                oversized_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await;
+
+            assert!(result.is_err(), "Oversized change should be rejected");
+            assert_eq!(
+                state.document_count(),
+                1,
+                "The previously stored document must survive a rejected change"
+            );
+            let doc = state
+                .get_document(&uri)
+                .expect("original document should still be present");
+            assert_eq!(
+                doc.content, original_content,
+                "Document content must be unchanged by the rejected change"
+            );
         }
 
         /// Issue #493 regression: before the fix, `inlay_hint_refresh`/`code_lens_refresh`
@@ -4978,270 +4895,257 @@ serde = "1.0"
         /// resolves must not be able to stall that commit — the calls are fire-and-forget
         /// now, so the background task must still reach a terminal loading state and
         /// return within a bounded time regardless of what the refresh call does.
-        #[test]
-        fn test_handle_document_open_completes_promptly_with_refresh_support_enabled() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_handle_document_open_completes_promptly_with_refresh_support_enabled() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                state.set_inlay_hint_refresh_supported(true);
-                state.set_code_lens_refresh_supported(true);
+            let state = Arc::new(ServerState::new());
+            state.set_inlay_hint_refresh_supported(true);
+            state.set_code_lens_refresh_supported(true);
 
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"[dependencies]
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"[dependencies]
 serde = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
+            .to_string();
+            let (client, config) = create_test_client_and_config();
 
-                let task = open_document_task(
-                    uri.clone(),
-                    content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("normal-sized content should be accepted");
-
-                tokio::time::timeout(Duration::from_secs(10), task)
+            let task =
+                open_document_task(uri.clone(), content, Some(1), state.clone(), client, config)
                     .await
-                    .expect(
-                        "background task must complete promptly even with refresh support \
-                     enabled (issue #493 regression: an inline refresh await could hang here)",
-                    )
-                    .expect("background task must not panic");
+                    .expect("normal-sized content should be accepted");
 
-                let doc = state.get_document(&uri).expect("document should be stored");
-                assert_matches!(
-                    doc.loading_state(),
-                    deps_core::LoadingState::Loaded | deps_core::LoadingState::Failed,
-                    "document loading must reach a terminal state, proving the pipeline ran \
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect(
+                    "background task must complete promptly even with refresh support \
+                     enabled (issue #493 regression: an inline refresh await could hang here)",
+                )
+                .expect("background task must not panic");
+
+            let doc = state.get_document(&uri).expect("document should be stored");
+            assert_matches!(
+                doc.loading_state(),
+                deps_core::LoadingState::Loaded | deps_core::LoadingState::Failed,
+                "document loading must reach a terminal state, proving the pipeline ran \
                  past the refresh call sites to commit OSV results and diagnostics: {:?}",
-                    doc.loading_state()
-                );
-            });
+                doc.loading_state()
+            );
         }
 
-        #[test]
-        fn test_handle_document_change_completes_promptly_with_refresh_support_enabled() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_handle_document_change_completes_promptly_with_refresh_support_enabled() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                state.set_inlay_hint_refresh_supported(true);
-                state.set_code_lens_refresh_supported(true);
+            let state = Arc::new(ServerState::new());
+            state.set_inlay_hint_refresh_supported(true);
+            state.set_code_lens_refresh_supported(true);
 
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"[dependencies]
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"[dependencies]
 serde = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content,
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                let changed_content = r#"[dependencies]
+            let changed_content = r#"[dependencies]
 serde = "1.0"
 tokio = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                let task = handle_document_change(
-                    uri.clone(),
-                    changed_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            let task = handle_document_change(
+                uri.clone(),
+                changed_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("normal-sized change should be accepted")
+            .expect("document is open");
+
+            tokio::time::timeout(Duration::from_secs(10), task)
                 .await
-                .expect("normal-sized change should be accepted")
-                .expect("document is open");
-
-                tokio::time::timeout(Duration::from_secs(10), task)
-                    .await
-                    .expect(
-                        "background task must complete promptly even with refresh support \
+                .expect(
+                    "background task must complete promptly even with refresh support \
                      enabled (issue #493 regression: an inline refresh await could hang here)",
-                    )
-                    .expect("background task must not panic");
+                )
+                .expect("background task must not panic");
 
-                let doc = state.get_document(&uri).expect("document should be stored");
-                assert_matches!(
-                    doc.loading_state(),
-                    deps_core::LoadingState::Loaded | deps_core::LoadingState::Failed,
-                    "document loading must reach a terminal state, proving the pipeline ran \
+            let doc = state.get_document(&uri).expect("document should be stored");
+            assert_matches!(
+                doc.loading_state(),
+                deps_core::LoadingState::Loaded | deps_core::LoadingState::Failed,
+                "document loading must reach a terminal state, proving the pipeline ran \
                  past the refresh call sites to commit OSV results and diagnostics: {:?}",
-                    doc.loading_state()
-                );
-            });
+                doc.loading_state()
+            );
         }
 
         /// Issue #1455 batch item 1: a version-only edit must not re-spawn the typosquat
         /// pre-fetch (`typosquat_names_changed` stays `false`), but an edit that adds a
         /// dependency name must.
-        #[test]
-        fn test_handle_document_change_gates_typosquat_prefetch_on_name_change() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_handle_document_change_gates_typosquat_prefetch_on_name_change() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"[dependencies]
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"[dependencies]
 serde = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content,
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                let after_open = state
-                    .typosquat_task_id(&uri)
-                    .await
-                    .expect("open unconditionally spawns and tracks a typosquat pre-fetch");
+            let after_open = state
+                .typosquat_task_id(&uri)
+                .await
+                .expect("open unconditionally spawns and tracks a typosquat pre-fetch");
 
-                // Version-only edit: same dependency set, different version requirement.
-                let version_only_content = r#"[dependencies]
+            // Version-only edit: same dependency set, different version requirement.
+            let version_only_content = r#"[dependencies]
 serde = "1.1"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                handle_document_change(
-                    uri.clone(),
-                    version_only_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("normal-sized change should be accepted")
-                .expect("document is open")
-                .await
-                .expect("background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            handle_document_change(
+                uri.clone(),
+                version_only_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("normal-sized change should be accepted")
+            .expect("document is open")
+            .await
+            .expect("background task must not panic");
 
-                assert_eq!(
-                    state.typosquat_task_id(&uri).await,
-                    Some(after_open),
-                    "a version-only edit must not re-spawn the typosquat pre-fetch"
-                );
+            assert_eq!(
+                state.typosquat_task_id(&uri).await,
+                Some(after_open),
+                "a version-only edit must not re-spawn the typosquat pre-fetch"
+            );
 
-                // Name-changed edit: adds a new dependency.
-                let name_added_content = r#"[dependencies]
+            // Name-changed edit: adds a new dependency.
+            let name_added_content = r#"[dependencies]
 serde = "1.1"
 tokio = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                handle_document_change(
-                    uri.clone(),
-                    name_added_content,
-                    Some(3),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("normal-sized change should be accepted")
-                .expect("document is open")
-                .await
-                .expect("background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            handle_document_change(
+                uri.clone(),
+                name_added_content,
+                Some(3),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("normal-sized change should be accepted")
+            .expect("document is open")
+            .await
+            .expect("background task must not panic");
 
-                assert_ne!(
-                    state.typosquat_task_id(&uri).await,
-                    Some(after_open),
-                    "an edit that adds a dependency name must re-spawn the typosquat pre-fetch"
-                );
-            });
+            assert_ne!(
+                state.typosquat_task_id(&uri).await,
+                Some(after_open),
+                "an edit that adds a dependency name must re-spawn the typosquat pre-fetch"
+            );
         }
 
         /// Issue #1462: a source-type switch (git -> registry) with the declared name
         /// unchanged must still re-spawn the typosquat pre-fetch — the name-only gate
         /// this closes would otherwise never check a dependency that becomes newly
         /// eligible for the deps.dev typosquat signal.
-        #[test]
-        fn test_handle_document_change_gates_typosquat_prefetch_on_source_eligibility_change() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_handle_document_change_gates_typosquat_prefetch_on_source_eligibility_change()
+        {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"[dependencies]
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"[dependencies]
 serde = { git = "https://github.com/serde-rs/serde" }
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content,
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                let after_open = state
-                    .typosquat_task_id(&uri)
-                    .await
-                    .expect("open unconditionally spawns and tracks a typosquat pre-fetch");
+            let after_open = state
+                .typosquat_task_id(&uri)
+                .await
+                .expect("open unconditionally spawns and tracks a typosquat pre-fetch");
 
-                // Source-changed edit: same declared name ("serde"), git -> registry source.
-                let source_changed_content = r#"[dependencies]
+            // Source-changed edit: same declared name ("serde"), git -> registry source.
+            let source_changed_content = r#"[dependencies]
 serde = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                handle_document_change(
-                    uri.clone(),
-                    source_changed_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("normal-sized change should be accepted")
-                .expect("document is open")
-                .await
-                .expect("background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            handle_document_change(
+                uri.clone(),
+                source_changed_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("normal-sized change should be accepted")
+            .expect("document is open")
+            .await
+            .expect("background task must not panic");
 
-                assert_ne!(
-                    state.typosquat_task_id(&uri).await,
-                    Some(after_open),
-                    "a git -> registry source switch with an unchanged name must re-spawn the \
+            assert_ne!(
+                state.typosquat_task_id(&uri).await,
+                Some(after_open),
+                "a git -> registry source switch with an unchanged name must re-spawn the \
                  typosquat pre-fetch"
-                );
-            });
+            );
         }
 
         /// Issue #1455 critic S1(b): a name added by an edit whose own change task is
@@ -5251,98 +5155,96 @@ serde = "1.0"
         /// edit's own `DependencyDiff` shows no name change (only the earlier edit's diff
         /// did), so this only passes if the gate compares against the persisted
         /// `PackageSignals::typosquat_checked_names`, not the superseding edit's local diff.
-        #[test]
-        fn test_name_added_by_aborted_predecessor_edit_is_still_checked_by_successor() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_name_added_by_aborted_predecessor_edit_is_still_checked_by_successor() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"[dependencies]
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"[dependencies]
 serde = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content,
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                let after_open = state
-                    .typosquat_task_id(&uri)
-                    .await
-                    .expect("open unconditionally spawns and tracks a typosquat pre-fetch");
+            let after_open = state
+                .typosquat_task_id(&uri)
+                .await
+                .expect("open unconditionally spawns and tracks a typosquat pre-fetch");
 
-                // Edit N: adds `tokio`. Installed via `spawn_background_task` (mirroring
-                // `server.rs`'s real `did_change` orchestration) so the next edit can actually
-                // abort it mid-debounce, exactly like a real editor keystroke burst.
-                let name_added_content = r#"[dependencies]
+            // Edit N: adds `tokio`. Installed via `spawn_background_task` (mirroring
+            // `server.rs`'s real `did_change` orchestration) so the next edit can actually
+            // abort it mid-debounce, exactly like a real editor keystroke burst.
+            let name_added_content = r#"[dependencies]
 serde = "1.0"
 tokio = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                let task_n = handle_document_change(
-                    uri.clone(),
-                    name_added_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("normal-sized change should be accepted")
-                .expect("document is open");
-                state.spawn_background_task(uri.clone(), task_n).await;
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            let task_n = handle_document_change(
+                uri.clone(),
+                name_added_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("normal-sized change should be accepted")
+            .expect("document is open");
+            state.spawn_background_task(uri.clone(), task_n).await;
 
-                // Edit N+1 arrives before N's `DID_CHANGE_DEBOUNCE` (100ms) elapses: version-only
-                // relative to N's already-committed (serde+tokio) state. Installing it aborts N
-                // before N ever reaches its own typosquat pre-fetch spawn.
-                let version_only_content = r#"[dependencies]
+            // Edit N+1 arrives before N's `DID_CHANGE_DEBOUNCE` (100ms) elapses: version-only
+            // relative to N's already-committed (serde+tokio) state. Installing it aborts N
+            // before N ever reaches its own typosquat pre-fetch spawn.
+            let version_only_content = r#"[dependencies]
 serde = "1.1"
 tokio = "1.0"
 "#
-                .to_string();
-                let (client, config) = create_test_client_and_config();
-                let task_n_plus_1 = handle_document_change(
-                    uri.clone(),
-                    version_only_content,
-                    Some(3),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("normal-sized change should be accepted")
-                .expect("document is open");
-                state
-                    .spawn_background_task(uri.clone(), task_n_plus_1)
-                    .await;
+            .to_string();
+            let (client, config) = create_test_client_and_config();
+            let task_n_plus_1 = handle_document_change(
+                uri.clone(),
+                version_only_content,
+                Some(3),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("normal-sized change should be accepted")
+            .expect("document is open");
+            state
+                .spawn_background_task(uri.clone(), task_n_plus_1)
+                .await;
 
-                // Poll for N+1's own background task to finish and (per the fix) still spawn a
-                // typosquat pre-fetch, since `tokio` was never actually checked yet.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                loop {
-                    if state.typosquat_task_id(&uri).await != Some(after_open) {
-                        break;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "timed out waiting for the successor edit to spawn a typosquat pre-fetch \
-                     for the name its aborted predecessor added"
-                    );
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+            // Poll for N+1's own background task to finish and (per the fix) still spawn a
+            // typosquat pre-fetch, since `tokio` was never actually checked yet.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if state.typosquat_task_id(&uri).await != Some(after_open) {
+                    break;
                 }
-            });
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for the successor edit to spawn a typosquat pre-fetch \
+                     for the name its aborted predecessor added"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
 
         /// Regression guard for issue #1395's bidirectional-generation-race finding
@@ -5353,88 +5255,86 @@ tokio = "1.0"
         /// concurrently in-flight OSV scan for this same document from an unrelated
         /// source (e.g. `server::handle_lockfile_change`'s own rescan) with nothing of
         /// this edit's own to produce a fresh replacement commit.
-        #[test]
-        fn test_dependency_unrelated_edit_does_not_bump_resolved_generation() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-                use tempfile::TempDir;
+        #[tokio::test]
+        async fn test_dependency_unrelated_edit_does_not_bump_resolved_generation() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+            use tempfile::TempDir;
 
-                let temp_dir = TempDir::new().unwrap();
-                std::fs::write(
-                    temp_dir.path().join("Cargo.lock"),
-                    "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
+            let temp_dir = TempDir::new().unwrap();
+            std::fs::write(
+                temp_dir.path().join("Cargo.lock"),
+                "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
                  [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
                  source = \"git+https://github.com/example/alpha-dep\
                  #abcdef1234567890abcdef1234567890abcdef12\"\n",
-                )
-                .unwrap();
-                let manifest_dir = temp_dir.path().join("crate");
-                std::fs::create_dir(&manifest_dir).unwrap();
-                let manifest_path = manifest_dir.join("Cargo.toml");
-                let original_content =
+            )
+            .unwrap();
+            let manifest_dir = temp_dir.path().join("crate");
+            std::fs::create_dir(&manifest_dir).unwrap();
+            let manifest_path = manifest_dir.join("Cargo.toml");
+            let original_content =
                 "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
                     .to_string();
-                std::fs::write(&manifest_path, &original_content).unwrap();
-                let uri = Uri::from_file_path(&manifest_path).unwrap();
+            std::fs::write(&manifest_path, &original_content).unwrap();
+            let uri = Uri::from_file_path(&manifest_path).unwrap();
 
-                let state = Arc::new(ServerState::new());
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content.clone(),
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content.clone(),
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                let generation_before = state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .resolved_versions_generation;
-                assert!(
-                    !generation_before.is_initial(),
-                    "the open path is expected to have resolved (and bumped once) from the real \
+            let generation_before = state
+                .get_document(&uri)
+                .unwrap()
+                .signals
+                .resolved_versions_generation;
+            assert!(
+                !generation_before.is_initial(),
+                "the open path is expected to have resolved (and bumped once) from the real \
                  lock file on disk"
-                );
+            );
 
-                // Comment-only edit — touches no dependency, so `needs_osv_rescan` is false.
-                let edited_content = format!("{original_content}# a comment\n");
-                let (client, config) = create_test_client_and_config();
-                let task = handle_document_change(
-                    uri.clone(),
-                    edited_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
+            // Comment-only edit — touches no dependency, so `needs_osv_rescan` is false.
+            let edited_content = format!("{original_content}# a comment\n");
+            let (client, config) = create_test_client_and_config();
+            let task = handle_document_change(
+                uri.clone(),
+                edited_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("comment-only edit should be accepted")
+            .expect("document is open");
+
+            tokio::time::timeout(Duration::from_secs(10), task)
                 .await
-                .expect("comment-only edit should be accepted")
-                .expect("document is open");
+                .expect("background task must complete promptly")
+                .expect("background task must not panic");
 
-                tokio::time::timeout(Duration::from_secs(10), task)
-                    .await
-                    .expect("background task must complete promptly")
-                    .expect("background task must not panic");
-
-                let generation_after = state
-                    .get_document(&uri)
-                    .unwrap()
-                    .signals
-                    .resolved_versions_generation;
-                assert_eq!(
-                    generation_after, generation_before,
-                    "a debounced edit that changes no dependency must not bump \
+            let generation_after = state
+                .get_document(&uri)
+                .unwrap()
+                .signals
+                .resolved_versions_generation;
+            assert_eq!(
+                generation_after, generation_before,
+                "a debounced edit that changes no dependency must not bump \
                  resolved_versions_generation, even though the lock-file reload it also \
                  performs is non-empty"
-                );
-            });
+            );
         }
 
         /// Regression guard for issue #1399 (`run_document_change_task`'s `lifecycle.rs:909`
@@ -5443,131 +5343,129 @@ tokio = "1.0"
         /// `resolved_versions_generation` and trigger an OSV rescan when the lock file
         /// moved a resolved version underneath it in the meantime, mirroring
         /// `server::handle_lockfile_change`'s own `resolved_versions_changed` check.
-        #[test]
-        fn test_lock_file_change_under_unrelated_edit_bumps_resolved_generation() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-                use tempfile::TempDir;
+        #[tokio::test]
+        async fn test_lock_file_change_under_unrelated_edit_bumps_resolved_generation() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+            use tempfile::TempDir;
 
-                let temp_dir = TempDir::new().unwrap();
-                let lock_path = temp_dir.path().join("Cargo.lock");
-                std::fs::write(
-                    &lock_path,
-                    "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
+            let temp_dir = TempDir::new().unwrap();
+            let lock_path = temp_dir.path().join("Cargo.lock");
+            std::fs::write(
+                &lock_path,
+                "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
                  [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
                  source = \"git+https://github.com/example/alpha-dep\
                  #abcdef1234567890abcdef1234567890abcdef12\"\n",
-                )
-                .unwrap();
-                let manifest_dir = temp_dir.path().join("crate");
-                std::fs::create_dir(&manifest_dir).unwrap();
-                let manifest_path = manifest_dir.join("Cargo.toml");
-                let original_content =
+            )
+            .unwrap();
+            let manifest_dir = temp_dir.path().join("crate");
+            std::fs::create_dir(&manifest_dir).unwrap();
+            let manifest_path = manifest_dir.join("Cargo.toml");
+            let original_content =
                 "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
                     .to_string();
-                std::fs::write(&manifest_path, &original_content).unwrap();
-                let uri = Uri::from_file_path(&manifest_path).unwrap();
+            std::fs::write(&manifest_path, &original_content).unwrap();
+            let uri = Uri::from_file_path(&manifest_path).unwrap();
 
-                let state = Arc::new(ServerState::new());
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content.clone(),
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content.clone(),
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                let generation_before = state
+            let generation_before = state
+                .get_document(&uri)
+                .unwrap()
+                .signals
+                .resolved_versions_generation;
+            assert!(
+                !generation_before.is_initial(),
+                "the open path is expected to have resolved (and bumped once) from the real \
+                 lock file on disk"
+            );
+            assert_eq!(
+                state
                     .get_document(&uri)
                     .unwrap()
                     .signals
-                    .resolved_versions_generation;
-                assert!(
-                    !generation_before.is_initial(),
-                    "the open path is expected to have resolved (and bumped once) from the real \
-                 lock file on disk"
-                );
-                assert_eq!(
-                    state
-                        .get_document(&uri)
-                        .unwrap()
-                        .signals
-                        .resolved_versions
-                        .get(&NormalizedName::for_test("alpha-dep")),
-                    Some(&ConcreteVersion::new("0.1.0")),
-                    "sanity check: the open path must have resolved the original locked version"
-                );
+                    .resolved_versions
+                    .get(&NormalizedName::for_test("alpha-dep")),
+                Some(&ConcreteVersion::new("0.1.0")),
+                "sanity check: the open path must have resolved the original locked version"
+            );
 
-                // Rewrite the lock file to a different resolved version for the same
-                // git-sourced dependency — critic M3: the lockfile cache is mtime-validated
-                // with a `<=` comparison (`deps_core::lockfile::LockFileCache::get_or_parse`),
-                // so the mtime must be forced strictly forward, or this rewrite can land as an
-                // undetected cache hit on a coarse-mtime filesystem and make this test flaky.
-                std::fs::write(
-                    &lock_path,
-                    "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
+            // Rewrite the lock file to a different resolved version for the same
+            // git-sourced dependency — critic M3: the lockfile cache is mtime-validated
+            // with a `<=` comparison (`deps_core::lockfile::LockFileCache::get_or_parse`),
+            // so the mtime must be forced strictly forward, or this rewrite can land as an
+            // undetected cache hit on a coarse-mtime filesystem and make this test flaky.
+            std::fs::write(
+                &lock_path,
+                "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
                  [[package]]\nname = \"alpha-dep\"\nversion = \"0.2.0\"\n\
                  source = \"git+https://github.com/example/alpha-dep\
                  #abcdef1234567890abcdef1234567890abcdef12\"\n",
-                )
+            )
+            .unwrap();
+            // `write(true)`, not a read-only `File::open`: on Windows, `set_modified` calls
+            // `SetFileTime`, which needs `FILE_WRITE_ATTRIBUTES` access — a plain
+            // `GENERIC_READ` handle is denied that with `ERROR_ACCESS_DENIED` (Unix's
+            // `futimens` has no such requirement, so this only surfaces on Windows CI).
+            let lock_file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
                 .unwrap();
-                // `write(true)`, not a read-only `File::open`: on Windows, `set_modified` calls
-                // `SetFileTime`, which needs `FILE_WRITE_ATTRIBUTES` access — a plain
-                // `GENERIC_READ` handle is denied that with `ERROR_ACCESS_DENIED` (Unix's
-                // `futimens` has no such requirement, so this only surfaces on Windows CI).
-                let lock_file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&lock_path)
-                    .unwrap();
-                let new_mtime =
-                    lock_file.metadata().unwrap().modified().unwrap() + Duration::from_secs(2);
-                lock_file.set_modified(new_mtime).unwrap();
-                drop(lock_file);
+            let new_mtime =
+                lock_file.metadata().unwrap().modified().unwrap() + Duration::from_secs(2);
+            lock_file.set_modified(new_mtime).unwrap();
+            drop(lock_file);
 
-                // Comment-only edit — touches no dependency, so `needs_osv_rescan` (the
-                // diff-level flag `run_document_change_task` receives) is false; any rescan
-                // must instead come from the lock-file drift the fixed code now also detects.
-                let edited_content = format!("{original_content}# a comment\n");
-                let (client, config) = create_test_client_and_config();
-                let task = handle_document_change(
-                    uri.clone(),
-                    edited_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
+            // Comment-only edit — touches no dependency, so `needs_osv_rescan` (the
+            // diff-level flag `run_document_change_task` receives) is false; any rescan
+            // must instead come from the lock-file drift the fixed code now also detects.
+            let edited_content = format!("{original_content}# a comment\n");
+            let (client, config) = create_test_client_and_config();
+            let task = handle_document_change(
+                uri.clone(),
+                edited_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("comment-only edit should be accepted")
+            .expect("document is open");
+
+            tokio::time::timeout(Duration::from_secs(10), task)
                 .await
-                .expect("comment-only edit should be accepted")
-                .expect("document is open");
+                .expect("background task must complete promptly")
+                .expect("background task must not panic");
 
-                tokio::time::timeout(Duration::from_secs(10), task)
-                    .await
-                    .expect("background task must complete promptly")
-                    .expect("background task must not panic");
-
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.signals
-                        .resolved_versions
-                        .get(&NormalizedName::for_test("alpha-dep")),
-                    Some(&ConcreteVersion::new("0.2.0")),
-                    "the lock-file rewrite must have been picked up by the debounced edit's own \
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.signals
+                    .resolved_versions
+                    .get(&NormalizedName::for_test("alpha-dep")),
+                Some(&ConcreteVersion::new("0.2.0")),
+                "the lock-file rewrite must have been picked up by the debounced edit's own \
                  reload — otherwise the generation assertion below would be vacuous"
-                );
-                assert_ne!(
-                    doc.signals.resolved_versions_generation, generation_before,
-                    "a debounced edit that changes no dependency itself must still bump \
+            );
+            assert_ne!(
+                doc.signals.resolved_versions_generation, generation_before,
+                "a debounced edit that changes no dependency itself must still bump \
                  resolved_versions_generation when the lock file moved a resolved version \
                  underneath it (issue #1399)"
-                );
-            });
+            );
         }
 
         /// Issue #1407 code-review must-fix: the opposite transition from the test
@@ -5580,122 +5478,120 @@ tokio = "1.0"
         /// *reloaded* map was empty, so `doc.signals.resolved_versions` stayed stuck on the
         /// stale, now-invalid data forever and `resolved_versions_generation` never
         /// bumped.
-        #[test]
-        fn test_lockfile_becoming_empty_bumps_resolved_generation() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-                use tempfile::TempDir;
+        #[tokio::test]
+        async fn test_lockfile_becoming_empty_bumps_resolved_generation() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+            use tempfile::TempDir;
 
-                let temp_dir = TempDir::new().unwrap();
-                let lockfile_path = temp_dir.path().join("Cargo.lock");
-                std::fs::write(
-                    &lockfile_path,
-                    "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
+            let temp_dir = TempDir::new().unwrap();
+            let lockfile_path = temp_dir.path().join("Cargo.lock");
+            std::fs::write(
+                &lockfile_path,
+                "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
                  [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
                  source = \"git+https://github.com/example/alpha-dep\
                  #abcdef1234567890abcdef1234567890abcdef12\"\n",
-                )
-                .unwrap();
-                let manifest_dir = temp_dir.path().join("crate");
-                std::fs::create_dir(&manifest_dir).unwrap();
-                let manifest_path = manifest_dir.join("Cargo.toml");
-                let original_content =
+            )
+            .unwrap();
+            let manifest_dir = temp_dir.path().join("crate");
+            std::fs::create_dir(&manifest_dir).unwrap();
+            let manifest_path = manifest_dir.join("Cargo.toml");
+            let original_content =
                 "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
                     .to_string();
-                std::fs::write(&manifest_path, &original_content).unwrap();
-                let uri = Uri::from_file_path(&manifest_path).unwrap();
+            std::fs::write(&manifest_path, &original_content).unwrap();
+            let uri = Uri::from_file_path(&manifest_path).unwrap();
 
-                let state = Arc::new(ServerState::new());
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content.clone(),
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content.clone(),
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
 
-                // `with_document` (not `get_document`) so the `DashMap` shard-lock guard is
-                // released immediately, before the `.await`s below (`clippy::await_holding_invalid_type`).
-                let (generation_before, resolved_non_empty_after_open) = state
-                    .with_document(&uri, |doc| {
-                        (
-                            doc.signals.resolved_versions_generation,
-                            !doc.signals.resolved_versions.is_empty(),
-                        )
-                    })
-                    .unwrap();
-                assert!(
-                    resolved_non_empty_after_open,
-                    "the open path is expected to have resolved from the real lock file on disk"
-                );
-
-                // The lock file loses its only entry — same shape of change a `cargo clean`
-                // or a VCS checkout mid-edit produces.
-                std::fs::write(
-                    &lockfile_path,
-                    "# This file is automatically @generated by Cargo.\nversion = 3\n",
-                )
+            // `with_document` (not `get_document`) so the `DashMap` shard-lock guard is
+            // released immediately, before the `.await`s below (`clippy::await_holding_invalid_type`).
+            let (generation_before, resolved_non_empty_after_open) = state
+                .with_document(&uri, |doc| {
+                    (
+                        doc.signals.resolved_versions_generation,
+                        !doc.signals.resolved_versions.is_empty(),
+                    )
+                })
                 .unwrap();
-                // Ensure a distinguishable mtime on filesystems with coarse timestamp
-                // resolution (issue #1407 M3, matches `server.rs`'s
-                // `test_watched_config_change_reparses_open_document_with_catalog_dependency`
-                // and `mtime_cache::tests::forward_mtime_bump_invalidates`) — without this,
-                // the lock-file cache can serve the stale, pre-rewrite entry on a coarse
-                // filesystem, making this test flake instead of reliably re-reading.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&lockfile_path)
-                    .unwrap()
-                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
-                    .unwrap();
+            assert!(
+                resolved_non_empty_after_open,
+                "the open path is expected to have resolved from the real lock file on disk"
+            );
 
-                // Comment-only edit — touches no dependency, so `diff_needs_rescan` is
-                // false; only the lock-file-emptying transition itself can trigger a bump.
-                let edited_content = format!("{original_content}# a comment\n");
-                let (client, config) = create_test_client_and_config();
-                let task = handle_document_change(
-                    uri.clone(),
-                    edited_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
+            // The lock file loses its only entry — same shape of change a `cargo clean`
+            // or a VCS checkout mid-edit produces.
+            std::fs::write(
+                &lockfile_path,
+                "# This file is automatically @generated by Cargo.\nversion = 3\n",
+            )
+            .unwrap();
+            // Ensure a distinguishable mtime on filesystems with coarse timestamp
+            // resolution (issue #1407 M3, matches `server.rs`'s
+            // `test_watched_config_change_reparses_open_document_with_catalog_dependency`
+            // and `mtime_cache::tests::forward_mtime_bump_invalidates`) — without this,
+            // the lock-file cache can serve the stale, pre-rewrite entry on a coarse
+            // filesystem, making this test flake instead of reliably re-reading.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lockfile_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+                .unwrap();
+
+            // Comment-only edit — touches no dependency, so `diff_needs_rescan` is
+            // false; only the lock-file-emptying transition itself can trigger a bump.
+            let edited_content = format!("{original_content}# a comment\n");
+            let (client, config) = create_test_client_and_config();
+            let task = handle_document_change(
+                uri.clone(),
+                edited_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("comment-only edit should be accepted")
+            .expect("document is open");
+
+            tokio::time::timeout(Duration::from_secs(10), task)
                 .await
-                .expect("comment-only edit should be accepted")
-                .expect("document is open");
+                .expect("background task must complete promptly")
+                .expect("background task must not panic");
 
-                tokio::time::timeout(Duration::from_secs(10), task)
-                    .await
-                    .expect("background task must complete promptly")
-                    .expect("background task must not panic");
-
-                let (resolved_empty_after_edit, generation_after_edit) = state
-                    .with_document(&uri, |doc| {
-                        (
-                            doc.signals.resolved_versions.is_empty(),
-                            doc.signals.resolved_versions_generation,
-                        )
-                    })
-                    .unwrap();
-                assert!(
-                    resolved_empty_after_edit,
-                    "resolved_versions must reflect the now-empty lock file, not stay stuck \
+            let (resolved_empty_after_edit, generation_after_edit) = state
+                .with_document(&uri, |doc| {
+                    (
+                        doc.signals.resolved_versions.is_empty(),
+                        doc.signals.resolved_versions_generation,
+                    )
+                })
+                .unwrap();
+            assert!(
+                resolved_empty_after_edit,
+                "resolved_versions must reflect the now-empty lock file, not stay stuck \
                  on the stale pre-deletion data"
-                );
-                assert_ne!(
-                    generation_after_edit, generation_before,
-                    "a lock file transitioning from resolved to empty must bump \
+            );
+            assert_ne!(
+                generation_after_edit, generation_before,
+                "a lock file transitioning from resolved to empty must bump \
                  resolved_versions_generation, even for a comment-only edit with no \
                  manifest-text diff of its own (issue #1407 code-review must-fix)"
-                );
-            });
+            );
         }
 
         /// Issue #1407 E1 (regression caught in critic's fourth pass): the must-fix
@@ -5706,117 +5602,115 @@ tokio = "1.0"
         /// an edge case. Mirrors `server::handle_lockfile_change`'s own
         /// `test_handle_lockfile_change_skips_osv_rescan_on_lockfile_reload_error`
         /// (issue #1395 M1) for the edit path.
-        #[test]
-        fn test_lockfile_parse_error_does_not_bump_resolved_generation() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-                use tempfile::TempDir;
+        #[tokio::test]
+        async fn test_lockfile_parse_error_does_not_bump_resolved_generation() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+            use tempfile::TempDir;
 
-                let temp_dir = TempDir::new().unwrap();
-                let lockfile_path = temp_dir.path().join("Cargo.lock");
-                std::fs::write(
-                    &lockfile_path,
-                    "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
+            let temp_dir = TempDir::new().unwrap();
+            let lockfile_path = temp_dir.path().join("Cargo.lock");
+            std::fs::write(
+                &lockfile_path,
+                "# This file is automatically @generated by Cargo.\nversion = 3\n\n\
                  [[package]]\nname = \"alpha-dep\"\nversion = \"0.1.0\"\n\
                  source = \"git+https://github.com/example/alpha-dep\
                  #abcdef1234567890abcdef1234567890abcdef12\"\n",
-                )
-                .unwrap();
-                let manifest_dir = temp_dir.path().join("crate");
-                std::fs::create_dir(&manifest_dir).unwrap();
-                let manifest_path = manifest_dir.join("Cargo.toml");
-                let original_content =
+            )
+            .unwrap();
+            let manifest_dir = temp_dir.path().join("crate");
+            std::fs::create_dir(&manifest_dir).unwrap();
+            let manifest_path = manifest_dir.join("Cargo.toml");
+            let original_content =
                 "[dependencies]\nalpha-dep = { git = \"https://github.com/example/alpha-dep\" }\n"
                     .to_string();
-                std::fs::write(&manifest_path, &original_content).unwrap();
-                let uri = Uri::from_file_path(&manifest_path).unwrap();
+            std::fs::write(&manifest_path, &original_content).unwrap();
+            let uri = Uri::from_file_path(&manifest_path).unwrap();
 
-                let state = Arc::new(ServerState::new());
-                let (client, config) = create_test_client_and_config();
-                open_document_task(
-                    uri.clone(),
-                    original_content.clone(),
-                    Some(1),
-                    state.clone(),
-                    client,
-                    config,
-                )
+            let state = Arc::new(ServerState::new());
+            let (client, config) = create_test_client_and_config();
+            open_document_task(
+                uri.clone(),
+                original_content.clone(),
+                Some(1),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("initial open should succeed")
+            .await
+            .expect("initial open's background task must not panic");
+
+            let (generation_before, resolved_versions_before) = state
+                .with_document(&uri, |doc| {
+                    (
+                        doc.signals.resolved_versions_generation,
+                        doc.signals.resolved_versions.clone(),
+                    )
+                })
+                .unwrap();
+            assert!(
+                !resolved_versions_before.is_empty(),
+                "the open path is expected to have resolved from the real lock file on disk"
+            );
+
+            // Present (so the reload finds it) but malformed, so the reload fails to
+            // parse — not the same as the lock file being genuinely absent/empty.
+            std::fs::write(&lockfile_path, "not valid toml [[[\n").unwrap();
+            // Ensure a distinguishable mtime on filesystems with coarse timestamp
+            // resolution (issue #1407 M3) — without this, the lock-file cache can
+            // serve the stale, pre-rewrite entry on a coarse filesystem, making this
+            // parse-error assertion pass vacuously (the reload never actually re-reads
+            // the malformed content).
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lockfile_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+                .unwrap();
+
+            // Comment-only edit — touches no dependency, so `diff_needs_rescan` is
+            // false; only the (incorrectly-treated-as-a-transition) parse failure could
+            // trigger a bump if this guard were missing.
+            let edited_content = format!("{original_content}# a comment\n");
+            let (client, config) = create_test_client_and_config();
+            let task = handle_document_change(
+                uri.clone(),
+                edited_content,
+                Some(2),
+                state.clone(),
+                client,
+                config,
+            )
+            .await
+            .expect("comment-only edit should be accepted")
+            .expect("document is open");
+
+            tokio::time::timeout(Duration::from_secs(10), task)
                 .await
-                .expect("initial open should succeed")
-                .await
-                .expect("initial open's background task must not panic");
+                .expect("background task must complete promptly")
+                .expect("background task must not panic");
 
-                let (generation_before, resolved_versions_before) = state
-                    .with_document(&uri, |doc| {
-                        (
-                            doc.signals.resolved_versions_generation,
-                            doc.signals.resolved_versions.clone(),
-                        )
-                    })
-                    .unwrap();
-                assert!(
-                    !resolved_versions_before.is_empty(),
-                    "the open path is expected to have resolved from the real lock file on disk"
-                );
-
-                // Present (so the reload finds it) but malformed, so the reload fails to
-                // parse — not the same as the lock file being genuinely absent/empty.
-                std::fs::write(&lockfile_path, "not valid toml [[[\n").unwrap();
-                // Ensure a distinguishable mtime on filesystems with coarse timestamp
-                // resolution (issue #1407 M3) — without this, the lock-file cache can
-                // serve the stale, pre-rewrite entry on a coarse filesystem, making this
-                // parse-error assertion pass vacuously (the reload never actually re-reads
-                // the malformed content).
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&lockfile_path)
-                    .unwrap()
-                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
-                    .unwrap();
-
-                // Comment-only edit — touches no dependency, so `diff_needs_rescan` is
-                // false; only the (incorrectly-treated-as-a-transition) parse failure could
-                // trigger a bump if this guard were missing.
-                let edited_content = format!("{original_content}# a comment\n");
-                let (client, config) = create_test_client_and_config();
-                let task = handle_document_change(
-                    uri.clone(),
-                    edited_content,
-                    Some(2),
-                    state.clone(),
-                    client,
-                    config,
-                )
-                .await
-                .expect("comment-only edit should be accepted")
-                .expect("document is open");
-
-                tokio::time::timeout(Duration::from_secs(10), task)
-                    .await
-                    .expect("background task must complete promptly")
-                    .expect("background task must not panic");
-
-                let (resolved_versions_after, generation_after) = state
-                    .with_document(&uri, |doc| {
-                        (
-                            doc.signals.resolved_versions.clone(),
-                            doc.signals.resolved_versions_generation,
-                        )
-                    })
-                    .unwrap();
-                assert_eq!(
-                    resolved_versions_after, resolved_versions_before,
-                    "a lock-file parse error must not clobber the known-good resolved \
+            let (resolved_versions_after, generation_after) = state
+                .with_document(&uri, |doc| {
+                    (
+                        doc.signals.resolved_versions.clone(),
+                        doc.signals.resolved_versions_generation,
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                resolved_versions_after, resolved_versions_before,
+                "a lock-file parse error must not clobber the known-good resolved \
                  versions already in memory (issue #1407 E1)"
-                );
-                assert_eq!(
-                    generation_after, generation_before,
-                    "a lock-file parse error must not bump resolved_versions_generation — \
+            );
+            assert_eq!(
+                generation_after, generation_before,
+                "a lock-file parse error must not bump resolved_versions_generation — \
                  a bump here, paired with no rescan of this call's own, would invalidate \
                  an unrelated in-flight scan's staleness guard with nothing to \
                  re-trigger a fresh commit (issue #1407 E1, mirroring #1395 M1)"
-                );
-            });
+            );
         }
     }
 
@@ -5889,80 +5783,72 @@ tokio = "1.0"
             parse_and_commit(state, uri, ecosystem, content).await.0
         }
 
-        #[test]
-        fn deleting_one_spelling_keeps_the_survivor_and_refetches_it() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, ecosystem) =
-                    open_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
+        #[tokio::test]
+        async fn deleting_one_spelling_keeps_the_survivor_and_refetches_it() {
+            let (state, uri, ecosystem) =
+                open_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
 
-                let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
+            let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
 
-                assert!(diff.added.is_empty());
-                assert!(diff.removed.is_empty(), "the package is still declared");
-                assert_eq!(diff.version_changed, vec![django()]);
-                assert!(diff.needs_osv_rescan());
-                assert!(diff.needs_fetch());
+            assert!(diff.added.is_empty());
+            assert!(diff.removed.is_empty(), "the package is still declared");
+            assert_eq!(diff.version_changed, vec![django()]);
+            assert!(diff.needs_osv_rescan());
+            assert!(diff.needs_fetch());
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(doc.signals.cached_versions.contains_key(&django()));
-                assert!(doc.signals.resolved_versions.contains_key(&django()));
-                assert!(
-                    doc.signals
-                        .vulnerabilities
-                        .contains_key(&vuln_key("django"))
-                );
-                assert!(doc.signals.outcomes.yanked(&django()).is_none());
-                assert!(doc.signals.outcomes.fetch_failure(&django()).is_none());
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert!(doc.signals.cached_versions.contains_key(&django()));
+            assert!(doc.signals.resolved_versions.contains_key(&django()));
+            assert!(
+                doc.signals
+                    .vulnerabilities
+                    .contains_key(&vuln_key("django"))
+            );
+            assert!(doc.signals.outcomes.yanked(&django()).is_none());
+            assert!(doc.signals.outcomes.fetch_failure(&django()).is_none());
         }
 
-        #[test]
-        fn renaming_the_spelling_is_a_no_op() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, ecosystem) = open_seeded(&manifest(&[("Django", "==4.1")])).await;
+        #[tokio::test]
+        async fn renaming_the_spelling_is_a_no_op() {
+            let (state, uri, ecosystem) = open_seeded(&manifest(&[("Django", "==4.1")])).await;
 
-                let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
+            let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
 
-                assert!(diff.added.is_empty());
-                assert!(diff.removed.is_empty());
-                assert!(diff.version_changed.is_empty());
-                assert!(!diff.needs_osv_rescan());
+            assert!(diff.added.is_empty());
+            assert!(diff.removed.is_empty());
+            assert!(diff.version_changed.is_empty());
+            assert!(!diff.needs_osv_rescan());
 
-                let doc = state.get_document(&uri).unwrap();
-                assert!(doc.signals.cached_versions.contains_key(&django()));
-                assert!(doc.signals.outcomes.yanked(&django()).is_some());
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert!(doc.signals.cached_versions.contains_key(&django()));
+            assert!(doc.signals.outcomes.yanked(&django()).is_some());
         }
 
-        #[test]
-        fn removing_every_spelling_prunes_plain_and_version_qualified_keys() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, ecosystem) =
-                    open_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
+        #[tokio::test]
+        async fn removing_every_spelling_prunes_plain_and_version_qualified_keys() {
+            let (state, uri, ecosystem) =
+                open_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
 
-                let diff = edit(&state, &uri, &ecosystem, &manifest(&[])).await;
+            let diff = edit(&state, &uri, &ecosystem, &manifest(&[])).await;
 
-                assert_eq!(diff.removed.as_slice(), [django()]);
-                let doc = state.get_document(&uri).unwrap();
-                assert!(doc.signals.cached_versions.is_empty());
-                assert!(doc.signals.resolved_versions.is_empty());
-                assert!(doc.signals.vulnerabilities.is_empty());
-                assert!(doc.signals.outcomes.yanked(&django()).is_none());
-            });
+            assert_eq!(diff.removed.as_slice(), [django()]);
+            let doc = state.get_document(&uri).unwrap();
+            assert!(doc.signals.cached_versions.is_empty());
+            assert!(doc.signals.resolved_versions.is_empty());
+            assert!(doc.signals.vulnerabilities.is_empty());
+            assert!(doc.signals.outcomes.yanked(&django()).is_none());
         }
 
-        #[test]
-        fn renaming_with_a_version_change_clears_stale_outcomes() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri, ecosystem) = open_seeded(&manifest(&[("Django", "==4.0")])).await;
+        #[tokio::test]
+        async fn renaming_with_a_version_change_clears_stale_outcomes() {
+            let (state, uri, ecosystem) = open_seeded(&manifest(&[("Django", "==4.0")])).await;
 
-                let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
+            let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
 
-                assert_eq!(diff.version_changed, vec![django()]);
-                let doc = state.get_document(&uri).unwrap();
-                assert!(doc.signals.outcomes.yanked(&django()).is_none());
-                assert!(doc.signals.outcomes.fetch_failure(&django()).is_none());
-            });
+            assert_eq!(diff.version_changed, vec![django()]);
+            let doc = state.get_document(&uri).unwrap();
+            assert!(doc.signals.outcomes.yanked(&django()).is_none());
+            assert!(doc.signals.outcomes.fetch_failure(&django()).is_none());
         }
     }
 
@@ -5977,152 +5863,146 @@ tokio = "1.0"
             assert!(state.ecosystem_registry.for_uri(&npm_uri).is_some());
         }
 
-        #[test]
-        fn test_document_parsing() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r#"{"dependencies": {"express": "^4.18.0"}}"#;
+        #[tokio::test]
+        async fn test_document_parsing() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r#"{"dependencies": {"express": "^4.18.0"}}"#;
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("npm ecosystem not found");
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("npm ecosystem not found");
 
-                let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
-                assert!(parse_result.is_ok());
+            let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
+            assert!(parse_result.is_ok());
 
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Npm,
-                    content.to_string(),
-                    parse_result.unwrap(),
-                );
-                state.update_document(uri.clone(), doc_state);
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Npm,
+                content.to_string(),
+                parse_result.unwrap(),
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.ecosystem, EcosystemId::Npm);
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.ecosystem, EcosystemId::Npm);
         }
 
         /// Impl-critic S1 regression: a version-guarded reparse whose `expected_version` no
         /// longer matches the document's *current* version (a concurrent `did_change` already
         /// landed) must not commit — the older, guarded reparse would otherwise silently
         /// revert the newer edit.
-        #[test]
-        fn test_handle_document_change_guarded_skips_commit_when_version_changed() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_handle_document_change_guarded_skips_commit_when_version_changed() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"{"dependencies": {"express": "^4.18.0"}}"#.to_string();
-                let (client, config) = create_test_client_and_config();
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"{"dependencies": {"express": "^4.18.0"}}"#.to_string();
+            let (client, config) = create_test_client_and_config();
 
-                handle_document_open(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    Arc::clone(&state),
-                    client.clone(),
-                    Arc::clone(&config),
-                )
-                .await
-                .unwrap();
+            handle_document_open(
+                uri.clone(),
+                original_content,
+                Some(1),
+                Arc::clone(&state),
+                client.clone(),
+                Arc::clone(&config),
+            )
+            .await
+            .unwrap();
 
-                // A real, concurrent `did_change` lands and commits version 2 — simulating this
-                // landing while a watched-config-triggered reparse (still snapshotted at version
-                // 1) is in flight.
-                let concurrent_content = r#"{"dependencies": {"express": "^4.19.0"}}"#.to_string();
-                handle_document_change(
-                    uri.clone(),
-                    concurrent_content.clone(),
-                    Some(2),
-                    Arc::clone(&state),
-                    client.clone(),
-                    Arc::clone(&config),
-                )
-                .await
-                .unwrap();
+            // A real, concurrent `did_change` lands and commits version 2 — simulating this
+            // landing while a watched-config-triggered reparse (still snapshotted at version
+            // 1) is in flight.
+            let concurrent_content = r#"{"dependencies": {"express": "^4.19.0"}}"#.to_string();
+            handle_document_change(
+                uri.clone(),
+                concurrent_content.clone(),
+                Some(2),
+                Arc::clone(&state),
+                client.clone(),
+                Arc::clone(&config),
+            )
+            .await
+            .unwrap();
 
-                // The watched-config-triggered reparse now runs, still expecting version 1 (its
-                // stale pre-race snapshot) and carrying content from before the concurrent edit.
-                let stale_content =
-                    r#"{"dependencies": {"express": "^4.18.0", "lodash": "^4.0.0"}}"#.to_string();
-                let task = handle_document_change_guarded(
-                    uri.clone(),
-                    stale_content,
-                    Some(3),
-                    CommitGuard::ExpectVersion(Some(1)),
-                    ParseTrigger::Config,
-                    RefetchPolicy::Diff,
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
-                .await
-                .unwrap();
-                assert!(
-                    task.is_none(),
-                    "a version mismatch must skip the commit and return None, never a sentinel \
+            // The watched-config-triggered reparse now runs, still expecting version 1 (its
+            // stale pre-race snapshot) and carrying content from before the concurrent edit.
+            let stale_content =
+                r#"{"dependencies": {"express": "^4.18.0", "lodash": "^4.0.0"}}"#.to_string();
+            let task = handle_document_change_guarded(
+                uri.clone(),
+                stale_content,
+                Some(3),
+                CommitGuard::ExpectVersion(Some(1)),
+                ParseTrigger::Config,
+                RefetchPolicy::Diff,
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap();
+            assert!(
+                task.is_none(),
+                "a version mismatch must skip the commit and return None, never a sentinel \
                  task (impl-critic S3)"
-                );
+            );
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(
-                    doc.content, concurrent_content,
-                    "a stale guarded reparse must not overwrite content committed after its snapshot"
-                );
-                assert_eq!(doc.version, Some(2));
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(
+                doc.content, concurrent_content,
+                "a stale guarded reparse must not overwrite content committed after its snapshot"
+            );
+            assert_eq!(doc.version, Some(2));
         }
 
         /// The mirror case: `expected_version` still matches the document's current version,
         /// so the guarded reparse must commit normally.
-        #[test]
-        fn test_handle_document_change_guarded_commits_when_version_matches() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
+        #[tokio::test]
+        async fn test_handle_document_change_guarded_commits_when_version_matches() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"{"dependencies": {"express": "^4.18.0"}}"#.to_string();
-                let (client, config) = create_test_client_and_config();
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"{"dependencies": {"express": "^4.18.0"}}"#.to_string();
+            let (client, config) = create_test_client_and_config();
 
-                handle_document_open(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    Arc::clone(&state),
-                    client.clone(),
-                    Arc::clone(&config),
-                )
+            handle_document_open(
+                uri.clone(),
+                original_content,
+                Some(1),
+                Arc::clone(&state),
+                client.clone(),
+                Arc::clone(&config),
+            )
+            .await
+            .unwrap();
+
+            let new_content = r#"{"dependencies": {"express": "^4.19.0"}}"#.to_string();
+            let task = handle_document_change_guarded(
+                uri.clone(),
+                new_content.clone(),
+                Some(1),
+                CommitGuard::ExpectVersion(Some(1)),
+                ParseTrigger::Config,
+                RefetchPolicy::Diff,
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap();
+            task.expect("a matching version must commit and spawn a real task")
                 .await
                 .unwrap();
 
-                let new_content = r#"{"dependencies": {"express": "^4.19.0"}}"#.to_string();
-                let task = handle_document_change_guarded(
-                    uri.clone(),
-                    new_content.clone(),
-                    Some(1),
-                    CommitGuard::ExpectVersion(Some(1)),
-                    ParseTrigger::Config,
-                    RefetchPolicy::Diff,
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
-                .await
-                .unwrap();
-                task.expect("a matching version must commit and spawn a real task")
-                    .await
-                    .unwrap();
-
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.content, new_content);
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.content, new_content);
         }
 
         /// Impl-critic S3 regression: a skipped guarded reparse must never register a
@@ -6131,79 +6011,77 @@ tokio = "1.0"
         /// publish) is already registered for that URI. Unlike the two tests above, this one
         /// exercises the actual task registry (`ServerState::spawn_background_task`), not
         /// just the returned handle directly.
-        #[test]
-        fn test_guarded_reparse_skip_does_not_abort_pre_existing_background_task() {
-            deps_core::test_util::block_on_guarded(async {
-                use crate::test_utils::test_helpers::create_test_client_and_config;
-                use std::sync::atomic::{AtomicBool, Ordering};
+        #[tokio::test]
+        async fn test_guarded_reparse_skip_does_not_abort_pre_existing_background_task() {
+            use crate::test_utils::test_helpers::create_test_client_and_config;
+            use std::sync::atomic::{AtomicBool, Ordering};
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let original_content = r#"{"dependencies": {"express": "^4.18.0"}}"#.to_string();
-                let (client, config) = create_test_client_and_config();
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let original_content = r#"{"dependencies": {"express": "^4.18.0"}}"#.to_string();
+            let (client, config) = create_test_client_and_config();
 
-                handle_document_open(
-                    uri.clone(),
-                    original_content,
-                    Some(1),
-                    Arc::clone(&state),
-                    client.clone(),
-                    Arc::clone(&config),
-                )
-                .await
-                .unwrap();
+            handle_document_open(
+                uri.clone(),
+                original_content,
+                Some(1),
+                Arc::clone(&state),
+                client.clone(),
+                Arc::clone(&config),
+            )
+            .await
+            .unwrap();
 
-                // Stands in for the real background task a concurrent `did_change` would already
-                // have installed by the time a stale, guarded reparse runs.
-                let ran_to_completion = Arc::new(AtomicBool::new(false));
-                let flag = Arc::clone(&ran_to_completion);
-                let pre_existing_task = tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    flag.store(true, Ordering::SeqCst);
-                });
-                state
-                    .spawn_background_task(uri.clone(), pre_existing_task)
-                    .await;
-
-                // A guarded reparse whose expected version no longer matches — must skip. Mirrors
-                // `Backend::handle_watched_config_change`'s exact branching: `spawn_background_task`
-                // is called only on `Some`, never on a skip.
-                let stale_content = r#"{"dependencies": {"express": "^4.19.0"}}"#.to_string();
-                let result = handle_document_change_guarded(
-                    uri.clone(),
-                    stale_content,
-                    Some(2),
-                    CommitGuard::ExpectVersion(Some(999)),
-                    ParseTrigger::Config,
-                    RefetchPolicy::Diff,
-                    Arc::clone(&state),
-                    client,
-                    config,
-                )
-                .await
-                .unwrap();
-                assert!(result.is_none(), "a version mismatch must skip the commit");
-                if let Some(task) = result {
-                    state.spawn_background_task(uri.clone(), task).await;
-                }
-
-                // If the pre-existing task had instead been aborted, it would never reach the
-                // `store(true, ...)` line above. Poll rather than a single fixed sleep: a flat
-                // 200ms margin over the task's own 50ms sleep flaked under CI-runner scheduling
-                // load (#1337) — polling exits as soon as the flag is set while still tolerating
-                // a slow scheduler up to a generous ceiling.
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                while !ran_to_completion.load(Ordering::SeqCst)
-                    && tokio::time::Instant::now() < deadline
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                assert!(
-                    ran_to_completion.load(Ordering::SeqCst),
-                    "the pre-existing background task must not be aborted by a skipped guarded reparse"
-                );
+            // Stands in for the real background task a concurrent `did_change` would already
+            // have installed by the time a stale, guarded reparse runs.
+            let ran_to_completion = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&ran_to_completion);
+            let pre_existing_task = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                flag.store(true, Ordering::SeqCst);
             });
+            state
+                .spawn_background_task(uri.clone(), pre_existing_task)
+                .await;
+
+            // A guarded reparse whose expected version no longer matches — must skip. Mirrors
+            // `Backend::handle_watched_config_change`'s exact branching: `spawn_background_task`
+            // is called only on `Some`, never on a skip.
+            let stale_content = r#"{"dependencies": {"express": "^4.19.0"}}"#.to_string();
+            let result = handle_document_change_guarded(
+                uri.clone(),
+                stale_content,
+                Some(2),
+                CommitGuard::ExpectVersion(Some(999)),
+                ParseTrigger::Config,
+                RefetchPolicy::Diff,
+                Arc::clone(&state),
+                client,
+                config,
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none(), "a version mismatch must skip the commit");
+            if let Some(task) = result {
+                state.spawn_background_task(uri.clone(), task).await;
+            }
+
+            // If the pre-existing task had instead been aborted, it would never reach the
+            // `store(true, ...)` line above. Poll rather than a single fixed sleep: a flat
+            // 200ms margin over the task's own 50ms sleep flaked under CI-runner scheduling
+            // load (#1337) — polling exits as soon as the flag is set while still tolerating
+            // a slow scheduler up to a generous ceiling.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !ran_to_completion.load(Ordering::SeqCst)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                ran_to_completion.load(Ordering::SeqCst),
+                "the pre-existing background task must not be aborted by a skipped guarded reparse"
+            );
         }
     }
 
@@ -6218,37 +6096,35 @@ tokio = "1.0"
             assert!(state.ecosystem_registry.for_uri(&go_uri).is_some());
         }
 
-        #[test]
-        fn test_document_parsing() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/go.mod");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = r"module example.com/mymodule
+        #[tokio::test]
+        async fn test_document_parsing() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/go.mod");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let content = r"module example.com/mymodule
 
 go 1.21
 
 require github.com/gorilla/mux v1.8.0
 ";
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .for_uri(&url)
-                    .expect("go ecosystem not found");
+            let ecosystem = state
+                .ecosystem_registry
+                .for_uri(&url)
+                .expect("go ecosystem not found");
 
-                let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
-                assert!(parse_result.is_ok());
+            let parse_result = Arc::clone(&ecosystem).parse_manifest(content, &url).await;
+            assert!(parse_result.is_ok());
 
-                let doc_state = DocumentState::new_from_parse_result(
-                    EcosystemId::Go,
-                    content.to_string(),
-                    parse_result.unwrap(),
-                );
-                state.update_document(uri.clone(), doc_state);
+            let doc_state = DocumentState::new_from_parse_result(
+                EcosystemId::Go,
+                content.to_string(),
+                parse_result.unwrap(),
+            );
+            state.update_document(uri.clone(), doc_state);
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_eq!(doc.ecosystem, EcosystemId::Go);
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_eq!(doc.ecosystem, EcosystemId::Go);
         }
 
         /// Regression test for critique S1 (`.local/handoff/2026-08-23T20-55-32-critic.md`):
@@ -6259,26 +6135,20 @@ require github.com/gorilla/mux v1.8.0
         /// `cached_versions` (the "latest" comparison operand) for such a dependency, or it
         /// would desync against the go.mod-accurate `resolved_versions` value during the
         /// cold-open window before the registry fetch completes.
-        #[test]
-        fn test_handle_document_open_go_instant_cache_excludes_stale_require_version() {
-            deps_core::test_util::block_on_guarded(async {
-                assert_stale_go_sum_version_is_not_seeded(
-                    "require github.com/gorilla/mux v1.8.0\n",
-                )
+        #[tokio::test]
+        async fn test_handle_document_open_go_instant_cache_excludes_stale_require_version() {
+            assert_stale_go_sum_version_is_not_seeded("require github.com/gorilla/mux v1.8.0\n")
                 .await;
-            });
         }
 
         /// An overridden `require` is not in use, so its go.sum entry is no "latest" either.
-        #[test]
-        fn test_handle_document_open_go_instant_cache_excludes_overridden_require() {
-            deps_core::test_util::block_on_guarded(async {
-                assert_stale_go_sum_version_is_not_seeded(
-                    "require github.com/gorilla/mux v1.8.0\n\n\
+        #[tokio::test]
+        async fn test_handle_document_open_go_instant_cache_excludes_overridden_require() {
+            assert_stale_go_sum_version_is_not_seeded(
+                "require github.com/gorilla/mux v1.8.0\n\n\
                  exclude github.com/gorilla/mux v1.8.0\n",
-                )
-                .await;
-            });
+            )
+            .await;
         }
 
         /// Opens a go.mod declaring `directives` next to a go.sum whose last entry is a stale
@@ -6388,125 +6258,114 @@ mod pre_fetch_tests {
         uri
     }
 
-    #[test]
-    fn a_reparse_effect_re_parses_and_commits_the_document_once() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]).with_probes(REPARSE));
-            let uri = open_stub(&state, &ecosystem, Some(3)).await;
-            let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
-            let parses_before = ecosystem.parse_count();
+    #[tokio::test]
+    async fn a_reparse_effect_re_parses_and_commits_the_document_once() {
+        let state = ServerState::new();
+        let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]).with_probes(REPARSE));
+        let uri = open_stub(&state, &ecosystem, Some(3)).await;
+        let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
+        let parses_before = ecosystem.parse_count();
 
-            let reparsed = apply_pre_fetch_reparse(&uri, &state, &dynamic).await;
+        let reparsed = apply_pre_fetch_reparse(&uri, &state, &dynamic).await;
 
-            assert!(reparsed.is_some());
-            assert_eq!(ecosystem.probe_calls(), [ProbePhase::PreFetch]);
-            assert_eq!(
-                ecosystem.parse_count(),
-                parses_before + 1,
-                "exactly one re-parse"
-            );
-            assert_eq!(state.with_document(&uri, |doc| doc.version), Some(Some(3)));
-            assert!(
-                state.pre_fetch_stamps.contains_key(&uri),
-                "the re-parse listener must be able to tell this document is current"
-            );
-        });
+        assert!(reparsed.is_some());
+        assert_eq!(ecosystem.probe_calls(), [ProbePhase::PreFetch]);
+        assert_eq!(
+            ecosystem.parse_count(),
+            parses_before + 1,
+            "exactly one re-parse"
+        );
+        assert_eq!(state.with_document(&uri, |doc| doc.version), Some(Some(3)));
+        assert!(
+            state.pre_fetch_stamps.contains_key(&uri),
+            "the re-parse listener must be able to tell this document is current"
+        );
     }
 
-    #[test]
-    fn an_unchanged_effect_neither_re_parses_nor_commits() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]));
-            let uri = open_stub(&state, &ecosystem, None).await;
-            let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
-            let parses_before = ecosystem.parse_count();
+    #[tokio::test]
+    async fn an_unchanged_effect_neither_re_parses_nor_commits() {
+        let state = ServerState::new();
+        let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]));
+        let uri = open_stub(&state, &ecosystem, None).await;
+        let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
+        let parses_before = ecosystem.parse_count();
 
-            assert!(
-                apply_pre_fetch_reparse(&uri, &state, &dynamic)
-                    .await
-                    .is_none()
-            );
-            assert_eq!(ecosystem.probe_calls(), [ProbePhase::PreFetch]);
-            assert_eq!(ecosystem.parse_count(), parses_before);
-            assert!(state.pre_fetch_stamps.contains_key(&uri));
-        });
+        assert!(
+            apply_pre_fetch_reparse(&uri, &state, &dynamic)
+                .await
+                .is_none()
+        );
+        assert_eq!(ecosystem.probe_calls(), [ProbePhase::PreFetch]);
+        assert_eq!(ecosystem.parse_count(), parses_before);
+        assert!(state.pre_fetch_stamps.contains_key(&uri));
     }
 
-    #[test]
-    fn offline_runs_no_probe() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            state.cache.set_offline(deps_core::NetworkMode::Offline);
-            let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]).with_probes(REPARSE));
-            let uri = open_stub(&state, &ecosystem, None).await;
-            let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
+    #[tokio::test]
+    async fn offline_runs_no_probe() {
+        let state = ServerState::new();
+        state.cache.set_offline(deps_core::NetworkMode::Offline);
+        let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]).with_probes(REPARSE));
+        let uri = open_stub(&state, &ecosystem, None).await;
+        let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
 
-            assert!(
-                apply_pre_fetch_reparse(&uri, &state, &dynamic)
-                    .await
-                    .is_none()
-            );
-            assert!(ecosystem.probe_calls().is_empty());
-            assert!(!state.pre_fetch_stamps.contains_key(&uri));
-        });
+        assert!(
+            apply_pre_fetch_reparse(&uri, &state, &dynamic)
+                .await
+                .is_none()
+        );
+        assert!(ecosystem.probe_calls().is_empty());
+        assert!(!state.pre_fetch_stamps.contains_key(&uri));
     }
 
-    #[test]
-    fn a_closed_document_is_not_probed() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]).with_probes(REPARSE));
-            let uri = open_stub(&state, &ecosystem, None).await;
-            state.documents.remove(&uri);
-            let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
+    #[tokio::test]
+    async fn a_closed_document_is_not_probed() {
+        let state = ServerState::new();
+        let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]).with_probes(REPARSE));
+        let uri = open_stub(&state, &ecosystem, None).await;
+        state.documents.remove(&uri);
+        let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
 
-            assert!(
-                apply_pre_fetch_reparse(&uri, &state, &dynamic)
-                    .await
-                    .is_none()
-            );
-            assert!(ecosystem.probe_calls().is_empty());
-        });
+        assert!(
+            apply_pre_fetch_reparse(&uri, &state, &dynamic)
+                .await
+                .is_none()
+        );
+        assert!(ecosystem.probe_calls().is_empty());
     }
 
     /// FR-017: the pre-fetch probe runs for a content event and never for a reparse.
-    #[test]
-    fn the_change_task_probes_only_for_content_events() {
-        deps_core::test_util::block_on_guarded(async {
-            for (trigger, expected) in [
-                (ParseTrigger::Content, vec![ProbePhase::PreFetch]),
-                (ParseTrigger::Memo, vec![]),
-                (ParseTrigger::Config, vec![ProbePhase::PreFetch]),
-            ] {
-                let state = Arc::new(ServerState::new());
-                let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]));
-                let uri = open_stub(&state, &ecosystem, Some(1)).await;
-                let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
-                let (client, config) = create_test_client_and_config();
-                let snapshot =
-                    diagnostics::DiagnosticsSnapshot::capture(&state, &uri, &config).await;
+    #[tokio::test]
+    async fn the_change_task_probes_only_for_content_events() {
+        for (trigger, expected) in [
+            (ParseTrigger::Content, vec![ProbePhase::PreFetch]),
+            (ParseTrigger::Memo, vec![]),
+            (ParseTrigger::Config, vec![ProbePhase::PreFetch]),
+        ] {
+            let state = Arc::new(ServerState::new());
+            let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]));
+            let uri = open_stub(&state, &ecosystem, Some(1)).await;
+            let dynamic: Arc<dyn Ecosystem> = ecosystem.clone();
+            let (client, config) = create_test_client_and_config();
+            let snapshot = diagnostics::DiagnosticsSnapshot::capture(&state, &uri, &config).await;
 
-                run_document_change_task(
-                    uri,
-                    Arc::clone(&state),
-                    dynamic,
-                    client,
-                    ChangeTaskConfig {
-                        diagnostics: snapshot,
-                        refetch: RefetchPolicy::Diff,
-                        escalation: None,
-                        trigger,
-                    },
-                    config,
-                    false,
-                )
-                .await;
+            run_document_change_task(
+                uri,
+                Arc::clone(&state),
+                dynamic,
+                client,
+                ChangeTaskConfig {
+                    diagnostics: snapshot,
+                    refetch: RefetchPolicy::Diff,
+                    escalation: None,
+                    trigger,
+                },
+                config,
+                false,
+            )
+            .await;
 
-                assert_eq!(ecosystem.probe_calls(), expected, "{trigger:?}");
-            }
-        });
+            assert_eq!(ecosystem.probe_calls(), expected, "{trigger:?}");
+        }
     }
 }
 
@@ -6581,64 +6440,56 @@ mod parse_failure_tests {
     }
 
     #[cfg(feature = "cargo")]
-    #[test]
-    fn open_stores_nesting_failure_for_over_nested_toml() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = open(&state, "/test/Cargo.toml", &deeply_nested_cargo_toml()).await;
+    #[tokio::test]
+    async fn open_stores_nesting_failure_for_over_nested_toml() {
+        let state = Arc::new(ServerState::new());
+        let uri = open(&state, "/test/Cargo.toml", &deeply_nested_cargo_toml()).await;
 
-            let failure = failure_of(&state, &uri).expect("parse failure must be recorded");
-            assert_eq!(failure.kind, ParseFailureKind::NestingTooDeep);
-        });
+        let failure = failure_of(&state, &uri).expect("parse failure must be recorded");
+        assert_eq!(failure.kind, ParseFailureKind::NestingTooDeep);
     }
 
     #[cfg(feature = "cargo")]
-    #[test]
-    fn open_stores_malformed_failure_for_toml_syntax_error() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = open(&state, "/test/Cargo.toml", "[dependencies\nserde = ").await;
+    #[tokio::test]
+    async fn open_stores_malformed_failure_for_toml_syntax_error() {
+        let state = Arc::new(ServerState::new());
+        let uri = open(&state, "/test/Cargo.toml", "[dependencies\nserde = ").await;
 
-            let failure = failure_of(&state, &uri).expect("parse failure must be recorded");
-            assert_eq!(failure.kind, ParseFailureKind::Malformed);
-        });
+        let failure = failure_of(&state, &uri).expect("parse failure must be recorded");
+        assert_eq!(failure.kind, ParseFailureKind::Malformed);
     }
 
     #[cfg(feature = "cargo")]
-    #[test]
-    fn change_records_failure_and_recovery_clears_it() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = open(&state, "/test/Cargo.toml", "[dependencies]\n").await;
-            assert!(failure_of(&state, &uri).is_none());
+    #[tokio::test]
+    async fn change_records_failure_and_recovery_clears_it() {
+        let state = Arc::new(ServerState::new());
+        let uri = open(&state, "/test/Cargo.toml", "[dependencies]\n").await;
+        assert!(failure_of(&state, &uri).is_none());
 
-            change(&state, &uri, &deeply_nested_cargo_toml(), 2).await;
-            let failure = failure_of(&state, &uri).expect("the edit must record the failure");
-            assert_eq!(failure.kind, ParseFailureKind::NestingTooDeep);
+        change(&state, &uri, &deeply_nested_cargo_toml(), 2).await;
+        let failure = failure_of(&state, &uri).expect("the edit must record the failure");
+        assert_eq!(failure.kind, ParseFailureKind::NestingTooDeep);
 
-            change(&state, &uri, "[dependencies]\n", 3).await;
-            assert!(
-                failure_of(&state, &uri).is_none(),
-                "a valid edit must clear the stored failure"
-            );
-        });
+        change(&state, &uri, "[dependencies]\n", 3).await;
+        assert!(
+            failure_of(&state, &uri).is_none(),
+            "a valid edit must clear the stored failure"
+        );
     }
 
     #[cfg(feature = "npm")]
-    #[test]
-    fn broken_package_json_is_malformed() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = open(
-                &state,
-                "/test/package.json",
-                r#"{"dependencies": {"left-pad": "1.0.0",}}"#,
-            )
-            .await;
+    #[tokio::test]
+    async fn broken_package_json_is_malformed() {
+        let state = Arc::new(ServerState::new());
+        let uri = open(
+            &state,
+            "/test/package.json",
+            r#"{"dependencies": {"left-pad": "1.0.0",}}"#,
+        )
+        .await;
 
-            let failure = failure_of(&state, &uri).expect("parse failure must be recorded");
-            assert_eq!(failure.kind, ParseFailureKind::Malformed);
-        });
+        let failure = failure_of(&state, &uri).expect("parse failure must be recorded");
+        assert_eq!(failure.kind, ParseFailureKind::Malformed);
     }
 
     #[test]

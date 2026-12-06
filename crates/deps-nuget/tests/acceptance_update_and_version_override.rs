@@ -15,7 +15,6 @@ fn project_uri(name: &str) -> Url {
 
 #[test]
 fn package_reference_update_with_version_attr_and_child_extracts_name_and_version() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let xml = r#"<Project><ItemGroup>
   <PackageReference Update="Foo" Version="1.0.0" />
   <PackageReference Update="Bar"><Version>2.0.0</Version></PackageReference>
@@ -47,7 +46,6 @@ fn package_reference_update_with_version_attr_and_child_extracts_name_and_versio
 
 #[test]
 fn metadata_only_update_remove_and_metadata_scopes_preserve_active_entries() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let xml = r#"<Project>
   <ItemDefinitionGroup>
     <PackageReference PrivateAssets="all" />
@@ -98,8 +96,6 @@ fn metadata_only_update_remove_and_metadata_scopes_preserve_active_entries() {
 
 #[test]
 fn version_override_unconditional_masks_version_and_conditional_merges_constraints() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
-
     let unconditional = r#"<Project><ItemGroup>
   <PackageReference Include="Foo" Version="1.0.0" VersionOverride="2.0.0" />
 </ItemGroup></Project>"#;
@@ -163,7 +159,6 @@ fn version_override_unconditional_masks_version_and_conditional_merges_constrain
 
 #[test]
 fn per_name_include_update_condition_state_machine() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let xml = r#"<Project><ItemGroup>
   <PackageReference Include="Foo" Version="1.0.0" />
   <PackageReference Update="foo" Version="2.0.0" />

@@ -77,9 +77,6 @@ struct PinV2 {
 struct PinState {
     version: Option<String>,
     revision: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    branch: Option<String>,
 }
 
 impl LockFileProvider for SwiftLockParser {

@@ -37,35 +37,31 @@ async fn oversized_open(state: &Arc<ServerState>, uri: &Uri) -> Result<Option<Co
     .await
 }
 
-#[test]
-fn oversized_open_leaves_the_reservation_of_an_open_in_flight_alone() {
-    deps_core::test_util::block_on_guarded(async {
-        let state = Arc::new(ServerState::new());
-        let uri = catalog_uri("libs.versions.toml");
-        let in_flight = state.reserve_open(&uri);
-        let epoch = state.capture_open_epoch(&uri).unwrap();
+#[tokio::test]
+async fn oversized_open_leaves_the_reservation_of_an_open_in_flight_alone() {
+    let state = Arc::new(ServerState::new());
+    let uri = catalog_uri("libs.versions.toml");
+    let in_flight = state.reserve_open(&uri);
+    let epoch = state.capture_open_epoch(&uri).unwrap();
 
-        let result = oversized_open(&state, &uri).await;
+    let result = oversized_open(&state, &uri).await;
 
-        assert_matches!(
-            result,
-            Err(DepsError::Io(ref error)) if error.kind() == std::io::ErrorKind::FileTooLarge
-        );
-        assert_eq!(state.capture_open_epoch(&uri), Some(epoch));
-        assert!(state.insert_opened(in_flight, document()));
-        assert!(state.get_document(&uri).is_some());
-    });
+    assert_matches!(
+        result,
+        Err(DepsError::Io(ref error)) if error.kind() == std::io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(state.capture_open_epoch(&uri), Some(epoch));
+    assert!(state.insert_opened(in_flight, document()));
+    assert!(state.get_document(&uri).is_some());
 }
 
-#[test]
-fn oversized_open_of_an_unsupported_file_is_reported_as_unsupported() {
-    deps_core::test_util::block_on_guarded(async {
-        let state = Arc::new(ServerState::new());
-        let uri = catalog_uri("notes.txt");
+#[tokio::test]
+async fn oversized_open_of_an_unsupported_file_is_reported_as_unsupported() {
+    let state = Arc::new(ServerState::new());
+    let uri = catalog_uri("notes.txt");
 
-        let result = oversized_open(&state, &uri).await;
+    let result = oversized_open(&state, &uri).await;
 
-        assert_matches!(result, Err(DepsError::UnsupportedEcosystem(_)));
-        assert!(state.capture_open_epoch(&uri).is_none());
-    });
+    assert_matches!(result, Err(DepsError::UnsupportedEcosystem(_)));
+    assert!(state.capture_open_epoch(&uri).is_none());
 }

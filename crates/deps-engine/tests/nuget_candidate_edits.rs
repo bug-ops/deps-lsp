@@ -47,7 +47,6 @@ fn position_of(content: &str, needle: &str) -> deps_core::tower_lsp_server::ls_t
 
 #[tokio::test]
 async fn candidates_of_one_item_never_produce_overlapping_or_duplicate_edits() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),
@@ -127,7 +126,6 @@ async fn candidates_of_one_item_never_produce_overlapping_or_duplicate_edits() {
 /// be offered once at every position, never once per candidate.
 #[tokio::test]
 async fn rename_action_is_offered_once_per_position_on_a_candidate_set() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),

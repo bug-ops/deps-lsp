@@ -90,7 +90,7 @@
 
 // #673: re-enables the cast-safety pedantic lints the workspace allows by default, since this
 // crate computes LSP offset/position math from attacker-influenceable input. Confirmed-safe
-// sites get an individual `#[allow]` with justification, not a blanket allow.
+// sites get an individual `#[expect]` with justification, not a blanket allow.
 #![warn(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,

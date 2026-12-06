@@ -225,42 +225,33 @@ fn symlinked_lock_files_are_companions_only_when_they_resolve_to_a_regular_file(
 
 #[test]
 fn listing_a_64_file_legacy_directory_stats_only_symlinks() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_g, p) = project();
     let located = write_lock(&p, "f00.lockfile", SLF4J);
     for n in 1..64 {
         write_lock(&p, &format!("f{n:02}.lockfile"), SLF4J);
     }
 
-    let (stats_before, _) = deps_core::fs_probe::snapshot();
-    let companions = GradleLockParser.companion_lockfiles(&located);
-    let (stats_after, _) = deps_core::fs_probe::snapshot();
+    let (companions, probes) =
+        deps_core::fs_probe::measure(|| GradleLockParser.companion_lockfiles(&located));
 
     assert_eq!(companions.len(), 64, "directory plus 63 other files");
     assert!(
-        stats_after - stats_before <= 4,
+        probes.stats <= 4,
         "plain files are classified by DirEntry::file_type, not stat'd one by one: {} stats",
-        stats_after - stats_before
+        probes.stats
     );
 }
 
 #[test]
 fn locating_in_a_64_file_legacy_directory_stats_only_symlinks() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_g, p) = project();
     for n in 0..64 {
         write_lock(&p, &format!("f{n:02}.lockfile"), SLF4J);
     }
     let uri = manifest_uri(&p);
 
-    let (stats_before, _) = deps_core::fs_probe::snapshot();
-    let found = GradleLockParser.locate_lockfile(&uri);
-    let (stats_after, _) = deps_core::fs_probe::snapshot();
+    let (found, probes) = deps_core::fs_probe::measure(|| GradleLockParser.locate_lockfile(&uri));
 
     assert!(found.is_some());
-    assert!(
-        stats_after - stats_before <= 8,
-        "{} stats",
-        stats_after - stats_before
-    );
+    assert!(probes.stats <= 8, "{} stats", probes.stats);
 }

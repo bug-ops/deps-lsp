@@ -261,15 +261,15 @@ impl SwiftDependency {
         }
         // Only a `url:` declaration can have been swizzled.
         let Some(url) = &self.url else { return };
-        match url_to_identity(url.as_str()) {
+        match url_to_identity(url.expose_secret()) {
             Some(identity) => {
                 self.name = identity.into();
                 self.source = DependencySource::Registry;
             }
             None => {
-                self.name = url.as_str().into();
+                self.name = url.expose_secret().into();
                 self.source = DependencySource::Git {
-                    url: url.as_str().to_string(),
+                    url: url.expose_secret().to_string(),
                     rev: None,
                 };
             }
@@ -501,10 +501,13 @@ struct RequiredGroup<'a> {
     clippy::unwrap_used,
     reason = "the regex groups read here are mandatory, so always `Some`"
 )]
-#[allow(clippy::string_slice)]
 fn required<'a>(group: Option<regex::Match<'_>>, content: &'a str) -> RequiredGroup<'a> {
     let range = group.unwrap().range();
     RequiredGroup {
+        #[expect(
+            clippy::string_slice,
+            reason = "regex match offsets are char boundaries"
+        )]
         text: &content[range.clone()],
         span: range,
     }
@@ -1118,7 +1121,6 @@ let package = Package(
 
         #[test]
         fn test_id_dependency_resolves_to_the_configured_registry() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(&registries("https://swift.acme.dev/api"));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
             let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
@@ -1139,7 +1141,6 @@ let package = Package(
 
         #[test]
         fn test_id_dependency_without_a_matching_entry_keeps_the_canonical_scope() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(
                 r#"{"registries": {"other": {"url": "https://other.dev"}}, "version": 1}"#,
             );
@@ -1154,7 +1155,6 @@ let package = Package(
 
         #[test]
         fn test_blocked_registry_is_reported_at_the_id_literal() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(&registries("https://10.0.0.5"));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
             let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
@@ -1178,7 +1178,6 @@ let package = Package(
 
         #[test]
         fn test_rejected_registry_is_reported_and_its_userinfo_redacted() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(&registries(
                 "https://user:hunter2@swift.acme.dev",
             ));
@@ -1196,7 +1195,6 @@ let package = Package(
 
         #[test]
         fn test_unusable_tier_leaves_every_id_unresolved() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries("not json");
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
             let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
@@ -1211,15 +1209,12 @@ let package = Package(
         fn test_manifest_without_id_dependencies_does_no_registry_file_io() {
             let ws = Workspace::with_project_registries(&registries("https://swift.acme.dev"));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let _guard = deps_core::fs_probe::snapshot_guard();
-            let (stats_before, reads_before) = deps_core::fs_probe::snapshot();
             let manifest = r#".package(url: "https://github.com/apple/swift-nio", from: "2.0.0")"#;
-            let result = parse_package_swift_with_context(manifest, &ws.uri(), &ctx);
+            let (result, probes) = deps_core::fs_probe::measure(|| {
+                parse_package_swift_with_context(manifest, &ws.uri(), &ctx)
+            });
             assert_eq!(result.dependencies.len(), 1);
-            assert_eq!(
-                deps_core::fs_probe::snapshot(),
-                (stats_before, reads_before)
-            );
+            assert_eq!(probes, deps_core::fs_probe::ProbeCounts::default());
         }
 
         #[test]
@@ -1604,7 +1599,7 @@ let package = Package(
     /// `deps_core::lsp_helpers`'s private `slice_for_range`, reimplemented here since
     /// that helper isn't public. Every fixture below is single-line ASCII, so character
     /// offsets equal byte offsets.
-    #[allow(clippy::string_slice)] // single-line ASCII fixture
+    #[expect(clippy::string_slice, reason = "single-line ASCII fixture")]
     fn slice(content: &str, range: Range) -> &str {
         assert_eq!(
             range.start.line, range.end.line,

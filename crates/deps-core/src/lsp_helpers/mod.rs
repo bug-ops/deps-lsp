@@ -1232,7 +1232,10 @@ fn check_original_requirement<'a>(
         // Cargo's `^1.0` with fallback 2.5.0) has no R0-matching entry newer than it at all —
         // FR-025's intentional ceiling-exceeding acceptance — so this never misfires on that
         // case.
-        #[allow(clippy::indexing_slicing)]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`fallback_pos` is a `position` result in `available`"
+        )]
         let newer_than_fallback = &available[..fallback_pos];
         if newer_than_fallback
             .iter()
@@ -1244,8 +1247,12 @@ fn check_original_requirement<'a>(
 
     // `fallback_pos` is `available.iter().position(..)`'s own result, so the slice (every entry
     // strictly newer than `fallback`, since `available` is newest-first) never panics.
-    #[allow(clippy::indexing_slicing)]
-    Ok(&available[..fallback_pos])
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`fallback_pos` is a `position` result in `available`"
+    )]
+    let newer = &available[..fallback_pos];
+    Ok(newer)
 }
 
 /// Phase 2 of [`fallback_edit_excludes_newer`], on the re-parsed edited occurrence.

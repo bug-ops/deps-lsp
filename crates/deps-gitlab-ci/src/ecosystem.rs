@@ -847,7 +847,13 @@ mod probe_tests;
 
 #[cfg(test)]
 // Fixtures are single-line ASCII literals with hand-computed byte offsets.
-#[allow(clippy::string_slice)]
+#[cfg_attr(
+    feature = "lsp-responses",
+    expect(
+        clippy::string_slice,
+        reason = "test code slicing ASCII fixtures at known offsets"
+    )
+)]
 mod tests {
     use super::*;
     use crate::types::EndpointKind;
@@ -3795,7 +3801,7 @@ mod tests {
         }
 
         /// Applies one single-line ASCII edit to `content`.
-        #[allow(clippy::string_slice)] // single-line ASCII fixtures
+        #[expect(clippy::string_slice, reason = "single-line ASCII fixtures")]
         fn apply_edit(content: &str, edit: &TextEdit) -> String {
             let mut out = String::new();
             for (number, line) in content.split_inclusive('\n').enumerate() {

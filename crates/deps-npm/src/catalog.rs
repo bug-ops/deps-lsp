@@ -290,11 +290,11 @@ pub fn fuzz_parse_pnpm_workspace(content: &str) {
 }
 
 /// Former name of [`CatalogDefinition`].
-#[deprecated(since = "7.1.0", note = "renamed to `CatalogDefinition`")]
+#[deprecated(since = "8.0.0", note = "renamed to `CatalogDefinition`")]
 pub type PnpmWorkspaceConfig = CatalogDefinition;
 
 /// Former name of [`CatalogDefinitionCache`].
-#[deprecated(since = "7.1.0", note = "renamed to `CatalogDefinitionCache`")]
+#[deprecated(since = "8.0.0", note = "renamed to `CatalogDefinitionCache`")]
 pub type PnpmWorkspaceCache = CatalogDefinitionCache;
 
 /// Per-path memoization of catalog definition parses, invalidated by mtime.
@@ -898,7 +898,6 @@ mod tests {
 
     #[test]
     fn test_apply_resolved_entry_carries_its_workspace_location() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(
             root.path(),
@@ -924,7 +923,6 @@ mod tests {
 
     #[test]
     fn test_apply_empty_entry_is_a_malformed_entry_for_package_json() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react:\n");
         let cache = CatalogDefinitionCache::new();
@@ -941,7 +939,6 @@ mod tests {
 
     #[test]
     fn test_oversized_workspace_file_degrades_to_malformed() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let filler = "# padding padding padding padding padding padding padding\n";
         let mut content = String::from("catalog:\n  react: ^18.0.0\n");
@@ -965,7 +962,6 @@ mod tests {
 
     #[test]
     fn test_apply_missing_entry_has_no_location() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  vue: ^3.0.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -979,7 +975,6 @@ mod tests {
 
     #[test]
     fn test_catalog_named_default_resolves_as_the_default_catalog() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalogs:\n  default:\n    react: ^18.0.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1065,8 +1060,6 @@ mod tests {
 
     #[test]
     fn test_apply_default_catalog_resolves() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1084,8 +1077,6 @@ mod tests {
 
     #[test]
     fn test_apply_named_catalog_beats_default() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(
             root.path(),
@@ -1102,8 +1093,6 @@ mod tests {
 
     #[test]
     fn test_apply_catalog_default_alias_resolves_like_shorthand() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1117,8 +1106,6 @@ mod tests {
 
     #[test]
     fn test_apply_catalogs_default_section_alone_defines_default() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalogs:\n  default:\n    react: ^18.3.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1132,8 +1119,6 @@ mod tests {
 
     #[test]
     fn test_apply_missing_entry() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1159,8 +1144,6 @@ mod tests {
 
     #[test]
     fn test_apply_unknown_catalog() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1178,8 +1161,6 @@ mod tests {
 
     #[test]
     fn test_apply_no_workspace_file_found_anywhere() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let cache = CatalogDefinitionCache::new();
         let config = load(Some(root.path()), &cache);
@@ -1196,8 +1177,6 @@ mod tests {
 
     #[test]
     fn test_apply_no_manifest_dir_is_no_workspace_file() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = CatalogDefinitionCache::new();
         let config = load(None, &cache);
 
@@ -1213,8 +1192,6 @@ mod tests {
 
     #[test]
     fn test_apply_workspace_file_with_neither_key_is_missing_entry_not_unknown() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "packages:\n  - packages/*\n");
         let cache = CatalogDefinitionCache::new();
@@ -1231,8 +1208,6 @@ mod tests {
 
     #[test]
     fn test_apply_duplicate_default_catalog_is_workspace_wide() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(
             root.path(),
@@ -1255,8 +1230,6 @@ mod tests {
 
     #[test]
     fn test_apply_non_mapping_catalog_shape_is_misshapen_not_panicking() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog: \"not-a-map\"\n");
         let cache = CatalogDefinitionCache::new();
@@ -1275,8 +1248,6 @@ mod tests {
 
     #[test]
     fn test_apply_non_mapping_catalogs_sequence_is_misshapen() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalogs:\n  - a\n  - b\n");
         let cache = CatalogDefinitionCache::new();
@@ -1295,8 +1266,6 @@ mod tests {
 
     #[test]
     fn test_apply_null_top_level_catalog_is_absent_not_malformed_and_not_duplicate() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(
             root.path(),
@@ -1315,8 +1284,6 @@ mod tests {
 
     #[test]
     fn test_apply_malformed_yaml_is_malformed_workspace_file() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog: [unterminated\n");
         let cache = CatalogDefinitionCache::new();
@@ -1334,8 +1301,6 @@ mod tests {
 
     #[test]
     fn test_apply_non_string_entry_value_is_malformed_entry() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react:\n    version: \"^18\"\n");
         let cache = CatalogDefinitionCache::new();
@@ -1364,8 +1329,6 @@ mod tests {
     /// `MalformedEntry` the way a plain `Yaml::as_str()` read would.
     #[test]
     fn test_apply_unquoted_numeric_catalog_range_resolves() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: 1.2\n");
         let cache = CatalogDefinitionCache::new();
@@ -1388,7 +1351,6 @@ mod tests {
     /// automatically; this test pins that it actually did.
     #[test]
     fn test_apply_catalog_wildcard_tilde_range_resolves() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  left-pad: \"~*\"\n");
         let cache = CatalogDefinitionCache::new();
@@ -1409,8 +1371,6 @@ mod tests {
     /// `||` alternative and so is a resource-exhaustion vector on an unbounded string.
     #[test]
     fn test_apply_oversized_range_rejected_before_parse() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let oversized = "1".repeat(deps_core::lsp_helpers::MAX_REQUIREMENT_LEN + 1);
         workspace(
@@ -1442,8 +1402,6 @@ mod tests {
     /// `requirement_is_unsatisfiable`'s own `> MAX_REQUIREMENT_LEN` boundary.
     #[test]
     fn test_apply_range_at_length_cap_still_reaches_parser() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let at_cap = "x".repeat(deps_core::lsp_helpers::MAX_REQUIREMENT_LEN);
         workspace(root.path(), &format!("catalog:\n  react: \"{at_cap}\"\n"));
@@ -1465,8 +1423,6 @@ mod tests {
     /// boundary still ends up `Resolved`, not rejected.
     #[test]
     fn test_apply_valid_range_at_length_cap_resolves() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let prefix = "1.0.0-";
         let padding_len = deps_core::lsp_helpers::MAX_REQUIREMENT_LEN - prefix.len();
@@ -1494,8 +1450,6 @@ mod tests {
 
     #[test]
     fn test_apply_non_semver_entry_is_hover_only_no_diagnostic() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  left-pad: \"workspace:*\"\n");
         let cache = CatalogDefinitionCache::new();
@@ -1522,8 +1476,6 @@ mod tests {
 
     #[test]
     fn test_apply_nested_roots_nearest_wins() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^17.0.0\n");
         let nested = root.path().join("nested-monorepo");
@@ -1543,8 +1495,6 @@ mod tests {
 
     #[test]
     fn test_apply_literal_range_dependency_is_untouched() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), "catalog:\n  react: ^18.3.0\n");
         let cache = CatalogDefinitionCache::new();
@@ -1562,8 +1512,6 @@ mod tests {
     /// anything but a regular file.
     #[test]
     fn test_apply_workspace_path_is_a_directory_degrades_to_malformed() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("pnpm-workspace.yaml")).unwrap();
         let cache = CatalogDefinitionCache::new();
@@ -1581,8 +1529,6 @@ mod tests {
 
     #[test]
     fn test_apply_billion_laughs_rejected_by_guards() {
-        // Per `fs_probe::snapshot_guard`'s contract for fs_probe-touching tests.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let mut content = String::from("catalog:\n");
         for i in 0..=deps_core::MAX_YAML_NESTING_DEPTH {
@@ -1906,14 +1852,12 @@ mod tests {
         }
         std::fs::create_dir_all(&current).unwrap();
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let found = load(Some(&current), &CatalogDefinitionCache::new());
-        let (stats_after, _) = deps_core::fs_probe::snapshot();
+        let (found, probes) =
+            deps_core::fs_probe::measure(|| load(Some(&current), &CatalogDefinitionCache::new()));
 
         assert!(found.is_none());
         assert_eq!(
-            stats_after - stats_before,
+            probes.stats,
             MAX_CONFIG_ANCESTOR_DEPTH * CatalogSource::PRECEDENCE.len(),
             "expected exactly one stat per definition kind for all MAX_CONFIG_ANCESTOR_DEPTH levels"
         );

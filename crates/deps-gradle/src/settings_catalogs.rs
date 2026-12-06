@@ -460,7 +460,6 @@ mod tests {
     /// #2296: a rewrite within one timestamp tick keeps the mtime but changes the length.
     #[test]
     fn a_settings_rewrite_under_a_pinned_mtime_invalidates_the_forward_listing() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let ancestor = dir.path().canonicalize().unwrap();
         let child = ancestor.join("child");
@@ -489,7 +488,6 @@ mod tests {
 
     #[test]
     fn only_the_nearest_settings_bearing_ancestors_are_consulted() {
-        let _guard = fs_probe::snapshot_guard();
         let within = tempfile::tempdir().unwrap();
         let beyond = tempfile::tempdir().unwrap();
         let within_catalog = nested_project(
@@ -531,7 +529,6 @@ mod tests {
 
     #[test]
     fn a_settings_file_with_more_declarations_than_the_cap_keeps_only_the_first_ones() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut settings = String::from("versionCatalogs {\n");
@@ -572,7 +569,6 @@ mod tests {
 
     #[test]
     fn a_sibling_declaration_is_found_only_under_a_limit_that_contains_it() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write(
@@ -593,7 +589,6 @@ mod tests {
 
     #[test]
     fn a_new_settings_file_in_a_listed_child_is_seen_after_a_reset() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("shared/deps.toml");
@@ -614,7 +609,6 @@ mod tests {
 
     #[test]
     fn one_probe_finds_the_declaring_sibling_listed_last_among_many() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("shared/deps.toml");
@@ -642,7 +636,6 @@ mod tests {
 
     #[test]
     fn an_exhausted_budget_still_serves_cached_settings_and_skips_only_misses() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("shared/deps.toml");
@@ -679,7 +672,6 @@ mod tests {
 
     #[test]
     fn declared_by_resolves_the_declarations_of_a_settings_file_only() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let settings = root.join("project/settings.gradle.kts");

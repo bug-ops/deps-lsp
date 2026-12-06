@@ -171,9 +171,14 @@ impl PackageIndex {
     // Private method; both call sites (`lower_bound`'s binary search, `prefix_matches`'s
     // `..self.len()` scan) only ever pass `index < self.len() == self.offsets.len() - 1`,
     // so `index + 1 < self.offsets.len()`.
-    #[allow(clippy::indexing_slicing, clippy::string_slice)]
     fn name(&self, index: usize) -> &str {
-        &self.blob[self.offsets[index] as usize..self.offsets[index + 1] as usize]
+        #[expect(
+            clippy::indexing_slicing,
+            clippy::string_slice,
+            reason = "callers pass `index < len()`, and offsets delimit whole names"
+        )]
+        let name = &self.blob[self.offsets[index] as usize..self.offsets[index + 1] as usize];
+        name
     }
 
     /// Index of the first entry that is `>= prefix`, via binary search

@@ -11,11 +11,10 @@
 //!
 //! Real `go`/`npm`/`pnpm` runs against live registries belong to the live-tester.
 
-#![allow(clippy::panic, clippy::too_many_lines)]
 // Helpers serve the feature-gated cargo/npm/go tests; a partial feature build leaves them unused.
 #![cfg_attr(
     not(all(feature = "cargo", feature = "npm", feature = "go")),
-    allow(dead_code)
+    expect(dead_code, reason = "helpers serve feature-gated tests")
 )]
 
 use std::assert_matches;

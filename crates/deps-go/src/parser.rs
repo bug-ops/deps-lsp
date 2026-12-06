@@ -539,19 +539,28 @@ fn goproxy_failure_occurrences(
 ///
 /// Handles URL schemes (e.g., https://) to avoid stripping URL paths.
 // `i` comes from `char_indices()`, always a char boundary.
-#[allow(clippy::string_slice)]
 fn strip_line_comment(line: &str) -> &str {
     let mut in_url = false;
     for (i, c) in line.char_indices() {
-        if c == ':' && line[i..].starts_with("://") {
+        #[expect(
+            clippy::string_slice,
+            reason = "`char_indices` offsets are char boundaries"
+        )]
+        let scheme = line[i..].starts_with("://");
+        if c == ':' && scheme {
             in_url = true;
             continue;
         }
         if in_url && c.is_whitespace() {
             in_url = false;
         }
-        if !in_url && line[i..].starts_with("//") {
-            return &line[..i];
+        #[expect(
+            clippy::string_slice,
+            reason = "`char_indices` offsets are char boundaries"
+        )]
+        let (code, tail) = (&line[..i], &line[i..]);
+        if !in_url && tail.starts_with("//") {
+            return code;
         }
     }
     line

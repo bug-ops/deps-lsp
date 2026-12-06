@@ -44,7 +44,6 @@ fn claims(settings_name: &str, settings: &str, candidate_rel: &str) -> bool {
 
 #[test]
 fn declarations_inside_comments_or_string_literals_are_not_claimed() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let cases = [
         (
             "single-line block comment",
@@ -73,7 +72,6 @@ fn declarations_inside_comments_or_string_literals_are_not_claimed() {
 
 #[test]
 fn a_real_declaration_next_to_a_trailing_comment_claims_only_the_real_path() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     project.write(
         "settings.gradle.kts",
@@ -88,7 +86,6 @@ fn a_real_declaration_next_to_a_trailing_comment_claims_only_the_real_path() {
 
 #[test]
 fn a_from_call_split_across_lines_is_claimed() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     for (name, settings) in [
         (
             "settings.gradle.kts",
@@ -105,7 +102,6 @@ fn a_from_call_split_across_lines_is_claimed() {
 
 #[test]
 fn braces_inside_strings_or_comments_do_not_end_the_block_early() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     for (name, settings) in [
         (
             "settings.gradle.kts",
@@ -126,7 +122,6 @@ fn braces_inside_strings_or_comments_do_not_end_the_block_early() {
 
 #[test]
 fn root_settings_declaration_is_found_through_a_nested_settings_file() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     project.write(
         "settings.gradle.kts",
@@ -140,7 +135,6 @@ fn root_settings_declaration_is_found_through_a_nested_settings_file() {
 
 #[test]
 fn nested_settings_declaration_is_still_found_and_unrelated_candidates_stay_unclaimed() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     project.write("settings.gradle.kts", "rootProject.name = \"root\"\n");
     project.write(

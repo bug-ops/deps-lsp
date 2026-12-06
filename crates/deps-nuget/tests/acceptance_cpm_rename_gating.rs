@@ -115,7 +115,6 @@ fn assert_direct_offered(titles: &[String], label: &str) {
 
 #[tokio::test]
 async fn directory_packages_props_gates_rename_unless_explicitly_false() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let ecosystem = offline_ecosystem();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
@@ -136,7 +135,6 @@ async fn directory_packages_props_gates_rename_unless_explicitly_false() {
 
 #[tokio::test]
 async fn csproj_inherits_ancestor_cpm_and_honors_local_override() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let ecosystem = offline_ecosystem();
 
     // Ancestor Directory.Packages.props with explicit true -> Central.
@@ -177,7 +175,6 @@ async fn csproj_inherits_ancestor_cpm_and_honors_local_override() {
 
 #[tokio::test]
 async fn non_file_uri_checks_only_local_property_without_probing_disk() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let ecosystem = offline_ecosystem();
     let uri = Url::parse("untitled:App.csproj").expect("untitled uri");
 

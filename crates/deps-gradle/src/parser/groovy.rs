@@ -61,8 +61,11 @@ mod tests {
         let content = "dependencies {\n    implementation 'org.springframework.boot:spring-boot-starter:3.2.0'\n    testImplementation 'junit:junit:4.13.2'\n    compileOnly 'org.projectlombok:lombok:1.18.30'\n    runtimeOnly 'mysql:mysql-connector-java:8.0.33'\n}\n";
         let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 4);
-        assert_eq!(result.dependencies[1].configuration, "testImplementation");
-        assert_eq!(result.dependencies[2].configuration, "compileOnly");
+        assert_eq!(
+            result.dependencies[1].configuration.as_str(),
+            "testImplementation"
+        );
+        assert_eq!(result.dependencies[2].configuration.as_str(), "compileOnly");
     }
 
     #[test]
@@ -71,7 +74,10 @@ mod tests {
         let content = "dependencies {\n    annotationProcessor 'com.example:foo:1.0'\n}\n";
         let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].configuration, "annotationProcessor");
+        assert_eq!(
+            result.dependencies[0].configuration.as_str(),
+            "annotationProcessor"
+        );
     }
 
     #[test]
@@ -82,9 +88,9 @@ mod tests {
         let content = "dependencies {\n    compile 'org.springframework.boot:spring-boot-starter:3.2.0'\n    testCompile 'junit:junit:4.13.2'\n    provided 'javax.servlet:javax.servlet-api:4.0.1'\n}\n";
         let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
-        assert_eq!(result.dependencies[0].configuration, "compile");
-        assert_eq!(result.dependencies[1].configuration, "testCompile");
-        assert_eq!(result.dependencies[2].configuration, "provided");
+        assert_eq!(result.dependencies[0].configuration.as_str(), "compile");
+        assert_eq!(result.dependencies[1].configuration.as_str(), "testCompile");
+        assert_eq!(result.dependencies[2].configuration.as_str(), "provided");
     }
 
     #[test]
@@ -167,7 +173,10 @@ mod tests {
             "org.springframework.boot:spring-boot-dependencies"
         );
         assert_eq!(result.dependencies[0].version_req, Some("3.2.0".into()));
-        assert_eq!(result.dependencies[0].configuration, "implementation");
+        assert_eq!(
+            result.dependencies[0].configuration.as_str(),
+            "implementation"
+        );
     }
 
     #[test]
@@ -227,13 +236,19 @@ mod tests {
         let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 4);
         assert_eq!(
-            result.dependencies[0].configuration,
+            result.dependencies[0].configuration.as_str(),
             "androidTestImplementation"
         );
-        assert_eq!(result.dependencies[1].configuration, "debugImplementation");
-        assert_eq!(result.dependencies[2].configuration, "compileOnlyApi");
         assert_eq!(
-            result.dependencies[3].configuration,
+            result.dependencies[1].configuration.as_str(),
+            "debugImplementation"
+        );
+        assert_eq!(
+            result.dependencies[2].configuration.as_str(),
+            "compileOnlyApi"
+        );
+        assert_eq!(
+            result.dependencies[3].configuration.as_str(),
             "testFixturesImplementation"
         );
     }
@@ -305,9 +320,12 @@ mod tests {
         let content = "dependencies {\n    kaptTest 'a:b:1.0'\n    kaptAndroidTest 'c:d:2.0'\n    kspDebug 'e:f:3.0'\n}\n";
         let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
-        assert_eq!(result.dependencies[0].configuration, "kaptTest");
-        assert_eq!(result.dependencies[1].configuration, "kaptAndroidTest");
-        assert_eq!(result.dependencies[2].configuration, "kspDebug");
+        assert_eq!(result.dependencies[0].configuration.as_str(), "kaptTest");
+        assert_eq!(
+            result.dependencies[1].configuration.as_str(),
+            "kaptAndroidTest"
+        );
+        assert_eq!(result.dependencies[2].configuration.as_str(), "kspDebug");
     }
 
     #[test]
@@ -320,7 +338,10 @@ mod tests {
         let content = "dependencies {\n    someRandomApi 'a:b:1.0'\n}\n";
         let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].configuration, "someRandomApi");
+        assert_eq!(
+            result.dependencies[0].configuration.as_str(),
+            "someRandomApi"
+        );
     }
 
     #[test]

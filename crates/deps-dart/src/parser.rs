@@ -1395,7 +1395,10 @@ deps_core::impl_parse_result!(
 
 #[cfg(test)]
 // One test slices a raw line fixture directly to compute an expected UTF-16 offset.
-#[allow(clippy::string_slice)]
+#[expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 mod tests {
     use super::*;
 

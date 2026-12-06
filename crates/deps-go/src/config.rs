@@ -312,7 +312,6 @@ struct GoProxyChainFailure {
 /// be silently downgraded to `,` just because the entry it preceded turned out invalid.
 // `idx` comes from `find([',', '|'])`, both ASCII bytes, so both slice bounds are always
 // char boundaries.
-#[allow(clippy::string_slice)]
 fn parse_goproxy(
     raw: &str,
     operator: &OperatorRegistries,
@@ -341,7 +340,12 @@ fn parse_goproxy(
                 } else {
                     ChainSeparator::NotFoundOnly
                 };
-                (&remaining[..idx], Some(sep), &remaining[idx + 1..])
+                #[expect(
+                    clippy::string_slice,
+                    reason = "`idx` is the offset of an ASCII separator"
+                )]
+                let (head, tail) = (&remaining[..idx], &remaining[idx + 1..]);
+                (head, Some(sep), tail)
             }
             None => (remaining, None, ""),
         };
@@ -523,7 +527,6 @@ impl GlobPattern {
     /// assert!(!pattern.matches("github.com/other/repo"));
     /// ```
     // `i` is a byte index that holds ASCII `b'/'`, so it is always a char boundary.
-    #[allow(clippy::string_slice)]
     #[must_use]
     pub fn matches(&self, module_path: &str) -> bool {
         let Some(tokens) = &self.tokens else {
@@ -542,6 +545,10 @@ impl GlobPattern {
             }
         }
         let prefix = match cut_at {
+            #[expect(
+                clippy::string_slice,
+                reason = "`cut_at` is the offset of an ASCII `/`"
+            )]
             Some(i) => &module_path[..i],
             None if slashes_seen + 1 == elements => module_path,
             None => return false,
@@ -584,13 +591,12 @@ impl GlobPattern {
 // truncated prefix that no longer shows the actual defect location. Deliberate: security
 // (never risk a credential-bearing query-string-shaped suffix reaching the log) over
 // observability here.
-#[allow(clippy::indexing_slicing)]
 fn compile_glob(pattern: &str) -> Option<Vec<GlobToken>> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut tokens = Vec::with_capacity(chars.len());
     let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
+    while let Some(&current) = chars.get(i) {
+        match current {
             '*' => {
                 tokens.push(GlobToken::Star);
                 i += 1;
@@ -617,7 +623,7 @@ fn compile_glob(pattern: &str) -> Option<Vec<GlobToken>> {
                 let class_start = if negate { i + 2 } else { i + 1 };
                 let mut j = class_start;
                 let mut entries = Vec::new();
-                while j < chars.len() && (chars[j] != ']' || j == class_start) {
+                while chars.get(j).is_some_and(|&c| c != ']' || j == class_start) {
                     let (lo, lo_len) = read_class_char(&chars, j);
                     let after_lo = j + lo_len;
                     if chars.get(after_lo) == Some(&'-')
@@ -676,14 +682,18 @@ fn compile_glob(pattern: &str) -> Option<Vec<GlobToken>> {
 /// already handles.
 // Both callers bound `j`: the class loop's `j < chars.len()` condition, and the range arm's
 // `chars.get(after_lo + 1).is_some_and(..)` guard.
-#[allow(clippy::indexing_slicing)]
 fn read_class_char(chars: &[char], j: usize) -> (char, usize) {
-    if chars[j] == '\\'
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "both callers bound `j` by `chars.len()`"
+    )]
+    let current = chars[j];
+    if current == '\\'
         && let Some(&escaped) = chars.get(j + 1)
     {
         return (escaped, 2);
     }
-    (chars[j], 1)
+    (current, 1)
 }
 
 /// Iterative glob matcher (spec 034 perf fix) — the classic two-pointer "wildcard matching"

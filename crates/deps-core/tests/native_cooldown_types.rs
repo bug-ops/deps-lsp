@@ -6,7 +6,6 @@
 //! API they name does not exist yet.
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::sync::Arc;
 

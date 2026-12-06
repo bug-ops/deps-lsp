@@ -41,7 +41,7 @@ deps-go = "7.0"
 ```rust
 use deps_go::{parse_go_mod, GoRegistry};
 
-let dependencies = parse_go_mod(content, &uri)?;
+let dependencies = parse_go_mod(content, &uri).dependencies;
 let registry = GoRegistry::new(cache);
 let versions = registry.get_versions("github.com/gin-gonic/gin").await?;
 ```

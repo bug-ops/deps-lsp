@@ -280,6 +280,9 @@ attributed to the pin.
 GitHub Actions shares its mutable-ref-pin diagnostic and bulk "Pin All to SHA" code lens with
 GitLab CI/CD and [pre-commit](pre-commit.md) — see [CI/CD Pinning](../cross-ecosystem/ci-pinning.md) for the full detail.
 
+A job-level call to a remote reusable workflow (`org/repo/.github/workflows/ci.yml@main`) is also
+flagged unless it is pinned to a full commit SHA. The fix is a manual edit.
+
 pre-commit is the `PreCommit` flavor of this ecosystem type: both share one GitHub tags registry,
 tag index and rate budget when enabled together.
 

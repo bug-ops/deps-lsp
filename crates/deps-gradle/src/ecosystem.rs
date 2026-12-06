@@ -87,7 +87,6 @@ impl GradleEcosystem {
     /// back to UTF-16 units via [`deps_core::completion::byte_to_utf16_offset`].
     // `col_idx` comes from `utf16_to_byte_offset` (char_indices-based), always a char boundary.
     #[cfg(feature = "lsp-responses")]
-    #[allow(clippy::string_slice)]
     fn detect_completion_context<'a>(
         content: &'a str,
         position: Position,
@@ -111,6 +110,10 @@ impl GradleEcosystem {
         };
         let col_idx = deps_core::completion::utf16_to_byte_offset(line, position.character)
             .unwrap_or(line.len());
+        #[expect(
+            clippy::string_slice,
+            reason = "`utf16_to_byte_offset` returns a char boundary, else `line.len()`"
+        )]
         let before_cursor = &line[..col_idx];
 
         match crate::parser::GradleManifestKind::from_uri(uri) {
@@ -314,7 +317,13 @@ impl TypedEcosystem for GradleEcosystem {
 
 #[cfg(test)]
 // Fixtures are single-line ASCII (or explicitly UTF-16-tested) literals with hand-computed byte offsets.
-#[allow(clippy::string_slice)]
+#[cfg_attr(
+    feature = "lsp-responses",
+    expect(
+        clippy::string_slice,
+        reason = "test code slicing ASCII fixtures at known offsets"
+    )
+)]
 mod tests {
     use super::*;
 
@@ -418,9 +427,6 @@ dependencies {
 
     #[tokio::test]
     async fn test_parse_manifest_kts() {
-        // Held per `fs_probe::snapshot_guard`'s doc: `parse_manifest` transitively touches
-        // fs_probe (via `load_gradle_properties`), and every such test in this file must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let eco = GradleEcosystem::new(make_cache());
         let content = "dependencies {\n    implementation(\"junit:junit:4.13.2\")\n}\n";
         let uri = deps_core::test_util::test_uri("/project/build.gradle.kts");
@@ -430,8 +436,6 @@ dependencies {
 
     #[tokio::test]
     async fn test_parse_manifest_groovy() {
-        // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let eco = GradleEcosystem::new(make_cache());
         let content = "dependencies {\n    implementation 'junit:junit:4.13.2'\n}\n";
         let uri = deps_core::test_util::test_uri("/project/build.gradle");
@@ -1912,8 +1916,6 @@ dependencies {
         #[tokio::test]
         async fn test_generate_completions_version_context_no_dependency_at_position_returns_empty()
         {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "implementation(\"junit:junit:4.13.2\")\n";
             let uri = deps_core::test_util::test_uri("/project/build.gradle.kts");
@@ -1946,8 +1948,6 @@ dependencies {
         /// `generate_completions`), which no runtime test can exercise.
         #[tokio::test]
         async fn test_generate_completions_none_context_returns_empty() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "// no dependency coordinate on this line\n";
             let uri = deps_core::test_util::test_uri("/project/build.gradle.kts");
@@ -1978,8 +1978,6 @@ dependencies {
         /// otherwise have no test catching it.
         #[tokio::test]
         async fn test_generate_completions_package_context_stamps_package_name_origin() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = r#"implementation("junit:junit:4.13.2")"#;
             let uri = deps_core::test_util::test_uri("/project/build.gradle.kts");
@@ -2008,16 +2006,14 @@ dependencies {
         }
 
         /// #919 C1 (critic follow-up): an *unresolved* `$var` reference — no matching
-        /// `gradle.properties` entry, since `snapshot_guard_async` isolates this test from any
-        /// real file on disk — must withhold version completion entirely, deterministically and
+        /// `gradle.properties` entry, since no such file exists
+        /// on disk — must withhold version completion entirely, deterministically and
         /// without touching the registry. This is the exact scenario #919 was filed over:
         /// `detect_completion_context`'s raw-text DSL scanner only checks the coordinate's
         /// shape, so without the literal-span guard this would previously offer the full
         /// version list and, on accept, splice a version string into `$libVersion`.
         #[tokio::test]
         async fn test_generate_completions_version_context_withheld_for_unresolved_variable() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content =
                 "dependencies {\n    implementation(\"com.example:lib:$libVersion\")\n}\n";
@@ -2063,8 +2059,6 @@ dependencies {
         /// completion.
         #[tokio::test]
         async fn test_dsl_context_range_admits_plain_literal_compact_coordinate() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content =
                 "dependencies {\n    implementation 'com.google.guava:guava:32.0.1-jre'\n}\n";
@@ -2088,8 +2082,6 @@ dependencies {
         /// real span of the value instead of `Range::default()`.
         #[tokio::test]
         async fn test_catalog_context_range_admits_plain_literal_version() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "[libraries]\ncommons-lang = { module = \"org.apache.commons:commons-lang3\", version = \"3.12.0\" }\n";
             let uri = deps_core::test_util::test_uri("/project/libs.versions.toml");
@@ -2116,7 +2108,6 @@ dependencies {
         #[tokio::test]
         async fn test_generate_completions_version_ref_alias_withheld_even_when_resolved_value_matches_alias_name()
          {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "[versions]\nguavaVersion = \"guavaVersion\"\n\n[libraries]\nguava = { module = \"com.google.guava:guava\", version.ref = \"guavaVersion\" }\n";
             let uri = deps_core::test_util::test_uri("/project/gradle/libs.versions.toml");
@@ -2153,7 +2144,6 @@ dependencies {
         // Exercises several partial-typing states end-to-end through the real parser + dispatch.
         #[tokio::test]
         async fn test_generate_completions_version_ref_alias_withheld_while_still_being_typed() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             for partial in ["g", "gu", "gua", "guavaVersio"] {
                 let content = format!(
@@ -2191,8 +2181,6 @@ dependencies {
         #[tokio::test]
         #[ignore = "requires network access"]
         async fn test_generate_completions_version_arm_dispatches_by_position() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "dependencies {\n    implementation(\"junit:junit:4.13.2\")\n}\n";
             let uri = deps_core::test_util::test_uri("/project/build.gradle.kts");
@@ -2305,8 +2293,6 @@ dependencies {
         // the second dependency's version.
         #[tokio::test]
         async fn test_dsl_context_semicolon_joined_line_admits_second_dependency_version() {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "dependencies {\n    implementation(\"com.example:foo:1.0.0\"); implementation(\"com.example:bar:2.0.0\")\n}\n";
             let uri = deps_core::test_util::test_uri("/project/build.gradle");
@@ -2337,8 +2323,6 @@ dependencies {
         #[tokio::test]
         async fn test_literal_version_dependency_resolves_second_dependency_from_real_parser_output()
          {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content = "dependencies {\n    implementation(\"com.example:foo:1.0.0\"); implementation(\"com.example:bar:2.0.0\")\n}\n";
             let uri = deps_core::test_util::test_uri("/project/build.gradle");
@@ -2377,8 +2361,6 @@ dependencies {
         #[tokio::test]
         async fn test_literal_version_dependency_resolves_catalog_entry_with_version_before_module()
         {
-            // See the comment in `test_parse_manifest_kts` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let eco = GradleEcosystem::new(make_cache());
             let content =
                 "[libraries]\nfoo-bar = { version = \"1.0.0\", module = \"com.example:foo\" }\n";

@@ -7,7 +7,6 @@
 //! `NativeCutoff` and `PypiPackageLabel` living in `deps_core::native_cooldown`.
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use deps_core::native_cooldown::{
     NativeCooldown, NativeCooldownSource, NativeCutoff, NativeHold, NativeLimit, NativeTimeSpan,

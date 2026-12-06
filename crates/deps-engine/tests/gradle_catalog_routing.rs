@@ -81,7 +81,6 @@ fn declared_catalog(settings: Option<&str>) -> (tempfile::TempDir, url::Url) {
 
 #[test]
 fn for_uri_blocking_routes_a_settings_declared_catalog_to_gradle() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let registry = registry();
     let (_dir, uri) = declared_catalog(Some(SETTINGS_DECLARING));
 
@@ -96,7 +95,6 @@ fn for_uri_blocking_routes_a_settings_declared_catalog_to_gradle() {
 
 #[test]
 fn for_uri_blocking_leaves_an_undeclared_toml_unrouted() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let registry = registry();
     let (_dir, uri) = declared_catalog(None);
 
@@ -105,7 +103,6 @@ fn for_uri_blocking_leaves_an_undeclared_toml_unrouted() {
 
 #[test]
 fn for_uri_blocking_keeps_static_routing_for_cargo_and_pypi() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let registry = registry();
     let root = tempfile::tempdir().expect("tempdir");
     for (name, id) in [

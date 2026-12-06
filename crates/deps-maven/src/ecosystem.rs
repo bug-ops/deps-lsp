@@ -111,7 +111,6 @@ impl MavenEcosystem {
     // `col_idx` comes from `utf16_to_byte_offset` (char_indices-based); tag offsets come from
     // `rfind`/`find` of ASCII `<tag>`/`</` tokens. Every slice bound is always a char boundary.
     #[cfg(feature = "lsp-responses")]
-    #[allow(clippy::string_slice)]
     fn detect_xml_context<'a>(
         content: &'a str,
         position: Position,
@@ -126,6 +125,10 @@ impl MavenEcosystem {
         let col_idx = deps_core::completion::utf16_to_byte_offset(line, position.character)
             .unwrap_or(line.len());
 
+        #[expect(
+            clippy::string_slice,
+            reason = "`utf16_to_byte_offset` returns a char boundary, else `line.len()`"
+        )]
         let before_cursor = &line[..col_idx];
 
         // Self-closing `<version/>` has no cursor-insert position that lands inside the
@@ -169,9 +172,11 @@ impl MavenEcosystem {
                     character: deps_core::completion::byte_to_utf16_offset(line, tag_end),
                 },
             };
+            #[expect(clippy::string_slice, reason = "both bounds border ASCII tag bytes")]
+            let tag = &line[tag_start..tag_end];
             return (
                 MavenXmlContext::SelfClosingVersion { tag_span },
-                &line[tag_start..tag_end],
+                tag,
                 tag_span,
             );
         }
@@ -184,6 +189,10 @@ impl MavenEcosystem {
             let open = format!("<{tag}>");
             if let Some(start) = before_cursor.rfind(&open) {
                 let value_start = start + open.len();
+                #[expect(
+                    clippy::string_slice,
+                    reason = "bounds are ASCII tag offsets or the cursor from `utf16_to_byte_offset`"
+                )]
                 let between = &before_cursor[value_start..];
                 if !between.contains("</") {
                     // Check if cursor is on a dependency line (use parse_result for context)
@@ -217,7 +226,15 @@ impl MavenEcosystem {
                         continue;
                     }
 
+                    #[expect(
+                        clippy::string_slice,
+                        reason = "bounds are ASCII tag offsets or the cursor from `utf16_to_byte_offset`"
+                    )]
                     let value = &line[value_start..col_idx];
+                    #[expect(
+                        clippy::string_slice,
+                        reason = "bounds are ASCII tag offsets or the cursor from `utf16_to_byte_offset`"
+                    )]
                     let value_end = line[value_start..]
                         .find("</")
                         .map_or(col_idx, |rel| value_start + rel)

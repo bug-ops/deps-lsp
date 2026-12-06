@@ -13,7 +13,7 @@ pub struct RepositoryUrl(String);
 impl RepositoryUrl {
     /// The URL as written. May carry a credential; never log it.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub fn expose_secret(&self) -> &str {
         &self.0
     }
 }
@@ -218,6 +218,17 @@ mod tests {
     use deps_core::position::Position;
     use deps_core::{Dependency, Metadata, Version};
     use std::assert_matches;
+
+    #[test]
+    fn repository_url_debug_hides_userinfo_query_and_fragment() {
+        let raw = "https://user:s3cr3tpass@github.com/apple/swift-nio?token=s3cr3tquery#s3cr3tfrag";
+        let url = RepositoryUrl::from(raw);
+
+        let debug = format!("{url:?} {:?}", Some(&url));
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("github.com"), "{debug}");
+        assert_eq!(url.expose_secret(), raw);
+    }
 
     #[test]
     fn test_swift_dependency_registry() {

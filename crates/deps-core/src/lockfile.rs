@@ -1755,10 +1755,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_lockfile_content_success() {
-        // Held per `fs_probe::snapshot_guard`'s doc: `read_lockfile_content` transitively
-        // touches fs_probe, and this test runs in the same binary as other modules' (e.g.
-        // `mtime_cache`'s) diffing tests.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::write(&lock_path, "version = 4").unwrap();
@@ -1778,9 +1774,6 @@ mod tests {
     /// content is otherwise perfectly valid `String` content for the success path to return.
     #[tokio::test]
     async fn test_read_lockfile_content_rejects_oversized_file() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         let file = std::fs::File::create(&lock_path).unwrap();
@@ -1804,9 +1797,6 @@ mod tests {
     /// own doc warns about (a FIFO would block the read indefinitely).
     #[tokio::test]
     async fn test_read_lockfile_content_rejects_non_regular_file() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::create_dir(&lock_path).unwrap();
@@ -1825,9 +1815,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_lockfile_content_missing_file_wraps_error() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
 
@@ -1851,9 +1838,6 @@ mod tests {
     /// with the panic message preserved in `source` (tokio's `JoinError: Display` carries it).
     #[tokio::test]
     async fn test_read_and_parse_lockfile_panic_in_parse_becomes_parse_error() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::write(&lock_path, "version = 4").unwrap();
@@ -1883,9 +1867,6 @@ mod tests {
     /// CPU-bound parsing no longer executes on the tokio worker driving the LSP request.
     #[tokio::test]
     async fn test_read_and_parse_lockfile_runs_parse_off_calling_thread() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::write(&lock_path, "version = 4").unwrap();
@@ -2158,9 +2139,6 @@ mod tests {
     /// entry before inserting a new key, never grow past its configured bound.
     #[tokio::test]
     async fn test_get_or_parse_evicts_oldest_entry_at_capacity() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_a = temp_dir.path().join("a.lock");
         let lock_b = temp_dir.path().join("b.lock");
@@ -2215,9 +2193,6 @@ mod tests {
     /// eviction — the cache-hit path returns before `entries.insert` is ever reached.
     #[tokio::test]
     async fn test_get_or_parse_cache_hit_at_capacity_does_not_evict() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_a = temp_dir.path().join("a.lock");
         let lock_b = temp_dir.path().join("b.lock");
@@ -2239,10 +2214,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_same_directory() {
-        // Held per `fs_probe::snapshot_guard`'s doc: `locate_lockfile_for_manifest`
-        // transitively touches fs_probe (via `fs_probe::is_file`), and this test runs in the
-        // same binary as other modules' (e.g. `mtime_cache`'s) diffing tests.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2259,9 +2230,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_workspace_root() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let workspace_lock = temp_dir.path().join("Cargo.lock");
         let member_dir = temp_dir.path().join("crates").join("member");
@@ -2284,9 +2252,6 @@ mod tests {
     /// on it (Cargo, npm, Bundler, etc.).
     #[test]
     fn test_locate_lockfile_for_manifest_with_max_depth_zero_ignores_ancestors() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let workspace_lock = temp_dir.path().join("Cargo.lock");
         let member_dir = temp_dir.path().join("crates").join("member");
@@ -2324,9 +2289,6 @@ mod tests {
     /// regular file, unlike the plain `Path::exists()` this locator used before the fix.
     #[test]
     fn test_locate_lockfile_for_manifest_skips_non_regular_file() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2349,9 +2311,6 @@ mod tests {
     /// resolved against the real filesystem.
     #[test]
     fn test_locate_lockfile_for_manifest_rejects_non_file_uri() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         // A real manifest + lockfile pair on disk: without the scheme guard, the unguarded
         // `to_file_path` would still find this lockfile since the path component is real —
         // unlike a nonexistent-directory URI, which would return `None` for an unrelated
@@ -2399,9 +2358,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_locate_lockfile_for_manifest_rejects_remote_host_file_uri() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2430,9 +2386,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_locate_lockfile_for_manifest_accepts_localhost_file_uri() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2448,9 +2401,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_not_found() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         std::fs::write(&manifest_path, "[package]\nname = \"test\"").unwrap();
@@ -2463,9 +2413,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_multiple_names() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("pyproject.toml");
         let uv_lock = temp_dir.path().join("uv.lock");
@@ -2532,9 +2479,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_or_parse_cache_hit_does_not_reparse() {
-        // Held per `fs_probe::snapshot_guard`'s doc: the stub provider's `parse_lockfile`
-        // calls `read_lockfile_content`, which transitively touches fs_probe.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2560,9 +2504,6 @@ mod tests {
     /// propagates the failure via `?`.
     #[tokio::test]
     async fn test_get_or_parse_missing_file_returns_error() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("does-not-exist.lock");
 
@@ -2589,9 +2530,6 @@ mod tests {
     /// resurrecting the old cached packages.
     #[tokio::test]
     async fn test_get_or_parse_cached_entry_with_deleted_file_returns_error() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2615,9 +2553,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_or_parse_reparses_when_mtime_advances() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2653,7 +2588,6 @@ mod tests {
     /// older tree) has changed: the stamp is compared for equality, not ordering (#2296).
     #[tokio::test]
     async fn test_get_or_parse_reparses_when_mtime_moves_backward() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2680,7 +2614,6 @@ mod tests {
     /// length is still a change.
     #[tokio::test]
     async fn test_get_or_parse_reparses_when_length_changes_under_a_pinned_mtime() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2807,9 +2740,6 @@ mod tests {
     /// describes. This test would have failed on that code.
     #[tokio::test]
     async fn test_get_or_parse_detects_rewrite_during_parse() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2832,9 +2762,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_first_match_wins() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("pyproject.toml");
         let poetry_lock = temp_dir.path().join("poetry.lock");
@@ -3413,7 +3340,6 @@ mod tests {
 
     #[tokio::test]
     async fn companion_appearing_invalidates_the_cached_entry() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let (_dir, located, companion, provider) = companion_fixture().await;
         let cache = LockFileCache::new();
 
@@ -3430,7 +3356,6 @@ mod tests {
 
     #[tokio::test]
     async fn companion_rewrite_and_removal_invalidate_the_cached_entry() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let (_dir, located, companion, provider) = companion_fixture().await;
         std::fs::write(&companion, "x").unwrap();
         let cache = LockFileCache::new();
@@ -3448,7 +3373,6 @@ mod tests {
 
     #[tokio::test]
     async fn invalidating_a_companion_drops_the_entry_it_belongs_to() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let (_dir, located, companion, provider) = companion_fixture().await;
         let cache = LockFileCache::new();
 

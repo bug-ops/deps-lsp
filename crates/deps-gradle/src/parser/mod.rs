@@ -1017,11 +1017,6 @@ mod tests {
 
     #[test]
     fn test_dispatch_kotlin() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `parse_gradle` calls
-        // `properties::load_gradle_properties` for a `build.gradle`/`.kts` URI, which
-        // transitively touches fs_probe, and this test runs in the same binary as
-        // `parser/properties.rs`'s diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "dependencies {\n    implementation(\"org.springframework.boot:spring-boot-starter:3.2.0\")\n}\n";
         let uri = make_uri("/project/build.gradle.kts");
         let result = parse_gradle(content, &uri).unwrap();
@@ -1030,8 +1025,6 @@ mod tests {
 
     #[test]
     fn test_dispatch_groovy() {
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "dependencies {\n    implementation 'org.springframework.boot:spring-boot-starter:3.2.0'\n}\n";
         let uri = make_uri("/project/build.gradle");
         let result = parse_gradle(content, &uri).unwrap();
@@ -1193,8 +1186,6 @@ mod tests {
     /// (not merely a missing-directory coincidence) blocks it.
     #[test]
     fn test_parse_gradle_rejects_malicious_uri_for_property_resolution() {
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             temp_dir.path().join("gradle.properties"),
@@ -1247,8 +1238,6 @@ mod tests {
     fn test_parse_result_trait() {
         use deps_core::ParseResult;
 
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let uri = make_uri("/project/build.gradle");
         let result = parse_gradle("", &uri).unwrap();
         assert!(result.dependencies().is_empty());
@@ -2176,8 +2165,6 @@ repositories {
     /// parsing and application together.
     #[test]
     fn test_parse_gradle_applies_repository_content_restriction_end_to_end() {
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = r#"
 repositories {
     maven {
@@ -2456,6 +2443,64 @@ dependencies { implementation("com.acme:lib:1.0") }
 "#;
         let deps = parse("build.gradle.kts", content).dependencies;
         assert_eq!(deps[0].source, custom("https://repo.example.com/m2"));
+    }
+
+    #[test]
+    fn call_paren_url_is_read_for_every_repository_entry() {
+        let content = r#"repositories {
+    maven("https://a.example.com/m2") { content { includeGroup("com.a") } }
+    maven("https://b.example.com/m2") { content { includeGroup("com.b") } }
+}
+dependencies {
+    implementation("com.a:lib:1.0")
+    implementation("com.b:lib:1.0")
+}
+"#;
+        let deps = parse("build.gradle.kts", content).dependencies;
+        assert_eq!(deps[0].source, custom("https://a.example.com/m2"));
+        assert_eq!(deps[1].source, custom("https://b.example.com/m2"));
+    }
+
+    #[test]
+    fn brace_in_a_string_nested_in_an_interpolation_keeps_the_block_open() {
+        let content = r#"dependencies {
+    implementation("g:a:1") { because("${f("}")}") }
+    implementation("g:b:2")
+}
+"#;
+        assert_eq!(names(content), ["a", "b"]);
+    }
+
+    #[test]
+    fn flat_dir_artifact_without_group_is_silently_skipped() {
+        for (file, declaration) in [
+            (
+                "build.gradle",
+                "implementation(name: 'vendor-sdk', ext: 'aar')",
+            ),
+            (
+                "build.gradle",
+                "implementation name: 'vendor-sdk', ext: 'aar'",
+            ),
+            (
+                "build.gradle.kts",
+                "implementation(name = \"vendor-sdk\", ext = \"aar\")",
+            ),
+        ] {
+            let result = parse(file, &format!("dependencies {{\n {declaration}\n}}\n"));
+            assert!(result.dependencies.is_empty(), "{declaration}");
+            assert!(result.invalid_declarations.is_empty(), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn positional_group_with_named_name_stays_unsupported() {
+        let result = parse(
+            "build.gradle.kts",
+            "dependencies {\n implementation(\"org.apache.logging.log4j\", name = \"log4j-core\", version = \"2.14.1\")\n}\n",
+        );
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
     }
 
     #[test]

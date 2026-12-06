@@ -443,99 +443,92 @@ mod tests {
     /// operator (#1885), so a caret or tilde requirement rewritten to the fallback still admits
     /// the withheld newer version and is rejected, while a bare exact requirement stays
     /// writable. Fixture: `^1.0.0` with 2.0.0 cooled/fallback, 2.1.0 fresh.
-    #[test]
-    fn test_fallback_edit_excludes_newer_pins_writable_bare_exact_rendering() {
-        deps_core::test_util::block_on_guarded(async {
-            let ecosystem: Arc<dyn deps_core::Ecosystem> =
-                Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
-            let uri = deps_core::test_util::test_uri("/test/package.json");
-            for (requirement, expected) in [
-                (
-                    "1.0.0",
-                    deps_core::lsp_helpers::FallbackEditVerdict::Writable,
+    #[tokio::test]
+    async fn test_fallback_edit_excludes_newer_pins_writable_bare_exact_rendering() {
+        let ecosystem: Arc<dyn deps_core::Ecosystem> =
+            Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+        let uri = deps_core::test_util::test_uri("/test/package.json");
+        for (requirement, expected) in [
+            (
+                "1.0.0",
+                deps_core::lsp_helpers::FallbackEditVerdict::Writable,
+            ),
+            // #1885: the caret is kept, so the rewritten `^2.0.0` admits the withheld 2.1.0.
+            (
+                "^1.0.0",
+                deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                    deps_core::lsp_helpers::FallbackEditRejection::EditedAdmitsNewer,
                 ),
-                // #1885: the caret is kept, so the rewritten `^2.0.0` admits the withheld 2.1.0.
-                (
-                    "^1.0.0",
-                    deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
-                        deps_core::lsp_helpers::FallbackEditRejection::EditedAdmitsNewer,
-                    ),
-                ),
-            ] {
-                let content = format!(r#"{{"dependencies": {{"pkg": "{requirement}"}}}}"#);
-                let verdict = deps_core::test_util::fallback_edit_outcome(
-                    &ecosystem,
-                    &NpmFormatter,
-                    &uri,
-                    &content,
-                    "pkg",
-                    "2.0.0",
-                    &["2.1.0", "2.0.0", "1.0.0"],
-                )
-                .await;
-                assert_eq!(verdict, expected, "{requirement}");
-            }
-        });
+            ),
+        ] {
+            let content = format!(r#"{{"dependencies": {{"pkg": "{requirement}"}}}}"#);
+            let verdict = deps_core::test_util::fallback_edit_outcome(
+                &ecosystem,
+                &NpmFormatter,
+                &uri,
+                &content,
+                "pkg",
+                "2.0.0",
+                &["2.1.0", "2.0.0", "1.0.0"],
+            )
+            .await;
+            assert_eq!(verdict, expected, "{requirement}");
+        }
     }
 
     /// #1601: `fallback` sits in the gap between two `||`-branches (`>=1.0.0 <1.5.0` and
     /// `>1.5.0 <2.0.0`) — neither branch covers it, and `2.0.0` also fails both branches'
     /// ceilings, so the extensional "something newer also matches" scan is vacuous. Only
     /// `NodeSemverGrammar::explicitly_excludes`'s OR-gap probe catches this.
-    #[test]
-    fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_vacuous_case() {
-        deps_core::test_util::block_on_guarded(async {
-            let ecosystem: Arc<dyn deps_core::Ecosystem> =
-                Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
-            let content =
-                r#"{"dependencies": {"pkg": ">=1.0.0 <1.5.0 || >1.5.0 <2.0.0"}}"#.to_string();
-            let uri = deps_core::test_util::test_uri("/test/package.json");
-            let verdict = deps_core::test_util::fallback_edit_outcome(
-                &ecosystem,
-                &NpmFormatter,
-                &uri,
-                &content,
-                "pkg",
-                "1.5.0",
-                &["2.0.0", "1.5.0", "1.0.0"],
+    #[tokio::test]
+    async fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_vacuous_case() {
+        let ecosystem: Arc<dyn deps_core::Ecosystem> =
+            Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+        let content = r#"{"dependencies": {"pkg": ">=1.0.0 <1.5.0 || >1.5.0 <2.0.0"}}"#.to_string();
+        let uri = deps_core::test_util::test_uri("/test/package.json");
+        let verdict = deps_core::test_util::fallback_edit_outcome(
+            &ecosystem,
+            &NpmFormatter,
+            &uri,
+            &content,
+            "pkg",
+            "1.5.0",
+            &["2.0.0", "1.5.0", "1.0.0"],
+        )
+        .await;
+        assert_eq!(
+            verdict,
+            deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
             )
-            .await;
-            assert_eq!(
-                verdict,
-                deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
-                    deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
-                )
-            );
-        });
+        );
     }
 
     /// #1601: the same gap shape with caret alternatives — `deps-composer` cannot model this
     /// (a caret clause has no literal bound it can derive), but npm's probe-based approach
     /// (via `Range::allows_any`) needs no literal bound and catches it regardless.
-    #[test]
-    fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_caret_branches() {
-        deps_core::test_util::block_on_guarded(async {
-            let ecosystem: Arc<dyn deps_core::Ecosystem> =
-                Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
-            let content = r#"{"dependencies": {"pkg": "^1.0.0 || ^3.0.0"}}"#.to_string();
-            let uri = deps_core::test_util::test_uri("/test/package.json");
-            let verdict = deps_core::test_util::fallback_edit_outcome(
-                &ecosystem,
-                &NpmFormatter,
-                &uri,
-                &content,
-                "pkg",
-                "2.5.0",
-                &["2.5.0", "1.0.0"],
+    #[tokio::test]
+    async fn test_fallback_edit_excludes_newer_rejects_or_alternation_gap_caret_branches() {
+        let ecosystem: Arc<dyn deps_core::Ecosystem> =
+            Arc::new(NpmEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+        let content = r#"{"dependencies": {"pkg": "^1.0.0 || ^3.0.0"}}"#.to_string();
+        let uri = deps_core::test_util::test_uri("/test/package.json");
+        let verdict = deps_core::test_util::fallback_edit_outcome(
+            &ecosystem,
+            &NpmFormatter,
+            &uri,
+            &content,
+            "pkg",
+            "2.5.0",
+            &["2.5.0", "1.0.0"],
+        )
+        .await;
+        assert_eq!(
+            verdict,
+            deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
+                deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
             )
-            .await;
-            assert_eq!(
-                verdict,
-                deps_core::lsp_helpers::FallbackEditVerdict::Rejected(
-                    deps_core::lsp_helpers::FallbackEditRejection::OriginalExcludesFallback
-                )
-            );
-        });
+        );
     }
 
     // #758: exact-value `Ecosystem` conformance, replacing several hand-written tests.
@@ -615,9 +608,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_valid_json() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem = NpmEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -633,9 +623,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_invalid_json() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem = NpmEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -648,9 +635,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_empty_dependencies() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem = NpmEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -675,9 +659,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_diagnostics_no_dependencies() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem = NpmEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -713,9 +694,6 @@ mod tests {
     /// `deps-lsp::document::typosquat::run_typosquat_prefetch` hands every ecosystem.
     #[tokio::test]
     async fn test_generate_diagnostics_typosquat_signal_fires_through_npm_override() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let mut server = mockito::Server::new_async().await;
         let _similarity = server
             .mock(
@@ -814,9 +792,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_diagnostics_reports_missing_catalog_entry() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("pnpm-workspace.yaml"),
@@ -1018,10 +993,6 @@ mod tests {
         async fn test_package_name_completion_context_has_real_range() {
             // Regression test for #232: the textEdit range for a package-name completion
             // must be the real name token span, not the (0,0)-(0,0) placeholder.
-            //
-            // `parse_manifest` transitively touches fs_probe (via `catalog::load`); see
-            // `fs_probe::snapshot_guard`'s doc.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let content = "{\n  \"dependencies\": {\n    \"express\": \"^4.18.2\"\n  }\n}";
@@ -1051,10 +1022,6 @@ mod tests {
             // closing quote of `"express"`) must never produce a PackageName textEdit range that
             // extends into the closing quote — applying such an edit would delete the quote and
             // corrupt the JSON.
-            //
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let content = "{\n  \"dependencies\": {\n    \"express\": \"^4.18.2\"\n  }\n}";
@@ -1293,9 +1260,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_inlay_hints_empty_dependencies() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -1322,9 +1286,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_completions_no_context() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -1351,10 +1312,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_completions_version_context_returns_versions() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
-
             // #1055: position 30 lands inside the `"4.0.0"` version literal — a `Version` context,
             // not "feature" (npm has none) as this test's old name claimed. Mocks the `express`
             // packument instead of the old unmocked, tautological assertion.
@@ -1401,9 +1358,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_hover_no_dependency_at_position() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -1432,9 +1386,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_code_actions_no_actions() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -1473,9 +1424,6 @@ mod tests {
         /// `deps_core::lsp_helpers::code_actions::generate_code_actions`'s guard).
         #[tokio::test]
         async fn test_generate_code_actions_suppressed_for_npm_alias() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = NpmEcosystem::new(cache);
             let uri = deps_core::test_util::test_uri("/test/package.json");
@@ -1814,9 +1762,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_hover_appends_catalog_line_for_resolved_dependency() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let root = tempfile::tempdir().unwrap();
             std::fs::write(
                 root.path().join("pnpm-workspace.yaml"),
@@ -1977,7 +1922,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_catalog_entry_hover_reports_workspace_usage() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         for (dir, deps) in [
             ("packages/a", r#"{"dependencies":{"react":"catalog:"}}"#),
@@ -2006,7 +1950,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_override_entry_hover_names_its_scope() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let content = "overrides:\n  \"bar>foo@<2\": ^2.0.0\n  plain: ^1.0.0\n";
         let uri = workspace_uri(root.path());
@@ -2022,7 +1965,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_catalog_entry_hover_never_walks_outside_the_workspace_root() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let outer = tempfile::tempdir().unwrap();
         let root = outer.path().join("ws");
         std::fs::create_dir_all(outer.path().join("sibling")).unwrap();
@@ -2050,7 +1992,6 @@ mod pnpm_workspace_tests {
     fn test_lockfile_is_located_from_the_workspace_file() {
         use deps_core::lockfile::LockFileProvider;
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let lock = root.path().join("pnpm-lock.yaml");
         std::fs::write(&lock, "lockfileVersion: '9.0'\n").unwrap();
@@ -2071,7 +2012,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_workspace_file_is_not_parsed_as_json() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let result = ecosystem()
@@ -2083,7 +2023,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_package_json_is_not_parsed_as_yaml() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = Url::from_file_path(root.path().join("package.json")).unwrap();
         let result = ecosystem()
@@ -2101,7 +2040,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_outdated_entry_is_flagged_on_its_own_version_text() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let content = "catalog:\n  react: ^16.0.0\n";
@@ -2123,7 +2061,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_update_action_replaces_only_the_scalar_and_keeps_quotes() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let ecosystem = ecosystem();
@@ -2211,7 +2148,6 @@ mod pnpm_workspace_tests {
     async fn test_version_completion_is_offered_on_an_empty_catalog_entry() {
         use deps_core::completion::{CompletionContext, detect_completion_context};
 
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let content = "catalog:\n  lodash: \n";
@@ -2234,7 +2170,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_empty_catalog_entry_has_no_findings_and_no_edit() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let ecosystem = ecosystem();
@@ -2260,7 +2195,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_block_scalar_entry_gets_findings_on_its_indicator_but_no_rewrite() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let ecosystem = ecosystem();
@@ -2301,7 +2235,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_alias_entry_gets_findings_but_no_rewrite() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let ecosystem = ecosystem();
@@ -2324,7 +2257,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_duplicate_default_catalog_is_one_error_on_the_catalogs_default_key() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = workspace_uri(root.path());
         let content = "catalog:\n  react: ^18.0.0\ncatalogs:\n  default:\n    vue: ^3.0.0\n";
@@ -2343,7 +2275,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_package_json_finding_points_at_the_catalog_entry() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("pnpm-workspace.yaml"),
@@ -2381,7 +2312,6 @@ mod pnpm_workspace_tests {
 
     #[tokio::test]
     async fn test_package_json_finding_has_no_suffix_without_a_located_entry() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let root = tempfile::tempdir().unwrap();
         let uri = Url::from_file_path(root.path().join("package.json")).unwrap();
         let content = r#"{"dependencies": {"react": "^16.0.0"}}"#;

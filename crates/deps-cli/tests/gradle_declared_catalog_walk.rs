@@ -25,7 +25,6 @@ fn registry() -> EcosystemRegistry {
 
 #[test]
 fn walk_routes_a_settings_declared_catalog_to_gradle() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("gradle")).unwrap();
@@ -57,7 +56,6 @@ fn walk_routes_a_settings_declared_catalog_to_gradle() {
 
 #[test]
 fn walk_of_an_explicit_declared_catalog_path_routes_it_to_gradle() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("gradle")).unwrap();
