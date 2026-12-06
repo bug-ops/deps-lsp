@@ -847,6 +847,53 @@ pub fn declares_checked_version(dep: &dyn Dependency) -> bool {
         .is_none_or(RewriteRestriction::checks_declared_version)
 }
 
+/// How a declared version is spelled when the manifest text is not the version itself.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::IndirectVersion;
+///
+/// assert_eq!(IndirectVersion::classify("1&#46;2", "1.2"), Some(IndirectVersion::CharacterReferences));
+/// assert_eq!(IndirectVersion::classify("${v}", "${v}"), Some(IndirectVersion::Property));
+/// assert_eq!(IndirectVersion::classify("1.2", "1.2"), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndirectVersion {
+    /// Defined through a property or variable reference (`${v}`, `$(V)`).
+    Property,
+    /// Written with XML character or entity references (`1&#46;2`).
+    CharacterReferences,
+}
+
+impl IndirectVersion {
+    /// Classifies a version by its `raw` manifest text and its `decoded` value.
+    #[must_use]
+    pub fn classify(raw: &str, decoded: &str) -> Option<Self> {
+        if decoded.contains("${") || decoded.contains("$(") {
+            Some(Self::Property)
+        } else if raw != decoded && raw.contains('&') {
+            Some(Self::CharacterReferences)
+        } else {
+            None
+        }
+    }
+
+    /// The note appended to an outdated diagnostic that has no quick fix because of this
+    /// spelling.
+    #[must_use]
+    pub const fn note(self) -> &'static str {
+        match self {
+            Self::Property => {
+                "no quick fix: the version is defined through a property or variable, edit it at its definition"
+            }
+            Self::CharacterReferences => {
+                "no quick fix: the version is written with XML character references, edit it by hand"
+            }
+        }
+    }
+}
+
 /// Generic dependency trait.
 ///
 /// All parsed dependencies must implement this for generic handler access.
@@ -951,6 +998,12 @@ pub trait Dependency: Send + Sync {
     /// requirement (`deps-swift` leaves this `None` for both its range-literal forms for
     /// exactly this reason — see `crates/deps-swift/src/parser.rs`'s range-form comments).
     fn version_literal(&self) -> Option<&str> {
+        None
+    }
+
+    /// How the declared version is spelled when it is not a plain literal in the manifest, so
+    /// an outdated warning with no quick fix can say why. `None` for a plain literal.
+    fn indirect_version(&self) -> Option<IndirectVersion> {
         None
     }
 

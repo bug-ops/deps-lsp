@@ -10,7 +10,7 @@ use deps_core::github::{normalize_tag, semver_tags_newest_first};
 use deps_core::lsp_helpers::{
     BranchEvidence, CommitLineage, CommitSha, DefaultBranchMembership, GitTagVersion,
     LowercaseNaming, NormalizeName, ProbeAnswer, ProbeBackend, ProbeKind, ProbePlan, ProbeRef,
-    ProbeReport, ProbeStores, TagIndex, branch_answer, parsed_answer, run_probe_pass,
+    ProbeReport, ProbeStores, TagIndex, branch_answer, compare_tags, parsed_answer, run_probe_pass,
 };
 use deps_core::pagination::ListCoverage;
 use deps_core::rate_limit::{DEFAULT_COOLDOWN_SECS, ProbeAllowance, RateLimitGate};
@@ -199,7 +199,11 @@ fn releases_to_versions(releases: Vec<GitlabRelease>) -> Vec<GitlabCiVersion> {
             semver::Version::parse(normalize_tag(a.version.as_str())),
             semver::Version::parse(normalize_tag(b.version.as_str())),
         ) {
-            (Ok(pa), Ok(pb)) => pb.cmp(&pa),
+            // Same order as `semver_tags_newest_first`: release precedence, then full SemVer so
+            // build-metadata twins keep a stable order.
+            (Ok(pa), Ok(pb)) => compare_tags(b.version.as_str(), a.version.as_str())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| pb.cmp(&pa)),
             (Ok(_), Err(_)) => std::cmp::Ordering::Less,
             (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
             (Err(_), Err(_)) => std::cmp::Ordering::Equal,
@@ -839,6 +843,57 @@ mod tests {
     /// and error-mapping tests), and reused as the base for tests that do via `mockito`.
     fn test_client() -> Arc<GitlabApiClient> {
         Arc::new(GitlabApiClient::new(Arc::new(deps_core::HttpCache::new())))
+    }
+
+    #[test]
+    fn test_releases_to_versions_orders_revision_prerelease_between_base_and_next() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let body: Vec<_> = [
+            "4.0.0-alpha.4",
+            "4.0.0-alpha.3",
+            "4.0.0-alpha.8",
+            "4.0.0-alpha.3-1",
+            "4.0.0-alpha.5",
+        ]
+        .iter()
+        .map(|tag| serde_json::json!({"tag_name": tag, "commit": {"id": sha}}))
+        .collect();
+        let releases = crate::client::parse_releases_page(&serde_json::to_vec(&body).unwrap())
+            .expect("valid releases page");
+
+        let ordered: Vec<_> = releases_to_versions(releases)
+            .into_iter()
+            .map(|version| version.version.to_string())
+            .collect();
+
+        assert_eq!(
+            ordered,
+            [
+                "4.0.0-alpha.8",
+                "4.0.0-alpha.5",
+                "4.0.0-alpha.4",
+                "4.0.0-alpha.3-1",
+                "4.0.0-alpha.3"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_releases_to_versions_orders_build_metadata_twins_like_tags() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let body: Vec<_> = ["1.0.0+a", "1.0.0+b", "1.0.0"]
+            .iter()
+            .map(|tag| serde_json::json!({"tag_name": tag, "commit": {"id": sha}}))
+            .collect();
+        let releases = crate::client::parse_releases_page(&serde_json::to_vec(&body).unwrap())
+            .expect("valid releases page");
+
+        let ordered: Vec<_> = releases_to_versions(releases)
+            .into_iter()
+            .map(|version| version.version.to_string())
+            .collect();
+
+        assert_eq!(ordered, ["1.0.0+b", "1.0.0+a", "1.0.0"]);
     }
 
     fn route(origin: &str, endpoint: EndpointKind) -> GitlabRoute {

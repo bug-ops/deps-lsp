@@ -131,6 +131,7 @@ pub(crate) fn build_dependency(
         configuration: config.to_string(),
         source: deps_core::parser::DependencySource::Registry,
         lock_scope: deps_core::LockScope::Project,
+        indirect_version: None,
     }
 }
 
@@ -165,6 +166,7 @@ pub fn resolve_variables(
             && let Some(resolved) = resolve_variable_ref(ver.as_str(), properties)
         {
             dep.version_req = Some(resolved.into());
+            dep.indirect_version = Some(deps_core::IndirectVersion::Property);
         }
     }
 }
@@ -983,6 +985,7 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         resolve_variables(&mut deps, &props);
         assert_eq!(deps[0].version_req, Some("2.1.10".into()));
@@ -1005,9 +1008,14 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         resolve_variables(&mut deps, &props);
         assert_eq!(deps[0].version_req, Some("3.2.0".into()));
+        assert_eq!(
+            deps[0].indirect_version,
+            Some(deps_core::IndirectVersion::Property)
+        );
     }
 
     #[test]
@@ -1023,6 +1031,7 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         resolve_variables(&mut deps, &props);
         assert_eq!(deps[0].version_req, Some("$unknownVar".into()));
@@ -1045,9 +1054,11 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         resolve_variables(&mut deps, &props);
         assert_eq!(deps[0].version_req, Some("1.2.3".into()));
+        assert_eq!(deps[0].indirect_version, None);
     }
 
     /// #1481: a property value past `MAX_INTERPOLATED_VALUE_BYTES` never enters the map
@@ -1075,6 +1086,7 @@ mod tests {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         resolve_variables(&mut deps, &props);
         assert_eq!(deps[0].version_req, Some("${bigVersion}".into()));
@@ -1303,6 +1315,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "org.springframework.boot".into(),
@@ -1314,6 +1327,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
         ];
         apply_repository_content_restrictions(&mut deps, &restrictions);
@@ -1401,6 +1415,7 @@ repositories {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         apply_repository_content_restrictions(&mut deps, &restrictions);
         assert_eq!(
@@ -1460,6 +1475,7 @@ repositories {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         apply_repository_content_restrictions(&mut deps, &restrictions);
         assert_eq!(
@@ -1498,6 +1514,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.acme".into(),
@@ -1509,6 +1526,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
         ];
         apply_repository_content_restrictions(&mut deps, &restrictions);
@@ -1578,6 +1596,7 @@ repositories {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         apply_repository_content_restrictions(&mut deps, &restrictions);
         assert_eq!(
@@ -1637,6 +1656,7 @@ repositories {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         apply_repository_content_restrictions(&mut deps, &restrictions);
         assert_eq!(
@@ -1677,6 +1697,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.acme.internal".into(),
@@ -1688,6 +1709,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.notacme.other".into(),
@@ -1699,6 +1721,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             // G2 (impl-critic follow-up): unlike `com.notacme.other` (which `com\.acme.*`
             // never matches even unanchored, since "acme" alone isn't "com.acme"), this group
@@ -1715,6 +1738,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
         ];
         apply_repository_content_restrictions(&mut deps, &restrictions);
@@ -1788,6 +1812,7 @@ dependencies {
             configuration: "implementation".into(),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
+            indirect_version: None,
         }];
         apply_repository_content_restrictions(&mut deps, &restrictions);
         assert_eq!(
@@ -1846,6 +1871,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.other".into(),
@@ -1857,6 +1883,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.third".into(),
@@ -1868,6 +1895,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
         ];
         apply_repository_content_restrictions(&mut deps, &restrictions);
@@ -1950,6 +1978,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.b".into(),
@@ -1961,6 +1990,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
         ];
         apply_repository_content_restrictions(&mut deps, &restrictions);
@@ -2036,6 +2066,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.b".into(),
@@ -2047,6 +2078,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
             GradleDependency {
                 group_id: "com.c".into(),
@@ -2058,6 +2090,7 @@ repositories {
                 configuration: "implementation".into(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
+                indirect_version: None,
             },
         ];
         apply_repository_content_restrictions(&mut deps, &restrictions);

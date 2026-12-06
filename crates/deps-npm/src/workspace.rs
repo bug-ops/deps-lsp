@@ -1006,10 +1006,10 @@ fn push_dependency(
         EntryValue::Empty { at } => (None, None, Some(at)),
         EntryValue::Unusable => return,
     };
-    if !budget.allow() {
+    if budget.reject_if_exhausted() {
         return;
     }
-    dependencies.push(NpmDependency {
+    dependencies.extend(budget.admit(NpmDependency {
         name,
         name_range: name_range.unwrap_or_default(),
         version_req: version_req.map(Into::into),
@@ -1019,7 +1019,7 @@ fn push_dependency(
         registry_entry: None,
         native_cooldown: None,
         package,
-    });
+    }));
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@
 //!    fetch fan-out — if some ecosystem parser is ever added or changed without wiring in
 //!    [`DependencyBudget`].
 
+use crate::ecosystem::InvalidDeclarationOccurrence;
 #[cfg(doc)]
 use crate::ecosystem::ParseResult;
 
@@ -53,11 +54,12 @@ pub const MAX_DEPENDENCIES_PER_DOCUMENT: usize = 5000;
 /// Each ecosystem crate constructs one `DependencyBudget::new(MAX_DEPENDENCIES_PER_DOCUMENT)`
 /// at the top of its parse entry point and threads `&mut` it through every dependency-
 /// collecting loop that manifest format has (a manifest can declare dependencies across
-/// several sections/targets — e.g. Cargo's `[dependencies]`/`[dev-dependencies]`/
-/// `[build-dependencies]`, each possibly repeated per `[target.<spec>]` — all sharing the
-/// same budget, since the ceiling is per-document, not per-section). Call [`Self::allow`]
-/// as the first thing in the loop body, before doing any other per-entry work, and only
-/// build/push the entry when it returns `true`.
+/// several sections/targets, e.g. Cargo's `[dependencies]`/`[dev-dependencies]`/
+/// `[build-dependencies]`, each possibly repeated per `[target.<spec>]`, all sharing the
+/// same budget, since the ceiling is per-document, not per-section). A slot is taken only by
+/// [`Self::admit`], which needs the fully built dependency, so an entry that proves invalid
+/// can never be charged (#2323). [`Self::reject_if_exhausted`] is the cheap gate before the
+/// expensive build.
 ///
 /// # Examples
 ///
@@ -65,9 +67,9 @@ pub const MAX_DEPENDENCIES_PER_DOCUMENT: usize = 5000;
 /// use deps_core::dependency_cap::{DependencyBudget, DependencyTruncation};
 ///
 /// let mut budget = DependencyBudget::new(2);
-/// assert!(budget.allow());
-/// assert!(budget.allow());
-/// assert!(!budget.allow(), "third entry exceeds the cap of 2");
+/// assert!(budget.admit("serde").is_some());
+/// assert!(budget.admit("tokio").is_some());
+/// assert!(budget.admit("regex").is_none(), "third entry exceeds the cap of 2");
 ///
 /// assert_eq!(
 ///     budget.truncation(),
@@ -92,26 +94,11 @@ impl DependencyBudget {
         }
     }
 
-    /// Call once per dependency entry the parser encounters, before building/pushing its
-    /// `Dependency` struct. Returns `true` while the budget still has room — build and push
-    /// the entry only when this returns `true`; when it returns `false`, skip the
-    /// (potentially expensive) struct construction entirely rather than building it only
-    /// to discard it.
-    pub const fn allow(&mut self) -> bool {
-        self.total += 1;
-        if self.kept < self.cap {
-            self.kept += 1;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Cheap pre-parse gate for parsers that must classify an entry as valid before taking a
     /// slot (#2283). Returns `true` once every slot is taken, counting the entry as seen so
     /// [`Self::truncation`] stays accurate; the caller then skips the entry without parsing it.
-    /// While a slot remains it returns `false` and consumes nothing — call [`Self::allow`]
-    /// only after the entry proved to be a valid dependency.
+    /// While a slot remains it returns `false` and consumes nothing — call [`Self::admit`]
+    /// only once the entry proved to be a valid dependency and was built.
     ///
     /// # Examples
     ///
@@ -120,7 +107,7 @@ impl DependencyBudget {
     ///
     /// let mut budget = DependencyBudget::new(1);
     /// assert!(!budget.reject_if_exhausted(), "a slot remains, nothing consumed");
-    /// assert!(budget.allow(), "the entry proved valid and takes the slot");
+    /// assert!(budget.admit("serde").is_some(), "the built entry takes the slot");
     /// assert!(budget.reject_if_exhausted(), "full: skip the next entry unparsed");
     ///
     /// assert_eq!(
@@ -137,9 +124,113 @@ impl DependencyBudget {
         }
     }
 
+    /// Charges the budget for a fully built `dependency` and hands it back while room remains.
+    ///
+    /// The only way to take a slot (#2323): an entry that turns out invalid is never built, so it
+    /// is never charged and cannot displace a valid one. Past the cap the entry is counted as seen
+    /// (so [`Self::truncation`] stays accurate) and `None` is returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::dependency_cap::{DependencyBudget, DependencyTruncation};
+    ///
+    /// let mut budget = DependencyBudget::new(1);
+    /// assert_eq!(budget.admit("serde"), Some("serde"));
+    /// assert_eq!(budget.admit("tokio"), None, "second entry exceeds the cap of 1");
+    ///
+    /// assert_eq!(
+    ///     budget.truncation(),
+    ///     Some(DependencyTruncation { kept: 1, total: 2 })
+    /// );
+    /// ```
+    #[must_use = "a dropped result means the entry was neither kept nor reported"]
+    pub fn admit<D>(&mut self, dependency: D) -> Option<D> {
+        self.total += 1;
+        if self.kept < self.cap {
+            self.kept += 1;
+            Some(dependency)
+        } else {
+            None
+        }
+    }
+
     /// A [`DependencyTruncation`] once more entries were seen than the budget allowed; `None` if
     /// every entry seen so far fit within the cap. Read by each ecosystem's `ParseResult`
     /// to populate [`ParseResult::dependency_truncation`].
+    #[must_use]
+    pub const fn truncation(&self) -> Option<DependencyTruncation> {
+        if self.total > self.cap {
+            Some(DependencyTruncation {
+                kept: self.kept,
+                total: self.total,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Bounds how many invalid-declaration notices a parser retains (#2222, #2283).
+///
+/// A separate type from [`DependencyBudget`] so a notice can never take a dependency slot and a
+/// dependency can never be charged to the notice cap.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::dependency_cap::InvalidDeclarationBudget;
+/// use deps_core::ecosystem::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
+///
+/// let mut budget = InvalidDeclarationBudget::new(1);
+/// let notice = || InvalidDeclarationOccurrence {
+///     range: Default::default(),
+///     key: "a".to_owned(),
+///     reason: InvalidDeclarationReason::UnsupportedValue,
+/// };
+/// assert!(budget.admit_with(notice).is_some());
+/// assert!(budget.admit_with(|| unreachable!("not built past the cap")).is_none());
+/// ```
+#[derive(Debug)]
+pub struct InvalidDeclarationBudget {
+    kept: usize,
+    total: usize,
+    cap: usize,
+}
+
+impl InvalidDeclarationBudget {
+    /// Builds a budget retaining at most `cap` notices.
+    #[must_use]
+    pub const fn new(cap: usize) -> Self {
+        Self {
+            kept: 0,
+            total: 0,
+            cap,
+        }
+    }
+
+    /// Builds the notice and pushes it onto `sink` while room remains; past the cap `build` is
+    /// not called.
+    pub fn record_with(
+        &mut self,
+        sink: &mut Vec<InvalidDeclarationOccurrence>,
+        build: impl FnOnce() -> InvalidDeclarationOccurrence,
+    ) {
+        sink.extend(self.admit_with(build));
+    }
+
+    /// Builds the notice and returns it while room remains; past the cap `build` is not called.
+    #[must_use = "a dropped result means the entry was neither kept nor reported"]
+    pub fn admit_with<N>(&mut self, build: impl FnOnce() -> N) -> Option<N> {
+        self.total += 1;
+        if self.kept >= self.cap {
+            return None;
+        }
+        self.kept += 1;
+        Some(build())
+    }
+
+    /// A [`DependencyTruncation`] (of notices) once more were seen than the cap allowed.
     #[must_use]
     pub const fn truncation(&self) -> Option<DependencyTruncation> {
         if self.total > self.cap {
@@ -191,7 +282,7 @@ mod tests {
         let mut budget = DependencyBudget::new(1);
         assert!(!budget.reject_if_exhausted());
         assert!(!budget.reject_if_exhausted());
-        assert!(budget.allow());
+        assert!(budget.admit(()).is_some());
         assert!(budget.reject_if_exhausted());
 
         assert_eq!(
@@ -201,13 +292,43 @@ mod tests {
     }
 
     #[test]
+    fn an_unbuilt_entry_charges_nothing() {
+        let mut budget = DependencyBudget::new(1);
+        for _ in 0..3 {
+            assert!(!budget.reject_if_exhausted());
+        }
+        assert!(budget.admit(()).is_some());
+
+        assert_eq!(budget.truncation(), None);
+    }
+
+    #[test]
+    fn invalid_declaration_budget_caps_notices_and_tracks_the_total() {
+        let mut budget = InvalidDeclarationBudget::new(2);
+        let mut sink = Vec::new();
+        for key in ["a", "b", "c"] {
+            budget.record_with(&mut sink, || InvalidDeclarationOccurrence {
+                range: crate::position::Range::default(),
+                key: key.to_owned(),
+                reason: crate::ecosystem::InvalidDeclarationReason::UnsupportedValue,
+            });
+        }
+
+        assert_eq!(sink.len(), 2);
+        assert_eq!(
+            budget.truncation(),
+            Some(DependencyTruncation { kept: 2, total: 3 })
+        );
+    }
+
+    #[test]
     fn budget_allows_up_to_the_cap_and_refuses_beyond_it() {
         let mut budget = DependencyBudget::new(3);
-        assert!(budget.allow());
-        assert!(budget.allow());
-        assert!(budget.allow());
-        assert!(!budget.allow());
-        assert!(!budget.allow());
+        assert!(budget.admit(()).is_some());
+        assert!(budget.admit(()).is_some());
+        assert!(budget.admit(()).is_some());
+        assert!(budget.admit(()).is_none());
+        assert!(budget.admit(()).is_none());
 
         assert_eq!(
             budget.truncation(),
@@ -218,9 +339,9 @@ mod tests {
     #[test]
     fn budget_at_exactly_the_cap_reports_no_truncation() {
         let mut budget = DependencyBudget::new(3);
-        assert!(budget.allow());
-        assert!(budget.allow());
-        assert!(budget.allow());
+        assert!(budget.admit(()).is_some());
+        assert!(budget.admit(()).is_some());
+        assert!(budget.admit(()).is_some());
 
         assert_eq!(budget.truncation(), None);
     }
@@ -228,7 +349,7 @@ mod tests {
     #[test]
     fn budget_under_the_cap_reports_no_truncation() {
         let mut budget = DependencyBudget::new(10);
-        assert!(budget.allow());
+        assert!(budget.admit(()).is_some());
 
         assert_eq!(budget.truncation(), None);
     }
@@ -236,8 +357,8 @@ mod tests {
     #[test]
     fn budget_of_zero_refuses_every_entry() {
         let mut budget = DependencyBudget::new(0);
-        assert!(!budget.allow());
-        assert!(!budget.allow());
+        assert!(budget.admit(()).is_none());
+        assert!(budget.admit(()).is_none());
 
         assert_eq!(
             budget.truncation(),

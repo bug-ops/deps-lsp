@@ -249,7 +249,7 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
         let src = SourceLine::new(&line_table, content, line_idx, line);
 
         for caps in RE_PLUGIN.captures_iter(line) {
-            if !budget.allow() {
+            if budget.reject_if_exhausted() {
                 continue;
             }
             let (id_start, plugin_id) = caps.get(1).map_or((0, ""), |m| (m.start(), m.as_str()));
@@ -265,7 +265,7 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
             let name_range = src.range_of(id_start, plugin_id);
             let version_range = src.range_of(version_start + leading_ws, version);
 
-            dependencies.push(GradleDependency {
+            dependencies.extend(budget.admit(GradleDependency {
                 group_id: plugin_id.to_string(),
                 artifact_id,
                 name: name.into(),
@@ -275,7 +275,8 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
                 configuration: "plugin".to_string(),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
-            });
+                indirect_version: None,
+            }));
         }
     }
 

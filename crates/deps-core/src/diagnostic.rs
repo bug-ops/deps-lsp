@@ -539,6 +539,29 @@ impl Diagnostic {
         }
     }
 
+    /// Appends `note` to the message after an em dash, sanitized like the message itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::diagnostic::{Diagnostic, DiagnosticKind};
+    /// use deps_core::position::{Position, Range};
+    ///
+    /// let diagnostic = Diagnostic::new(
+    ///     DiagnosticKind::Outdated,
+    ///     Range::new(Position::new(0, 0), Position::new(0, 1)),
+    ///     "update available: 2.0.0",
+    /// )
+    /// .with_note("edit it by hand");
+    /// assert_eq!(diagnostic.message(), "update available: 2.0.0 — edit it by hand");
+    /// ```
+    #[must_use]
+    pub fn with_note(mut self, note: &str) -> Self {
+        let note = crate::lsp_helpers::replace_markdown_unsafe_chars(note);
+        self.message = format!("{} — {note}", self.message);
+        self
+    }
+
     /// Returns the sanitized, human-readable diagnostic message.
     ///
     /// # Examples

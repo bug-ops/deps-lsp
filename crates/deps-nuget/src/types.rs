@@ -43,6 +43,8 @@ pub struct NuGetDependency {
     /// Whether this entry is governed by Central Package Management (`Central`) or direct
     /// per-file versioning (`Direct`).
     pub(crate) management: PackageManagement,
+    /// How the version is spelled when the manifest text is not the version itself.
+    pub(crate) indirect_version: Option<deps_core::IndirectVersion>,
 }
 
 /// How a `NuGet.Config` routes a dependency away from the public nuget.org feed.
@@ -120,6 +122,10 @@ impl deps_core::Dependency for NuGetDependency {
 
     fn supports_single_file_rename(&self) -> bool {
         matches!(self.management, PackageManagement::Direct)
+    }
+
+    fn indirect_version(&self) -> Option<deps_core::IndirectVersion> {
+        self.indirect_version
     }
 }
 
@@ -261,6 +267,7 @@ impl deps_core::lsp_helpers::ProbeDependency for NuGetDependency {
             feed_route: None,
             rewrite_restriction: None,
             management: PackageManagement::Direct,
+            indirect_version: None,
         }
     }
 
@@ -291,6 +298,7 @@ mod tests {
             feed_route: None,
             rewrite_restriction: None,
             management: PackageManagement::Direct,
+            indirect_version: None,
         }
     }
 
@@ -321,6 +329,7 @@ mod tests {
             feed_route: None,
             rewrite_restriction: None,
             management: PackageManagement::Direct,
+            indirect_version: None,
         };
         assert!(dep.version_requirement().is_none());
         assert!(dep.version_range().is_none());

@@ -179,6 +179,34 @@ pub fn decode_reference(name: &str) -> Option<String> {
     Some(predefined.to_owned())
 }
 
+/// Decodes every reference in `text` (`1&#46;2` becomes `1.2`).
+///
+/// `None` when a reference cannot be decoded (see [`decode_reference`]) or a `&` has no closing
+/// `;`. Text without a `&` is returned unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::xml_text::decode_references;
+///
+/// assert_eq!(decode_references("1&#46;2&#x2E;3").as_deref(), Some("1.2.3"));
+/// assert_eq!(decode_references("1.2.3").as_deref(), Some("1.2.3"));
+/// assert_eq!(decode_references("1&nope;2"), None);
+/// ```
+#[must_use]
+pub fn decode_references(text: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        decoded.push_str(before);
+        let (name, tail) = after.split_once(';')?;
+        decoded.push_str(&decode_reference(name)?);
+        rest = tail;
+    }
+    decoded.push_str(rest);
+    Some(decoded)
+}
+
 /// The XML 1.0 `Char` production.
 const fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')

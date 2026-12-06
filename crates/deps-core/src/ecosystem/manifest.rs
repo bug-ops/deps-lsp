@@ -141,6 +141,16 @@ pub trait ParsedManifest: ParseResult + crate::sealed::ParsedManifest {
         scope: crate::edit::UpdateScope,
     ) -> Vec<TextEdit>;
 
+    /// One planning pass that counts the edits of every [`crate::edit::UpdateScope`], so the
+    /// scoped lenses need no further pass.
+    #[cfg(feature = "lsp-responses")]
+    fn count_update_all_scopes(
+        &self,
+        content: &str,
+        versions: VersionData<'_>,
+        freshness: crate::freshness::FreshnessSettings,
+    ) -> crate::edit::ScopeCounter;
+
     /// The update candidates of the document, see [`crate::edit::collect_update_candidates`].
     fn collect_update_candidates(
         &self,
@@ -375,6 +385,28 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
             self.ecosystem.own_formatter(),
             &reparse,
             scope,
+        )
+    }
+
+    #[cfg(feature = "lsp-responses")]
+    fn count_update_all_scopes(
+        &self,
+        content: &str,
+        versions: VersionData<'_>,
+        freshness: crate::freshness::FreshnessSettings,
+    ) -> crate::edit::ScopeCounter {
+        let ecosystem = Arc::clone(&self.ecosystem) as Arc<dyn super::Ecosystem>;
+        let reparse = crate::edit::EcosystemReparse {
+            ecosystem: &ecosystem,
+            uri: self.parsed.uri(),
+        };
+        crate::lsp_helpers::count_update_all_scopes(
+            &self.view(),
+            content,
+            versions,
+            freshness,
+            self.ecosystem.own_formatter(),
+            &reparse,
         )
     }
 

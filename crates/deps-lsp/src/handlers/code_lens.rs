@@ -9,7 +9,7 @@ use crate::config::DepsConfig;
 use crate::document::{
     PlannedRevision, PrefetchVisibility, ServerState, SignalsSnapshot, load_document,
 };
-use deps_core::edit::UpdateScope;
+use deps_core::edit::{ScopeCounter, UpdateScope};
 use deps_core::lsp_helpers::SuppressionSet;
 use deps_core::policy_config::OsvChecks;
 use deps_core::{EcosystemId, FreshnessSettings, NetworkMode, ParsedManifest, VersionData};
@@ -133,6 +133,22 @@ pub(crate) async fn update_all_edits(
     .ok()
 }
 
+/// The per-scope edit counts of one planning pass off the async workers.
+///
+/// `None` when planning failed.
+async fn update_all_counts(input: Arc<UpdateAllInput>) -> Option<ScopeCounter> {
+    tokio::task::spawn_blocking(move || {
+        input.manifest.count_update_all_scopes(
+            &input.content,
+            input.versions(),
+            input.policy.freshness,
+        )
+    })
+    .await
+    .inspect_err(|error| tracing::error!(%error, "update-all planning failed"))
+    .ok()
+}
+
 /// Handles `textDocument/codeLens` requests using trait-based delegation.
 ///
 /// Returns zero or one lens for the document. Zero when: the code lens feature is
@@ -189,17 +205,15 @@ pub async fn handle_code_lens(
         tracing::warn!("URI is not representable as a url::Url: {:?}", uri);
         return vec![];
     };
-    let outdated = update_all_edits(Arc::clone(&input), UpdateScope::All)
-        .await
-        .map(|edits| edits.len());
-    let mut scoped = Vec::new();
-    if scoped_updates {
-        for scope in SCOPED_LENS_SCOPES {
-            if let Some(edits) = update_all_edits(Arc::clone(&input), scope).await {
-                scoped.push((scope, edits.len()));
-            }
-        }
-    }
+    let counts = update_all_counts(Arc::clone(&input)).await;
+    let outdated = counts.as_ref().map(|counts| counts.count(UpdateScope::All));
+    let scoped: Vec<(UpdateScope, usize)> = match &counts {
+        Some(counts) if scoped_updates => SCOPED_LENS_SCOPES
+            .into_iter()
+            .map(|scope| (scope, counts.count(scope)))
+            .collect(),
+        Some(_) | None => Vec::new(),
+    };
     // M4 (#640): the bulk pin-to-SHA lens lives here, not in an ecosystem override, so no
     // override can silently drop it. Same on/off toggle as the pin diagnostic (#633): a
     // lens is permanently rendered, so disabling the flag must suppress it too.

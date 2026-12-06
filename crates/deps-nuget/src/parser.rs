@@ -144,7 +144,7 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
     let mut dependencies = Vec::new();
     let mut invalid_declarations = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     loop {
@@ -155,17 +155,17 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
         match event {
             Event::Empty(ref e) | Event::Start(ref e) if e.local_name().as_ref() == "package" => {
                 if let Some(dep) = parse_package_element(content, &line_table, e) {
-                    if budget.allow() {
-                        dependencies.push(dep);
-                    }
-                } else if invalid_budget.allow() {
+                    dependencies.extend(budget.admit(dep));
+                } else {
                     let tag = e.local_name();
-                    invalid_declarations.push(nameless_element(
-                        content,
-                        &line_table,
-                        attribute_byte_range(content, tag.as_ref()),
-                        tag.as_ref(),
-                    ));
+                    invalid_budget.record_with(&mut invalid_declarations, || {
+                        nameless_element(
+                            content,
+                            &line_table,
+                            attribute_byte_range(content, tag.as_ref()),
+                            tag.as_ref(),
+                        )
+                    });
                 }
             }
             Event::Eof => break,
@@ -232,6 +232,9 @@ fn parse_package_element(
     // `crate::version::parse_range` now rejects as malformed (#821) rather than treating it
     // as an exact pin — but wrapping it at all would still turn "no version" into a
     // requirement string instead of being skipped by the empty-`VersionReq` guards downstream.
+    let indirect_version = version
+        .as_deref()
+        .and_then(|v| indirect_version_at(content, version_span, v.trim()));
     let (version_requirement, version_range) = match version {
         Some(v) if !v.trim().is_empty() && !is_msbuild_reference(&v) => (
             Some(format!("[{}]", v.trim())),
@@ -249,6 +252,7 @@ fn parse_package_element(
         feed_route: None,
         rewrite_restriction: None,
         management: PackageManagement::Direct,
+        indirect_version,
     })
 }
 
@@ -257,10 +261,12 @@ fn parse_package_element(
 struct DepAccum {
     include: Option<(String, (usize, usize))>,
     update: Option<(String, (usize, usize))>,
-    has_remove: bool,
+    /// The `Remove` attribute value (a `;`-separated list of package names).
+    remove: Option<String>,
     /// True inside `<ItemDefinitionGroup>` or `<Target>`, suppressing `MissingCoordinate` when
     /// nameless.
     in_metadata_scope: bool,
+    /// The item, or any enclosing element, may not apply.
     has_condition: bool,
     version: Option<(String, (usize, usize))>,
     /// The `<Version>` children; they take precedence over the `Version` attribute.
@@ -270,6 +276,8 @@ struct DepAccum {
     version_override_children: VersionChildren,
     /// The `<Version>` or `<VersionOverride>` child that is currently open.
     open_child: Option<OpenChild>,
+    /// Element nesting depth below the item; only depth 0 children are item metadata.
+    child_depth: usize,
     /// Byte span of the element's tag name, anchoring a notice about a nameless element.
     element_span: (usize, usize),
 }
@@ -379,6 +387,17 @@ fn combine_version(
     vec![decided]
 }
 
+/// MSBuild item types and metadata names are case-insensitive.
+fn name_is(actual: &str, expected: &str) -> bool {
+    actual.eq_ignore_ascii_case(expected)
+}
+
+/// Whether an element may keep its descendants from applying: it carries a `Condition`, or it
+/// is a `When`/`Otherwise` branch or a `Target`.
+fn is_conditional_scope(tag: &str, e: &BytesStart<'_>) -> bool {
+    matches!(tag, "When" | "Otherwise" | "Target") || has_condition(e)
+}
+
 fn has_condition(e: &BytesStart<'_>) -> bool {
     e.attributes()
         .flatten()
@@ -396,6 +415,30 @@ enum ItemAction {
     },
 }
 
+/// Indices of the still-effective items of one package name.
+#[derive(Default)]
+struct ActiveItems {
+    indices: Vec<usize>,
+    /// Entries before this position already carry `OneOfMultipleConstraints`.
+    marked_upto: usize,
+}
+
+impl ActiveItems {
+    /// Marks the entries not yet marked as one of multiple constraints; returns how many.
+    fn mark_pending(&mut self, dependencies: &mut [NuGetDependency]) -> usize {
+        let mut marked = 0;
+        for &idx in self.indices.iter().skip(self.marked_upto) {
+            if let Some(dep) = dependencies.get_mut(idx) {
+                dep.rewrite_restriction =
+                    Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
+                marked += 1;
+            }
+        }
+        self.marked_upto = self.indices.len();
+        marked
+    }
+}
+
 /// Collects what the elements of one MSBuild file declare, under the shared budget.
 struct Collected<'a> {
     content: &'a str,
@@ -403,29 +446,41 @@ struct Collected<'a> {
     tag_name: &'a str,
     dependencies: Vec<NuGetDependency>,
     /// Indices in `self.dependencies` of still-effective items per case-folded NuGet package name.
-    active_by_name: std::collections::HashMap<String, Vec<usize>>,
+    active_by_name: std::collections::HashMap<String, ActiveItems>,
+    /// Indices in `self.dependencies` dropped by an unconditional `Remove`.
+    removed: std::collections::HashSet<usize>,
     invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
     budget: deps_core::DependencyBudget,
     /// Separate from `budget`, so a notice never displaces a dependency.
-    invalid_budget: deps_core::DependencyBudget,
+    invalid_budget: deps_core::InvalidDeclarationBudget,
 }
 
 impl Collected<'_> {
     fn push(&mut self, accum: DepAccum) {
-        if accum.has_remove {
+        if let Some(names) = accum.remove {
+            if !accum.has_condition {
+                for name in names.split(';').map(str::trim) {
+                    if let Some(active) = self.active_by_name.remove(&name.to_lowercase()) {
+                        self.removed.extend(active.indices);
+                    }
+                }
+            }
             return;
         }
         let action = match (accum.include, accum.update) {
             (Some((name, name_span)), _) => ItemAction::Include { name, name_span },
             (None, Some((name, name_span))) => ItemAction::Update { name, name_span },
             (None, None) => {
-                if !accum.in_metadata_scope && self.invalid_budget.allow() {
-                    self.invalid_declarations.push(nameless_element(
-                        self.content,
-                        self.line_table,
-                        accum.element_span,
-                        self.tag_name,
-                    ));
+                if !accum.in_metadata_scope {
+                    self.invalid_budget
+                        .record_with(&mut self.invalid_declarations, || {
+                            nameless_element(
+                                self.content,
+                                self.line_table,
+                                accum.element_span,
+                                self.tag_name,
+                            )
+                        });
                 }
                 return;
             }
@@ -481,8 +536,8 @@ impl Collected<'_> {
                 );
                 let active = self.active_by_name.entry(key).or_default();
                 for dep in deps {
-                    if self.budget.allow() {
-                        active.push(self.dependencies.len());
+                    if let Some(dep) = self.budget.admit(dep) {
+                        active.indices.push(self.dependencies.len());
                         self.dependencies.push(dep);
                     }
                 }
@@ -498,8 +553,8 @@ impl Collected<'_> {
                     force_multiple_constraints,
                 );
                 if is_unconditional_update {
-                    if let Some(prior_indices) = self.active_by_name.remove(&key) {
-                        for idx in prior_indices {
+                    if let Some(prior) = self.active_by_name.remove(&key) {
+                        for idx in prior.indices {
                             if let Some(dep) = self.dependencies.get_mut(idx) {
                                 dep.rewrite_restriction =
                                     Some(deps_core::RewriteRestriction::VersionSelector);
@@ -508,32 +563,36 @@ impl Collected<'_> {
                     }
                     let active = self.active_by_name.entry(key).or_default();
                     for dep in deps {
-                        if self.budget.allow() {
-                            active.push(self.dependencies.len());
+                        if let Some(dep) = self.budget.admit(dep) {
+                            active.indices.push(self.dependencies.len());
                             self.dependencies.push(dep);
                         }
                     }
                 } else {
                     let active = self.active_by_name.entry(key).or_default();
-                    for &idx in active.iter() {
-                        if let Some(dep) = self.dependencies.get_mut(idx) {
-                            dep.rewrite_restriction =
-                                Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
-                        }
-                    }
+                    active.mark_pending(&mut self.dependencies);
                     for dep in &mut deps {
                         dep.rewrite_restriction =
                             Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
                     }
                     for dep in deps {
-                        if self.budget.allow() {
-                            active.push(self.dependencies.len());
+                        if let Some(dep) = self.budget.admit(dep) {
+                            active.indices.push(self.dependencies.len());
                             self.dependencies.push(dep);
                         }
                     }
+                    active.marked_upto = active.indices.len();
                 }
             }
         }
+    }
+
+    fn take_kept_dependencies(&mut self) -> Vec<NuGetDependency> {
+        std::mem::take(&mut self.dependencies)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, dep)| (!self.removed.contains(&idx)).then_some(dep))
+            .collect()
     }
 }
 
@@ -642,6 +701,8 @@ fn parse_reference_elements(
 
     let mut current: Option<DepAccum> = None;
     let mut metadata_depth = 0usize;
+    let mut scope_stack: Vec<bool> = Vec::new();
+    let mut conditional_ancestors = 0usize;
     let mut cpm_tracker = CpmPropertyTracker::default();
     let mut collected = Collected {
         content,
@@ -649,9 +710,12 @@ fn parse_reference_elements(
         tag_name,
         dependencies: Vec::new(),
         active_by_name: std::collections::HashMap::new(),
+        removed: std::collections::HashSet::new(),
         invalid_declarations: Vec::new(),
         budget: deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT),
-        invalid_budget: deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT),
+        invalid_budget: deps_core::InvalidDeclarationBudget::new(
+            deps_core::MAX_DEPENDENCIES_PER_DOCUMENT,
+        ),
     };
 
     loop {
@@ -663,19 +727,22 @@ fn parse_reference_elements(
         match event {
             Event::Empty(ref e) => {
                 let local = e.local_name();
-                if local.as_ref() == tag_name {
+                if name_is(local.as_ref(), tag_name) {
                     let mut accum = accum_from_attrs(content, e);
                     accum.in_metadata_scope |= metadata_depth > 0;
+                    accum.has_condition |= conditional_ancestors > 0;
                     collected.push(accum);
                 } else if let Some(accum) = current.as_mut() {
-                    match local.as_ref() {
-                        "Version" => accum
-                            .version_children
-                            .record(has_condition(e), ChildOutcome::Empty),
-                        "VersionOverride" => accum
-                            .version_override_children
-                            .record(has_condition(e), ChildOutcome::Empty),
-                        _ => {}
+                    if accum.child_depth == 0 {
+                        if name_is(local.as_ref(), "Version") {
+                            accum
+                                .version_children
+                                .record(has_condition(e), ChildOutcome::Empty);
+                        } else if name_is(local.as_ref(), "VersionOverride") {
+                            accum
+                                .version_override_children
+                                .record(has_condition(e), ChildOutcome::Empty);
+                        }
                     }
                 } else {
                     cpm_tracker.on_empty(local.as_ref());
@@ -686,24 +753,27 @@ fn parse_reference_elements(
                 if is_metadata_scope(local.as_ref()) {
                     metadata_depth += 1;
                 }
-                if local.as_ref() == tag_name {
+                if name_is(local.as_ref(), tag_name) {
                     let mut accum = accum_from_attrs(content, e);
                     accum.in_metadata_scope |= metadata_depth > 0;
+                    accum.has_condition |= conditional_ancestors > 0;
                     current = Some(accum);
                 } else if let Some(accum) = current.as_mut() {
-                    match local.as_ref() {
-                        "Version" => {
+                    if accum.child_depth == 0 {
+                        if name_is(local.as_ref(), "Version") {
                             accum.open_child = Some(OpenChild::Version(OpenVersionChild::new(e)));
-                        }
-                        "VersionOverride" => {
+                        } else if name_is(local.as_ref(), "VersionOverride") {
                             accum.open_child =
                                 Some(OpenChild::VersionOverride(OpenVersionChild::new(e)));
                         }
-                        _ => {}
                     }
+                    accum.child_depth += 1;
                 } else {
                     cpm_tracker.on_start(local.as_ref());
                 }
+                let conditional = is_conditional_scope(local.as_ref(), e);
+                scope_stack.push(conditional);
+                conditional_ancestors += usize::from(conditional);
             }
             Event::Text(ref e) => {
                 let raw = e.trim();
@@ -731,32 +801,22 @@ fn parse_reference_elements(
             }
             Event::End(ref e) => {
                 let local = e.local_name();
+                if scope_stack.pop() == Some(true) {
+                    conditional_ancestors = conditional_ancestors.saturating_sub(1);
+                }
                 if is_metadata_scope(local.as_ref()) {
                     metadata_depth = metadata_depth.saturating_sub(1);
                 }
                 if let Some(accum) = current.as_mut() {
-                    match local.as_ref() {
-                        "Version" if matches!(accum.open_child, Some(OpenChild::Version(_))) => {
-                            if let Some(OpenChild::Version(open)) = accum.open_child.take() {
-                                let (conditional, outcome) = open.close();
-                                accum.version_children.record(conditional, outcome);
-                            }
+                    if accum.child_depth > 0 {
+                        accum.child_depth -= 1;
+                        if accum.child_depth == 0 {
+                            close_metadata_child(accum, local.as_ref());
                         }
-                        "VersionOverride"
-                            if matches!(accum.open_child, Some(OpenChild::VersionOverride(_))) =>
-                        {
-                            if let Some(OpenChild::VersionOverride(open)) = accum.open_child.take()
-                            {
-                                let (conditional, outcome) = open.close();
-                                accum.version_override_children.record(conditional, outcome);
-                            }
-                        }
-                        _ if local.as_ref() == tag_name => {
-                            if let Some(accum) = current.take() {
-                                collected.push(accum);
-                            }
-                        }
-                        _ => {}
+                    } else if name_is(local.as_ref(), tag_name)
+                        && let Some(accum) = current.take()
+                    {
+                        collected.push(accum);
                     }
                 } else {
                     cpm_tracker.on_end(local.as_ref());
@@ -767,8 +827,9 @@ fn parse_reference_elements(
         }
     }
 
+    let dependencies = collected.take_kept_dependencies();
     Ok(NuGetParseResult {
-        dependencies: collected.dependencies,
+        dependencies,
         uri: doc_uri.clone(),
         resolved_chains: Vec::new(),
         blocked_registries: Vec::new(),
@@ -777,6 +838,21 @@ fn parse_reference_elements(
         invalid_declarations: collected.invalid_declarations,
         manage_package_versions_centrally: cpm_tracker.value,
     })
+}
+
+fn close_metadata_child(accum: &mut DepAccum, tag: &str) {
+    if name_is(tag, "Version") && matches!(accum.open_child, Some(OpenChild::Version(_))) {
+        if let Some(OpenChild::Version(open)) = accum.open_child.take() {
+            let (conditional, outcome) = open.close();
+            accum.version_children.record(conditional, outcome);
+        }
+    } else if name_is(tag, "VersionOverride")
+        && matches!(accum.open_child, Some(OpenChild::VersionOverride(_)))
+        && let Some(OpenChild::VersionOverride(open)) = accum.open_child.take()
+    {
+        let (conditional, outcome) = open.close();
+        accum.version_override_children.record(conditional, outcome);
+    }
 }
 
 fn open_version_child(current: &mut Option<DepAccum>) -> Option<&mut OpenVersionChild> {
@@ -802,15 +878,15 @@ fn accum_from_attrs(content: &str, e: &BytesStart<'_>) -> DepAccum {
                     attribute_byte_range(content, &attr.value),
                 ));
             }
-            "Remove" => accum.has_remove = true,
+            "Remove" => accum.remove = Some(decode_attr_value(&attr.value)),
             "Condition" => accum.has_condition = true,
-            "Version" => {
+            key if name_is(key, "Version") => {
                 accum.version = Some((
                     decode_attr_value(&attr.value),
                     attribute_byte_range(content, &attr.value),
                 ));
             }
-            "VersionOverride" => {
+            key if name_is(key, "VersionOverride") => {
                 accum.version_override = Some((
                     decode_attr_value(&attr.value),
                     attribute_byte_range(content, &attr.value),
@@ -853,15 +929,15 @@ fn finalize_dep(
     force_multiple_constraints: bool,
 ) -> Vec<NuGetDependency> {
     let name_range = span_to_range(content, line_table, name_span);
-    let resolved: Vec<(Option<String>, Option<Range>)> = fields
+    let resolved: Vec<VersionCandidate> = fields
         .into_iter()
         .map(|field| resolve_version_field(content, line_table, field))
         .collect();
-    let any_unresolved = resolved.iter().any(|(version, _)| version.is_none());
+    let any_unresolved = resolved.iter().any(|(version, ..)| version.is_none());
     let usable = resolved
         .into_iter()
-        .filter(|(version, _)| version.is_some());
-    let unresolved = any_unresolved.then_some((None, None));
+        .filter(|(version, ..)| version.is_some());
+    let unresolved = any_unresolved.then_some((None, None, None));
 
     let candidates: Vec<_> = usable.chain(unresolved).collect();
     let rewrite_restriction = (force_multiple_constraints || candidates.len() > 1)
@@ -869,16 +945,19 @@ fn finalize_dep(
 
     candidates
         .into_iter()
-        .map(|(version_requirement, version_range)| NuGetDependency {
-            name: name.into(),
-            name_range,
-            version_requirement: version_requirement.map(Into::into),
-            version_range,
-            source: deps_core::parser::DependencySource::Registry,
-            feed_route: None,
-            rewrite_restriction,
-            management: PackageManagement::Direct,
-        })
+        .map(
+            |(version_requirement, version_range, indirect_version)| NuGetDependency {
+                name: name.into(),
+                name_range,
+                version_requirement: version_requirement.map(Into::into),
+                version_range,
+                source: deps_core::parser::DependencySource::Registry,
+                feed_route: None,
+                rewrite_restriction,
+                management: PackageManagement::Direct,
+                indirect_version,
+            },
+        )
         .collect()
 }
 
@@ -892,14 +971,30 @@ fn resolve_version_field(
     content: &str,
     line_table: &LineOffsetTable,
     version: VersionField,
-) -> (Option<String>, Option<Range>) {
+) -> VersionCandidate {
     match version {
         VersionField::Text(ref v, span) if !v.trim().is_empty() && !is_msbuild_reference(v) => (
             Some(v.trim().to_string()),
             Some(span_to_range(content, line_table, span)),
+            indirect_version_at(content, span, v.trim()),
         ),
-        _ => (None, None),
+        _ => (None, None, None),
     }
+}
+
+/// A version field's resolved requirement text, its range and how it is spelled.
+type VersionCandidate = (
+    Option<String>,
+    Option<Range>,
+    Option<deps_core::IndirectVersion>,
+);
+
+fn indirect_version_at(
+    content: &str,
+    span: (usize, usize),
+    decoded: &str,
+) -> Option<deps_core::IndirectVersion> {
+    deps_core::IndirectVersion::classify(content.get(span.0..span.1)?.trim(), decoded)
 }
 
 /// Computes the byte offset range of an attribute's raw value slice within `content`.
@@ -1905,5 +2000,222 @@ mod tests {
             parse_manage_package_versions_centrally("<Project attr=\"unclosed"),
             None
         );
+    }
+
+    fn parse_names(xml: &str) -> Vec<(String, Option<String>)> {
+        parse_project_file(xml, &test_uri())
+            .unwrap()
+            .dependencies
+            .into_iter()
+            .map(|d| {
+                (
+                    d.name.into_string(),
+                    d.version_requirement
+                        .map(deps_core::VersionReq::into_string),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_unconditional_remove_drops_earlier_include() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="Serilog" Version="2.10.0" />
+<PackageReference Include="Other" Version="1.0.0" />
+<PackageReference Remove="serilog" />
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Other".to_string(), Some("1.0.0".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_remove_list_drops_each_named_include() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="A" Version="1.0.0" />
+<PackageReference Include="B" Version="1.0.0" />
+<PackageReference Remove="A;B" />
+</ItemGroup></Project>"#;
+        assert!(parse_names(xml).is_empty());
+    }
+
+    #[test]
+    fn test_include_after_remove_stays_active() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="A" Version="1.0.0" />
+<PackageReference Remove="A" />
+<PackageReference Include="A" Version="2.0.0" />
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("A".to_string(), Some("2.0.0".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_conditional_remove_keeps_earlier_include() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="A" Version="1.0.0" />
+<PackageReference Remove="A" Condition="'$(X)' == 'y'" />
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("A".to_string(), Some("1.0.0".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_mark_pending_work_is_linear() {
+        const K: usize = 40;
+        let dependency = || {
+            let xml = r#"<Project><PackageReference Include="A" Version="1.0.0"/></Project>"#;
+            parse_project_file(xml, &test_uri())
+                .unwrap()
+                .dependencies
+                .remove(0)
+        };
+        let mut dependencies = vec![dependency()];
+        let mut active = ActiveItems {
+            indices: vec![0],
+            marked_upto: 0,
+        };
+        let mut total = 0;
+        for _ in 0..K {
+            total += active.mark_pending(&mut dependencies);
+            active.indices.push(dependencies.len());
+            dependencies.push(dependency());
+            active.marked_upto = active.indices.len();
+        }
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn test_many_conditional_updates_mark_every_entry_once() {
+        let mut xml =
+            String::from(r#"<Project><ItemGroup><PackageReference Include="A" Version="1.0.0" />"#);
+        for i in 0..50 {
+            xml.push_str(&format!(
+                r#"<PackageReference Update="A" Condition="'$(C)' == '{i}'" Version="2.{i}.0" />"#
+            ));
+        }
+        xml.push_str("</ItemGroup></Project>");
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        assert_eq!(result.dependencies.len(), 51);
+        assert!(result.dependencies.iter().all(|d| {
+            d.rewrite_restriction == Some(deps_core::RewriteRestriction::OneOfMultipleConstraints)
+        }));
+    }
+
+    #[test]
+    fn test_nested_version_element_is_not_item_version() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="Newtonsoft.Json" Version="12.0.1">
+  <Notes><Version>13.0.3</Version></Notes>
+</PackageReference>
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Newtonsoft.Json".to_string(), Some("12.0.1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_direct_version_child_after_nested_one_is_used() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="A">
+  <Notes><Version>9.9.9</Version></Notes>
+  <Version>1.2.3</Version>
+</PackageReference>
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("A".to_string(), Some("1.2.3".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_lowercase_item_tag_is_parsed() {
+        let xml = r#"<Project><ItemGroup>
+<packagereference Include="Newtonsoft.Json" Version="12.0.1"/>
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Newtonsoft.Json".to_string(), Some("12.0.1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_lowercase_version_attribute_is_parsed() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="Newtonsoft.Json" version="12.0.1"/>
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Newtonsoft.Json".to_string(), Some("12.0.1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn test_lowercase_version_child_element_is_parsed() {
+        let xml = r#"<Project><ItemGroup>
+<PackageReference Include="Newtonsoft.Json" Version="13.0.3"><version>12.0.1</version></PackageReference>
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            vec![("Newtonsoft.Json".to_string(), Some("12.0.1".to_string()))]
+        );
+    }
+
+    const NEWTONSOFT_INCLUDE: &str =
+        r#"<ItemGroup><PackageReference Include="Newtonsoft.Json" Version="12.0.1"/></ItemGroup>"#;
+
+    fn remove_in(wrapper_open: &str, wrapper_close: &str) -> Vec<(String, Option<String>)> {
+        parse_names(&format!(
+            r#"<Project>{NEWTONSOFT_INCLUDE}{wrapper_open}<ItemGroup><PackageReference Remove="Newtonsoft.Json"/></ItemGroup>{wrapper_close}</Project>"#
+        ))
+    }
+
+    #[test]
+    fn test_remove_under_conditional_scopes_keeps_earlier_include() {
+        let kept = vec![("Newtonsoft.Json".to_string(), Some("12.0.1".to_string()))];
+        assert_eq!(
+            parse_names(&format!(
+                r#"<Project>{NEWTONSOFT_INCLUDE}<ItemGroup Condition="'$(TargetFramework)' == 'net48'"><PackageReference Remove="Newtonsoft.Json"/></ItemGroup></Project>"#
+            )),
+            kept
+        );
+        assert_eq!(
+            remove_in(
+                r#"<Choose><When Condition="'$(X)' == 'y'">"#,
+                "</When></Choose>"
+            ),
+            kept
+        );
+        assert_eq!(
+            remove_in("<Choose><Otherwise>", "</Otherwise></Choose>"),
+            kept
+        );
+        assert_eq!(remove_in("<Target Name=\"T\">", "</Target>"), kept);
+        assert_eq!(
+            remove_in(
+                r#"<Choose><When Condition="a"><X Condition="b">"#,
+                "</X></When></Choose>"
+            ),
+            kept
+        );
+    }
+
+    #[test]
+    fn test_remove_after_closed_conditional_scope_is_unconditional() {
+        let xml = format!(
+            r#"<Project>{NEWTONSOFT_INCLUDE}<ItemGroup Condition="a"></ItemGroup><ItemGroup><PackageReference Remove="Newtonsoft.Json"/></ItemGroup></Project>"#
+        );
+        assert!(parse_names(&xml).is_empty());
+    }
+
+    #[test]
+    fn test_remove_in_unconditional_choose_free_group_still_drops_include() {
+        assert!(remove_in("", "").is_empty());
     }
 }

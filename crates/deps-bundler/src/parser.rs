@@ -623,7 +623,7 @@ fn apply_paren_call_delta(line: &str, depth: &mut i32) {
 }
 
 /// Hard cap on how many physical lines a single [`PendingGem`] may accumulate before being
-/// force-closed. `budget.allow()` counts resolved dependencies, not raw continuation lines, and
+/// force-closed. `budget.admit()` counts resolved dependencies, not raw continuation lines, and
 /// the continuation branch runs ahead of it every iteration — without a cap, a single
 /// `gem "x",` followed by an unbounded run of blank/comment-only continuation lines would grow
 /// `segments` without limit before the budget ever gets a chance to matter (impl-critic M1).
@@ -984,14 +984,14 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
                 // previously either lost a `BLOCK_END` pop (desyncing the
                 // block stack for the rest of the file) or silently dropped the next `gem`
                 // declaration entirely.
-                dependencies.push(finalize_pending_gem(
+                dependencies.extend(budget.admit(finalize_pending_gem(
                     pending,
                     content,
                     &line_table,
                     source_url.as_deref(),
                     blocks.current_source(),
                     blocks.current_group(),
-                ));
+                )));
                 // Falls through — `line` is reprocessed by the checks below.
             } else {
                 let mut pending = pending;
@@ -1030,14 +1030,14 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
                 if still_open {
                     pending_gem = Some(pending);
                 } else {
-                    dependencies.push(finalize_pending_gem(
+                    dependencies.extend(budget.admit(finalize_pending_gem(
                         pending,
                         content,
                         &line_table,
                         source_url.as_deref(),
                         blocks.current_source(),
                         blocks.current_group(),
-                    ));
+                    )));
                 }
                 continue;
             }
@@ -1092,7 +1092,7 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
         }
 
         if let Some(caps) = GEM_PATTERN.captures(line) {
-            if !budget.allow() {
+            if budget.reject_if_exhausted() {
                 continue;
             }
 
@@ -1175,7 +1175,7 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
             let platforms = extract_platforms(&scan);
             let require = extract_require(&scan);
 
-            dependencies.push(BundlerDependency {
+            dependencies.extend(budget.admit(BundlerDependency {
                 name: name.into(),
                 name_range,
                 version_req: version_req.map(Into::into),
@@ -1185,21 +1185,21 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
                 source,
                 platforms,
                 require,
-            });
+            }));
         }
     }
 
     // The file ended while a `gem` call was still open (e.g. a trailing comma with no further
     // lines) — resolve it with whatever was accumulated instead of silently dropping it.
     if let Some(pending) = pending_gem.take() {
-        dependencies.push(finalize_pending_gem(
+        dependencies.extend(budget.admit(finalize_pending_gem(
             pending,
             content,
             &line_table,
             source_url.as_deref(),
             blocks.current_source(),
             blocks.current_group(),
-        ));
+        )));
     }
 
     Ok(BundlerParseResult {

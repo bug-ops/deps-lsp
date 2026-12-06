@@ -336,6 +336,8 @@ ecosystems point the tracked span at something else instead:
 - **Gradle** dependencies versioned through a DSL variable (`"...:$myVersion"`, resolved from `gradle.properties`) or a `*.versions.toml` version-catalog alias (`version.ref = "spring"`) are skipped for the same reason.
 - **`Package.swift`** dependencies declared with a two-literal range (`"1.0.0"..<"2.0.0"` or `"1.0.0"..."1.9.9"`) are skipped — the tracked span covers only the range's lower-bound literal, and rewriting that literal alone would invert the range (SwiftPM traps on `lowerBound > upperBound`, corrupting the whole manifest) rather than leave a merely-stale-but-valid declaration.
 
+For a `pom.xml` property reference, a Gradle `$var`/`${var}` variable or a `version.ref` in `libs.versions.toml`, an outdated diagnostic still appears and ends with `no quick fix: the version is defined through a property or variable, edit it at its definition`. A NuGet version written with XML character references (`Version="1&#46;0&#46;0"`) gets `no quick fix: the version is written with XML character references, edit it by hand`.
+
 For these, no lens appears even when the dependency is genuinely outdated — this is the
 correct, conservative behavior (silently declining to edit is far better than corrupting a
 build file), not a bug. The per-line "Update to latest version" code action shares the exact

@@ -784,6 +784,7 @@ mod tests {
             version_range: None,
             scope: crate::types::MavenScope::default(),
             source: deps_core::parser::DependencySource::Registry,
+            indirect_version: None,
         }
     }
 
@@ -926,6 +927,7 @@ mod tests {
             version_range: Some(version_range),
             scope: MavenScope::Compile,
             source: DependencySource::Registry,
+            indirect_version: None,
         };
 
         let dv = vuln_fix_dv("1.2.0");

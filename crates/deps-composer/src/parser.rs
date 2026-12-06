@@ -309,7 +309,7 @@ fn parse_composer_json_inner(content: &str, uri: &Url) -> Result<(ComposerParseR
     let mut dependencies = Vec::new();
     let mut invalid_declarations = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     // Shared across every section below (#796) — the ceiling is per-document, not
     // per-section.
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
@@ -337,9 +337,7 @@ fn parse_composer_json_inner(content: &str, uri: &Url) -> Result<(ComposerParseR
             DependencySection::Absent => continue,
             DependencySection::Entries(deps) => deps,
             DependencySection::WrongType(occurrence) => {
-                if invalid_budget.allow() {
-                    invalid_declarations.push(occurrence);
-                }
+                invalid_budget.record_with(&mut invalid_declarations, || occurrence);
                 continue;
             }
         };
@@ -352,13 +350,13 @@ fn parse_composer_json_inner(content: &str, uri: &Url) -> Result<(ComposerParseR
             &line_table,
             &mut budget,
         ));
-        invalid_declarations.extend(
+        for occurrence in
             non_string_entry_declarations(deps, positions.as_ref(), content, &line_table)
                 .into_iter()
-                .filter(|occurrence| {
-                    !is_platform_package(&occurrence.key) && invalid_budget.allow()
-                }),
-        );
+                .filter(|occurrence| !is_platform_package(&occurrence.key))
+        {
+            invalid_budget.record_with(&mut invalid_declarations, || occurrence);
+        }
     }
 
     let (repositories, packagist_disabled) = parse_repositories(&root);
@@ -437,7 +435,7 @@ fn parse_section(
         if is_platform_package(name) {
             continue;
         }
-        if !budget.allow() {
+        if budget.reject_if_exhausted() {
             continue;
         }
 
@@ -445,14 +443,14 @@ fn parse_section(
             .and_then(|s| s.position(name, content, line_table))
             .unwrap_or_default();
 
-        result.push(ComposerDependency {
+        result.extend(budget.admit(ComposerDependency {
             name: name.into(),
             name_range,
             version_req: Some(version_req.into()),
             version_range,
             section,
             source: deps_core::parser::DependencySource::Registry,
-        });
+        }));
     }
 
     result

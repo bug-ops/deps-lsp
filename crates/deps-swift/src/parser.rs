@@ -591,7 +591,7 @@ struct ScanState<'a> {
     dependencies: Vec<SwiftDependency>,
     invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
     /// Separate from `budget`, so a notice never displaces a dependency.
-    invalid_budget: deps_core::DependencyBudget,
+    invalid_budget: deps_core::InvalidDeclarationBudget,
 }
 
 impl ScanState<'_> {
@@ -600,14 +600,14 @@ impl ScanState<'_> {
         byte_span_to_range(self.content, &self.line_table, span.start, span.end)
     }
 
-    /// Takes one dependency from the budget; a denied match is still claimed so no later pass
-    /// re-reads it.
-    fn admit(&mut self, full: &std::ops::Range<usize>) -> bool {
-        let allowed = self.budget.allow();
-        if !allowed {
+    /// Whether the budget still has room; an over-cap match is still claimed so no later pass
+    /// re-reads it. The slot is charged only by [`Self::push`].
+    fn has_room(&mut self, full: &std::ops::Range<usize>) -> bool {
+        let exhausted = self.budget.reject_if_exhausted();
+        if exhausted {
             self.matched.insert(full.clone());
         }
-        allowed
+        !exhausted
     }
 
     fn report_invalid_id(&mut self, cap: &regex::Captures<'_>) {
@@ -617,19 +617,21 @@ impl ScanState<'_> {
         // An interpolated id is only known at build time.
         if let Some(key) = self.content.get(id.range())
             && !key.contains(r"\(")
-            && self.invalid_budget.allow()
         {
-            self.invalid_declarations
-                .push(deps_core::InvalidDeclarationOccurrence {
-                    range: self.range(&id.range()),
-                    key: key.to_owned(),
-                    reason: deps_core::InvalidDeclarationReason::MalformedCoordinate,
+            let range = self.range(&id.range());
+            self.invalid_budget
+                .record_with(&mut self.invalid_declarations, || {
+                    deps_core::InvalidDeclarationOccurrence {
+                        range,
+                        key: key.to_owned(),
+                        reason: deps_core::InvalidDeclarationReason::MalformedCoordinate,
+                    }
                 });
         }
     }
 
     fn push(&mut self, full: std::ops::Range<usize>, dependency: SwiftDependency) {
-        self.dependencies.push(dependency);
+        self.dependencies.extend(self.budget.admit(dependency));
         self.matched.insert(full);
     }
 
@@ -651,7 +653,7 @@ impl ScanState<'_> {
                 continue;
             };
             let pin = pin(&cap, content);
-            if !self.admit(&full) {
+            if !self.has_room(&full) {
                 continue;
             }
             let name_range = self.range(&url_span);
@@ -687,7 +689,7 @@ impl ScanState<'_> {
             let url = required(cap.get(1), content);
             let git_ref = required(cap.get(2), content);
             let identity = url_to_identity(url.text).unwrap_or_else(|| url.text.to_string());
-            if !self.admit(&full) {
+            if !self.has_room(&full) {
                 continue;
             }
             let dependency = SwiftDependency {
@@ -722,7 +724,7 @@ impl ScanState<'_> {
                 .and_then(|n| n.to_str())
                 .unwrap_or(path.text)
                 .to_string();
-            if !self.admit(&full) {
+            if !self.has_room(&full) {
                 continue;
             }
             let dependency = SwiftDependency {
@@ -759,7 +761,9 @@ fn parse_with_resolver(
         resolver,
         dependencies: Vec::new(),
         invalid_declarations: Vec::new(),
-        invalid_budget: deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT),
+        invalid_budget: deps_core::InvalidDeclarationBudget::new(
+            deps_core::MAX_DEPENDENCIES_PER_DOCUMENT,
+        ),
     };
 
     // 1. .package(url:|id: "...", .upToNextMajor(from: "..."))

@@ -190,6 +190,70 @@ where
     P: TypedParseResult,
     F: DependencyFormatter<Dep = P::Dep>,
 {
+    planned_update_all(
+        parse_result,
+        content,
+        versions,
+        freshness,
+        formatter,
+        reparse,
+        scope,
+    )
+    .into_iter()
+    .map(|planned| planned.edit.into())
+    .collect()
+}
+
+/// One planning pass whose [`ScopeCounter`](crate::edit::ScopeCounter) gives, for every scope,
+/// the number of edits [`collect_update_all_edits`] would return for it.
+pub(crate) fn count_update_all_scopes<P, F>(
+    parse_result: &P,
+    content: &str,
+    versions: VersionData<'_>,
+    freshness: crate::freshness::FreshnessSettings,
+    formatter: &F,
+    reparse: &dyn crate::edit::ManifestReparse,
+) -> crate::edit::ScopeCounter
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+{
+    let suppression = versions
+        .suppression
+        .map_or_default(|set| set.resolve(formatter));
+    let edits = crate::edit::plan_bulk_updates(
+        parse_result,
+        content,
+        versions,
+        freshness,
+        formatter,
+        reparse,
+    )
+    .into_iter()
+    .map(|planned| crate::edit::CountedEdit {
+        kind: planned.update_kind(),
+        hidden: suppression
+            .for_package(planned.key.normalized())
+            .hides_outdated(),
+        edit: planned.edit,
+    })
+    .collect();
+    crate::edit::ScopeCounter::new(edits)
+}
+
+fn planned_update_all<P, F>(
+    parse_result: &P,
+    content: &str,
+    versions: VersionData<'_>,
+    freshness: crate::freshness::FreshnessSettings,
+    formatter: &F,
+    reparse: &dyn crate::edit::ManifestReparse,
+    scope: crate::edit::UpdateScope,
+) -> Vec<crate::edit::PlannedUpdate>
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+{
     let suppression = versions
         .suppression
         .map_or_default(|set| set.resolve(formatter));
@@ -208,7 +272,6 @@ where
             .for_package(planned.key.normalized())
             .hides_outdated()
     })
-    .map(|planned| planned.edit.into())
     .collect()
 }
 
@@ -623,6 +686,115 @@ mod tests {
 
             let lens = update_all_lens(edits.len(), pr.uri(), "deps-lsp.updateAllOutdated");
             assert!(lens.is_none());
+        }
+
+        /// #2331: the lens counts of all four scopes cost one planning pass; planning each scope
+        /// with `collect_update_all_edits` (the old shape) costs one pass per scope.
+        #[test]
+        fn test_scope_counts_cost_a_single_planning_pass() {
+            use crate::edit::{BULK_PLAN_PASSES, UpdateScope};
+
+            let content = "serde = \"1.0.0\"\n";
+            let pr = parse_result(vec![dep("serde", Some("1.0.0"), Some(range(0, 9, 0, 14)))]);
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("1.2.0"),
+            );
+            let resolved = HashMap::new();
+            let versions = VersionData::new(&cached, &resolved);
+            let formatter = MOCK_FORMATTER.for_dependency();
+            let scopes = [
+                UpdateScope::All,
+                UpdateScope::Patch,
+                UpdateScope::MinorAndPatch,
+                UpdateScope::Major,
+            ];
+
+            BULK_PLAN_PASSES.with(|passes| passes.set(0));
+            let counter = count_update_all_scopes(
+                &pr,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &formatter,
+                &|_: &str| None,
+            );
+            for scope in scopes {
+                let _ = counter.count(scope);
+            }
+            assert_eq!(BULK_PLAN_PASSES.with(std::cell::Cell::get), 1);
+
+            BULK_PLAN_PASSES.with(|passes| passes.set(0));
+            for scope in scopes {
+                let _ = collect_update_all_edits(
+                    &pr,
+                    content,
+                    versions,
+                    crate::FreshnessSettings::Disabled,
+                    &formatter,
+                    &|_: &str| None,
+                    scope,
+                );
+            }
+            assert_eq!(BULK_PLAN_PASSES.with(std::cell::Cell::get), 4);
+        }
+
+        /// #2331: counting every scope from the one `All` plan agrees with planning per scope.
+        #[test]
+        fn test_update_all_kinds_partition_matches_per_scope_edits() {
+            use crate::edit::UpdateScope;
+
+            let content = "serde = \"1.0.0\"\ntokio = \"1.0.0\"\nrand = \"1.0.0\"\n";
+            let pr = parse_result(vec![
+                dep("serde", Some("1.0.0"), Some(range(0, 9, 0, 14))),
+                dep("tokio", Some("1.0.0"), Some(range(1, 9, 1, 14))),
+                dep("rand", Some("1.0.0"), Some(range(2, 9, 2, 14))),
+            ]);
+            let mut cached = HashMap::new();
+            let mut resolved = HashMap::new();
+            for (name, latest) in [("serde", "1.2.0"), ("tokio", "2.0.0"), ("rand", "1.0.1")] {
+                cached.insert(
+                    NormalizedName::for_test(name),
+                    PackageVersions::latest_only(latest),
+                );
+                resolved.insert(
+                    NormalizedName::for_test(name),
+                    ConcreteVersion::new("1.0.0"),
+                );
+            }
+            let versions =
+                VersionData::new(&cached, &resolved).with_ecosystem(crate::EcosystemId::Cargo);
+            let formatter = MOCK_FORMATTER.for_dependency();
+            let reparse = |_: &str| None;
+
+            let counter = count_update_all_scopes(
+                &pr,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &formatter,
+                &reparse,
+            );
+            for scope in [
+                UpdateScope::All,
+                UpdateScope::Patch,
+                UpdateScope::MinorAndPatch,
+                UpdateScope::Major,
+            ] {
+                let planned = collect_update_all_edits(
+                    &pr,
+                    content,
+                    versions,
+                    crate::FreshnessSettings::Disabled,
+                    &formatter,
+                    &reparse,
+                    scope,
+                )
+                .len();
+                assert_eq!(counter.count(scope), planned, "{scope:?}");
+            }
+            assert!(counter.count(UpdateScope::All) >= 2);
         }
 
         #[test]

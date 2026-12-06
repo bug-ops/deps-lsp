@@ -694,6 +694,10 @@ pub enum UnplannableReason {
     /// The declared span does not hold the literal requirement text — a Maven
     /// `${property}` reference, a Gradle DSL variable/version-catalog alias, or similar.
     NonLiteralSpan,
+    /// The declared span holds the literal requirement text only as XML character or entity
+    /// references (`1&#46;2&#46;3`): the decoded version is known, but the edit would have to
+    /// rewrite the reference markup.
+    EntityEncodedLiteral,
     /// The formatter's rewrite would be a no-op (no single unambiguous rewrite exists, e.g.
     /// `deps-gradle`'s `{strictly}!!{preferred}` shorthand).
     NoOpRewrite,
@@ -813,6 +817,10 @@ pub enum UpdateCandidate {
         name_range: crate::position::Range,
         /// Why no edit could be planned.
         reason: UnplannableReason,
+        /// What is known of the in-use version: the decoded one for
+        /// [`UnplannableReason::EntityEncodedLiteral`], otherwise
+        /// [`PlannedCurrent::Unresolved`].
+        current: PlannedCurrent,
     },
 }
 
@@ -887,6 +895,42 @@ where
     P: TypedParseResult,
     F: DependencyFormatter<Dep = P::Dep>,
 {
+    let planned = plan_bulk_updates(
+        parse_result,
+        content,
+        versions,
+        freshness,
+        formatter,
+        reparse,
+    )
+    .into_iter()
+    .filter(|planned| scope.admits(planned.update_kind()))
+    .collect();
+    dedup_overlapping_edits(planned, "collect_update_all_edits")
+}
+
+#[cfg(all(test, feature = "lsp-responses"))]
+thread_local! {
+    pub(crate) static BULK_PLAN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The updates [`collect_bulk_updates`] picks its scoped, overlap-free subset from: every
+/// planned edit of the document, in dependency order.
+#[cfg(feature = "lsp-responses")]
+pub(crate) fn plan_bulk_updates<P, F>(
+    parse_result: &P,
+    content: &str,
+    versions: VersionData<'_>,
+    freshness: crate::freshness::FreshnessSettings,
+    formatter: &F,
+    reparse: &dyn ManifestReparse,
+) -> Vec<PlannedUpdate>
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+{
+    #[cfg(test)]
+    BULK_PLAN_PASSES.with(|passes| passes.set(passes.get() + 1));
     let planner = DocumentPlanner::new(parse_result, content, &versions, freshness, formatter);
     let deps = parse_result.own_dependencies();
     use crate::lsp_helpers::NormalizeName;
@@ -925,15 +969,72 @@ where
         .collect();
 
     let mut guarded = held_fallback_updates(formatter, &substitutes, reparse, content).into_iter();
-    let planned = slots
+    slots
         .into_iter()
         .filter_map(|slot| match slot {
             Slot::Latest(planned) => Some(planned),
             Slot::Substitute => guarded.next().flatten(),
         })
-        .filter(|planned| scope.admits(planned.update_kind()))
-        .collect();
-    dedup_overlapping_edits(planned, "collect_update_all_edits")
+        .collect()
+}
+
+/// One planned edit of a bulk update with what [`UpdateScope`] filtering and the user's
+/// suppression need, so the number of edits any scope would write is counted without planning
+/// again.
+#[cfg(feature = "lsp-responses")]
+#[derive(Debug, Clone)]
+pub(crate) struct CountedEdit {
+    pub(crate) kind: UpdateKind,
+    pub(crate) hidden: bool,
+    pub(crate) edit: ManifestEdit,
+}
+
+#[cfg(feature = "lsp-responses")]
+impl EditSpan for CountedEdit {
+    fn start(&self) -> (u32, u32) {
+        self.edit.start()
+    }
+
+    fn end(&self) -> (u32, u32) {
+        self.edit.end()
+    }
+}
+
+/// Every edit of one bulk plan, countable per [`UpdateScope`].
+#[cfg(feature = "lsp-responses")]
+#[derive(Debug, Clone, Default)]
+pub struct ScopeCounter {
+    edits: Vec<CountedEdit>,
+}
+
+#[cfg(feature = "lsp-responses")]
+impl ScopeCounter {
+    pub(crate) const fn new(edits: Vec<CountedEdit>) -> Self {
+        Self { edits }
+    }
+
+    /// The number of edits the bulk update of `scope` writes: scope filter, then overlap
+    /// resolution, then suppression, in the order the update itself applies them.
+    #[must_use]
+    pub fn count(&self, scope: UpdateScope) -> usize {
+        let admitted = self
+            .edits
+            .iter()
+            .filter(|counted| scope.admits(counted.kind))
+            .cloned()
+            .collect();
+        dedup_overlapping_edits(admitted, "count_update_all_edits")
+            .iter()
+            .filter(|counted| !counted.hidden)
+            .count()
+    }
+}
+
+/// Whether `slice` is `literal` written with XML character or entity references.
+fn is_entity_encoded_literal(slice: &str, literal: &str) -> bool {
+    slice.contains('&')
+        && crate::xml_text::decode_references(slice)
+            .is_some_and(|decoded| crate::lsp_helpers::literal_span_matches(&decoded, literal))
 }
 
 /// The inputs every dependency of one document is planned with.
@@ -1014,6 +1115,7 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 key,
                 name_range,
                 reason,
+                current: PlannedCurrent::Unresolved,
             })
         };
 
@@ -1092,6 +1194,14 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             .version_literal()
             .unwrap_or_else(|| version_req.as_str());
         if !literal_span_matches(slice, literal_target) {
+            if is_entity_encoded_literal(slice, literal_target) {
+                return Some(UpdateCandidate::Unplannable {
+                    key,
+                    name_range,
+                    reason: UnplannableReason::EntityEncodedLiteral,
+                    current: PlannedCurrent::Declared(version_req.clone()),
+                });
+            }
             return unplannable(key, UnplannableReason::NonLiteralSpan);
         }
 
@@ -2618,6 +2728,67 @@ mod tests {
             assert_eq!(admitted(UpdateScope::Major), [true, false, false, false]);
         }
 
+        /// #2331: with overlapping edits, the per-scope counts equal what each scope writes.
+        #[cfg(feature = "lsp-responses")]
+        #[test]
+        fn scope_counter_matches_each_scope_when_edits_overlap() {
+            let content = "a = \"1.0.2\"\n";
+            let pr = parse_result(vec![
+                dep("a", "1.0.2", range(0, 5, 0, 10)),
+                dep("b", "1.0.2", range(0, 5, 0, 10)),
+            ]);
+            let cached: HashMap<_, _> = [("a", "1.0.7"), ("b", "2.0.0")]
+                .into_iter()
+                .map(|(name, latest)| {
+                    (
+                        NormalizedName::for_test(name),
+                        PackageVersions::latest_only(latest),
+                    )
+                })
+                .collect();
+            let resolved: HashMap<_, _> = [("a", "1.0.2"), ("b", "1.0.2")]
+                .into_iter()
+                .map(|(name, locked)| {
+                    (
+                        NormalizedName::for_test(name),
+                        ConcreteVersion::from(locked),
+                    )
+                })
+                .collect();
+            let versions = VersionData::new(&cached, &resolved).with_ecosystem(EcosystemId::Cargo);
+
+            let counter = crate::lsp_helpers::count_update_all_scopes(
+                &pr,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+                &|_: &str| None,
+            );
+            let written = |scope| {
+                collect_bulk_updates(
+                    &pr,
+                    content,
+                    versions,
+                    crate::FreshnessSettings::Disabled,
+                    &MOCK_FORMATTER,
+                    &|_: &str| None,
+                    scope,
+                )
+                .len()
+            };
+            assert_eq!(written(UpdateScope::Patch), 1);
+            assert_eq!(written(UpdateScope::Major), 1);
+            for scope in [
+                UpdateScope::All,
+                UpdateScope::Patch,
+                UpdateScope::MinorAndPatch,
+                UpdateScope::Major,
+            ] {
+                assert_eq!(counter.count(scope), written(scope), "{scope:?}");
+            }
+        }
+
         /// Each scope keeps exactly the updates of its size and never one the unscoped set lacks.
         #[cfg(feature = "lsp-responses")]
         #[test]
@@ -2677,6 +2848,36 @@ mod tests {
             assert_eq!(written(UpdateScope::Patch), [0]);
             assert_eq!(written(UpdateScope::MinorAndPatch), [0, 2]);
             assert_eq!(written(UpdateScope::Major), [1]);
+        }
+
+        #[test]
+        fn test_collect_update_candidates_entity_encoded_literal_keeps_decoded_current() {
+            let content = "<version>1&#46;2&#46;3</version>";
+            let pr = parse_result(vec![dep("slf4j-api", "1.2.3", range(0, 9, 0, 22))]);
+            let mut cached = HashMap::new();
+            cached.insert(
+                NormalizedName::for_test("slf4j-api"),
+                PackageVersions::latest_only("2.1.0"),
+            );
+            let resolved: HashMap<NormalizedName, ConcreteVersion> = HashMap::new();
+            let versions = VersionData::new(&cached, &resolved);
+
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+            );
+            assert_eq!(candidates.len(), 1);
+            assert_matches!(
+                &candidates[0],
+                UpdateCandidate::Unplannable {
+                    reason: UnplannableReason::EntityEncodedLiteral,
+                    current: PlannedCurrent::Declared(req),
+                    ..
+                } if req.as_str() == "1.2.3"
+            );
         }
 
         #[test]

@@ -535,6 +535,9 @@ impl deps_core::Dependency for NpmDependency {
                 NpmDependencySection::DevDependencies => deps_core::DependencyKind::Development,
                 NpmDependencySection::PeerDependencies => deps_core::DependencyKind::Peer,
                 NpmDependencySection::OptionalDependencies => deps_core::DependencyKind::Optional,
+                NpmDependencySection::Overrides | NpmDependencySection::Resolutions => {
+                    return None;
+                }
             }),
             NpmDependencyOrigin::CatalogEntry { .. } | NpmDependencyOrigin::Override { .. } => None,
         }
@@ -589,6 +592,10 @@ pub enum NpmDependencySection {
     PeerDependencies,
     /// Optional dependencies (`optionalDependencies`)
     OptionalDependencies,
+    /// Root `overrides` entries whose value is a `catalog:` reference (Bun)
+    Overrides,
+    /// Root `resolutions` entries whose value is a `catalog:` reference (Bun, Yarn)
+    Resolutions,
 }
 
 /// An npm version's deprecation state, from the packument's `deprecated` field.

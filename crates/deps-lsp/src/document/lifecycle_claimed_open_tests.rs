@@ -51,8 +51,8 @@ fn gradle_document() -> DocumentState {
 
 #[test]
 fn reserve_and_resolve_exposes_the_reservation_while_the_probe_is_pending() {
+    let _guard = deps_core::fs_probe::snapshot_guard();
     run_with_one_blocking_thread(async {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let fx = fixture();
         let state = Arc::new(ServerState::new());
 
@@ -205,8 +205,8 @@ async fn reserve_and_resolve_rejects_an_undeclared_toml_and_releases_the_reserva
 
 #[test]
 fn reserve_and_resolve_dropped_while_probing_releases_the_reservation() {
+    let _guard = deps_core::fs_probe::snapshot_guard();
     run_with_one_blocking_thread(async {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let fx = fixture();
         let state = Arc::new(ServerState::new());
 

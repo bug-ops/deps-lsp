@@ -166,7 +166,7 @@ pub fn parse_go_mod_with_context(
     let mut go_version = None;
     let mut invalid_declarations = Vec::new();
     let mut invalid_budget =
-        deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     // Compile-time-constant patterns; a malformed literal is a build-visible programmer
     // error, not attacker-influenceable input.
@@ -229,11 +229,11 @@ pub fn parse_go_mod_with_context(
             &line_table,
         );
         match requirement {
-            Some(Ok(dep)) if budget.allow() => dependencies.push(dep),
-            Some(Err(occurrence)) if invalid_budget.allow() => {
-                invalid_declarations.push(occurrence);
+            Some(Ok(dep)) => dependencies.extend(budget.admit(dep)),
+            Some(Err(occurrence)) => {
+                invalid_budget.record_with(&mut invalid_declarations, || occurrence);
             }
-            _ => {}
+            None => {}
         }
 
         if let Some((operands, caps)) = block
@@ -253,7 +253,7 @@ pub fn parse_go_mod_with_context(
                 target.as_str(),
                 content,
                 &line_table,
-            ) && budget.allow()
+            ) && !budget.reject_if_exhausted()
             {
                 let (replacement, oversized) = read_replacement(
                     &dep,
@@ -264,13 +264,13 @@ pub fn parse_go_mod_with_context(
                     content,
                     &line_table,
                 );
-                if let Some(occurrence) = oversized
-                    && invalid_budget.allow()
-                {
-                    invalid_declarations.push(occurrence);
+                if let Some(occurrence) = oversized {
+                    invalid_budget.record_with(&mut invalid_declarations, || occurrence);
                 }
-                replacements.insert(&dep, replacement);
-                dependencies.push(dep);
+                if let Some(dep) = budget.admit(dep) {
+                    replacements.insert(&dep, replacement);
+                    dependencies.push(dep);
+                }
             }
         }
 
@@ -287,7 +287,8 @@ pub fn parse_go_mod_with_context(
                 version,
                 content,
                 &line_table,
-            ) && budget.allow()
+            ) && !budget.reject_if_exhausted()
+                && let Some(dep) = budget.admit(dep)
             {
                 replacements.exclude(&dep);
                 dependencies.push(dep);
@@ -359,11 +360,12 @@ fn route_sources(
         .into_iter()
         .filter_map(|index| replacements.module_target(index))
     {
-        if budget.allow() {
-            let mut dep = target.to_dependency();
-            route(&mut dep);
-            dependencies.push(dep);
+        if budget.reject_if_exhausted() {
+            continue;
         }
+        let mut dep = target.to_dependency();
+        route(&mut dep);
+        dependencies.extend(budget.admit(dep));
     }
     affected_ranges
 }

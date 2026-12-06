@@ -342,6 +342,8 @@ the `workspaces` object.
 }
 ```
 
+A catalog reference is also resolved in the top-level `overrides` and `resolutions` of any `package.json` that is read, including a workspace member's (Bun and Yarn), for example `"resolutions": { "lodash": "catalog:legacy" }`. Only a string value directly under `overrides` or `resolutions` is resolved; a literal version or a value inside a nested `overrides` object is ignored. These entries then behave like the other catalog references.
+
 A member `package.json` then writes `"react": "catalog:"` or `"left-pad": "catalog:legacy"`, and gets the
 same hover, diagnostics, completion and inlay hints as a literal range.
 
@@ -380,7 +382,6 @@ supported place (`pnpm-workspace.yaml`, a `catalog`/`catalogs` section of `.yarn
 names that file, never `pnpm-workspace.yaml`.
 
 **Known limitations**:
-- A `catalog:` value inside Bun's `overrides` is not resolved.
 - Like any manifest, a definition file tracks at most `MAX_DEPENDENCIES_PER_DOCUMENT` (5000) catalog entries; Bun's four `package.json` sites share that cap, and entries beyond it are not checked.
 - The pnpm-only duplicate-default-catalog error exists for `pnpm-workspace.yaml` only.
 - `.yarnrc.yml` catalog values with a protocol prefix are not given special treatment.

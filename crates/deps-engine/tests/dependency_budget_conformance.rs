@@ -2,12 +2,10 @@
 //! dependency declared after more than `MAX_DEPENDENCIES_PER_DOCUMENT` invalid ones is still
 //! parsed and the document is not reported as truncated.
 //!
-//! Every production `DependencyBudget::allow()` call site that consumes the dependency budget
+//! Every production `DependencyBudget::admit()` call site that consumes the dependency budget
 //! for a declaration that can be invalid needs a [`RowId`] here (the reviewer checks it). The Go
 //! replace-target site is the exception: it only ever sees valid in-effect targets, and its cap
-//! is covered by `test_replace_targets_are_bound_by_the_dependency_budget` in `deps-go`. A row whose ecosystem is outside the batch
-//! that introduced this test and that still fails is listed in [`known_gap`]; the test then
-//! asserts that the row keeps failing, so fixing it forces the marker's removal.
+//! is covered by `test_replace_targets_are_bound_by_the_dependency_budget` in `deps-go`.
 
 #![cfg(all(
     feature = "cargo",
@@ -400,53 +398,6 @@ fn fixture(id: RowId) -> Row {
     }
 }
 
-/// The GitHub issue that tracks a known gap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FollowUp(u32);
-
-impl std::fmt::Display for FollowUp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "#{}", self.0)
-    }
-}
-
-/// The follow-up issue that tracks a row of an ecosystem outside this batch that still fails.
-/// The test asserts that such a row keeps failing, so fixing it forces the marker's removal.
-const fn known_gap(id: RowId) -> Option<FollowUp> {
-    match id {
-        RowId::GithubActionsWorkflow | RowId::PreCommitConfig => Some(FollowUp(2300)),
-        RowId::GitlabCiConfig => Some(FollowUp(2322)),
-        RowId::CargoDependencies
-        | RowId::NpmPackageJson
-        | RowId::NpmPnpmWorkspace
-        | RowId::DenoImports
-        | RowId::PypiRequirements
-        | RowId::PypiPep621
-        | RowId::PypiDependencyGroups
-        | RowId::PypiPoetryTable
-        | RowId::PypiPipfile
-        | RowId::GoRequire
-        | RowId::GoReplace
-        | RowId::GoExclude
-        | RowId::BundlerGemfile
-        | RowId::DartWrongSectionNotice
-        | RowId::DartDependencies
-        | RowId::MavenPom
-        | RowId::ComposerJson
-        | RowId::GradleVersionCatalog
-        | RowId::GradleGroovy
-        | RowId::GradleKotlin
-        | RowId::GradleKotlinNoVersion
-        | RowId::GradleKotlinPlatform
-        | RowId::GradleKotlinPlatformNoVersion
-        | RowId::GradleSettingsPlugins
-        | RowId::SwiftPackage
-        | RowId::NugetProject
-        | RowId::NugetPackageVersion
-        | RowId::NugetPackagesConfig => None,
-    }
-}
-
 fn registry() -> EcosystemRegistry {
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
@@ -501,13 +452,8 @@ async fn invalid_declarations_never_take_a_dependency_slot() {
     let mut violations = Vec::new();
     for &ecosystem in EcosystemId::ALL {
         for &id in rows(ecosystem) {
-            let failed = failure(&registry, ecosystem, id).await;
-            match (failed, known_gap(id)) {
-                (Some(reason), None) => violations.push(format!("{id:?}: {reason}")),
-                (None, Some(issue)) => {
-                    violations.push(format!("{id:?} now passes; remove its known gap {issue}"));
-                }
-                (Some(_), Some(_)) | (None, None) => {}
+            if let Some(reason) = failure(&registry, ecosystem, id).await {
+                violations.push(format!("{id:?}: {reason}"));
             }
         }
     }

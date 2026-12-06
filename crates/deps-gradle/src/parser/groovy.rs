@@ -99,10 +99,10 @@ fn extract_matches(
             continue;
         }
 
-        if !budget.allow() {
+        if budget.reject_if_exhausted() {
             continue;
         }
-        dependencies.push(build_dependency(&caps, line, has_version, config));
+        dependencies.extend(budget.admit(build_dependency(&caps, line, has_version, config)));
     }
 }
 

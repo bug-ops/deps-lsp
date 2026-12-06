@@ -434,7 +434,26 @@ fn build_dependency(
     // FR-010) — read once and carried on every constructed dependency.
     let is_plain_scalar = candidate.is_plain();
 
-    let (raw_start, raw_end) = candidate.span(content, line_table)?;
+    let Some((raw_start, raw_end)) = candidate.span(content, line_table) else {
+        // Only a value that would have been checked (or is malformed) is worth a notice: a local
+        // path, docker image, bare name or reusable workflow carries no version to check.
+        let reportable = match classify_uses_value(candidate.text()) {
+            ParsedUses::Ref {
+                is_reusable_workflow,
+                ..
+            } => !is_reusable_workflow,
+            ParsedUses::Malformed => !is_plain_null(candidate.style(), None, candidate.text()),
+            ParsedUses::Path | ParsedUses::Docker | ParsedUses::NoAt { .. } => false,
+        };
+        if !reportable {
+            return None;
+        }
+        return Some(Err(InvalidDeclarationOccurrence {
+            range: candidate.range_or_line(content, line_table),
+            key: candidate.text().trim().to_owned(),
+            reason: InvalidDeclarationReason::UnsupportedValue,
+        }));
+    };
 
     // `classify_uses_value` works over the trimmed value, but the span above is the raw,
     // untrimmed scalar text. Anchoring downstream offsets to the untrimmed start would
@@ -614,12 +633,24 @@ pub fn parse_workflow_yaml(content: &str, uri: &Url) -> Result<GithubActionsPars
     // setup, range computation) rather than after, so a `uses:` step beyond the ceiling
     // never reaches it.
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    let mut invalid_budget =
+        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     let mut dependencies = Vec::new();
-    let mut invalid_declarations = misshapen_declarations(receiver.misshapen, content, &line_table);
-    for candidate in receiver.candidates.into_iter().filter(|_| budget.allow()) {
+    let mut invalid_declarations = misshapen_declarations(
+        receiver.misshapen,
+        content,
+        &line_table,
+        &mut invalid_budget,
+    );
+    for candidate in receiver.candidates {
+        if budget.reject_if_exhausted() {
+            continue;
+        }
         match build_dependency(content, &line_table, candidate) {
-            Some(Ok(dependency)) => dependencies.push(dependency),
-            Some(Err(occurrence)) => invalid_declarations.push(occurrence),
+            Some(Ok(dependency)) => dependencies.extend(budget.admit(dependency)),
+            Some(Err(occurrence)) => {
+                invalid_budget.record_with(&mut invalid_declarations, || occurrence);
+            }
             None => {}
         }
     }
@@ -639,6 +670,7 @@ pub(crate) fn misshapen_declarations(
     misshapen: Vec<(&'static str, MarkedScalar)>,
     content: &str,
     line_table: &LineOffsetTable,
+    invalid_budget: &mut deps_core::InvalidDeclarationBudget,
 ) -> Vec<InvalidDeclarationOccurrence> {
     if !misshapen.is_empty() {
         tracing::warn!(
@@ -646,14 +678,14 @@ pub(crate) fn misshapen_declarations(
             "skipped sections or entries of the wrong YAML shape"
         );
     }
-    let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
     misshapen
         .into_iter()
-        .filter(|_| budget.allow())
-        .map(|(key, at)| InvalidDeclarationOccurrence {
-            range: at.range(content, line_table).unwrap_or_default(),
-            key: key.to_owned(),
-            reason: InvalidDeclarationReason::UnsupportedValue,
+        .filter_map(|(key, at)| {
+            invalid_budget.admit_with(|| InvalidDeclarationOccurrence {
+                range: at.range(content, line_table).unwrap_or_default(),
+                key: key.to_owned(),
+                reason: InvalidDeclarationReason::UnsupportedValue,
+            })
         })
         .collect()
 }
@@ -749,6 +781,36 @@ mod tests {
             .iter()
             .map(|found| (found.key.as_str(), found.reason, found.range.start.line))
             .collect()
+    }
+
+    #[test]
+    fn test_unlocatable_uses_is_reported_and_does_not_hide_its_neighbours() {
+        let content = "jobs:\n  j:\n    steps:\n      - uses: \"actions/check\\x6fut@v4\"\n      - uses: actions/setup-node@v4\n";
+
+        let parsed = parse_workflow_yaml(content, &test_uri()).unwrap();
+
+        assert_eq!(parsed.dependencies.len(), 1);
+        assert_eq!(parsed.invalid_declarations.len(), 1);
+        let notice = &parsed.invalid_declarations[0];
+        assert_eq!(notice.reason, InvalidDeclarationReason::UnsupportedValue);
+        assert_eq!(notice.range.start.line, 3);
+    }
+
+    #[test]
+    fn test_unlocatable_local_docker_and_unversioned_uses_stay_silent() {
+        for value in [
+            "\"./lo\\x63al\"",
+            "\"docker://alpin\\x65:3\"",
+            "\"actions/check\\x6fut\"",
+            "\"o/r/.github/workflows/w\\x2eyml@v1\"",
+        ] {
+            let content = format!("jobs:\n  j:\n    steps:\n      - uses: {value}\n");
+
+            let parsed = parse_workflow_yaml(&content, &test_uri()).unwrap();
+
+            assert!(parsed.invalid_declarations.is_empty(), "{value}");
+            assert!(parsed.dependencies.is_empty(), "{value}");
+        }
     }
 
     #[test]

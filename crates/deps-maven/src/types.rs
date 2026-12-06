@@ -36,6 +36,9 @@ pub struct MavenDependency {
     /// `Registry` otherwise.
     #[raw]
     pub source: deps_core::parser::DependencySource,
+    /// How the version is spelled when the manifest text is not the version itself.
+    #[raw]
+    pub indirect_version: Option<deps_core::IndirectVersion>,
 }
 
 /// Maven dependency scope (the `<scope>` element).
@@ -212,14 +215,35 @@ fn dependency_kind(dependency: &MavenDependency) -> Option<deps_core::Dependency
     }
 }
 
-deps_core::impl_dependency!(MavenDependency {
-    name: name,
-    name_range: name_range,
-    version: version_req,
-    version_range: version_range,
-    source: source,
-    kind: dependency_kind,
-});
+impl deps_core::Dependency for MavenDependency {
+    fn name(&self) -> &deps_core::PackageName {
+        &self.name
+    }
+
+    fn name_range(&self) -> deps_core::position::Range {
+        self.name_range
+    }
+
+    fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
+        self.version_req.as_ref()
+    }
+
+    fn version_range(&self) -> Option<deps_core::position::Range> {
+        self.version_range
+    }
+
+    fn source(&self) -> deps_core::parser::DependencySource {
+        self.source.clone()
+    }
+
+    fn kind(&self) -> Option<deps_core::DependencyKind> {
+        dependency_kind(self)
+    }
+
+    fn indirect_version(&self) -> Option<deps_core::IndirectVersion> {
+        self.indirect_version
+    }
+}
 
 impl deps_core::Version for MavenVersion {
     fn version_string(&self) -> &deps_core::ConcreteVersion {
@@ -280,6 +304,7 @@ impl deps_core::lsp_helpers::ProbeDependency for MavenDependency {
             version_range: None,
             scope: MavenScope::default(),
             source,
+            indirect_version: None,
         }
     }
 
@@ -304,6 +329,7 @@ mod tests {
             version_range: Some(Range::new(Position::new(7, 13), Position::new(7, 19))),
             scope: MavenScope::Compile,
             source: deps_core::parser::DependencySource::Registry,
+            indirect_version: None,
         }
     }
 
@@ -374,6 +400,7 @@ mod tests {
             version_range: None,
             scope: MavenScope::Compile,
             source: deps_core::parser::DependencySource::Registry,
+            indirect_version: None,
         };
         assert!(dep.version_requirement().is_none());
         assert!(dep.version_range().is_none());
@@ -444,6 +471,7 @@ mod tests {
             version_range: None,
             scope: MavenScope::Compile,
             source: deps_core::parser::DependencySource::Registry,
+            indirect_version: None,
         };
         let rendered = format!("{dep:?}");
         assert!(!rendered.contains("secretA"));

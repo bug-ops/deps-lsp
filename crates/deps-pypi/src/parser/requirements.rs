@@ -162,7 +162,7 @@ impl PypiParser {
         let mut failed_lines: usize = 0;
         let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
         let mut invalid_budget =
-            deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+            deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
         let mut lines = content.lines().enumerate().peekable();
         while let Some((line_idx, raw_line)) = lines.next() {
@@ -283,11 +283,6 @@ impl PypiParser {
                 &line_table,
             ) {
                 Ok(mut dep) => {
-                    // Taken only for a valid requirement, so invalid lines never displace
-                    // a dependency (#2283).
-                    if !budget.allow() {
-                        continue;
-                    }
                     dep.section = PypiDependencySection::Requirements;
                     if had_continuation || had_hash_option {
                         dep.version_range = None;
@@ -320,7 +315,7 @@ impl PypiParser {
                                 .push(classification.into_occurrence(dep.name_range));
                         }
                     }
-                    dependencies.push(dep);
+                    dependencies.extend(budget.admit(dep));
                 }
                 // A length-cap rejection is "we refused to parse this",
                 // not evidence the file isn't a requirements file — unlike
@@ -341,11 +336,13 @@ impl PypiParser {
                         e.reason_for_log()
                     );
                     failed_lines += 1;
-                    if looks_like_requirement(req_text) && invalid_budget.allow() {
-                        invalid_declarations.push(deps_core::InvalidDeclarationOccurrence {
-                            range: byte_span_to_range(content, &line_table, abs_start, abs_end),
-                            key: super::invalid_requirement_key(req_text).to_owned(),
-                            reason: super::invalid_requirement_reason(&e),
+                    if looks_like_requirement(req_text) {
+                        invalid_budget.record_with(&mut invalid_declarations, || {
+                            deps_core::InvalidDeclarationOccurrence {
+                                range: byte_span_to_range(content, &line_table, abs_start, abs_end),
+                                key: super::invalid_requirement_key(req_text).to_owned(),
+                                reason: super::invalid_requirement_reason(&e),
+                            }
                         });
                     }
                 }

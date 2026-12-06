@@ -106,10 +106,10 @@ pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
             if !is_dependency_configuration(config) {
                 continue;
             }
-            if !budget.allow() {
+            if budget.reject_if_exhausted() {
                 continue;
             }
-            dependencies.push(build_dependency(&caps, &src, true, config));
+            dependencies.extend(budget.admit(build_dependency(&caps, &src, true, config)));
         }
 
         // Only match a versionless coordinate if this line has no versioned match already.
@@ -124,10 +124,10 @@ pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
             if already_matched.contains_point(match_start) {
                 continue;
             }
-            if !budget.allow() {
+            if budget.reject_if_exhausted() {
                 continue;
             }
-            dependencies.push(build_dependency(&caps, &src, false, config));
+            dependencies.extend(budget.admit(build_dependency(&caps, &src, false, config)));
         }
 
         // Same as above, for platform()/enforcedPlatform()-wrapped BOM coordinates
@@ -138,10 +138,10 @@ pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
             if !is_dependency_configuration(config) {
                 continue;
             }
-            if !budget.allow() {
+            if budget.reject_if_exhausted() {
                 continue;
             }
-            dependencies.push(build_dependency(&caps, &src, true, config));
+            dependencies.extend(budget.admit(build_dependency(&caps, &src, true, config)));
         }
 
         for caps in RE_PLATFORM_NO_VERSION.captures_iter(line) {
@@ -153,10 +153,10 @@ pub fn parse_kotlin_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
             if already_matched_platform.contains_point(match_start) {
                 continue;
             }
-            if !budget.allow() {
+            if budget.reject_if_exhausted() {
                 continue;
             }
-            dependencies.push(build_dependency(&caps, &src, false, config));
+            dependencies.extend(budget.admit(build_dependency(&caps, &src, false, config)));
         }
     }
 

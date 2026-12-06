@@ -964,6 +964,12 @@ changes the exit code:
 | `left out by --only: the update type could not be determined` | no in-use version resolved for this requirement |
 | `a peer requirement lists the host versions the package supports` | an npm `peerDependencies` range, which bulk updates never rewrite (also reported without `--only`) |
 
+A Maven or NuGet version that is not a plain literal is never rewritten. It is reported as `skipped` with
+its current version and one of two reasons: `the declared version is not a plain literal (e.g. a property
+reference or variable) and cannot be safely rewritten`, or `the declared version is written with XML
+character references and cannot be safely rewritten: edit it by hand`. For the second, the current
+version is the decoded text (`1&#46;0&#46;0` is shown as `1.0.0`).
+
 `--only` conflicts with `--security-only` (clap rejects the combination with an argument error).
 It combines with `--package`, `--group` and `--dry-run`. The editor offers the same split through
 [`code_lens.scoped_updates`](configuration.md).
