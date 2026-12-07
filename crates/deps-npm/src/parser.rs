@@ -338,6 +338,16 @@ pub(crate) fn resolve_dependency_sources(
     }
 }
 
+/// Splits a written specifier into the aliased registry package, if any, and the requirement to
+/// check. Shared by `package.json` and the workspace files so both treat it alike (#2398).
+pub(crate) fn split_specifier(value: &str) -> (Option<deps_core::PackageName>, String) {
+    match parse_npm_alias(value) {
+        Some(alias) => (Some(alias.package.into()), alias.version_req),
+        None if is_dist_tag(value) => (None, "*".to_string()),
+        None => (None, value.to_string()),
+    }
+}
+
 /// Whether a plain dependency specifier is an npm dist-tag (`latest`, `next`, `beta`, ...).
 ///
 /// npm treats a specifier that is not a valid range but is URL-safe as a tag; a tag floats with
@@ -391,11 +401,7 @@ fn parse_dependency_section(
             .and_then(|s| s.position(name, content, line_table))
             .unwrap_or_default();
 
-        let (package, version_req) = match parse_npm_alias(version_req) {
-            Some(alias) => (Some(alias.package.into()), alias.version_req),
-            None if is_dist_tag(version_req) => (None, "*".to_string()),
-            None => (None, version_req.to_string()),
-        };
+        let (package, version_req) = split_specifier(version_req);
 
         result.extend(budget.admit(NpmDependency {
             name: name.into(),

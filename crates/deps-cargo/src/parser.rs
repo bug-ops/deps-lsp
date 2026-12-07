@@ -918,7 +918,7 @@ struct WorkspaceDiscovery {
 /// ancestor costs exactly one stat.
 fn discover_workspace(doc_uri: &Url) -> Result<WorkspaceDiscovery> {
     let path = deps_core::lockfile::resolve_manifest_file_path(doc_uri).ok_or_else(|| {
-        DepsError::InvalidUri(deps_core::redact::url_for_tracing(doc_uri.as_str()))
+        DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(doc_uri.as_str().into()))
     })?;
 
     let mut workspace_root = None;

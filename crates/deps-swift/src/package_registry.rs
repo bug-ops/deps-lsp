@@ -572,7 +572,10 @@ impl PackageRegistryClient {
         };
         let first_url = self.releases_url(identity);
         let origin = format!("{}/", self.registry.url.as_str());
-        let parse_url = |raw: &str| Url::parse(raw).map_err(|_| DepsError::InvalidUri(raw.into()));
+        let parse_url = |raw: &str| {
+            Url::parse(raw)
+                .map_err(|_| DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(raw.into())))
+        };
         let (first, trusted) = (parse_url(&first_url)?, parse_url(&origin)?);
 
         let mut seen = HashSet::from([first.clone()]);
@@ -635,10 +638,14 @@ impl PackageRegistryClient {
         raw_version: &ReleaseVersion,
     ) -> Result<CachedResponse> {
         let releases_url = self.releases_url(identity);
-        let mut url =
-            Url::parse(&releases_url).map_err(|_| DepsError::InvalidUri(releases_url.clone()))?;
+        let invalid = || {
+            DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(
+                releases_url.as_str().into(),
+            ))
+        };
+        let mut url = Url::parse(&releases_url).map_err(|_| invalid())?;
         url.path_segments_mut()
-            .map_err(|()| DepsError::InvalidUri(releases_url))?
+            .map_err(|()| invalid())?
             .push(raw_version.as_str());
         self.fetch_page(url.as_str(), RevalidationFailure::ServeStale)
             .await

@@ -172,6 +172,24 @@ fn all_four_bun_sites_are_dependencies_with_their_site() {
     }
 }
 
+/// #2398: a dist-tag floats with the registry, so a Bun catalog entry is never compared.
+#[test]
+fn bun_dist_tag_catalog_entries_are_existence_wildcards() {
+    let content = r#"{"catalog":{"typescript":"next"},"workspaces":{"packages":["p/*"],"catalogs":{"edge":{"react":"latest","my-vue":"npm:vue@beta"}}}}"#;
+    let (_dir, root) = root();
+    let result = parse_json(&root.join("package.json"), content);
+
+    for name in ["typescript", "react", "my-vue"] {
+        assert_eq!(
+            requirement(dep(&result, name)).as_deref(),
+            Some("*"),
+            "{name}"
+        );
+    }
+    let range = dep(&result, "typescript").version_range.unwrap();
+    assert_eq!(text_at(content, range), "next");
+}
+
 #[test]
 fn bun_workspaces_catalogs_shadow_the_top_level_but_stay_checkable() {
     let content = r#"{"catalog":{"left-pad":"1.3.0"},"workspaces":{"packages":["p/*"],"catalog":{"left-pad":"1.1.0"}}}"#;

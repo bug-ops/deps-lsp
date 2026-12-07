@@ -25,8 +25,6 @@ pub struct BundlerDependency {
     pub group: DependencyGroup,
     /// Where this gem resolves from (rubygems, git, path, etc.).
     pub source: DependencySource,
-    /// Platform constraints from a `platforms:` argument, if any.
-    pub platforms: Vec<String>,
     /// The `require:` argument, if the gem declares one.
     pub require: Option<GemRequire>,
     /// How [`Self::source`] was declared; tells a private `source ... do` block from a mirror.
@@ -198,7 +196,6 @@ impl deps_core::lsp_helpers::ProbeDependency for BundlerDependency {
             version_literal: None,
             group: DependencyGroup::default(),
             source,
-            platforms: Vec::new(),
             require: None,
             source_scope: SourceScope::default(),
         }
@@ -224,7 +221,6 @@ mod tests {
             version_literal: None,
             group: DependencyGroup::Default,
             source,
-            platforms: vec![],
             require: None,
             source_scope: SourceScope::default(),
         }
@@ -295,7 +291,6 @@ mod tests {
             version_literal: None,
             group: DependencyGroup::Default,
             source: DependencySource::Registry,
-            platforms: vec![],
             require: None,
             source_scope: SourceScope::default(),
         };
@@ -404,7 +399,6 @@ mod tests {
             version_literal: None,
             group: DependencyGroup::Default,
             source: DependencySource::Registry,
-            platforms: vec![],
             require: None,
             source_scope: SourceScope::default(),
         };

@@ -993,7 +993,6 @@ mod tests {
             version_literal: None,
             group: crate::types::DependencyGroup::Default,
             source: deps_core::parser::DependencySource::Registry,
-            platforms: Vec::new(),
             require: None,
             source_scope: crate::types::SourceScope::default(),
         }

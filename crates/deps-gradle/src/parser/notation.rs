@@ -52,8 +52,17 @@ const fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// Whether `byte` can be part of a Groovy/Kotlin name: also `$` and non-ASCII letters, so
+/// `my_google` or `x$` is never read as ending in a shorter word.
+pub(super) const fn is_name_byte(byte: u8) -> bool {
+    is_ident_byte(byte) || byte == b'$' || !byte.is_ascii()
+}
+
 /// Deepest `"${"${...}"}"` nesting followed; bounds the recursion on crafted input.
 const MAX_INTERPOLATION_NESTING: u8 = 16;
+
+/// Deepest `platform(...)`/`[...]` nesting followed; bounds the recursion on crafted input.
+const MAX_ARGUMENT_NESTING: u8 = 16;
 
 /// Index of the quote closing the string opened at `open`, or `None` when it is unterminated
 /// on its line. A `"` string skips `${ ... }` interpolations, whose nested strings may reuse
@@ -112,15 +121,54 @@ struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     end: usize,
+    /// Per quote kind (`'`, `"`), the end of the line already found to leave it unterminated.
+    unterminated_until: [usize; 2],
 }
 
-impl Lexer<'_> {
+impl<'a> Lexer<'a> {
+    const fn new(src: &'a str, pos: usize, end: usize) -> Self {
+        Self {
+            src,
+            pos,
+            end,
+            unterminated_until: [0; 2],
+        }
+    }
+
+    /// The closing quote of the string opened at `open`. After one failure the same quote kind
+    /// is not searched for again on that line, which keeps crafted lines linear.
+    fn closing_quote(&mut self, open: usize, quote: u8) -> Option<usize> {
+        let kind = usize::from(quote == b'"');
+        if self
+            .unterminated_until
+            .get(kind)
+            .is_some_and(|&until| open < until)
+        {
+            return None;
+        }
+        let close = string_end(self.src.as_bytes(), open, self.end);
+        if close.is_none() {
+            let line_end = self.line_end(open);
+            if let Some(until) = self.unterminated_until.get_mut(kind) {
+                *until = line_end;
+            }
+        }
+        close
+    }
+
     fn byte(&self, index: usize) -> Option<u8> {
         if index < self.end {
             self.src.as_bytes().get(index).copied()
         } else {
             None
         }
+    }
+
+    fn line_end(&self, from: usize) -> usize {
+        self.src
+            .get(from..self.end)
+            .and_then(|rest| rest.find('\n'))
+            .map_or(self.end, |at| from + at)
     }
 
     fn next_token(&mut self) -> Option<Token> {
@@ -133,7 +181,7 @@ impl Lexer<'_> {
         let first = self.byte(start)?;
         let mut content = start..start;
         let (kind, end) = match first {
-            b'"' | b'\'' => match string_end(self.src.as_bytes(), start, self.end) {
+            b'"' | b'\'' => match self.closing_quote(start, first) {
                 Some(close) => {
                     content = start + 1..close;
                     (Kind::Str, close + 1)
@@ -196,6 +244,8 @@ enum Value {
     },
     /// The arguments of a `platform(...)` wrapper or a Groovy `[...]` list/map literal.
     Nested(Vec<Arg>),
+    /// A wrapper nested past [`MAX_ARGUMENT_NESTING`], skipped without being read.
+    TooDeep,
     Opaque,
 }
 
@@ -208,6 +258,8 @@ struct Arg {
 struct Parser<'a> {
     src: &'a str,
     lx: Lexer<'a>,
+    /// Wrapper levels still allowed below the current one.
+    nesting_left: u8,
 }
 
 impl<'a> Parser<'a> {
@@ -291,10 +343,10 @@ impl<'a> Parser<'a> {
                     && self.lx.peek_kind() == Some(Kind::Open) =>
             {
                 self.lx.next_token();
-                Value::Nested(self.parse_args(Mode::Parenthesized))
+                self.parse_wrapper(mode)
             }
             Some(t) if t.kind == Kind::Open && self.text(&t.span) == "[" => {
-                Value::Nested(self.parse_args(Mode::Parenthesized))
+                self.parse_wrapper(mode)
             }
             Some(t) => {
                 self.skip_expression(
@@ -306,6 +358,18 @@ impl<'a> Parser<'a> {
             None => Value::Opaque,
         };
         Arg { key, value }
+    }
+
+    /// The arguments of a wrapper whose opening bracket was just consumed.
+    fn parse_wrapper(&mut self, mode: Mode) -> Value {
+        let Some(remaining) = self.nesting_left.checked_sub(1) else {
+            self.skip_expression(mode, 1);
+            return Value::TooDeep;
+        };
+        self.nesting_left = remaining;
+        let args = self.parse_args(Mode::Parenthesized);
+        self.nesting_left = remaining + 1;
+        Value::Nested(args)
     }
 
     fn skip_expression(&mut self, mode: Mode, mut depth: usize) {
@@ -395,10 +459,21 @@ fn coordinate(src: &str, content: &ByteRange<usize>) -> Option<Declared> {
 
 fn has_literal(args: &[Arg]) -> bool {
     args.iter().any(|arg| match &arg.value {
-        Value::Literal { .. } => true,
+        Value::Literal { .. } | Value::TooDeep => true,
         Value::Nested(inner) => has_literal(inner),
         Value::Opaque => false,
     })
+}
+
+/// The content span of a value that is exactly one string literal.
+fn content_of(value: Option<&Value>) -> Option<ByteRange<usize>> {
+    match value {
+        Some(Value::Literal {
+            content,
+            trailing_expression: false,
+        }) => Some(content.clone()),
+        _ => None,
+    }
 }
 
 struct Literals<'a> {
@@ -406,47 +481,55 @@ struct Literals<'a> {
 }
 
 impl Literals<'_> {
+    /// The version written by `value`: `Some(None)` when absent or blank, `None` when it is
+    /// not a plain literal and so cannot be read or edited.
+    #[expect(
+        clippy::option_option,
+        reason = "unreadable and absent versions differ"
+    )]
+    fn version_of(&self, value: Option<&Value>) -> Option<Option<(String, ByteRange<usize>)>> {
+        let Some(value) = value else {
+            return Some(None);
+        };
+        let content = content_of(Some(value))?;
+        Some(trimmed_span(self.src.get(content.clone())?, content.start))
+    }
+
+    fn keyed<'v>(&self, args: &'v [Arg], name: &str) -> Option<&'v Value> {
+        args.iter().find_map(|arg| {
+            let key = arg.key.as_ref()?;
+            (self.src.get(key.clone()) == Some(name)).then_some(&arg.value)
+        })
+    }
+
     fn map_notation(&self, args: &[Arg]) -> Option<Declared> {
-        let literal = |name: &str| {
-            args.iter().find_map(|arg| {
-                let key = arg.key.as_ref()?;
-                (self.src.get(key.clone()) == Some(name)).then_some(&arg.value)
-            })
-        };
-        let content_of = |value: Option<&Value>| match value {
-            Some(Value::Literal {
-                content,
-                trailing_expression: false,
-            }) => Some(content.clone()),
-            _ => None,
-        };
+        let literal = |name: &str| self.keyed(args, name);
         let group = content_of(literal("group"))?;
         let name = content_of(literal("name"))?;
-        let version = match literal("version") {
-            None => None,
-            value => {
-                let content = content_of(value)?;
-                trimmed_span(self.src.get(content.clone())?, content.start)
-            }
-        };
+        let version = self.version_of(literal("version"))?;
         Some(Declared {
-            group_id: self.src.get(group.clone())?.to_string(),
+            group_id: self.src.get(group)?.to_string(),
             artifact_id: self.src.get(name.clone())?.to_string(),
-            name_span: group.start..name.end,
+            name_span: name,
             version,
         })
     }
 
-    fn positional(&self, literals: &[&ByteRange<usize>]) -> Option<Declared> {
-        let [group, name, rest @ ..] = literals else {
+    /// `("group", "name"[, "version"])`, the version also accepted as `version = "..."`.
+    fn positional(&self, args: &[Arg], values: &[&Value]) -> Option<Declared> {
+        let [group, name, rest @ ..] = values else {
             return None;
         };
+        let group = content_of(Some(*group))?;
+        let name = content_of(Some(*name))?;
         let version = rest
             .first()
-            .and_then(|content| trimmed_span(self.src.get((*content).clone())?, content.start));
+            .copied()
+            .or_else(|| self.keyed(args, "version"));
+        let version = self.version_of(version)?;
         Some(Declared {
-            group_id: self.src.get((*group).clone())?.to_string(),
-            artifact_id: self.src.get((*name).clone())?.to_string(),
+            group_id: self.src.get(group.clone())?.to_string(),
+            artifact_id: self.src.get(name.clone())?.to_string(),
             name_span: group.start..name.end,
             version,
         })
@@ -524,7 +607,10 @@ impl Literals<'_> {
                 .and_then(|first| self.src.get((*first).clone()))
                 .is_some_and(|first| !first.contains(':'));
         if positional {
-            out.extend(self.positional(&literals).map(Outcome::Declared));
+            out.push(
+                self.positional(args, &unkeyed)
+                    .map_or(Outcome::Unsupported, Outcome::Declared),
+            );
             return;
         }
 
@@ -554,11 +640,8 @@ struct Found {
 fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found> {
     let mut parser = Parser {
         src,
-        lx: Lexer {
-            src,
-            pos: region.start,
-            end: region.end,
-        },
+        lx: Lexer::new(src, region.start, region.end),
+        nesting_left: MAX_ARGUMENT_NESTING,
     };
     let literals = Literals { src };
     let mut found = Vec::new();
@@ -595,6 +678,37 @@ fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found> {
     found
 }
 
+/// The arguments of the call whose name ends at `after_name`, when each is one plain string
+/// literal (as its content span); `None` otherwise.
+///
+/// Stops at the first token that is neither, so many unclosed calls stay linear to read.
+pub(super) fn literal_arguments(src: &str, after_name: usize) -> Option<Vec<ByteRange<usize>>> {
+    let mut lx = Lexer::new(src, after_name, src.len());
+    let parenthesized = lx.peek_kind() == Some(Kind::Open);
+    if parenthesized {
+        lx.next_token();
+    }
+    let mut literals = Vec::new();
+    loop {
+        let token = lx.next_token().filter(|t| t.kind == Kind::Str)?;
+        literals.push(token.content);
+        let next = lx.peek();
+        match next.as_ref().map(|t| t.kind) {
+            Some(Kind::Comma) => {
+                lx.next_token();
+                // Kotlin allows a trailing comma before `)`.
+                if parenthesized && lx.peek_kind() == Some(Kind::Close) {
+                    return Some(literals);
+                }
+            }
+            Some(Kind::Close) => return Some(literals),
+            _ if parenthesized => return None,
+            None | Some(Kind::LBrace | Kind::RBrace | Kind::Semicolon) => return Some(literals),
+            _ => return next.is_some_and(|t| t.newline_before).then_some(literals),
+        }
+    }
+}
+
 /// Byte ranges of the bodies of every `dependencies { }` block of `structure`.
 fn dependency_regions(structure: &str) -> Vec<ByteRange<usize>> {
     find_blocks(structure, BlockKeyword::Dependencies)
@@ -609,7 +723,7 @@ fn dependency_regions(structure: &str) -> Vec<ByteRange<usize>> {
 /// cannot be read is reported through
 /// [`GradleParseResult::invalid_declarations`] instead of being dropped silently.
 pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradleParseResult {
-    let masked = MaskedSource::new(content);
+    let masked = MaskedSource::new(content, dsl);
     let source = masked.view();
     let table = LineOffsetTable::new(content);
     let range_of = |span: &ByteRange<usize>| {

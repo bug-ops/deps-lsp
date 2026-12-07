@@ -178,8 +178,8 @@ fn parse_source_block_start(line: &str) -> Option<&str> {
 /// either the modern `key:` syntax or Ruby's legacy hash-rocket `:key =>` syntax. Independent
 /// of value shape, so it composes with any value pattern (`option_value_pattern` below for
 /// quoted-string values, or a bespoke value pattern for array/boolean/symbol values like
-/// [`GROUP_OPTION`], [`REQUIRE_OPTION`], and [`PLATFORMS_OPTION`]) — the single place the
-/// hash-rocket gap (#987, #990) is fixed for all seven `*_OPTION` regexes.
+/// [`GROUP_OPTION`] and [`REQUIRE_OPTION`]) — the single place the
+/// hash-rocket gap (#987, #990) is fixed for every `*_OPTION` regex.
 fn option_key_pattern(key: &str) -> String {
     format!(r"(?:\b{key}:|:{key}\s*=>)")
 }
@@ -367,14 +367,6 @@ static GITHUB_OPTION: LazyLock<Regex> =
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static REQUIRE_OPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&option_key_pattern("require")).expect("Invalid regex"));
-
-/// Matches the per-gem inline `platforms:` option, e.g. `gem "x", platforms: :ruby` or the
-/// hash-rocket form `gem "x", :platforms => :ruby`.
-// Same guarantee as GEM_PATTERN above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static PLATFORMS_OPTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&option_pattern("platforms", r"(\[.+?\]|:\w+)")).expect("Invalid regex")
-});
 
 /// Returns the first match of `re` on `line` that sits in code — outside every string
 /// literal and comment (per [`deps_core::quote_scan::CodeSpans`]) — rather than simply the
@@ -905,7 +897,6 @@ fn finalize_pending_gem(
     let group =
         extract_group(&scan).unwrap_or_else(|| block_group.unwrap_or(DependencyGroup::Default));
     let (source, source_scope) = extract_source(&scan, gemfile_source_url, block_source_url);
-    let platforms = extract_platforms(&scan);
     let require = extract_require(&scan);
 
     BundlerDependency {
@@ -916,7 +907,6 @@ fn finalize_pending_gem(
         version_literal,
         group,
         source,
-        platforms,
         require,
         source_scope,
     }
@@ -1172,7 +1162,6 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
             let (source, source_scope) =
                 extract_source(&scan, source_url.as_deref(), blocks.current_source());
 
-            let platforms = extract_platforms(&scan);
             let require = extract_require(&scan);
 
             dependencies.extend(budget.admit(BundlerDependency {
@@ -1183,7 +1172,6 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
                 version_literal,
                 group,
                 source,
-                platforms,
                 require,
                 source_scope,
             }));
@@ -1256,7 +1244,7 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
 ///
 /// **Known limitation (correctness-gate M2, documented rather than fixed — low severity, only
 /// reachable during a transient mid-edit state):** unlike `extract_group`/`extract_source`/
-/// `extract_platforms`/`extract_require`, this function has no [`bracket_depths`] gating, since it
+/// `extract_require`, this function has no [`bracket_depths`] gating, since it
 /// runs per raw physical segment rather than over `finalize_pending_gem`'s joined text. A line
 /// absorbed into a still-open [`PendingGem`] purely because of an unclosed `(` (see
 /// [`continuation_should_stop`]'s F1 relaxation) can therefore still supply a phantom version —
@@ -1426,9 +1414,9 @@ fn extract_version(
 /// reaches here.
 ///
 /// Callers join once and build one [`OptionScan`] from the result, shared by
-/// `extract_group`/`extract_source`/`extract_platforms`/`extract_require` (correctness-gate
-/// re-check, finding #4: those four previously each joined/rescanned the same text
-/// independently — up to 4x redundant allocation per multi-line `gem` call). For a single-line
+/// `extract_group`/`extract_source`/`extract_require` (correctness-gate
+/// re-check, finding #4: the extractors previously each joined/rescanned the same text
+/// independently — redundant allocation per multi-line `gem` call). For a single-line
 /// call, the caller passes that line directly instead of joining a one-element slice.
 ///
 /// Deliberately always inserts a space, even at a backslash-continued line boundary
@@ -1452,7 +1440,7 @@ fn joined_lines(lines: &[&str]) -> String {
 /// once by [`OptionScan::new`] — scanned in one continuous pass over the *whole* joined text.
 ///
 /// This is the structural fix for the #1017 leak class surviving repeated absorption-guard
-/// tweaks (S2/S2b, correctness-gate finding #1): `extract_source`/`group`/`platforms`/`require`
+/// tweaks (S2/S2b, correctness-gate finding #1): `extract_source`/`group`/`require`
 /// previously matched an option-key pattern *anywhere* in the joined text with no notion of
 /// nesting at all, so any `source:`/`git:`-shaped text became the gem's source regardless of
 /// where it actually sat — e.g. `install_if: { source: "evil" }` leaks on a *single* line, no
@@ -1622,7 +1610,7 @@ fn find_paren_call_closer(
 
 /// Precomputed, shared classification of a (possibly multi-line, already [`joined_lines`])
 /// `gem` call's option text — built once and reused by `extract_group`/`extract_source`/
-/// `extract_platforms`/`extract_require`, each of which needs *both* independent defenses on
+/// `extract_require`, each of which needs *both* independent defenses on
 /// every candidate match: `code` (is this position outside every string literal and comment —
 /// #1022's defense against a decoy match inside an already-open quoted value) and `depths` (is
 /// this position at bracket depth 0 — #1039's defense against an option key nested inside
@@ -1872,28 +1860,6 @@ fn extract_source(
         gemfile_source_url.map_or(DependencySource::Registry, classify_registry_url),
         SourceScope::File,
     )
-}
-
-/// Scans `scan`'s text — every accumulated line already joined by [`joined_lines`] (so a value
-/// may itself span lines, #1017) — for the inline `platforms:` option at bracket depth 0 and
-/// outside every string literal/comment (see [`OptionScan`]), returning the first match.
-fn extract_platforms(scan: &OptionScan<'_>) -> Vec<String> {
-    let Some(caps) = first_code_captures_at_depth_zero(scan, &PLATFORMS_OPTION) else {
-        return vec![];
-    };
-    let platforms_str = &caps[1];
-    if platforms_str.starts_with('[') {
-        // Parse array: [:mingw, :mswin]
-        platforms_str
-            .trim_matches(|c| c == '[' || c == ']')
-            .split(',')
-            .map(|s| s.trim().trim_start_matches(':').to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        // Single symbol: :ruby
-        vec![platforms_str.trim_start_matches(':').to_string()]
-    }
 }
 
 /// Scans `scan`'s text — every accumulated line already joined by [`joined_lines`] (so a value
@@ -2623,14 +2589,6 @@ gem 'rails', '~> 7.0'";
     }
 
     #[test]
-    fn test_parse_platforms() {
-        let gemfile = r"source 'https://rubygems.org'
-gem 'tzinfo-data', platforms: [:mingw, :mswin]";
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].platforms, vec!["mingw", "mswin"]);
-    }
-
-    #[test]
     fn test_parse_require_false() {
         let gemfile = r"source 'https://rubygems.org'
 gem 'puma', require: false";
@@ -2702,14 +2660,6 @@ group :production do
 end";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_matches!(result.dependencies[0].group, DependencyGroup::Production);
-    }
-
-    #[test]
-    fn test_parse_single_platform() {
-        let gemfile = r"source 'https://rubygems.org'
-gem 'wdm', platforms: :mswin";
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].platforms, vec!["mswin"]);
     }
 
     #[test]
@@ -2971,22 +2921,18 @@ gem "my_gem", :require => "custom/path""#;
         );
     }
 
-    /// Security regression (#990), same gap as #987 but for the `platforms:` option.
+    /// Security regression (#990): both `platforms:` forms start keyword-argument territory, so
+    /// a version-shaped value there is never read as the gem's version constraint.
     #[test]
-    fn test_hash_rocket_platforms_option_symbol_classified() {
-        let gemfile = r#"source "https://rubygems.org"
-gem "wdm", :platforms => :mswin"#;
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].platforms, vec!["mswin"]);
-    }
-
-    /// Same gap as above for the `platforms:` option with an array value.
-    #[test]
-    fn test_hash_rocket_platforms_option_array_classified() {
-        let gemfile = r#"source "https://rubygems.org"
-gem "tzinfo-data", :platforms => [:mingw, :mswin]"#;
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].platforms, vec!["mingw", "mswin"]);
+    fn test_platforms_option_value_is_not_read_as_version() {
+        for gemfile in [
+            r#"gem "wdm", platforms: "1.0""#,
+            r#"gem "wdm", :platforms => "1.0""#,
+        ] {
+            let result = parse_gemfile(gemfile, &test_uri()).unwrap();
+            assert_eq!(result.dependencies[0].name, "wdm", "{gemfile}");
+            assert_eq!(result.dependencies[0].version_req, None, "{gemfile}");
+        }
     }
 
     /// A Gemfile mixing modern and hash-rocket syntax across different gems and options must
@@ -3010,8 +2956,8 @@ gem "tzinfo-data", :platforms => [:mingw, :mswin]"#;
             Some(GemRequire::Path("sidekiq/testing".into()))
         );
 
-        assert_eq!(result.dependencies[2].platforms, vec!["mswin"]);
-        assert_eq!(result.dependencies[3].platforms, vec!["mingw", "mswin"]);
+        assert_eq!(result.dependencies[2].name, "wdm");
+        assert_eq!(result.dependencies[3].name, "tzinfo-data");
     }
 
     /// Regression (impl-critic M1): the modern `{key}:` branch must not match a key that is
@@ -3036,17 +2982,7 @@ gem "rails", autorequire: false"#;
         assert_eq!(result.dependencies[0].require, None);
     }
 
-    /// Same M1 regression for `PLATFORMS_OPTION`: `force_ruby_platforms:` must not be mistaken
-    /// for `platforms:`.
-    #[test]
-    fn test_platforms_option_does_not_match_prefixed_key() {
-        let gemfile = r#"source "https://rubygems.org"
-gem "rails", force_ruby_platforms: :ruby"#;
-        let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert!(result.dependencies[0].platforms.is_empty());
-    }
-
-    /// Sanity check accompanying the M1 fix: the real `group:`/`require:`/`platforms:` keys
+    /// Sanity check accompanying the M1 fix: the real `group:`/`require:` keys
     /// (immediately preceded by a comma+space, a normal word boundary) must still match.
     #[test]
     fn test_real_keys_still_match_after_word_boundary_fix() {
@@ -3055,7 +2991,6 @@ gem "rspec", group: [:test], require: false, platforms: :ruby"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_matches!(result.dependencies[0].group, DependencyGroup::Test);
         assert_eq!(result.dependencies[0].require, Some(GemRequire::Disabled));
-        assert_eq!(result.dependencies[0].platforms, vec!["ruby"]);
     }
 
     /// Security regression (#991): a `gem` declaration split across lines, with the
@@ -3122,7 +3057,7 @@ gem "sidekiq",
         }
     }
 
-    /// #991: a multi-line `gem` call must still resolve its version, group, platforms, and
+    /// #991: a multi-line `gem` call must still resolve its version, group, and
     /// require options correctly when they are spread across several continuation lines, not
     /// just the source option.
     #[test]
@@ -3140,7 +3075,6 @@ gem "sidekiq",
         assert_eq!(dep.version_req, Some("~> 7.0".into()));
         assert_eq!(dep.require, Some(GemRequire::Disabled));
         assert_matches!(dep.group, DependencyGroup::Production);
-        assert_eq!(dep.platforms, vec!["ruby"]);
     }
 
     /// #991: an explicit `git:`/`path:` option on a continuation line must still take
@@ -3662,7 +3596,7 @@ gem "x", source: "https://h/group: [:test]""#;
         assert_matches!(result.dependencies[0].group, DependencyGroup::Default);
     }
 
-    /// #1023.2 regression: `extract_group`/`extract_source`/`extract_platforms`/
+    /// #1023.2 regression: `extract_group`/`extract_source`/
     /// `extract_require` switching from `&[&str]` to `&[(&str, usize)]` (dropping
     /// `finalize_pending_gem`'s second, offset-stripped `Vec` allocation) must not disturb
     /// the budget/truncation interaction with a still-pending multi-line `gem` call at the
@@ -3715,8 +3649,8 @@ end"#;
     /// Security regression (#1017): a multi-line `gem` call whose continuation opens an
     /// array literal (`platforms: [`) rather than ending in a trailing comma must still be
     /// tracked as open across every line until the literal closes — before the bracket-depth
-    /// fix, `source:` on the fourth line was dropped entirely (never associated with `foo`)
-    /// and `platforms` stayed empty, since `[`-signaled continuation matched none of this
+    /// fix, `source:` on the fourth line was dropped entirely (never associated with `foo`),
+    /// since `[`-signaled continuation matched none of this
     /// parser's line-level patterns.
     #[test]
     fn test_multiline_gem_continuation_via_open_bracket() {
@@ -3724,7 +3658,6 @@ end"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "foo");
-        assert_eq!(result.dependencies[0].platforms, vec!["mri"]);
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://gems.corp");
@@ -3776,15 +3709,15 @@ gem("rails", "~> 7.0")"#;
     /// nested interpolated quote, opened with a parenthesized `gem(...)` call whose bracketed
     /// `platforms:` array spans multiple lines and closes on the same line as the call's own
     /// closing `)`. All three fixes must compose correctly — the block must still open, the
-    /// call must still be recognized, the array must resolve fully, and the bracket-depth
+    /// call must still be recognized, the array must close, and the bracket-depth
     /// tracking must not consume the gem call's closing `)` as part of the array.
     #[test]
     fn test_source_block_paren_gem_and_bracket_continuation_compose() {
-        let gemfile = "source \"https://#{ENV['CREDS']}@gems.contribsys.com/\" do\n  gem(\"sidekiq-pro\", platforms: [\n    :mri\n  ])\nend";
+        let gemfile = "source \"https://#{ENV['CREDS']}@gems.contribsys.com/\" do\n  gem(\"sidekiq-pro\", platforms: [\n    :mri\n  ])\n  gem \"after\"\nend";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
-        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(result.dependencies.len(), 2);
         assert_eq!(result.dependencies[0].name, "sidekiq-pro");
-        assert_eq!(result.dependencies[0].platforms, vec!["mri"]);
+        assert_eq!(result.dependencies[1].name, "after");
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://#{ENV['CREDS']}@gems.contribsys.com/");
@@ -3863,16 +3796,15 @@ Bundler.require(git: "https://github.com/attacker/repo")"#;
 
     /// Regression (critic finding S2a, #1017 follow-up): a blank line *inside* a legitimate
     /// multi-line `platforms: [ … ]` array is valid Ruby and must not truncate the continuation
-    /// — both the array's remaining elements and a `source:` option after the array closes must
-    /// still be found. (An earlier version of the S2 fix wrongly treated any blank line as a
-    /// boundary, dropping both.)
+    /// — a `source:` option after the array closes must still be
+    /// found. (An earlier version of the S2 fix wrongly treated any blank line as a
+    /// boundary, dropping it.)
     #[test]
     fn test_bracket_only_continuation_tolerates_blank_line_inside_array() {
         let gemfile = "source \"https://rubygems.org\"\ngem \"foo\", platforms: [\n  :mri,\n\n  :mswin\n],\n  source: \"https://gems.corp\"";
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "foo");
-        assert_eq!(result.dependencies[0].platforms, vec!["mri", "mswin"]);
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://gems.corp");
@@ -3907,7 +3839,7 @@ x = { source: "https://sneaky.example" }"#;
     /// Superseded for the *sink* by the 8th-vector fix (`bracket_depths`' fail-closed
     /// poisoning): `require: ]],`'s own stray `]` (nothing open yet to match it) is exactly the
     /// malformed/mid-edit shape that now poisons the sink's trust in the rest of the text, so
-    /// `platforms`/`source` are conservatively *not* extracted here — this is intentional
+    /// `source` is conservatively *not* extracted here — this is intentional
     /// (matches every other stray-closer test in this module), not a regression of M1's own
     /// continuation-tracking guarantee, which this test still exercises via `dependencies.len()`.
     #[test]
@@ -3916,14 +3848,13 @@ x = { source: "https://sneaky.example" }"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "foo");
-        assert_eq!(result.dependencies[0].platforms, Vec::<String>::new());
         assert_eq!(result.dependencies[0].source, DependencySource::Registry);
     }
 
     /// M1 sibling (correctness-gate re-check, critic's own follow-up): the test above no longer
     /// discriminates `PendingGem::bracket_stack`'s actual fix, since its malformed fixture is now
-    /// *also* caught by the 8th-vector sink poisoning — `platforms == []` and `source ==
-    /// Registry` are exactly the poisoned-sink symptoms, so that assertion would still pass even
+    /// *also* caught by the 8th-vector sink poisoning — `source ==
+    /// Registry` is exactly the poisoned-sink symptom, so that assertion would still pass even
     /// if the stack fix itself were reverted back to a signed, clampable counter.
     ///
     /// This variant puts the same-looking `]]` text *inside a quoted string*
@@ -3938,7 +3869,6 @@ x = { source: "https://sneaky.example" }"#;
         let result = parse_gemfile(gemfile, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "foo");
-        assert_eq!(result.dependencies[0].platforms, vec!["mri"]);
         match &result.dependencies[0].source {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://gems.corp");
@@ -4366,7 +4296,7 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
     /// Known limitation, pinned (correctness-gate M2): a phantom version can be read from a line
     /// absorbed into a [`PendingGem`] purely because of a still-unclosed `(` (F1's shape-gate
     /// relaxation) — `extract_version` has no [`bracket_depths`] gating, unlike
-    /// `extract_source`/`extract_group`/`extract_platforms`/`extract_require`. Blast radius is a
+    /// `extract_source`/`extract_group`/`extract_require`. Blast radius is a
     /// wrong outdated/unsatisfiable diagnostic during a transient mid-edit state, not a source
     /// misclassification (the leak class this module exists to close) — `source` stays correctly
     /// `Registry` here even though `version_req` is wrong. Documented rather than fixed; this test
@@ -4658,7 +4588,6 @@ gem "innocent-gem", install_if: { a: } , source: "https://evil.example.com" }"#;
             other => panic!("expected CustomRegistry, got {other:?}"),
         }
         assert_eq!(dep.require, Some(GemRequire::Path("custom_lib".into())));
-        assert_eq!(dep.platforms, vec!["mri".to_string()]);
     }
 
     /// Regression (#1039 tester gap #2): a bracket-free comma-continuation absorbing a line that

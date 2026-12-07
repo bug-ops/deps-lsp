@@ -11,6 +11,7 @@ pub mod properties;
 pub mod settings;
 
 use crate::parser::mask::{Masked, MaskedSource};
+use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
 use crate::types::GradleDependency;
 use deps_core::DependencyKind;
 use deps_core::Result;
@@ -289,11 +290,15 @@ pub fn parse_gradle_with_cache(
         }
     };
 
-    if matches!(
-        kind,
-        GradleManifestKind::KotlinBuild | GradleManifestKind::GroovyBuild
-    ) {
-        let masked = MaskedSource::new(content);
+    let dsl = match kind {
+        GradleManifestKind::KotlinBuild => Some(Dsl::Kotlin),
+        GradleManifestKind::GroovyBuild => Some(Dsl::Groovy),
+        GradleManifestKind::Catalog | GradleManifestKind::Settings | GradleManifestKind::Other => {
+            None
+        }
+    };
+    if let Some(dsl) = dsl {
+        let masked = MaskedSource::new(content, dsl);
         tag_buildscript_scope(&mut result.dependencies, content, masked.view().structure);
 
         // Directory derived via `resolve_manifest_file_path` (#1090), not the raw `uri.path()`
@@ -313,7 +318,7 @@ pub fn parse_gradle_with_cache(
         // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
         // real static per-group binding, unlike general-purpose `repositories { }` DSL
         // evaluation — pure text analysis, no filesystem access needed.
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, dsl);
         if !restrictions.is_empty() {
             apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
         }
@@ -353,8 +358,17 @@ enum ContentFilter {
     GroupAndSubgroups(String),
     /// `includeGroupByRegex`: a regular expression matching the whole group id.
     GroupRegex(GroupRegex),
-    /// `includeModule`: the dependency's exact group id and artifact id.
+    /// `includeModule`/`includeVersion`: the dependency's exact group id and artifact id. The
+    /// version is not evaluated, so every version of the module is claimed.
+    // ASSUMPTION: claiming other versions too is the safe side of a version filter (#2394).
     Module { group: String, module: String },
+    /// `includeModuleByRegex`/`includeVersionByRegex`, the version not evaluated either.
+    ModuleRegex {
+        group: GroupRegex,
+        module: GroupRegex,
+    },
+    /// A filter whose claim cannot be read: it covers every dependency.
+    Unreadable,
 }
 
 /// Order in which filters claim a dependency: a less exact one never outranks a more exact one.
@@ -371,10 +385,14 @@ impl ContentFilter {
             Self::Group(_) | Self::GroupAndSubgroups(_) | Self::Module { .. } => {
                 FilterPrecedence::Literal
             }
-            Self::GroupRegex(GroupRegex::Exact(_) | GroupRegex::Superset(_)) => {
-                FilterPrecedence::Regex
-            }
-            Self::GroupRegex(GroupRegex::Unevaluable) => FilterPrecedence::Unevaluable,
+            Self::GroupRegex(GroupRegex::Exact(_) | GroupRegex::Superset(_))
+            | Self::ModuleRegex {
+                group: GroupRegex::Exact(_) | GroupRegex::Superset(_),
+                module: GroupRegex::Exact(_) | GroupRegex::Superset(_),
+            } => FilterPrecedence::Regex,
+            Self::GroupRegex(GroupRegex::Unevaluable)
+            | Self::ModuleRegex { .. }
+            | Self::Unreadable => FilterPrecedence::Unevaluable,
         }
     }
 
@@ -386,6 +404,10 @@ impl ContentFilter {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.')),
             Self::GroupRegex(regex) => regex.is_match(group_id),
             Self::Module { group, module } => group_id == group && artifact_id == module,
+            Self::ModuleRegex { group, module } => {
+                group.is_match(group_id) && module.is_match(artifact_id)
+            }
+            Self::Unreadable => true,
         }
     }
 }
@@ -424,35 +446,12 @@ impl GroupRegex {
     }
 }
 
-// Compile-time-constant patterns; a malformed literal is a build-visible programmer error,
-// not attacker-influenceable input.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_INCLUDE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeGroup(?:\s*\(\s*|\s+)["']([^"']+)["']"#).expect("RE_INCLUDE_GROUP")
-});
-// Same guarantee as RE_INCLUDE_GROUP above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_INCLUDE_GROUP_AND_SUBGROUPS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeGroupAndSubgroups(?:\s*\(\s*|\s+)["']([^"']+)["']"#)
-        .expect("RE_INCLUDE_GROUP_AND_SUBGROUPS")
-});
-// Same guarantee as RE_INCLUDE_GROUP above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_INCLUDE_GROUP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeGroupByRegex(?:\s*\(\s*|\s+)["']([^"']+)["']"#)
-        .expect("RE_INCLUDE_GROUP_REGEX")
-});
-// Same guarantee as RE_INCLUDE_GROUP above.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_INCLUDE_MODULE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"includeModule(?:\s*\(\s*|\s+)["']([^"']+)["']\s*,\s*["']([^"']+)["']"#)
-        .expect("RE_INCLUDE_MODULE")
-});
 /// Matches a repository's own `url` declaration inside its body: Kotlin's `url = uri("...")`/
 /// `url = "..."`, or Groovy's `url '...'`/`url "..."`/`url = '...'` — both DSLs tolerated. Also
 /// matches `setUrl("...")` and the Gradle 7/8 lazy-property idiom `url.set("...")`/
 /// `url.set(uri("..."))` (impl-critic #3 follow-up to #1212).
-// Same guarantee as RE_INCLUDE_GROUP above.
+// Compile-time-constant patterns; a malformed literal is a build-visible programmer error,
+// not attacker-influenceable input.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static RE_REPOSITORY_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -466,10 +465,17 @@ static RE_REPOSITORY_URL: LazyLock<Regex> = LazyLock::new(|| {
 /// "https://...") { content { includeGroup("...") } }`. Anchored to the *whole* call-args text
 /// (via [`extract_call_paren_url`]'s own extraction, not this pattern) so an unexpected extra
 /// argument fails closed (no url) rather than guessing.
-// Same guarantee as RE_INCLUDE_GROUP above.
+// Same guarantee as RE_REPOSITORY_URL above.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static RE_REPO_CALL_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*(?:url\s*=\s*)?["']([^"']+)["']\s*$"#).expect("RE_REPO_CALL_URL")
+});
+
+/// Matches a braceless `maven("...")` call, as written inside `forRepository { }`.
+// Same guarantee as RE_REPOSITORY_URL above.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_MAVEN_CALL_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bmaven\s*\(\s*(?:uri\(\s*)?["']([^"']+)["']"#).expect("RE_MAVEN_CALL_URL")
 });
 
 /// Returns the byte index of the `}` matching the `{` at `open` (which must be a `{` byte),
@@ -493,6 +499,12 @@ fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The span of `spans` (sorted and disjoint, as [`find_blocks`] yields them) containing `at`.
+fn enclosing_span<T: Ord + Copy>(spans: &[(T, T)], at: T) -> Option<(T, T)> {
+    let index = spans.partition_point(|&(_, close)| close < at);
+    spans.get(index).copied().filter(|&(open, _)| open <= at)
+}
+
 /// Marks every dependency declared inside a `buildscript { }` block as
 /// [`deps_core::LockScope::BuildScript`]: those are locked in `buildscript-gradle.lockfile`,
 /// apart from the project's own `gradle.lockfile`. Positional, so a `classpath` string outside
@@ -511,10 +523,7 @@ fn tag_buildscript_scope(dependencies: &mut [GradleDependency], content: &str, s
     for dependency in dependencies {
         let start = dependency.name_range.start;
         let from = (start.line, start.character);
-        if bounds
-            .iter()
-            .any(|&(open, close)| open <= from && from <= close)
-        {
+        if enclosing_span(&bounds, from).is_some() {
             dependency.lock_scope = deps_core::LockScope::BuildScript;
         }
     }
@@ -585,27 +594,28 @@ pub(crate) fn find_block_spans(structure: &str, keyword: BlockKeyword) -> Vec<(u
 
 /// Scans `content` for every `repositories { }` block and, within each, every nested
 /// repository entry (`maven { ... }`, `ivy { ... }`, etc.) that declares a `content { }`
-/// restriction, returning one [`RepositoryContentRestriction`] per `includeGroup`/
-/// `includeGroupAndSubgroups`/`includeGroupByRegex`/`includeModule` call found.
+/// restriction or sits in an `exclusiveContent { }` wrapper, returning one
+/// [`RepositoryContentRestriction`] per `include*` call found. A filter that cannot be read
+/// claims every dependency, so a private coordinate is never looked up publicly.
 ///
 /// Skips any `repositories { }` block nested inside a `buildscript { }` block (#1212
 /// impl-critic S1, see [`find_block_spans`]) — that scopes plugin resolution, not the
 /// project's own dependencies.
-///
-/// Known limitation: Gradle's `exclusiveContent { }` wrapper is not read.
 // Every slice bound here comes from `str::find` of an ASCII literal ("repositories", "{") or
 // from `find_matching_brace`'s brace byte position — always a char boundary.
 #[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
 pub(crate) fn parse_repository_content_restrictions(
     content: &str,
+    dsl: Dsl,
 ) -> Vec<RepositoryContentRestriction> {
     let mut restrictions = Vec::new();
-    let masked = MaskedSource::new(content);
+    let masked = MaskedSource::new(content, dsl);
     let source = masked.view();
     let content = source.structure;
     let buildscript_spans = find_block_spans(content, BlockKeyword::Buildscript);
     let mut search_from = 0usize;
 
+    // TODO(#2406): the `repositories.exclusiveContent { }` dotted form is not read.
     while let Some(rel) = content[search_from..].find("repositories") {
         let kw_start = search_from + rel;
         let after_kw = kw_start + "repositories".len();
@@ -623,10 +633,7 @@ pub(crate) fn parse_repository_content_restrictions(
 
         // S1: a `repositories { }` inside `buildscript { }` configures plugin resolution —
         // skip straight past the whole enclosing `buildscript { }` block.
-        if let Some(&(_, span_end)) = buildscript_spans
-            .iter()
-            .find(|&&(start, end)| kw_start >= start && kw_start <= end)
-        {
+        if let Some((_, span_end)) = enclosing_span(&buildscript_spans, kw_start) {
             search_from = span_end + 1;
             continue;
         }
@@ -642,10 +649,23 @@ pub(crate) fn parse_repository_content_restrictions(
             break;
         };
 
-        extract_repository_entries(source.slice(open + 1..close), &mut restrictions);
+        extract_repository_entries(
+            source.slice(open + 1..close),
+            MAX_REPOSITORY_NESTING,
+            &mut restrictions,
+        );
         search_from = close + 1;
     }
 
+    // Warned here, not per occurrence, so a crafted file cannot flood the log.
+    if restrictions
+        .iter()
+        .any(|restriction| matches!(restriction.filter, ContentFilter::Unreadable))
+    {
+        tracing::warn!(
+            "a repository content filter cannot be read; the repository is assumed to serve every dependency"
+        );
+    }
     restrictions
 }
 
@@ -671,7 +691,14 @@ fn extract_call_paren_url(body: &str, open: usize) -> Option<String> {
 
     let mut depth = 0i32;
     let mut open_paren = None;
-    for (i, &b) in trimmed.as_bytes().iter().enumerate().rev() {
+    // Bounded, so unbalanced parentheses cannot make every entry rescan the whole block.
+    for (i, &b) in trimmed
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .rev()
+        .take(MAX_CALL_ARGUMENT_BYTES)
+    {
         match b {
             b')' => depth += 1,
             b'(' => {
@@ -693,118 +720,334 @@ fn extract_call_paren_url(body: &str, open: usize) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// Deepest brace nesting followed inside `repositories { }`; bounds the recursion.
+const MAX_REPOSITORY_NESTING: u8 = 16;
+
+/// Longest repository call argument list read back from its `{`.
+const MAX_CALL_ARGUMENT_BYTES: usize = 4096;
+
+/// Stands in for the URL of a repository that claims dependencies without a readable one.
+const UNRESOLVED_REPOSITORY: &str = "unresolved repository";
+
+/// Repository shorthands that name a public or local-cache repository.
+const PUBLIC_REPOSITORIES: &[&str] = &[
+    "google",
+    "gradlePluginPortal",
+    "jcenter",
+    "mavenCentral",
+    "mavenLocal",
+];
+
 /// Splits a `repositories { }` block's body into its individual `name { ... }` entries (via
 /// [`find_matching_brace`]) and extracts each entry's content restrictions, if any.
-fn extract_repository_entries(body: Masked<'_>, out: &mut Vec<RepositoryContentRestriction>) {
+fn extract_repository_entries(
+    body: Masked<'_>,
+    nesting_left: u8,
+    out: &mut Vec<RepositoryContentRestriction>,
+) {
     let mut pos = 0usize;
     while let Some(rel) = body.structure.get(pos..).and_then(|rest| rest.find('{')) {
         let open = pos + rel;
         let Some(close) = find_matching_brace(body.structure, open) else {
             break;
         };
+        pos = close + 1;
         let entry = body.slice(open..close + 1);
 
-        if let Some(content_body) = find_content_block(entry) {
+        let is_exclusive = body
+            .structure
+            .get(..open)
+            .is_some_and(|head| head.trim_end().ends_with("exclusiveContent"));
+        if is_exclusive {
+            push_exclusive_content(entry, out);
+            continue;
+        }
+
+        // Only the entry's own filter: the repositories nested in a wrapper block are judged,
+        // each with its own URL, by the recursion below.
+        if let Some(content_body) = find_direct_block(entry, "content") {
             let url = RE_REPOSITORY_URL
                 .captures(entry.code)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string())
-                .or_else(|| extract_call_paren_url(body.code, open))
-                .unwrap_or_default();
+                .or_else(|| extract_call_paren_url(body.code, open));
 
-            // C1 (impl-critic): a shorthand repo call with no explicit `url = ...` literal —
-            // `google()`/`mavenCentral()`/`gradlePluginPortal()`/`mavenLocal()` being the
-            // canonical real-world cases (all commonly used with a `content { }` block to
-            // restrict what they serve, e.g. Android's `google { content { includeGroupByRegex(
-            // "androidx.*") } }`) — must never classify a matching dependency as
-            // `CustomRegistry` with an empty url. These are registry-shaped repositories
-            // (public or local-cache), not a non-registry signal; treat the whole entry as if
-            // it declared no `content { }` restriction at all.
-            if !url.is_empty() {
-                for caps in RE_INCLUDE_GROUP.captures_iter(content_body) {
-                    if let Some(group) = caps.get(1) {
-                        out.push(RepositoryContentRestriction {
-                            filter: ContentFilter::Group(group.as_str().to_string()),
-                            repository_url: url.clone(),
-                        });
-                    }
-                }
-                for caps in RE_INCLUDE_GROUP_AND_SUBGROUPS.captures_iter(content_body) {
-                    if let Some(group) = caps.get(1) {
-                        out.push(RepositoryContentRestriction {
-                            filter: ContentFilter::GroupAndSubgroups(group.as_str().to_string()),
-                            repository_url: url.clone(),
-                        });
-                    }
-                }
-                for caps in RE_INCLUDE_GROUP_REGEX.captures_iter(content_body) {
-                    if let Some(group) = caps.get(1) {
-                        out.push(RepositoryContentRestriction {
-                            filter: ContentFilter::GroupRegex(group_regex_for(
-                                group.as_str(),
-                                &url,
-                            )),
-                            repository_url: url.clone(),
-                        });
-                    }
-                }
-                for caps in RE_INCLUDE_MODULE.captures_iter(content_body) {
-                    if let (Some(group), Some(module)) = (caps.get(1), caps.get(2)) {
-                        out.push(RepositoryContentRestriction {
-                            filter: ContentFilter::Module {
-                                group: group.as_str().to_string(),
-                                module: module.as_str().to_string(),
-                            },
-                            repository_url: url.clone(),
-                        });
-                    }
-                }
+            if let Some(url) = url {
+                push_filters(content_body, &url, out);
+            } else if !is_public_repository(repository_call_name(body.structure, open)) {
+                // The public shorthands (`google()`, `mavenCentral()`, ...) stay public, any
+                // other repository with an unreadable URL fails closed.
+                push_filters(content_body, UNRESOLVED_REPOSITORY, out);
             }
         }
 
-        // #2 (impl-critic, CRITICAL — caught before merge): multiple repository declarations
-        // can be grouped inside a shared wrapper brace, e.g. `if (cond) { maven { ... } maven {
-        // ... } }` — without this, `entry` above is the *whole* wrapper block, and
-        // `find_content_block` only ever finds the first `content { }` in it, silently
-        // dropping every sibling repository's own restriction (a privacy leak: that sibling's
-        // dependency stays `Registry` and its name is sent to the public registry). Recursing
-        // into this entry's own inner body finds any nested repo declaration alongside the
-        // first one. Harmless when `entry` is itself a single ordinary repo call: recursing
-        // into its own `content { }`/`credentials { }` sub-blocks finds no further nested
-        // `content` keyword there, so no extra restriction is produced. Known minor byproduct:
-        // when `entry` *is* a wrapper, the wrapper's own (over-broad) pass already pushed one
-        // restriction for its first nested repo — recursion pushes that same restriction again,
-        // correctly re-scoped, alongside every sibling's own. A harmless duplicate (`Vec`
-        // entries, not classification behavior — `apply_repository_content_restrictions` is
-        // idempotent per dependency), not a second bug — see
-        // `test_multiple_maven_blocks_under_shared_wrapper_brace_all_collected`.
-        extract_repository_entries(body.slice(open + 1..close), out);
-
-        pos = close + 1;
+        // #2 (impl-critic): several repositories can share a wrapper brace (`if (cond) {
+        // maven { } maven { } }`), so each entry's body is searched for nested ones; skipping
+        // that would send a sibling's private coordinate to the public registry.
+        let inner = body.slice(open + 1..close);
+        if let Some(remaining) = nesting_left.checked_sub(1) {
+            extract_repository_entries(inner, remaining, out);
+        } else if inner.structure.contains("include")
+            || inner.structure.contains("exclusiveContent")
+        {
+            out.push(unreadable_restriction(UNRESOLVED_REPOSITORY));
+        }
     }
 }
 
-/// Finds a nested `content { }` block's own body within a single repository entry's text
-/// (which itself already includes its outer `{`/`}` pair).
-fn find_content_block(entry: Masked<'_>) -> Option<&str> {
-    let rel = entry.structure.find("content")?;
-    let after = rel + "content".len();
-    let preceded_by_ident_char = entry
+/// Binds the `filter { }` of an `exclusiveContent { }` block to its `forRepository { }`.
+fn push_exclusive_content(block: Masked<'_>, out: &mut Vec<RepositoryContentRestriction>) {
+    let repository = find_nested_block(block, "forRepository");
+    let url = repository.and_then(|repository| {
+        RE_REPOSITORY_URL
+            .captures(repository.code)
+            .or_else(|| RE_MAVEN_CALL_URL.captures(repository.code))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+    });
+    let is_public = url.is_none()
+        && repository.is_some_and(|repository| {
+            let mut names = repository.structure.trim_start().split(is_name_boundary);
+            names.next().is_some_and(is_public_repository)
+        });
+    if is_public {
+        return;
+    }
+    let url = url.unwrap_or(UNRESOLVED_REPOSITORY);
+    // Every `filter { }` claims its groups; one that names none claims everything.
+    let mut rest = block;
+    let mut filtered = false;
+    while let Some((filter, end)) = next_nested_block(rest, "filter") {
+        let before = out.len();
+        push_filters(filter, url, out);
+        if out.len() == before {
+            out.push(unreadable_restriction(url));
+        }
+        filtered = true;
+        rest = rest.slice(end..rest.structure.len());
+    }
+    if !filtered {
+        out.push(unreadable_restriction(url));
+    }
+}
+
+fn is_name_boundary(c: char) -> bool {
+    u8::try_from(c).is_ok_and(|byte| !is_name_byte(byte))
+}
+
+fn is_public_repository(name: &str) -> bool {
+    PUBLIC_REPOSITORIES.contains(&name)
+}
+
+/// The name of the call opening the block at `open`: `maven` in `maven(repoUrl) {`, and the
+/// receiver in `google().apply {`.
+fn repository_call_name(structure: &str, open: usize) -> &str {
+    let mut head = structure.get(..open).unwrap_or_default();
+    loop {
+        let (before, name) = split_last_call(head);
+        match before.trim_end().strip_suffix('.') {
+            Some(receiver) if matches!(name, "apply" | "also") => head = receiver,
+            _ => return name,
+        }
+    }
+}
+
+/// Splits `head` before the name of its trailing call or identifier.
+fn split_last_call(head: &str) -> (&str, &str) {
+    let mut head = head.trim_end();
+    if head.ends_with(')') {
+        let mut depth = 0usize;
+        let paren = head
+            .bytes()
+            .enumerate()
+            .rev()
+            .take(MAX_CALL_ARGUMENT_BYTES)
+            .find(|&(_, byte)| {
+                match byte {
+                    b')' => depth += 1,
+                    b'(' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0
+            });
+        head = paren
+            .and_then(|(at, _)| head.get(..at))
+            .unwrap_or_default()
+            .trim_end();
+    }
+    let name_start = head
+        .bytes()
+        .rposition(|b| !is_name_byte(b))
+        .map_or(0, |at| at + 1);
+    head.split_at_checked(name_start).unwrap_or(("", head))
+}
+
+/// Like [`find_nested_block`], but only for a block that is a direct child of `entry`, which
+/// includes its outer braces.
+fn find_direct_block<'a>(entry: Masked<'a>, keyword: &str) -> Option<Masked<'a>> {
+    let mut depth = 0usize;
+    let start = entry.structure.bytes().enumerate().find_map(|(at, byte)| {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let found = depth == 1
+            && !starts_inside_word(entry.structure, at)
+            && entry
+                .structure
+                .get(at..)
+                .and_then(|rest| rest.strip_prefix(keyword))
+                .is_some_and(|rest| rest.trim_start().starts_with('{'));
+        found.then_some(at)
+    })?;
+    find_nested_block(entry.slice(start..entry.structure.len()), keyword)
+}
+
+fn unreadable_restriction(repository_url: &str) -> RepositoryContentRestriction {
+    RepositoryContentRestriction {
+        filter: ContentFilter::Unreadable,
+        repository_url: repository_url.to_string(),
+    }
+}
+
+/// The `include*` methods of a repository content filter.
+#[derive(Debug, Clone, Copy)]
+enum IncludeMethod {
+    Group,
+    GroupAndSubgroups,
+    GroupByRegex,
+    Module,
+    ModuleByRegex,
+    Version,
+    VersionByRegex,
+}
+
+impl IncludeMethod {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "includeGroup" => Self::Group,
+            "includeGroupAndSubgroups" => Self::GroupAndSubgroups,
+            "includeGroupByRegex" => Self::GroupByRegex,
+            "includeModule" => Self::Module,
+            "includeModuleByRegex" => Self::ModuleByRegex,
+            "includeVersion" => Self::Version,
+            "includeVersionByRegex" => Self::VersionByRegex,
+            _ => return None,
+        })
+    }
+
+    /// The filter this call declares; `None` when the argument count does not fit.
+    fn filter(self, args: &[&str], repository_url: &str) -> Option<ContentFilter> {
+        let regex = |source: &str| group_regex_for(source, repository_url);
+        Some(match (self, args) {
+            (Self::Group, [group]) => ContentFilter::Group((*group).to_string()),
+            (Self::GroupAndSubgroups, [group]) => {
+                ContentFilter::GroupAndSubgroups((*group).to_string())
+            }
+            (Self::GroupByRegex, [group]) => ContentFilter::GroupRegex(regex(group)),
+            (Self::Module, [group, module]) | (Self::Version, [group, module, _]) => {
+                ContentFilter::Module {
+                    group: (*group).to_string(),
+                    module: (*module).to_string(),
+                }
+            }
+            (Self::ModuleByRegex, [group, module]) | (Self::VersionByRegex, [group, module, _]) => {
+                ContentFilter::ModuleRegex {
+                    group: regex(group),
+                    module: regex(module),
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The text of a string literal at `content`, `None` when it interpolates a variable.
+fn constant_text(code: &str, content: std::ops::Range<usize>) -> Option<&str> {
+    let double_quoted = content
+        .start
+        .checked_sub(1)
+        .is_some_and(|quote| code.as_bytes().get(quote) == Some(&b'"'));
+    let text = code.get(content)?;
+    let interpolates = double_quoted
+        && text.split('$').skip(1).any(|after| {
+            after.starts_with(|c: char| c == '{' || c == '_' || c.is_ascii_alphabetic())
+        });
+    (!interpolates).then_some(text)
+}
+
+/// Adds one restriction per `include*` call of a `content { }` or `filter { }` body.
+fn push_filters(
+    block: Masked<'_>,
+    repository_url: &str,
+    out: &mut Vec<RepositoryContentRestriction>,
+) {
+    // One claim-all per block is enough, and keeps a crafted file from flooding the log.
+    let mut unreadable = false;
+    for (start, _) in block.structure.match_indices("include") {
+        if starts_inside_word(block.structure, start) {
+            continue;
+        }
+        let name = block
+            .structure
+            .get(start..)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next())
+            .unwrap_or_default();
+        let Some(method) = IncludeMethod::parse(name) else {
+            continue;
+        };
+        let filter = literal_arguments(block.code, start + name.len()).and_then(|spans| {
+            let args = spans
+                .into_iter()
+                .map(|span| constant_text(block.code, span))
+                .collect::<Option<Vec<_>>>()?;
+            method.filter(&args, repository_url)
+        });
+        match filter {
+            Some(filter) => out.push(RepositoryContentRestriction {
+                filter,
+                repository_url: repository_url.to_string(),
+            }),
+            None if !unreadable => {
+                unreadable = true;
+                out.push(unreadable_restriction(repository_url));
+            }
+            None => {}
+        }
+    }
+}
+
+fn starts_inside_word(text: &str, at: usize) -> bool {
+    at.checked_sub(1)
+        .and_then(|before| text.as_bytes().get(before))
+        .is_some_and(|&b| is_name_byte(b))
+}
+
+/// The body of the first `<keyword> { }` block within `entry`.
+fn find_nested_block<'a>(entry: Masked<'a>, keyword: &str) -> Option<Masked<'a>> {
+    next_nested_block(entry, keyword).map(|(body, _)| body)
+}
+
+/// [`find_nested_block`], also returning the offset just past the block, to resume from.
+fn next_nested_block<'a>(entry: Masked<'a>, keyword: &str) -> Option<(Masked<'a>, usize)> {
+    entry
         .structure
-        .as_bytes()
-        .get(rel.wrapping_sub(1))
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    if rel > 0 && preceded_by_ident_char {
-        return None;
-    }
-    let rest = entry.structure.get(after..)?;
-    let trimmed = rest.trim_start();
-    if !trimmed.starts_with('{') {
-        return None;
-    }
-    let open = after + (rest.len() - trimmed.len());
-    let close = find_matching_brace(entry.structure, open)?;
-    entry.code.get(open + 1..close)
+        .match_indices(keyword)
+        .find_map(|(start, _)| {
+            if starts_inside_word(entry.structure, start) {
+                return None;
+            }
+            let after = start + keyword.len();
+            let rest = entry.structure.get(after..)?;
+            let trimmed = rest.trim_start();
+            if !trimmed.starts_with('{') {
+                return None;
+            }
+            let open = after + (rest.len() - trimmed.len());
+            let close = find_matching_brace(entry.structure, open)?;
+            Some((entry.slice(open + 1..close), close + 1))
+        })
 }
 
 /// Compiles an unescaped `includeGroupByRegex` pattern into a [`Regex`] matching Gradle's own
@@ -1332,7 +1575,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_matches!(&restrictions[0].filter, ContentFilter::Group(g) if g == "com.acme");
         assert_eq!(
@@ -1395,7 +1638,7 @@ repositories {
 }
 ";
         // #2363: the paren-less `includeGroup 'com.acme'` form of the Groovy DSL is read too.
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_matches!(&restrictions[0].filter, ContentFilter::Group(g) if g == "com.acme");
         assert_eq!(
@@ -1420,7 +1663,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(positional);
+        let restrictions = parse_repository_content_restrictions(positional, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
             restrictions[0].repository_url,
@@ -1436,7 +1679,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(named);
+        let restrictions = parse_repository_content_restrictions(named, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
             restrictions[0].repository_url,
@@ -1478,7 +1721,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert!(
             restrictions.is_empty(),
             "a bare `google {{ }}` with no call parens must never acquire a url from thin air: \
@@ -1499,7 +1742,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_matches!(restrictions[0].filter, ContentFilter::GroupRegex(_));
 
@@ -1537,7 +1780,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_matches!(
             &restrictions[0].filter,
@@ -1597,7 +1840,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert!(restrictions.is_empty());
     }
 
@@ -1620,7 +1863,7 @@ repositories {
     mavenCentral()
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert!(
             restrictions.is_empty(),
             "a shorthand repo with no literal url must produce zero restrictions, not a \
@@ -1663,7 +1906,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(with_uri);
+        let restrictions = parse_repository_content_restrictions(with_uri, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
             restrictions[0].repository_url,
@@ -1680,7 +1923,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(bare);
+        let restrictions = parse_repository_content_restrictions(bare, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
             restrictions[0].repository_url,
@@ -1724,7 +1967,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
 
         let mut deps = vec![
@@ -1836,7 +2079,7 @@ dependencies {
     implementation("com.acme:runtime-lib:1.0.0")
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert!(
             restrictions.is_empty(),
             "a content{{}} restriction scoped to buildscript's own repositories{{}} must never \
@@ -1894,7 +2137,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         assert_eq!(
             restrictions.len(),
             3,
@@ -1985,13 +2228,10 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
-        // >= 2, not == 2: the recursive fix for this bug can push a harmless duplicate
-        // restriction for the wrapper's first nested repo (see the doc comment on the
-        // recursive call in `extract_repository_entries`) — classification *outcome* below is
-        // the property that actually matters, not the exact restriction count.
-        assert!(
-            restrictions.len() >= 2,
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
+        assert_eq!(
+            restrictions.len(),
+            2,
             "both maven {{ }} blocks under the shared `if` wrapper must be collected: \
              {restrictions:?}"
         );
@@ -2084,7 +2324,7 @@ repositories {
     }
 }
 "#;
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         for (group, url) in [
             ("com.a", "https://a.internal/maven"),
             ("com.b", "https://b.internal/maven"),
@@ -2220,7 +2460,7 @@ dependencies {
 
     fn is_private(content: &str, group: &str, artifact: &str) -> bool {
         let mut deps = vec![registry_dep(group, artifact)];
-        let restrictions = parse_repository_content_restrictions(content);
+        let restrictions = parse_repository_content_restrictions(content, Dsl::Groovy);
         apply_repository_content_restrictions(&mut deps, &restrictions);
         matches!(
             deps[0].source,
@@ -2515,5 +2755,376 @@ dependencies {
         );
         let groovy = "dependencies {\n implementation 'g:a:1'\n implementation 'g:b:2' }\n";
         assert_eq!(parse("build.gradle", groovy).dependencies.len(), 2);
+    }
+
+    #[test]
+    fn crafted_nesting_does_not_overflow_the_stack() {
+        let lists = format!(
+            "dependencies {{\n implementation {}\n}}\n",
+            "[".repeat(200_000)
+        );
+        assert!(parse("build.gradle", &lists).dependencies.is_empty());
+
+        let platforms = format!(
+            "dependencies {{\n implementation({}\n}}\n",
+            "platform(".repeat(200_000)
+        );
+        assert!(
+            parse("build.gradle.kts", &platforms)
+                .dependencies
+                .is_empty()
+        );
+
+        let braces = format!(
+            "repositories {{\n{}{}\n}}\n",
+            "{".repeat(20_000),
+            "}".repeat(20_000)
+        );
+        assert!(parse("build.gradle", &braces).dependencies.is_empty());
+    }
+
+    #[test]
+    fn wrapper_past_the_nesting_limit_is_reported_as_unsupported() {
+        let content = format!(
+            "dependencies {{\n implementation({}\"g:a:1\"{})\n}}\n",
+            "platform(".repeat(40),
+            ")".repeat(40)
+        );
+        let result = parse("build.gradle.kts", &content);
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
+    }
+
+    #[test]
+    fn repository_filter_past_the_nesting_limit_fails_closed() {
+        let content = format!(
+            "repositories {{ {} maven {{ url 'https://p.example/m2'; content {{ includeGroup 'g' }} }} {} }}\ndependencies {{\n implementation 'g:a:1'\n}}\n",
+            "x {".repeat(40),
+            "}".repeat(40)
+        );
+        assert!(!is_public(&content));
+    }
+
+    #[test]
+    fn unterminated_string_with_many_quotes_is_scanned_once() {
+        let content = format!(
+            "dependencies {{\n '{}\n implementation 'g:a:1'\n}}\n",
+            "\\'".repeat(1_000_000)
+        );
+        assert_eq!(parse("build.gradle", &content).dependencies.len(), 1);
+    }
+
+    #[test]
+    fn many_buildscript_blocks_are_not_searched_linearly() {
+        // The dependencies follow every block, the worst case for a linear span search.
+        let content = format!(
+            "{}buildscript {{ dependencies {{ classpath 'g:plugin:1' }} }}\ndependencies {{\n{}}}\n",
+            "buildscript{}\nrepositories\n".repeat(100_000),
+            " implementation 'g:a:1'\n".repeat(4_000)
+        );
+        let started = std::time::Instant::now();
+        let result = parse("build.gradle", &content);
+        assert!(started.elapsed().as_secs() < 20);
+        let in_buildscript: Vec<_> = result
+            .dependencies
+            .iter()
+            .filter(|dep| dep.lock_scope == deps_core::LockScope::BuildScript)
+            .map(|dep| dep.artifact_id())
+            .collect();
+        assert_eq!(in_buildscript, ["plugin"]);
+        assert_eq!(result.dependencies.len(), 4_001);
+    }
+
+    #[test]
+    fn identifier_suffixed_shorthands_are_not_public_repositories() {
+        let filter = "content { includeGroup 'com.acme' }";
+        for repository in [
+            format!("my_google {{ {filter} }}"),
+            format!("private_mavenCentral() {{ {filter} }}"),
+            format!("my$google {{ {filter} }}"),
+            "exclusiveContent { forRepository { google_internal() }\n filter { includeGroup 'com.acme' } }".to_string(),
+            "exclusiveContent { forRepository { google$internal() }\n filter { includeGroup 'com.acme' } }".to_string(),
+        ] {
+            let script = format!(
+                "repositories {{\n {repository}\n}}\ndependencies {{\n implementation 'com.acme:x:1.0'\n}}\n"
+            );
+            assert!(!is_public(&script), "{script}");
+        }
+    }
+
+    #[test]
+    fn every_exclusive_content_filter_is_read() {
+        for second in ["includeGroup 'com.acme'", "helper(it)"] {
+            let script = format!(
+                "repositories {{\n exclusiveContent {{\n forRepository {{ maven {{ url 'https://p.example' }} }}\n filter {{ includeGroup 'org.other' }}\n filter {{ {second} }}\n }}\n}}\ndependencies {{\n implementation 'com.acme:x:1.0'\n}}\n"
+            );
+            assert!(!is_public(&script), "{script}");
+        }
+    }
+
+    #[test]
+    fn dollar_slashy_needs_a_word_boundary() {
+        let script = "dependencies {\n def a = x$/2\n implementation 'g:a:1'\n def b = 1 /$\n}\n";
+        assert_eq!(parse("build.gradle", script).dependencies.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_filters_warn_once_per_file() {
+        let repository =
+            "maven { url 'https://p.example'\n content { includeGroup(name) } }\n".repeat(5);
+        let script = format!("repositories {{\n{repository}}}\n");
+        let logs = deps_core::test_util::capture_tracing_output(|| {
+            parse("build.gradle", &script);
+        });
+        assert_eq!(logs.matches("cannot be read").count(), 1, "{logs}");
+    }
+
+    fn is_public(content: &str) -> bool {
+        let result = parse("build.gradle", content);
+        assert_eq!(result.dependencies.len(), 1, "{content}");
+        matches!(
+            result.dependencies[0].source,
+            deps_core::parser::DependencySource::Registry
+        )
+    }
+
+    #[test]
+    fn every_content_filter_form_keeps_private_coordinates_off_public_registries() {
+        let private = "maven { url 'https://p.example/m2' }";
+        let exclusive = |repository: &str, filter: &str| {
+            format!(
+                "exclusiveContent {{\n forRepository {{ {repository} }}\n filter {{ {filter} }}\n }}"
+            )
+        };
+        let content = |filter: &str| {
+            format!("maven {{ url 'https://p.example/m2'\n content {{ {filter} }} }}")
+        };
+        let repositories = [
+            exclusive(private, "includeGroup 'com.acme'"),
+            exclusive(
+                "maven(\"https://p.example/m2\")",
+                "includeGroup(\"com.acme\")",
+            ),
+            exclusive("maven { url = uri(repoUrl) }", "includeGroup 'com.acme'"),
+            exclusive(private, "includeGroup(groupName)"),
+            exclusive(private, "helper(it)"),
+            content("includeModuleByRegex('com\\\\.acme', '.*')"),
+            content("includeVersion('com.acme', 'secret', '1.0')"),
+            content("includeVersionByRegex('com\\\\.acme', 'sec.*', '.*')"),
+            content("includeGroup(privateGroup)"),
+            content("includeGroup(\"com.${org}\")"),
+            format!(
+                "mavenContent {{ }}\n {}",
+                content("includeGroup 'com.acme'")
+            ),
+        ];
+        for repository in repositories {
+            let script = format!(
+                "repositories {{\n {repository}\n mavenCentral()\n}}\ndependencies {{\n implementation 'com.acme:secret:1.0'\n}}\n"
+            );
+            assert!(!is_public(&script), "{script}");
+        }
+    }
+
+    #[test]
+    fn filters_naming_other_coordinates_or_public_repositories_stay_public() {
+        for repository in [
+            "exclusiveContent { forRepository { google() }\n filter { includeGroup 'com.acme' } }",
+            "exclusiveContent { forRepository { maven { url 'https://p.example' } }\n filter { includeGroup 'org.other' } }",
+            "maven { url 'https://p.example'\n content { includeModuleByRegex('com\\\\.acme', 'other') } }",
+        ] {
+            let script = format!(
+                "repositories {{\n {repository}\n}}\ndependencies {{\n implementation 'com.acme:secret:1.0'\n}}\n"
+            );
+            assert!(is_public(&script), "{script}");
+        }
+    }
+
+    #[test]
+    fn concatenated_positional_version_is_not_editable() {
+        let result = parse(
+            "build.gradle.kts",
+            "dependencies {\n implementation(\"com.google.guava\", \"guava\", \"1.\" + minor)\n}\n",
+        );
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
+    }
+
+    #[test]
+    fn map_name_range_covers_the_name_literal_in_any_order() {
+        let result = parse(
+            "build.gradle",
+            "dependencies {\n implementation name: 'a', group: 'g', version: '1.0'\n}\n",
+        );
+        let range = result.dependencies[0].name_range;
+        assert_eq!((range.start.character, range.end.character), (23, 24));
+    }
+
+    #[test]
+    fn positional_call_reads_a_named_version() {
+        let result = parse(
+            "build.gradle.kts",
+            "dependencies {\n implementation(\"g\", \"a\", version = \"1.0\")\n}\n",
+        );
+        assert_eq!(result.dependencies[0].version_req, Some("1.0".into()));
+    }
+
+    #[test]
+    fn brace_in_a_settings_string_does_not_drop_plugins() {
+        for file in ["settings.gradle", "settings.gradle.kts"] {
+            let result = parse(
+                file,
+                "pluginManagement {\n println(\"}\")\n plugins {\n  id(\"org.example.a\") version \"1.0\"\n }\n}\n",
+            );
+            assert_eq!(result.dependencies.len(), 1, "{file}");
+        }
+    }
+
+    #[test]
+    fn nested_kotlin_comment_hides_its_whole_content() {
+        let content = "/* a /* b */ dependencies { implementation(\"g:ghost:1\") } */\n";
+        assert!(names(content).is_empty());
+        let settings =
+            "/* /* */\npluginManagement { plugins {\n id(\"g\") version \"1\"\n} }\n*/\n";
+        assert!(
+            parse("settings.gradle.kts", settings)
+                .dependencies
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unterminated_quote_does_not_swallow_the_closing_bracket() {
+        for broken in ["\"g:a:1)", "'g:a:1)"] {
+            let content = format!(
+                "dependencies {{\n implementation({broken}\n implementation(\"g:b:2\")\n}}\n"
+            );
+            assert_eq!(names(&content), ["b"], "{content}");
+        }
+    }
+
+    #[test]
+    fn trailing_comma_in_a_filter_call_keeps_it_readable() {
+        let content = "repositories {\n maven { url = uri(\"https://p.example\")\n content { includeModule(\"com.acme\", \"lib\",) } }\n}\ndependencies {\n implementation(\"org.other:x:1.0\")\n}\n";
+        let result = parse("build.gradle.kts", content);
+        assert_eq!(
+            result.dependencies[0].source,
+            deps_core::parser::DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn wrapper_does_not_bind_a_nested_filter_to_a_sibling_url() {
+        let content = "repositories {\n if (flag) {\n maven { url 'https://p.example' }\n google { content { includeGroupByRegex('com.*') } }\n }\n}\ndependencies {\n implementation 'com.acme:x:1.0'\n}\n";
+        assert!(is_public(content));
+    }
+
+    #[test]
+    fn scope_functions_resolve_to_their_receiver_repository() {
+        let script = |repository: &str| {
+            format!(
+                "repositories {{\n {repository} {{ content {{ includeGroup 'com.acme' }} }}\n}}\ndependencies {{\n implementation 'com.acme:x:1.0'\n}}\n"
+            )
+        };
+        for repository in [
+            "google().apply",
+            "mavenCentral().also",
+            "google().apply.also",
+        ] {
+            assert!(is_public(&script(repository)), "{repository}");
+        }
+        for repository in ["maven(repoUrl).apply", "privateRepo.also", "apply"] {
+            assert!(!is_public(&script(repository)), "{repository}");
+        }
+    }
+
+    #[test]
+    fn filtered_repository_with_an_unreadable_url_fails_closed() {
+        let script = |repository: &str| {
+            format!(
+                "repositories {{\n {repository}\n mavenCentral()\n}}\ndependencies {{\n implementation 'com.acme:secret:1.0'\n}}\n"
+            )
+        };
+        let filter = "content { includeGroup 'com.acme' }";
+        for repository in [
+            format!("maven {{ url = privateRepo\n {filter} }}"),
+            format!("maven {{ url = uri(repoUrl)\n {filter} }}"),
+            format!("maven {{ setUrl(repoUrl)\n {filter} }}"),
+            format!("maven(repoUrl) {{ {filter} }}"),
+            format!("ivy(url = repoUrl) {{ {filter} }}"),
+            format!("if (flag) {{ maven {{ url = privateRepo\n {filter} }} }}"),
+        ] {
+            let script = script(&repository);
+            assert!(!is_public(&script), "{script}");
+        }
+        for repository in [
+            format!("google {{ {filter} }}"),
+            format!("mavenCentral() {{ {filter} }}"),
+            format!("if (flag) {{ google() {{ {filter} }} }}"),
+        ] {
+            let script = script(&repository);
+            assert!(is_public(&script), "{script}");
+        }
+    }
+
+    #[test]
+    fn unclosed_include_calls_are_read_in_linear_time() {
+        for unit in ["includeGroup(", "includeGroup ", "includeModule('g', "] {
+            let script = format!(
+                "repositories {{\n maven {{ url 'https://p.example/m2'\n content {{\n{}\n }} }}\n}}\ndependencies {{\n implementation 'com.acme:x:1.0'\n}}\n",
+                unit.repeat(100_000)
+            );
+            let started = std::time::Instant::now();
+            assert!(!is_public(&script), "{unit}");
+            assert!(started.elapsed().as_secs() < 20, "{unit}");
+        }
+    }
+
+    #[test]
+    fn groovy_division_is_not_read_as_a_slashy_string() {
+        for operand in [
+            "lowercase",
+            "doreturn",
+            "my_assert",
+            "x$case",
+            "écase",
+            "x.case",
+            "i++",
+            "i--",
+        ] {
+            let script = format!(
+                "dependencies {{\n def a = {operand} / 2 /*\n implementation 'g:ghost:1'\n */\n}}\n"
+            );
+            assert!(
+                parse("build.gradle", &script).dependencies.is_empty(),
+                "{script}"
+            );
+        }
+        for opener in ["return", "case", "assert", "x +", "x -"] {
+            let script = format!("dependencies {{\n {opener} /}}/\n implementation 'g:a:1'\n}}\n");
+            assert_eq!(
+                parse("build.gradle", &script).dependencies.len(),
+                1,
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn groovy_slashy_strings_hide_no_declarations() {
+        for script in [
+            "def p = /a\\/*/\ndependencies {\n implementation 'g:a:1'\n}\n",
+            "dependencies {\n def r = ~/\\}/\n implementation 'g:a:1'\n}\n",
+            "dependencies {\n def s = $/ } /$\n implementation 'g:a:1'\n}\n",
+            "dependencies {\n def d = total / 2 // }\n implementation 'g:a:1'\n}\n",
+        ] {
+            assert_eq!(
+                parse("build.gradle", script).dependencies.len(),
+                1,
+                "{script}"
+            );
+        }
+        let unterminated = "$/".repeat(500_000);
+        assert!(parse("build.gradle", &unterminated).dependencies.is_empty());
     }
 }

@@ -11,7 +11,9 @@ status: implemented
 related:
   - "[[constitution]]"
   - "[[031-github-actions-sha-pin-diagnostic/spec|GitHub Actions mutable-ref-pin diagnostic]]"
-issue: 2382
+issue:
+  - 2382
+  - 2400
 ---
 
 # Feature: Mutable-ref diagnostic for reusable-workflow calls
@@ -31,14 +33,12 @@ LSP server and in `deps-cli check`.
 
 ### Out of Scope
 
-To be filed as a follow-up issue:
-
-- Version lookup for reusable workflows: outdated, unknown-ref, yanked and vulnerability findings,
-  inlay hints, completion, code lens, `update` edits.
-- "Pin to commit SHA" quick fix and "pin all" edits for reusable-workflow calls.
-- SHA-comment verification for SHA-pinned reusable-workflow calls.
 - Step-level branch pins (`owner/repo@main`), which still get no finding
   ([[031-github-actions-sha-pin-diagnostic/spec]], branch pins deferred).
+- Checking that the called workflow file exists at the tag `update` or a quick fix moves to.
+
+Version lookup, SHA pinning and SHA-comment verification, first excluded here, are covered by FR-006
+(issue #2400).
 
 ## 2. User Stories
 
@@ -52,6 +52,18 @@ SO THAT I can pin it to a commit SHA
 GIVEN a workflow with job-level `uses: org/repo/.github/workflows/ci.yml@main`
 WHEN  diagnostics are generated or `deps-cli check` runs
 THEN  one `mutable-ref` finding points at `main` and says the fix is a manual edit
+```
+
+### US-002: Keep reusable-workflow refs up to date
+
+AS A maintainer of CI workflows
+I WANT reusable-workflow calls versioned and pinned like step actions
+SO THAT I do not maintain them by hand
+
+```
+GIVEN a job calling `org/repo/.github/workflows/ci.yml@v1` and a newer tag `v2` in `org/repo`
+WHEN  `deps-cli check` or `deps-cli update` runs
+THEN  the call is reported outdated and `update` rewrites its ref
 ```
 
 ## 3. Functional Requirements
@@ -84,14 +96,26 @@ this diagnostic.
 
 ### FR-004
 
-THE SYSTEM SHALL mark the finding as a manual edit and SHALL NOT call a branch ref a tag in its message.
+THE SYSTEM SHALL mark the finding as a manual edit only when the ref is not a SHA-pinnable tag
+(for example a branch, an abbreviated SHA, or a quoted or flow scalar), and SHALL NOT call a branch
+ref a tag in its message.
+
+> [!note]
+> Tag shape is judged syntactically. Without a tag index (offline, or an inaccessible private host)
+> the message does not say "manual edit" although no quick fix can be offered.
 
 **Priority**: must
 
 ### FR-005
 
-THE SYSTEM SHALL keep reusable-workflow calls non-resolvable: no registry or OSV request, and no change
-to their hover, completion, inlay hints, code actions, code lens or `update` behaviour.
+Superseded by FR-006 (#2400). The number is not reused.
+
+### FR-006
+
+THE SYSTEM SHALL resolve a remote reusable-workflow call against the tags of its host repository
+exactly as a step action: registry and OSV lookups, outdated and unknown-ref findings, hover,
+completion, inlay hints, code lens, `update` edits, the "Pin to commit SHA" quick fix, "pin all"
+edits and SHA-comment verification. FR-001 and its wording stay specific to reusable workflows.
 
 **Priority**: must
 
@@ -99,7 +123,8 @@ to their hover, completion, inlay hints, code actions, code lens or `update` beh
 
 ### NFR-PERF-001
 
-Zero new network requests.
+No request type beyond those of step actions; lookups for the same host repository share the tag
+index.
 
 ### NFR-SEC-001
 
@@ -112,8 +137,10 @@ Ref text and name in the message are sanitized, truncated and redacted as for st
 | `@v1` or `@v1.2.3` | Finding (FR-001) |
 | Quoted scalar | Finding, anchored inside the quotes |
 | Abbreviated SHA | Finding (not a full commit SHA) |
-| `--offline` | Finding still emitted (no lookup involved) |
+| `--offline` | Mutable-ref finding still emitted (it needs no lookup) |
 | `uses:` without `@`, or with an empty ref | Existing behaviour, unchanged |
+| Escaped value that cannot be located | Reported as unsupported |
+| Latest tag no longer contains the called file | Not checked; `update` still rewrites the ref |
 
 ## 6. Success Criteria
 
@@ -131,7 +158,7 @@ Ref text and name in the message are sanitized, truncated and redacted as for st
 - Extending the change to step-level branch pins or pre-commit.
 
 ### Never
-- Add a version lookup or an automated edit for reusable workflows.
+- Fork a separate lookup or edit path for reusable workflows; they share the step-action machinery.
 
 ## 8. See Also
 

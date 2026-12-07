@@ -1072,8 +1072,7 @@ impl<'a> DependencyIndex<'a> {
             if !dep.name_range_is_synthetic() {
                 by_name_range.insert(dep.name_range(), dep);
             }
-            if let Some(version_range) = dep.version_range().or_else(|| dep.unversioned_ref_range())
-            {
+            if let Some(version_range) = dep.version_range() {
                 by_version_range.insert(version_range, dep);
             }
         }

@@ -110,6 +110,7 @@ what the existing outdated-version check already performs.
   already parsed as `DependencySource::Url` per #471 and excluded from
   version resolution; out of scope for this spec. May get an equivalent
   recommendation in a future follow-up if requested, not assumed here.
+  (Since delivered by [[108-github-actions-reusable-workflow-mutable-ref/spec]], #2382 and #2400.)
 - `./local` action references and `docker://image:tag` uses — both already
   excluded from version resolution in #471 for unrelated reasons (no
   resolvable ref) and are out of scope here for the same reason.

@@ -729,7 +729,7 @@ impl UnplannableReason {
     /// Whether this reason is reported instead of a release-age hold on the same row.
     ///
     /// True for a declaration that must be edited by hand whatever the target, since naming the
-    /// hold would suggest that waiting fixes it. A [`Self::NonLiteralSpan`] row keeps the hold.
+    /// hold would suggest that waiting fixes it.
     ///
     /// # Examples
     ///
@@ -737,14 +737,14 @@ impl UnplannableReason {
     /// use deps_core::edit::UnplannableReason;
     ///
     /// assert!(UnplannableReason::EntityEncodedLiteral.outranks_release_age_hold());
-    /// assert!(!UnplannableReason::NonLiteralSpan.outranks_release_age_hold());
+    /// assert!(UnplannableReason::NonLiteralSpan.outranks_release_age_hold());
+    /// assert!(!UnplannableReason::NoOpRewrite.outranks_release_age_hold());
     /// ```
     #[must_use]
     pub const fn outranks_release_age_hold(self) -> bool {
         match self {
-            Self::EntityEncodedLiteral | Self::AliasedSpecifier => true,
+            Self::NonLiteralSpan | Self::EntityEncodedLiteral | Self::AliasedSpecifier => true,
             Self::UnsafeLatestVersion
-            | Self::NonLiteralSpan
             | Self::NoOpRewrite
             | Self::LatestFlaggedByOsv
             | Self::LatestUnverified
@@ -1225,18 +1225,14 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 UnplannableReason::NonLiteralSpan
             }
         });
-        let unwritable_span = |key, reason| {
-            Some(UpdateCandidate::Unplannable {
+        // Ahead of the hold: no release-age window makes such a span writable.
+        if let Some(reason) = span_defect {
+            return Some(UpdateCandidate::Unplannable {
                 key,
                 name_range,
                 reason,
                 current: PlannedCurrent::Declared(version_req.clone()),
-            })
-        };
-        if let Some(reason) = span_defect
-            && reason.outranks_release_age_hold()
-        {
-            return unwritable_span(key, reason);
+            });
         }
 
         // A held `latest` is reported, never written.
@@ -1248,10 +1244,6 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 hold,
                 key,
             });
-        }
-
-        if let Some(reason) = span_defect {
-            return unwritable_span(key, reason);
         }
 
         // Unreachable after the gate above; fails closed rather than unwrapping.

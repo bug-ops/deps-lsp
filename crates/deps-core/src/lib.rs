@@ -283,7 +283,8 @@ pub use edit::{
 };
 pub use endpoint_contact::{EndpointObserver, observe_endpoint};
 pub use error::{
-    DepsError, ErrorOrigin, FetchFailure, ParseFailureKind, RateLimitEvidence, Result,
+    DepsError, ErrorOrigin, FetchFailure, InvalidUriTarget, ParseFailureKind, RateLimitEvidence,
+    Result, UnsupportedSubject,
 };
 pub use freshness::{
     CooldownWindow, DEFAULT_COOLDOWN_SECS, FreshnessSettings, PublishTime, format_duration_bucket,

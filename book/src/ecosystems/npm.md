@@ -264,7 +264,8 @@ A dependency declared with a dist-tag instead of a range, such as `"typescript":
 the dist-tag `npm:` alias above: an existence check, equivalent to `"*"`. It is never reported as
 outdated and never rewritten by "Update all outdated dependencies" or `deps-cli update`. Specifiers
 with a protocol, path or whitespace (`https://...`, `workspace:*`) are not dist-tags and keep their
-own handling.
+own handling. The same applies to a dist-tag written in a pnpm, Yarn or Bun catalog entry or in
+`pnpm-workspace.yaml` overrides.
 
 **Known limitation**: the pnpm-catalog combination form
 (`npm:<pkg>@catalog:<name>`) is not detected — see pnpm Catalogs below.

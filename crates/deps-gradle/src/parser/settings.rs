@@ -2,10 +2,12 @@
 //!
 //! Extracts plugin declarations from `pluginManagement { plugins { } }` blocks.
 
+use crate::parser::mask::MaskedSource;
+use crate::parser::notation::Dsl;
 use crate::parser::{GradleParseResult, LineOffsetTable, SourceLine};
 use crate::settings_catalogs::{DeclaredCatalogFile, DeclaredCatalogs, MAX_DECLARED_CATALOGS};
 use crate::types::GradleDependency;
-use deps_core::quote_scan::{CodeSpans, ScanSyntax, blank_comments, read_string_literal};
+use deps_core::quote_scan::{CodeSpans, ScanSyntax, read_string_literal};
 use regex::Regex;
 use std::sync::LazyLock;
 use url::Url;
@@ -198,7 +200,13 @@ pub(crate) fn declared_catalog_files(content: &str) -> DeclaredCatalogs {
 pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
     let mut dependencies = Vec::new();
     let line_table = LineOffsetTable::new(content);
-    let code = blank_comments(content, ScanSyntax::Groovy);
+    let dsl = if uri.path().ends_with(".kts") {
+        Dsl::Kotlin
+    } else {
+        Dsl::Groovy
+    };
+    let masked = MaskedSource::new(content, dsl);
+    let source = masked.view();
     let mut brace_depth: i32 = 0;
     let mut in_plugin_management = false;
     let mut pm_depth: i32 = 0;
@@ -206,8 +214,10 @@ pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
     let mut plugins_depth: i32 = 0;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    for (line_idx, (line, original)) in code.lines().zip(content.lines()).enumerate() {
-        let trimmed = line.trim();
+    // Blocks are tracked on `structure`, so braces inside strings do not count.
+    let lines = source.structure.lines().zip(source.code.lines());
+    for (line_idx, ((structure, line), original)) in lines.zip(content.lines()).enumerate() {
+        let trimmed = structure.trim();
 
         if !in_plugin_management && trimmed.starts_with("pluginManagement") && trimmed.contains('{')
         {
@@ -224,7 +234,7 @@ pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
             plugins_depth = brace_depth + 1;
         }
 
-        for ch in line.chars() {
+        for ch in structure.chars() {
             match ch {
                 '{' => brace_depth += 1,
                 '}' => {

@@ -60,9 +60,20 @@ org/repo reusable workflow is pinned to the mutable ref `main`; pin to a full co
 ```
 
 The editor and `deps-cli check` (category `mutable-ref`) report it with the same severity and on/off
-settings as step pins, and `--offline` runs report it too, since no lookup is involved. Edit the ref
-by hand: reusable workflows get no quick fix, no "Pin N" lens entry, and no version, vulnerability or
-`update` handling. Local calls (`./.github/workflows/x.yml`) are not flagged.
+settings as step pins, and `--offline` runs report it too, since no lookup is involved. Pin the ref
+by hand when it is a branch or an abbreviated SHA, when the `uses:` value is quoted, or when other
+YAML follows it on the same line (flow style, such as `{uses: ..., secrets: inherit}`).
+
+A remote call is otherwise handled like a step `uses:`: version and vulnerability checks against the
+called repository's tags, SHA-comment verification, the "Pin to commit SHA" quick fix and "Pin N"
+lens for tag refs (under the same conditions as above), and rewriting by "Update all outdated
+dependencies" and `deps-cli update`.
+
+**Warning:** an update targets the repository's latest release tag without checking that the tag
+still contains the called workflow file. Review the change (`deps-cli update --dry-run`) before
+merging.
+
+Local calls (`./.github/workflows/x.yml`) are not flagged.
 
 **GitLab CI/CD:** The diagnostic fires for:
 - **`include: - project:`** pins to a mutable tag or branch ref — the ref is resolved against the GitLab

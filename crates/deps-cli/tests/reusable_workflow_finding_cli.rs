@@ -13,11 +13,17 @@ fn reusable_workflow_mutable_ref_finding_names_the_dependency() {
         "on: push\njobs:\n  call:\n    uses: org/repo/.github/workflows/ci.yml@main\n",
     )
     .expect("manifest");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("home");
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
         .args(["check", "--offline", "--format", "json"])
+        .args(["--cache-persistence", "memory"])
         .arg(".github/workflows/ci.yml")
         .current_dir(&root)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("LOCALAPPDATA", &home)
         .output()
         .expect("run the real deps-cli binary");
 

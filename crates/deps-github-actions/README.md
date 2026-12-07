@@ -22,8 +22,9 @@ or `.github/actions/<name>/`, issue #706), and implements `deps_core::Ecosystem`
   pinned at different refs get distinct, independently editable ranges
 - **Full pin-style coverage** — tag (`@v4`, `@v4.2.0`), commit SHA (`@<40hex>`, optionally
   annotated `# vX.Y.Z`), and branch (`@main`) refs, plus recognition (without version
-  resolution) of local composite actions (`./local`), Docker image refs (`docker://...`),
-  and reusable-workflow calls
+  resolution) of local composite actions (`./local`) and Docker image refs (`docker://...`)
+- **Reusable workflows** — remote `owner/repo/.github/workflows/x.yml@ref` calls are
+  version-checked, SHA-pinnable and updated like steps
 - **GitHub tags API registry** — per-repository tag/commit-SHA cross-reference, with
   request coalescing so N workflows referencing the same action on a cold cache issue one
   fetch, not N, and a local rate-limit gate that stops hammering GitHub once a 403 is seen
@@ -92,7 +93,7 @@ let registry = GithubActionsRegistry::new(Arc::new(deps_core::HttpCache::new()))
 | `…@<40hex> # v4.2.0` | `<40hex> # v4.2.0` | `v4.2.0` (from the comment) | the raw span |
 | `…@<40hex>` (no comment) | `<40hex>` | `<40hex>` | `None` |
 | `…@main` | `main` | `main` | `None` |
-| `./local`, `docker://x:1`, a reusable-workflow call | `None` | `None` | `None` |
+| `./local`, `docker://x:1` | `None` | `None` | `None` |
 
 The SHA-with-comment row is load-bearing: the comment is treated as the declared intent
 (Dependabot/Renovate always write it), so the shared "is this up to date" comparison works
@@ -105,10 +106,8 @@ against the tag with zero SHA-to-tag network resolution.
 - A SHA pin is classified only once the repository's tag index is loaded; while it is cold, or
   when the index was truncated by the 30-page fetch cap, a SHA missing from it stays unverified
   rather than being called outdated
-- Reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) are deliberately
-  non-resolvable: the referenced workflow's version and the host repository's release tags
-  are not reliably the same thing. A ref other than a full commit SHA gets the mutable-ref
-  diagnostic only, with a manual fix
+- A reusable-workflow call is updated to the host repository's latest release tag, which is not
+  checked to still contain the called workflow file
 - The publish-date/freshness signal requires `GITHUB_TOKEN`: without it, the second
   `/releases` fetch is skipped and hover/completion omit publish ages (the tags fetch
   itself still works unauthenticated)

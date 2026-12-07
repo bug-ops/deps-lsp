@@ -2862,9 +2862,9 @@ pub(crate) struct ResolvedOpen<'a> {
 }
 
 fn unsupported_ecosystem(uri: &Uri) -> deps_core::error::DepsError {
-    deps_core::error::DepsError::UnsupportedEcosystem(deps_core::redact::url_for_tracing(
-        uri.as_str(),
-    ))
+    deps_core::error::DepsError::UnsupportedEcosystem(
+        deps_core::error::UnsupportedSubject::Document(uri.as_str().into()),
+    )
 }
 
 /// The ecosystem of `uri` for an open: static routing, else a content-aware claim probed on the
