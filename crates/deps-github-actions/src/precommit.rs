@@ -11,6 +11,7 @@
 //! skipped with a warning and reported as invalid declarations.
 
 use crate::parser::{RefSite, build_ref_dependency, misshapen_declarations, sort_by_position};
+use crate::types::UsesTarget;
 use crate::types::{GithubActionsDependency, GithubActionsParseResult};
 use deps_core::lsp_helpers::{
     CommentStyle, LineOffsetTable, MarkedScalar, byte_span_to_range, is_plain_null,
@@ -393,7 +394,7 @@ fn non_resolvable(
         source: DependencySource::Registry,
         is_plain_scalar,
         is_last_on_line: true,
-        mutable_workflow_ref: None,
+        target: UsesTarget::Action,
     }
 }
 

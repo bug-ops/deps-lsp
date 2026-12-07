@@ -233,6 +233,7 @@ the actual oracle, not the table.
       `test_plan_updates_flagged_latest_is_never_masked_by_cooldown`,
       `test_plan_updates_unverified_latest_is_never_masked_by_cooldown`,
       `test_plan_updates_unplannable_candidate_within_cooldown_is_cooldown_skip_not_unsafe`
+      (superseded by #2402: now `test_plan_updates_non_literal_span_within_cooldown_reports_the_span_not_the_hold`, exit 1)
 - [x] New tests for at least the following §6 decision-table rows not already covered above:
       fallback OSV-blocked (Flagged and Unverified separately, feeds T007), fallback blocked by a
       non-OSV reason (resolves to `WithinFreshnessCooldown`, not `NotSafelyEditable`)

@@ -1,6 +1,7 @@
 //! GitHub Actions ecosystem implementation for deps-lsp.
 
 use crate::registry::RepositoryIndexes;
+use crate::types::UsesTarget;
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
 #[cfg(feature = "lsp-responses")]
@@ -478,8 +479,8 @@ impl TypedEcosystem for GithubActionsEcosystem {
     /// the two forms where the pinned commit names a more specific release than the
     /// written text; an exact tag already shows its own version, and a floating tag whose
     /// commit only carries that same tag is not spliced (the line would be a tautology).
-    /// Guarded on `dep.version_range().is_some()` (N3): a non-resolvable dependency (a
-    /// reusable-workflow call, `./local`, `docker://…`) must not have a `**Resolved**` line
+    /// Guarded on `dep.version_range().is_some()` (N3): a non-resolvable dependency
+    /// (`./local`, `docker://…`) must not have a `**Resolved**` line
     /// spliced onto it.
     #[cfg(feature = "lsp-responses")]
     fn decorate_hover<'a>(
@@ -559,8 +560,8 @@ pub(crate) fn is_sha_pinnable_tag(gha_dep: &GithubActionsDependency) -> bool {
 /// `tag_index` confirms is actually a real tag (issue #551, e.g.
 /// `taiki-e/install-action@cargo-deny`: see [`is_registry_confirmed_tag`]).
 /// `PinStyle::Sha` and a `PinStyle::Branch` `tag_index` cannot (yet) confirm produce no
-/// diagnostic (FR-003). A reusable-workflow call is reported for any
-/// [`crate::MutableWorkflowRef`], tag or branch, with no registry confirmation (#2382).
+/// diagnostic (FR-003). A reusable-workflow call is the exception: its tag or branch ref is
+/// always reported, with no registry confirmation (#2382).
 ///
 /// `flavor` picks which refs count as mutable: every tag for Actions, only a dotless non-hex
 /// rev for pre-commit (which flags a branch without needing the registry to confirm it).
@@ -574,24 +575,19 @@ fn mutable_ref_pin_diagnostics(
     dependencies
         .iter()
         .filter_map(|gha_dep| {
-            let is_pin_candidate = match policy {
-                MutablePinPolicy::AllTags => is_registry_confirmed_tag(gha_dep, tag_index),
-                MutablePinPolicy::DotlessNonHex => {
-                    matches!(gha_dep.pin, Some(PinStyle::Tag | PinStyle::Branch))
+            let is_movable = matches!(gha_dep.pin, Some(PinStyle::Tag | PinStyle::Branch));
+            let (subject, is_pin_candidate) = match (gha_dep.target, policy) {
+                (UsesTarget::ReusableWorkflow, _) => {
+                    (PinSubject::GithubReusableWorkflow, is_movable)
+                }
+                (UsesTarget::Action, MutablePinPolicy::AllTags) => (
+                    flavor.pin_subject(),
+                    is_registry_confirmed_tag(gha_dep, tag_index),
+                ),
+                (UsesTarget::Action, MutablePinPolicy::DotlessNonHex) => {
+                    (flavor.pin_subject(), is_movable)
                 }
             };
-            if let Some(workflow_ref) = &gha_dep.mutable_workflow_ref {
-                return Some(
-                    MutableRefPin::Ref {
-                        subject: PinSubject::GithubReusableWorkflow,
-                        name: &gha_dep.name,
-                        anchor: workflow_ref.range(),
-                        ref_text: workflow_ref.text(),
-                        fix: FixAvailability::ManualOnly,
-                    }
-                    .into_diagnostic(severity),
-                );
-            }
             if !is_pin_candidate {
                 return None;
             }
@@ -607,7 +603,7 @@ fn mutable_ref_pin_diagnostics(
             };
             Some(
                 MutableRefPin::Ref {
-                    subject: flavor.pin_subject(),
+                    subject,
                     name: &gha_dep.name,
                     anchor: gha_dep.version_range?,
                     ref_text,
@@ -905,7 +901,7 @@ mod tests {
                 source: DependencySource::Registry,
                 is_plain_scalar: true,
                 is_last_on_line: true,
-                mutable_workflow_ref: None,
+                target: UsesTarget::Action,
             }],
             uri: deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml"),
             dependency_truncation: None,
@@ -1287,20 +1283,31 @@ mod tests {
         format!("jobs:\n  call:\n    uses: org/repo/.github/workflows/ci.yml@{ref_text}\n")
     }
 
+    /// The mutable-ref findings only: with no fetched versions the call is also "unknown".
+    async fn mutable_ref_diagnostics_for(content: &str) -> Vec<Diagnostic> {
+        let mut diagnostics = diagnostics_for(content).await;
+        diagnostics.retain(|d| d.code() == Some(mutable_ref_pin_code().as_str()));
+        diagnostics
+    }
+
     #[tokio::test]
     async fn test_reusable_workflow_mutable_ref_is_reported_on_the_ref() {
-        for ref_text in ["main", "v1", "v1.2.3", "abc1234"] {
-            let diagnostics = diagnostics_for(&reusable_call(ref_text)).await;
+        const MANUAL: &str = " (manual edit — no automated fix available for this ref)";
+        for (ref_text, suffix) in [
+            ("main", MANUAL),
+            ("v1", ""),
+            ("v1.2.3", ""),
+            ("abc1234", MANUAL),
+        ] {
+            let diagnostics = mutable_ref_diagnostics_for(&reusable_call(ref_text)).await;
             let [found] = diagnostics.as_slice() else {
                 panic!("expected one diagnostic for `{ref_text}`: {diagnostics:?}");
             };
-            assert_eq!(found.code(), Some(mutable_ref_pin_code().as_str()));
             assert_eq!(
                 found.message(),
                 format!(
                     "org/repo reusable workflow is pinned to the mutable ref `{ref_text}`; pin \
-                     to a full commit SHA to guard against ref mutation (manual edit — no \
-                     automated fix available for this ref)"
+                     to a full commit SHA to guard against ref mutation{suffix}"
                 )
             );
             assert_eq!(found.range.start.line, 2);
@@ -1314,7 +1321,7 @@ mod tests {
     #[tokio::test]
     async fn test_reusable_workflow_quoted_ref_is_anchored_inside_the_quotes() {
         let content = "jobs:\n  call:\n    uses: \"o/r/.github/workflows/w.yml@main\"\n";
-        let diagnostics = diagnostics_for(content).await;
+        let diagnostics = mutable_ref_diagnostics_for(content).await;
         let [found] = diagnostics.as_slice() else {
             panic!("expected one diagnostic: {diagnostics:?}");
         };
@@ -1332,7 +1339,7 @@ mod tests {
             reusable_call(&format!("{sha} # v1.0.0")),
             "jobs:\n  call:\n    uses: ./.github/workflows/ci.yml\n".to_string(),
         ] {
-            let diagnostics = diagnostics_for(&content).await;
+            let diagnostics = mutable_ref_diagnostics_for(&content).await;
             assert!(diagnostics.is_empty(), "{content:?}: {diagnostics:?}");
         }
     }
@@ -1363,7 +1370,11 @@ mod tests {
                 severities,
             )
             .await;
-            let found: Vec<_> = diagnostics.iter().map(|d| d.severity).collect();
+            let found: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code() == Some(mutable_ref_pin_code().as_str()))
+                .map(|d| d.severity)
+                .collect();
             assert_eq!(found, expected);
         }
     }
@@ -1687,6 +1698,7 @@ mod tests {
         use super::*;
 
         use deps_core::lsp_helpers::splice_resolved_line;
+        use std::assert_matches;
 
         /// Exercises `build_sha_pin_action` directly rather than through
         /// `deps_core::ecosystem::code_actions`: the shared generator it
@@ -2386,6 +2398,56 @@ mod tests {
                 hover.markdown().contains(r"matched release tag v4\.9\.0"),
                 "{}",
                 hover.markdown()
+            );
+        }
+
+        /// #2400: a reusable-workflow call shares the step actions' SHA-pin edit and
+        /// SHA-comment verification.
+        #[tokio::test]
+        async fn test_reusable_workflow_gets_sha_pin_edit_and_comment_check() {
+            let cache = Arc::new(deps_core::HttpCache::new());
+            let eco = GithubActionsEcosystem::new(cache);
+            let sha = "a".repeat(40);
+            seed_tag(&eco, "org/repo", "v1", &sha);
+            let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+            let (cached, resolved) = empty_versions();
+
+            let parsed = eco.parse(&reusable_call("v1"), &uri).await.unwrap();
+            let edits = eco.pin_all_to_sha_edits(
+                ParsedView::new(&parsed),
+                deps_core::VersionData::new(&cached, &resolved),
+            );
+            let [edit] = edits.as_slice() else {
+                panic!("expected one edit: {edits:?}");
+            };
+            assert_eq!(edit.new_text, format!("{sha} # v1"));
+
+            let mut latest = HashMap::new();
+            latest.insert(
+                deps_core::NormalizedName::for_test("org/repo"),
+                deps_core::PackageVersions::latest_only("v2"),
+            );
+            let diagnostics = deps_core::ecosystem::diagnostics(
+                &eco,
+                ParsedView::new(&parsed),
+                deps_core::VersionData::new(&latest, &resolved),
+                &uri,
+                deps_core::FreshnessSettings::default(),
+                deps_core::lsp_helpers::DiagnosticSeverities::default(),
+            )
+            .await;
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.message().contains("Newer version available: v2")),
+                "{diagnostics:?}"
+            );
+
+            let content = reusable_call(&format!("{} # v1", "b".repeat(40)));
+            let parsed = crate::parser::parse_workflow_yaml(&content, &uri).unwrap();
+            assert_matches!(
+                eco.formatter.sha_comment_check(&parsed.dependencies[0]),
+                Some(CommentCheck::Mismatch(_))
             );
         }
 
@@ -3508,7 +3570,7 @@ mod tests {
             }
         }
 
-        /// #1720: non-repo and reusable-workflow `uses:` are outside the SHA-pin status path.
+        /// #1720: non-repo `uses:` are outside the SHA-pin status path.
         #[tokio::test]
         async fn test_sha_pin_status_does_not_touch_non_repo_uses() {
             let cache = Arc::new(deps_core::HttpCache::new());
@@ -3522,11 +3584,8 @@ mod tests {
                 Arc::new(index),
             );
             let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-            let content = format!(
-                "jobs:\n  call:\n    uses: octo-org/repo/.github/workflows/x.yml@{}\n  build:\n    steps:\n      - uses: docker://alpine:3.18\n      - uses: ./local\n",
-                "5".repeat(40)
-            );
-            let parse_result = eco.parse(&content, &uri).await.unwrap();
+            let content = "steps:\n  - uses: docker://alpine:3.18\n  - uses: ./local\n";
+            let parse_result = eco.parse(content, &uri).await.unwrap();
             let mut cached = HashMap::new();
             cached.insert(
                 deps_core::NormalizedName::for_test("octo-org/repo"),
@@ -3551,7 +3610,7 @@ mod tests {
             );
             let edits = deps_core::lsp_helpers::collect_update_all_edits(
                 &ParsedView::new(&parse_result),
-                &content,
+                content,
                 deps_core::VersionData::new(&cached, &resolved),
                 deps_core::FreshnessSettings::Disabled,
                 &eco.formatter,

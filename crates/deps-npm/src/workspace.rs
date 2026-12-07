@@ -1027,7 +1027,7 @@ pub(crate) fn push_catalog_entries(
     }
 }
 
-/// Appends one dependency for a positioned workspace-file entry, splitting an `npm:` alias.
+/// Appends one dependency for a positioned workspace-file entry.
 fn push_dependency(
     dependencies: &mut Vec<NpmDependency>,
     budget: &mut deps_core::DependencyBudget,
@@ -1037,10 +1037,10 @@ fn push_dependency(
     origin: NpmDependencyOrigin,
 ) {
     let (package, version_req, range) = match value {
-        EntryValue::Text { text, range } => match crate::parser::parse_npm_alias(&text) {
-            Some(alias) => (Some(alias.package.into()), Some(alias.version_req), range),
-            None => (None, Some(text), range),
-        },
+        EntryValue::Text { text, range } => {
+            let (package, version_req) = crate::parser::split_specifier(&text);
+            (package, Some(version_req), range)
+        }
         EntryValue::Empty { at } => (None, None, Some(at)),
         EntryValue::Unusable => return,
     };
@@ -1111,6 +1111,36 @@ mod tests {
 
     fn manifest(content: &str) -> NpmParseResult {
         parse_pnpm_workspace_manifest(content, &uri(), &NpmParseContext::default()).unwrap()
+    }
+
+    /// #2398: a dist-tag floats with the registry, in a workspace file as in `package.json`.
+    #[test]
+    fn test_dist_tag_entries_are_existence_wildcards() {
+        let content = "catalog:\n  typescript: next\n  react: 'latest'\n  my-vue: npm:vue@beta\n  lodash: ^4.0.0\ncatalogs:\n  edge:\n    svelte: canary\noverrides:\n  vite: beta\n";
+        let yarn_uri = deps_core::test_util::test_uri("/repo/.yarnrc.yml");
+        let pnpm = manifest(content);
+        let yarn = parse_yarn_rc_manifest(content, &yarn_uri, &NpmParseContext::default()).unwrap();
+
+        for (result, names) in [
+            (
+                &pnpm,
+                &["typescript", "react", "my-vue", "svelte", "vite"][..],
+            ),
+            (&yarn, &["typescript", "react", "my-vue", "svelte"][..]),
+        ] {
+            let req = |name: &str| {
+                result
+                    .dependencies
+                    .iter()
+                    .find(|d| d.name == name)
+                    .and_then(|d| d.version_req.as_ref())
+                    .map(deps_core::VersionReq::as_str)
+            };
+            for name in names {
+                assert_eq!(req(name), Some("*"), "{name}");
+            }
+            assert_eq!(req("lodash"), Some("^4.0.0"));
+        }
     }
 
     #[test]

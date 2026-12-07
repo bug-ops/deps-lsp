@@ -28,12 +28,10 @@
 //! | `…@<40hex> # v4.2.0` | `<40hex> # v4.2.0` | `v4.2.0` (from the comment) | the raw span |
 //! | `…@<40hex>` (no comment) | `<40hex>` | `<40hex>` | `None` |
 //! | `…@main` | `main` | `main` | `None` |
-//! | `./local`, `docker://x:1`, a reusable-workflow call | `None` | `None` | `None` |
+//! | `./local`, `docker://x:1` | `None` | `None` | `None` |
 //!
-//! Reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) are recognized and
-//! their `owner/repo` truncated for display, but treated as non-resolvable — same shape as
-//! `./local`/`docker://` — because the referenced workflow's version and the host repo's
-//! release tags are not reliably the same thing (see `parser` module docs).
+//! Reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) follow the same rows,
+//! resolved against the host repository's tags (see [`UsesTarget`]).
 
 #[cfg(test)]
 mod breaker_tests;
@@ -52,8 +50,8 @@ pub use parser::parse_workflow_yaml;
 pub use precommit::parse_precommit_config;
 pub use registry::{GithubActionsRegistry, RepositoryIndexes};
 pub use types::{
-    GithubActionsDependency, GithubActionsParseResult, GithubActionsVersion, MutableWorkflowRef,
-    PinStyle, ShaComment,
+    GithubActionsDependency, GithubActionsParseResult, GithubActionsVersion, PinStyle, ShaComment,
+    UsesTarget,
 };
 
 pub use deps_core::lsp_helpers::ClosingDelimiters;

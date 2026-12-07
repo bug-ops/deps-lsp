@@ -281,15 +281,9 @@ impl PackageRendering for GithubActionsFormatter {
     /// dependency name that [`Self::package_url`] can turn into a real URL, so without this
     /// override hover renders a dead `[name]()` link instead of a plain heading (#474).
     ///
-    /// A reusable-workflow call (`owner/repo/.github/workflows/x.yml@ref`) is a
-    /// [`DependencySource::Url`] too, but its `url` is always built from a valid
-    /// `owner/repo` identity (see `crate::parser`'s `is_reusable_workflow` branch) and so is
-    /// left unsuppressed; a Docker ref's `url` is the raw `docker://...` value and never
-    /// matches that shape.
     fn suppress_package_url(&self, source: &DependencySource) -> bool {
         match source {
-            DependencySource::Path { .. } => true,
-            DependencySource::Url { url } => !url.starts_with("https://github.com/"),
+            DependencySource::Path { .. } | DependencySource::Url { .. } => true,
             // `DependencySource` is `#[non_exhaustive]`, so a catch-all arm is required;
             // every other source defaults to an unsuppressed (linked) heading.
             _ => false,
@@ -696,6 +690,7 @@ impl OsvNaming for GithubActionsFormatter {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::UsesTarget;
     use deps_core::EcosystemId;
     use deps_core::NormalizeName;
     #[cfg(feature = "lsp-responses")]
@@ -786,14 +781,6 @@ mod tests {
         let fmt = formatter();
         assert!(fmt.suppress_package_url(&DependencySource::Url {
             url: "docker://alpine:3.18".into(),
-        }));
-    }
-
-    #[test]
-    fn test_suppress_package_url_reusable_workflow_not_suppressed() {
-        let fmt = formatter();
-        assert!(!fmt.suppress_package_url(&DependencySource::Url {
-            url: "https://github.com/octo-org/repo".into(),
         }));
     }
 
@@ -936,7 +923,7 @@ mod tests {
 
     #[cfg(feature = "lsp-responses")]
     #[tokio::test]
-    async fn test_hover_reusable_workflow_keeps_real_link_and_no_footer() {
+    async fn test_hover_reusable_workflow_keeps_real_link() {
         let markdown = hover_markdown_for(
             "jobs:\n  call:\n    uses: octo-org/repo/.github/workflows/x.yml@v1\n",
         )
@@ -947,12 +934,7 @@ mod tests {
                 escaped("octo-org/repo")
             )),
             "reusable-workflow calls resolve to a real owner/repo identity and keep their \
-             link unchanged; got: {markdown}"
-        );
-        assert!(
-            !markdown.contains("Press `Cmd+.`"),
-            "a reusable-workflow call is non-resolvable, so no update code action exists; \
-             got: {markdown}"
+             link; got: {markdown}"
         );
     }
 
@@ -1096,7 +1078,7 @@ mod tests {
             source: DependencySource::Registry,
             is_plain_scalar: true,
             is_last_on_line: true,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         }
     }
 

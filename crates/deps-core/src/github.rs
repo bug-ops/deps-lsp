@@ -110,10 +110,9 @@ pub fn validate_owner_repo(name: &str) -> Result<()> {
     {
         warn_rejected_value("is_dot_segment", "GitHub owner/repo request URL", name);
     }
-    Err(DepsError::InvalidUri(format!(
-        "invalid owner/repo format: '{}'",
-        crate::redact::redact_declaration_key(name)
-    )))
+    Err(DepsError::InvalidUri(
+        crate::error::InvalidUriTarget::OwnerRepo(name.into()),
+    ))
 }
 
 /// Message for a *confirmed* rate limit (`verified: RateLimitEvidence::Confirmed`, #1295): the response itself

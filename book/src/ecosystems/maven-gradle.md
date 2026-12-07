@@ -225,12 +225,12 @@ missed.
 `systemPath` (`project(":core")`/`files()`/`fileTree()` dependencies are deliberately not
 surfaced as version-checkable dependencies at all, so no Gradle dependency ever carries a
 local source through this pipeline that way). Instead, a `repositories { <repo> { content {
-includeGroup(...)/includeGroupAndSubgroups(...)/includeGroupByRegex(...)/includeModule(...) } } }` restriction (Gradle 6+,
+include*(...) } } }` restriction (Gradle 6+,
 Groovy and Kotlin DSL, including `maven("url") { }`/`url.set(uri("..."))` call-site
 spellings and the paren-less Groovy form `includeGroup 'org.example'`) is read as a per-dependency non-registry classification signal: a dependency
 whose group matches a `content {}` restriction scoped to a repository with an explicit URL
 is classified as a custom-registry source the same way Maven's `systemPath` is (resolves
-#1212). An explicit repository URL is required — the common shorthand repos
+#1212). The common shorthand repos
 `google()`/`mavenCentral()`/`gradlePluginPortal()`/`mavenLocal()` (which frequently carry
 their own `content {}` filter, e.g. Android's canonical `google { content {
 includeGroupByRegex("androidx.*") } }`) are never reclassified this way, since they are
@@ -243,8 +243,35 @@ as `com.acme.tools`. When several restrictions match one dependency, the literal
 `includeGroupByRegex`, even one declared earlier, and a regex that cannot be evaluated comes last.
 Within one of these levels, the first declared restriction wins.
 
-**Known limitation**: `exclusiveContent {}` is not parsed — only the filters above inside an
-ordinary `content {}` block.
+`includeModuleByRegex`, `includeVersion` and `includeVersionByRegex` are read too. The version
+argument is ignored, so every version of a matching module counts as claimed.
+
+`exclusiveContent {}` works the same way: its `filter {}` binds the matching dependencies to the
+`forRepository {}` repository. A public shorthand such as `google()` there stays public.
+
+```groovy
+repositories {
+    exclusiveContent {
+        forRepository { maven { url 'https://repo.example.com/maven' } }
+        filter { includeGroup 'com.example.internal' }   // never looked up publicly
+    }
+    mavenCentral()
+}
+```
+
+**When in doubt, nothing is sent to a public registry.**
+
+- A filter that cannot be read (a variable or interpolated string as an argument, for example)
+  claims every dependency in the file for that repository.
+- A filtered repository whose URL is not a literal (`maven { url = repoUrl; content { ... } }`)
+  still claims the dependencies its filter matches.
+
+Claimed dependencies get no public version or vulnerability lookup. The public shorthands never
+claim any.
+
+**Known limitation**: the dotted forms `repositories.maven { }` and
+`repositories.exclusiveContent { }` are not read, and neither are repositories declared in another
+file, such as `settings.gradle`. Dependencies they cover are looked up publicly.
 
 ## Version Completion (Maven)
 

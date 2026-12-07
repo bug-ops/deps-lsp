@@ -8,21 +8,14 @@
 //!
 //! # Reusable-workflow calls
 //!
-//! `owner/repo/.github/workflows/x.yml@ref` is parsed, its `owner/repo` truncated for
-//! display, and recognized — but deliberately treated as **non-resolvable**, the same shape
-//! as `./local`/`docker://`. The complexity here is semantic, not syntactic: such a call is
-//! versioned by the *host repository's* tags, which for a reusable-workflow host are
-//! routinely its unrelated package releases rather than that specific workflow's — "outdated
-//! → update to vX" would then rewrite the pin to a tag that may not even contain the
-//! workflow. A wrong diagnostic on a supply-chain feature is worse than none. A ref that is
-//! not a full commit SHA is still kept ([`crate::MutableWorkflowRef`]), since reporting it as
-//! mutable needs no version lookup. Subdirectory
-//! actions (`github/codeql-action/init@v3`) are unaffected: their repo's tags genuinely are
-//! the correct versioning, so they stay fully resolvable. The discriminator is whether the
-//! path segments after `owner/repo` start with `.github/workflows/`.
+//! `owner/repo/.github/workflows/x.yml@ref` is parsed like a subdirectory action
+//! (`github/codeql-action/init@v3`): `owner/repo` is truncated at the second `/` and the ref
+//! is resolved against that repository's tags, so version lookup and SHA pinning behave as
+//! for a step (#2400). [`UsesTarget::ReusableWorkflow`](crate::UsesTarget) records the call
+//! form, recognized by path segments after `owner/repo` starting with `.github/workflows/`.
 
 use crate::types::{
-    GithubActionsDependency, GithubActionsParseResult, MutableWorkflowRef, PinStyle, ShaComment,
+    GithubActionsDependency, GithubActionsParseResult, PinStyle, ShaComment, UsesTarget,
 };
 use deps_core::lsp_helpers::{
     CommentStyle, CommitSha, LineOffsetTable, MarkedScalar, ShaPinTail, byte_span_to_range,
@@ -52,7 +45,7 @@ enum ParsedUses {
     /// `owner/repo@ref`, or a truncated `owner/repo/.github/workflows/x.yml@ref`.
     Ref {
         name: String,
-        is_reusable_workflow: bool,
+        target: UsesTarget,
         /// Byte length of the value's full pre-`@` path (`owner/repo[/sub/path]`), NOT
         /// `name.len()` — for a subdirectory action or reusable-workflow call, `name` is
         /// truncated at the second `/` while the `@` sits after the untruncated path.
@@ -96,16 +89,21 @@ fn classify_uses_value(value: &str) -> ParsedUses {
     if !crate::is_valid_github_identity(&name) {
         return ParsedUses::Malformed;
     }
-    let is_reusable_workflow = segments
+    let target = if segments
         .next()
-        .is_some_and(|rest| rest.starts_with(".github/workflows/"));
+        .is_some_and(|rest| rest.starts_with(".github/workflows/"))
+    {
+        UsesTarget::ReusableWorkflow
+    } else {
+        UsesTarget::Action
+    };
 
     match ref_text {
         None => ParsedUses::NoAt { name },
         Some("") => ParsedUses::Malformed,
         Some(r) => ParsedUses::Ref {
             name,
-            is_reusable_workflow,
+            target,
             before_at_len: before_at.len(),
             ref_text: r.to_string(),
         },
@@ -377,7 +375,7 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
             source: DependencySource::Registry,
             is_plain_scalar: site.is_plain_scalar,
             is_last_on_line,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         };
 
     if let Some(sha) = CommitSha::parse(&site.ref_text) {
@@ -443,12 +441,9 @@ fn build_dependency(
 
     let Some((raw_start, raw_end)) = candidate.span(content, line_table) else {
         // Only a value that would have been checked (or is malformed) is worth a notice: a local
-        // path, docker image, bare name or reusable workflow carries no version to check.
+        // path, docker image or bare name carries no version to check.
         let reportable = match classify_uses_value(candidate.text()) {
-            ParsedUses::Ref {
-                is_reusable_workflow,
-                ..
-            } => !is_reusable_workflow,
+            ParsedUses::Ref { .. } => true,
             ParsedUses::Malformed => !is_plain_null(candidate.style(), None, candidate.text()),
             ParsedUses::Path | ParsedUses::Docker | ParsedUses::NoAt { .. } => false,
         };
@@ -489,7 +484,7 @@ fn build_dependency(
             },
             is_plain_scalar,
             is_last_on_line: true,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         })),
         ParsedUses::Docker => Some(Ok(GithubActionsDependency {
             name: trimmed_value.clone().into(),
@@ -500,7 +495,7 @@ fn build_dependency(
             source: DependencySource::Url { url: trimmed_value },
             is_plain_scalar,
             is_last_on_line: true,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         })),
         ParsedUses::NoAt { name } => {
             let name_end = span_start + name.len();
@@ -513,12 +508,12 @@ fn build_dependency(
                 source: DependencySource::Registry,
                 is_plain_scalar,
                 is_last_on_line: true,
-                mutable_workflow_ref: None,
+                target: UsesTarget::Action,
             }))
         }
         ParsedUses::Ref {
             name,
-            is_reusable_workflow,
+            target,
             before_at_len,
             ref_text,
         } => {
@@ -528,27 +523,7 @@ fn build_dependency(
             let ref_start = span_start + before_at_len + 1; // skip the '@'
             let name_range = make_range(span_start, name_end);
 
-            if is_reusable_workflow {
-                let mutable_workflow_ref = CommitSha::parse(&ref_text).is_none().then(|| {
-                    let range = make_range(ref_start, ref_start + ref_text.len());
-                    MutableWorkflowRef::new(ref_text, range)
-                });
-                return Some(Ok(GithubActionsDependency {
-                    name: name.clone().into(),
-                    name_range,
-                    version_req: None,
-                    version_range: None,
-                    pin: None,
-                    source: DependencySource::Url {
-                        url: format!("https://github.com/{name}"),
-                    },
-                    is_plain_scalar,
-                    is_last_on_line: true,
-                    mutable_workflow_ref,
-                }));
-            }
-
-            Some(Ok(build_ref_dependency(&RefSite {
+            let dependency = build_ref_dependency(&RefSite {
                 content,
                 line_table,
                 name,
@@ -559,7 +534,11 @@ fn build_dependency(
                 style: candidate.style(),
                 is_plain_scalar,
                 accepted_comments: CommentStyle::BARE_ONLY,
-            })))
+            });
+            Some(Ok(GithubActionsDependency {
+                target,
+                ..dependency
+            }))
         }
         // A null `uses:` is a value still being typed, not a malformed coordinate.
         ParsedUses::Malformed if is_plain_null(candidate.style(), None, candidate.text()) => None,
@@ -815,12 +794,20 @@ mod tests {
     }
 
     #[test]
+    fn test_unlocatable_reusable_workflow_call_is_reported() {
+        let content = "jobs:\n  j:\n    uses: \"o/r/.github/workflows/w\\x2eyml@v1\"\n";
+
+        let parsed = parse_workflow_yaml(content, &test_uri()).unwrap();
+
+        assert_eq!(parsed.invalid_declarations.len(), 1);
+    }
+
+    #[test]
     fn test_unlocatable_local_docker_and_unversioned_uses_stay_silent() {
         for value in [
             "\"./lo\\x63al\"",
             "\"docker://alpin\\x65:3\"",
             "\"actions/check\\x6fut\"",
-            "\"o/r/.github/workflows/w\\x2eyml@v1\"",
         ] {
             let content = format!("jobs:\n  j:\n    steps:\n      - uses: {value}\n");
 
@@ -1272,14 +1259,33 @@ mod tests {
     }
 
     #[test]
-    fn test_reusable_workflow_call_is_recognized_but_non_resolvable() {
+    fn test_reusable_workflow_call_is_resolvable_like_a_step() {
         let content = "jobs:\n  call:\n    uses: octo-org/repo/.github/workflows/x.yml@v1\n";
         let result = parse_workflow_yaml(content, &test_uri()).unwrap();
         let dep = &result.dependencies[0];
         assert_eq!(dep.name(), "octo-org/repo");
-        assert!(dep.version_range().is_none());
-        assert!(dep.version_requirement().is_none());
-        assert_matches!(dep.source(), DependencySource::Url { .. });
+        assert_eq!(dep.target, UsesTarget::ReusableWorkflow);
+        assert_eq!(dep.pin, Some(PinStyle::Tag));
+        assert_eq!(slice(content, dep.version_range().unwrap()), "v1");
+        assert_matches!(dep.source(), DependencySource::Registry);
+    }
+
+    #[test]
+    fn test_reusable_workflow_sha_pin_reads_the_tag_comment() {
+        let sha = "a".repeat(40);
+        let content =
+            format!("jobs:\n  call:\n    uses: o/r/.github/workflows/x.yml@{sha} # v1.2.0\n");
+        let result = parse_workflow_yaml(&content, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        assert_eq!(dep.target, UsesTarget::ReusableWorkflow);
+        assert_eq!(
+            dep.version_requirement().map(deps_core::VersionReq::as_str),
+            Some("v1.2.0")
+        );
+        assert_eq!(
+            slice(&content, dep.version_range().unwrap()),
+            format!("{sha} # v1.2.0")
+        );
     }
 
     #[test]

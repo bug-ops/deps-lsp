@@ -12,7 +12,7 @@ third-party Action each workflow step trusts. Two manifest shapes are recognized
 - **`action.yml`/`action.yaml`** — a composite/reusable Action's own metadata file, whose
   `runs.steps` can itself reference other Actions.
 
-Every `uses:` step is a dependency:
+Every remote `uses:` step, and every job-level call to a remote reusable workflow, is a dependency:
 
 ```yaml
 steps:
@@ -281,7 +281,9 @@ GitHub Actions shares its mutable-ref-pin diagnostic and bulk "Pin All to SHA" c
 GitLab CI/CD and [pre-commit](pre-commit.md) — see [CI/CD Pinning](../cross-ecosystem/ci-pinning.md) for the full detail.
 
 A job-level call to a remote reusable workflow (`org/repo/.github/workflows/ci.yml@main`) is also
-flagged unless it is pinned to a full commit SHA. The fix is a manual edit.
+flagged unless it is pinned to a full commit SHA. It is also version-checked, SHA-pinnable and
+updated like a step, but the new tag is not checked to contain the workflow file. See
+[Reusable workflows](../cross-ecosystem/ci-pinning.md) for details.
 
 pre-commit is the `PreCommit` flavor of this ecosystem type: both share one GitHub tags registry,
 tag index and rate budget when enabled together.

@@ -1178,7 +1178,10 @@ const KNOWN_ARCHIVE_EXTENSIONS: &[&str] = &[
 /// This walks `normalized_name` against `filename` byte-for-byte,
 /// case-insensitively, treating any run of `-`/`_`/`.` in `filename` as
 /// equivalent to a single `-` in `normalized_name`, then cuts the remainder
-/// at the first `-` (wheel tags) or a recognized archive extension (sdists).
+/// at the first `-` (wheel and egg tags) or a recognized archive extension (sdists).
+/// A legacy sdist version may itself contain `-` (`2.0-rc1`, `1.0-1`): the whole
+/// remainder must then parse as PEP 440, which rejects sibling names such as
+/// `{name}-extra-1.0`. `{name}-2-3` is read as `2.post3`, as pip does on a project page.
 ///
 /// Returns `None` if `filename` doesn't conform closely enough to derive a
 /// version unambiguously; callers skip attributing that file rather than
@@ -1213,8 +1216,7 @@ fn parse_version_from_filename<'a>(filename: &'a str, normalized_name: &str) -> 
     } else {
         KNOWN_ARCHIVE_EXTENSIONS
             .iter()
-            .find_map(|ext| rest.strip_suffix(ext))
-            .filter(|stem| !stem.contains('-'))?
+            .find_map(|ext| rest.strip_suffix(ext))?
     };
     (candidate.starts_with(|c: char| c.is_ascii_digit()) && Version::from_str(candidate).is_ok())
         .then_some(candidate)
@@ -1334,6 +1336,16 @@ fn parse_simple_api_catalog(package_name: &str, data: &[u8]) -> Result<ParsedSim
     Ok(catalog_from_response(package_name, response))
 }
 
+/// The spelling under which a filename-derived version is listed: hyphenated legacy forms are
+/// canonicalized (`1.0-1` to `1.0.post1`), others are kept as written.
+fn listed_version(candidate: &str) -> Option<String> {
+    if candidate.contains('-') {
+        Version::from_str(candidate).ok().map(|v| v.to_string())
+    } else {
+        Some(candidate.to_owned())
+    }
+}
+
 /// Builds the catalog from a PEP 503 HTML project page served by an alternate index.
 ///
 /// The page carries no version list, so versions are derived from the release filenames.
@@ -1350,8 +1362,8 @@ fn parse_simple_html_catalog(package_name: &str, data: &[u8]) -> Option<ParsedSi
     let versions = files
         .iter()
         .filter_map(|f| parse_version_from_filename(&f.filename, &normalized_name))
-        .filter(|v| seen.insert(*v))
-        .map(str::to_owned)
+        .filter_map(listed_version)
+        .filter(|v| seen.insert(v.clone()))
         .collect();
     let files = files
         .into_iter()
@@ -1919,9 +1931,10 @@ mod tests {
     #[test]
     fn test_parse_version_from_filename_rejects_sibling_and_malformed_names() {
         for filename in [
-            "pkg-10.0.0-beta.tar.gz",
-            "pkg-2-3.tar.gz",
-            "pkg-1.0.0-1.tar.gz",
+            "pkg-extra-1.0.tar.gz",
+            "pkg-2-1.0.tar.gz",
+            "pkg-1.0-extra.tar.gz",
+            "pkg-1.0.linux-x86_64.tar.gz",
             "pkg-v2.0.0.tar.gz",
             "pkg-5.0.0-py3-none-any.whl.metadata",
             "pkg-2.0.0.tar.gz.metadata",
@@ -1936,6 +1949,40 @@ mod tests {
         assert_eq!(
             parse_version_from_filename("corp-secret-pkg-2-legacy", "corp-secret-pkg"),
             None
+        );
+    }
+
+    #[test]
+    fn test_parse_version_from_filename_accepts_hyphenated_sdist_version() {
+        for (filename, version) in [
+            ("pkg-2.0-rc1.tar.gz", "2.0-rc1"),
+            ("pkg-1.0-1.tar.gz", "1.0-1"),
+            ("pkg-10.0.0-beta.zip", "10.0.0-beta"),
+            ("pkg-2-3.tar.gz", "2-3"),
+        ] {
+            assert_eq!(
+                parse_version_from_filename(filename, "pkg"),
+                Some(version),
+                "{filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_simple_html_catalog_normalizes_hyphenated_sdist_versions() {
+        let page = br#"<a href="a" data-yanked="">pkg-1.0-1.tar.gz</a>
+<a href="b">pkg-2.0-rc1.tar.gz</a>
+<a href="c">pkg-2.0rc1-py3-none-any.whl</a>
+<a href="d">pkg-extra-3.0.tar.gz</a>"#;
+        let catalog = parse_simple_html_catalog("pkg", page).expect("listing");
+        let seen: Vec<(String, bool)> = catalog
+            .versions
+            .iter()
+            .map(|v| (v.version.to_string(), v.yanked))
+            .collect();
+        assert_eq!(
+            seen,
+            [("2.0rc1".to_owned(), false), ("1.0.post1".to_owned(), true)]
         );
     }
 

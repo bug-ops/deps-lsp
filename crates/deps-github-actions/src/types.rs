@@ -10,7 +10,7 @@ use url::Url;
 /// How a `uses:` step's ref is pinned, driving requirement synthesis and edit shape.
 ///
 /// `None` on [`GithubActionsDependency::pin`] (rather than a fourth variant here) covers
-/// every non-resolvable form (`./local`, `docker://…`, a reusable-workflow call, or a bare
+/// every non-resolvable form (`./local`, `docker://…`, or a bare
 /// `uses: owner/repo` with no `@` at all) — those have no ref to classify.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +114,7 @@ impl deps_core::lsp_helpers::ProbeDependency for GithubActionsDependency {
             source,
             is_plain_scalar: true,
             is_last_on_line: true,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         }
     }
 
@@ -145,47 +145,16 @@ impl PinStyle {
     }
 }
 
-/// The movable ref of a remote reusable-workflow call (`@main`, `@v1`).
+/// What a `uses:` value calls, which decides how its mutable ref is reported.
 ///
-/// Kept apart from [`GithubActionsDependency::version_req`] so the call stays non-resolvable:
-/// its host repository's tags do not version the workflow, but the ref can still move.
-///
-/// Built only by the parser, and never for a full commit SHA.
-///
-/// # Examples
-///
-/// ```
-/// use deps_github_actions::parse_workflow_yaml;
-///
-/// let content = "jobs:\n  call:\n    uses: org/repo/.github/workflows/ci.yml@main\n";
-/// let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
-/// let result = parse_workflow_yaml(content, &uri).unwrap();
-/// let pin = result.dependencies[0].mutable_workflow_ref.as_ref().unwrap();
-/// assert_eq!(pin.text(), "main");
-/// assert_eq!(pin.range().start.line, 2);
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MutableWorkflowRef {
-    text: String,
-    range: Range,
-}
-
-impl MutableWorkflowRef {
-    pub(crate) const fn new(text: String, range: Range) -> Self {
-        Self { text, range }
-    }
-
-    /// The ref as written, without the `@`.
-    #[must_use]
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    /// LSP range of the ref text.
-    #[must_use]
-    pub const fn range(&self) -> Range {
-        self.range
-    }
+/// Both kinds are versioned by the host repository's tags. They differ only in the
+/// mutable-ref finding: a reusable-workflow call is reported for a branch ref too (#2382).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsesTarget {
+    /// An action step, a pre-commit hook repository, or a value with no ref to call.
+    Action,
+    /// A job-level `owner/repo/.github/workflows/x.yml@ref` call.
+    ReusableWorkflow,
 }
 
 /// Parsed `uses:` dependency from a GitHub Actions workflow file, with position tracking.
@@ -216,7 +185,7 @@ pub struct GithubActionsDependency {
     /// Dependency source: [`DependencySource::Registry`] for any `@ref` form (tag, SHA,
     /// or branch — all resolvable against the GitHub tags API by `name` alone),
     /// [`DependencySource::Path`] for `./local`, [`DependencySource::Url`] for
-    /// `docker://image:tag` and a reusable-workflow call.
+    /// `docker://image:tag`.
     pub source: DependencySource,
     /// Whether the whole `uses:` value was written as a plain (unquoted) YAML scalar,
     /// as opposed to single- or double-quoted (`uses: "actions/checkout@v4"`).
@@ -243,8 +212,8 @@ pub struct GithubActionsDependency {
     /// finding, issue #633) — see
     /// `crate::formatter::GithubActionsFormatter::sha_pin_replacement_for`'s caller.
     pub is_last_on_line: bool,
-    /// Set only for a remote reusable-workflow call whose ref is not a full commit SHA.
-    pub mutable_workflow_ref: Option<MutableWorkflowRef>,
+    /// Whether the ref calls an action or a reusable workflow.
+    pub target: UsesTarget,
 }
 
 impl GithubActionsDependency {
@@ -294,12 +263,6 @@ impl deps_core::Dependency for GithubActionsDependency {
 
     fn name_range(&self) -> Range {
         self.name_range
-    }
-
-    fn unversioned_ref_range(&self) -> Option<Range> {
-        self.mutable_workflow_ref
-            .as_ref()
-            .map(MutableWorkflowRef::range)
     }
 
     fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
@@ -395,7 +358,7 @@ mod tests {
             source: DependencySource::Registry,
             is_plain_scalar: true,
             is_last_on_line: true,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         };
         assert_eq!(dep.name(), "actions/checkout");
         assert_eq!(
@@ -419,7 +382,7 @@ mod tests {
             source: DependencySource::Registry,
             is_plain_scalar: true,
             is_last_on_line: true,
-            mutable_workflow_ref: None,
+            target: UsesTarget::Action,
         };
         assert_eq!(
             dep.version_literal(),
@@ -463,7 +426,7 @@ mod tests {
                 source: DependencySource::Registry,
                 is_plain_scalar: true,
                 is_last_on_line: true,
-                mutable_workflow_ref: None,
+                target: UsesTarget::Action,
             }],
             uri,
             dependency_truncation: None,

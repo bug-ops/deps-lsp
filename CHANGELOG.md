@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core**: `DepsError::UnsupportedEcosystem` and `DepsError::InvalidUri` carry `UnsupportedSubject` / `InvalidUriTarget` instead of `String` (#2401)
+- **deps-github-actions**: reusable-workflow calls are now resolvable, so `update` rewrites them and `check` / `--fail-on outdated` reports them (#2400)
+- **deps-bundler**: the unused field `BundlerDependency::platforms` is removed (#2403)
+- **deps-gradle**: an unreadable repository content filter, or a filtered repository with a variable URL, keeps the claimed dependencies off public registries (#2394)
+- **deps-cli**: `update` exits 1 for a non-literal version (e.g. a Maven `${property}`) even while `latest` is inside the cooldown (#2402)
 - **deps-core**: `PinSubject` gains variant `GithubReusableWorkflow` (#2404)
 - **deps-core**: `ResolvedSource::Registry` loses `checksum`, `ResolvedSource::Git.rev` is `Option<GitRev>`, and `TypedEcosystem::complete_package_name` now searches `registry()` by default (#2404)
 - **deps-core** (`test-util`): `fs_probe::{snapshot, snapshot_guard, snapshot_guard_async}` and `test_util::{block_on_guarded, block_on_guarded_with}` are replaced by `fs_probe::measure` (`ProbeHandle`, `ProbeCounts`) and `test_util::block_on_probed` (#2404)
@@ -38,7 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
-- **deps-github-actions**: `mutable-ref` diagnostic for reusable-workflow `uses:` refs (manual fix only) (#2382)
+- **deps-github-actions**: reusable-workflow refs get version lookup, SHA-pin quick fix, SHA comment verification and `update` edits (#2400)
+- **deps-github-actions**: `mutable-ref` diagnostic for reusable-workflow `uses:` refs (#2382)
 - **deps-core**: `lockfile::read_and_parse_packages`, `completion::PACKAGE_NAME_COMPLETION_LIMIT` and `cache_policy::evict_arbitrary_from_hash_map_if_full` (#2404)
 - **deps-pypi**: alternate indexes that serve only PEP 503 HTML are read through an HTML fallback; a non-index HTML page halts the chain instead of falling through to pypi.org (#2353)
 - **deps-npm**: resolve `catalog:` references in top-level `overrides` and `resolutions` of any `package.json` (#2341)
@@ -54,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- **deps-gradle**: deeply nested lists, `platform()` calls or repository braces no longer overflow the stack (#2391)
+- **deps-gradle**: long unterminated strings and many `buildscript` blocks parse in linear time (#2392, #2393)
+- **deps-gradle**: all `include*` content filters, `exclusiveContent` and filtered repositories with a variable URL keep private coordinates off public registries (#2394)
+- **deps-gradle**: concatenated versions, `name` before `group` and a named `version =` are read correctly (#2395)
+- **deps-gradle**: Kotlin nested comments, Groovy slashy strings and braces in settings strings no longer hide or invent dependencies (#2396, #2397)
+- **deps-npm**: a dist-tag in a pnpm, Yarn or Bun catalog is no longer reported outdated or rewritten by `update` (#2398)
+- **deps-pypi**: legacy sdists with a hyphen in the version are no longer dropped on HTML-only indexes (#2399)
 - **deps-gradle**: `includeGroupAndSubgroups` content filters are honored, and an unevaluable regex filter no longer overrides a literal one (#2404)
 - **deps-gradle**: flatDir `name:`/`ext:` declarations without a group are no longer reported as unsupported (#2404)
 - **deps-gradle**: braces in strings, a `{` on the next line and declarations on the closing-brace line no longer drop dependencies (#2404)

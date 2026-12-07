@@ -3290,13 +3290,11 @@ mod tests {
         );
     }
 
-    /// Critique M3: an unplannable candidate whose `latest` is locally fresh gets the same
-    /// clean cooldown skip a `Planned` candidate would — whether an edit happens to be
-    /// mechanically writable is orthogonal to whether the version is even a real
-    /// recommendation yet.
+    /// #2402: a span that can never be rewritten is reported as such even while `latest` is
+    /// inside the cooldown, since waiting would not make the row writable.
     #[test]
-    fn test_plan_updates_unplannable_candidate_within_cooldown_is_cooldown_skip_not_unsafe() {
-        let content = "tokio = \"weird\"\n"; // literal mismatch -> NonLiteralSpan, absent this fix
+    fn test_plan_updates_non_literal_span_within_cooldown_reports_the_span_not_the_hold() {
+        let content = "tokio = \"weird\"\n"; // literal mismatch -> NonLiteralSpan
         let now = deps_core::PublishTime::from_unix_secs(10_000);
         let published_at = deps_core::PublishTime::from_unix_secs(9_000);
         let versions_map = {
@@ -3332,7 +3330,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::WithinFreshnessCooldown,
+                reason: SkipReason::NotSafelyEditable(
+                    deps_core::edit::UnplannableReason::NonLiteralSpan
+                ),
                 ..
             },
             "got: {:?}",
@@ -3340,8 +3340,7 @@ mod tests {
         );
         assert_eq!(
             crate::exit::update_exit_code(&run_of(&plan)),
-            crate::exit::EXIT_CLEAN,
-            "a cooldown-driven pause must exit clean even when the candidate was also unplannable"
+            crate::exit::EXIT_POLICY_VIOLATION
         );
     }
 
@@ -5375,10 +5374,10 @@ mod tests {
     /// structurally broken (`NonLiteralSpan`, its declared requirement doesn't match the
     /// manifest text at its own span). Excluding collision keys from `fallback_by_key` (mirroring
     /// `dep_by_key`) means NEITHER occurrence gets a fallback candidate at all — both fail closed
-    /// through the "fallback absent" (row 6) branch uniformly, never `Applied`, never a nonzero
-    /// exit, and never one silently wearing the other's specific `UnplannableReason`.
+    /// closed, never `Applied` and never one silently wearing the other's `UnplannableReason`: the
+    /// first keeps the cooldown reason, the second reports its own span (#2402).
     #[test]
-    fn test_plan_updates_mixed_planned_unplannable_collision_fails_closed_uniformly() {
+    fn test_plan_updates_mixed_planned_unplannable_collision_keeps_each_occurrences_own_reason() {
         let content = "pkg = \"1.0.0\"\npkg = \"1.0.0\"\n";
         let now = deps_core::PublishTime::from_unix_secs(10_000);
         let published_at = deps_core::PublishTime::from_unix_secs(9_900); // within cooldown
@@ -5429,20 +5428,29 @@ mod tests {
         );
 
         assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
-        for item in &plan.items {
-            assert_matches!(
-                item.outcome,
-                Outcome::Skipped {
-                    reason: SkipReason::WithinFreshnessCooldown,
-                    ..
-                },
-                "a collision must fail closed uniformly for both occurrences, never `Applied` \
-                 and never attributing one occurrence's structural defect to the other: {item:?}"
-            );
-        }
+        assert_matches!(
+            plan.items[0].outcome,
+            Outcome::Skipped {
+                reason: SkipReason::WithinFreshnessCooldown,
+                ..
+            },
+            "{:?}",
+            plan.items
+        );
+        assert_matches!(
+            plan.items[1].outcome,
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(
+                    deps_core::edit::UnplannableReason::NonLiteralSpan
+                ),
+                ..
+            },
+            "{:?}",
+            plan.items
+        );
         assert_eq!(
             crate::exit::update_exit_code(&run_of(&plan)),
-            crate::exit::EXIT_CLEAN
+            crate::exit::EXIT_POLICY_VIOLATION
         );
     }
 

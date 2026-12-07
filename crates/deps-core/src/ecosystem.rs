@@ -298,8 +298,11 @@ impl std::str::FromStr for EcosystemId {
     type Err = crate::error::DepsError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_id(s)
-            .ok_or_else(|| crate::error::DepsError::UnsupportedEcosystem(s.to_string()))
+        Self::parse_id(s).ok_or_else(|| {
+            crate::error::DepsError::UnsupportedEcosystem(crate::error::UnsupportedSubject::Id(
+                s.into(),
+            ))
+        })
     }
 }
 
@@ -950,14 +953,6 @@ pub trait Dependency: Send + Sync {
 
     /// Range of the version string
     fn version_range(&self) -> Option<Range>;
-
-    /// Range of a written ref that is deliberately not a [`Self::version_range`], because
-    /// nothing may resolve or rewrite it, yet findings are anchored on it.
-    ///
-    /// Reports use it only to attribute such a finding to this dependency.
-    fn unversioned_ref_range(&self) -> Option<Range> {
-        None
-    }
 
     /// Dependency source (registry, git, path)
     fn source(&self) -> crate::parser::DependencySource;
@@ -2221,7 +2216,7 @@ mod tests {
     #[test]
     fn test_ecosystem_id_from_str_unknown() {
         let err = "unknown".parse::<EcosystemId>().unwrap_err();
-        assert_matches!(err, crate::error::DepsError::UnsupportedEcosystem(s) if s == "unknown");
+        assert_matches!(err, crate::error::DepsError::UnsupportedEcosystem(s) if s.to_string() == "unknown");
     }
 
     #[test]

@@ -518,7 +518,7 @@ pub enum DepsError {
 
     /// The manifest file's ecosystem could not be determined from any registered router.
     #[error("unsupported ecosystem: {0}")]
-    UnsupportedEcosystem(String),
+    UnsupportedEcosystem(UnsupportedSubject),
 
     /// More than one ecosystem's routing rules matched the same manifest path.
     #[error("ambiguous ecosystem detection for file: {0}")]
@@ -526,7 +526,7 @@ pub enum DepsError {
 
     /// A URI supplied by the client or a manifest could not be parsed.
     #[error("invalid URI: {0}")]
-    InvalidUri(String),
+    InvalidUri(InvalidUriTarget),
 
     /// Returned by `deps_core::cache::HttpCache`'s 4 send sites (issue #483) when
     /// `network.offline` is set, instead of attempting the request. `url` is the request
@@ -589,6 +589,63 @@ pub enum DepsError {
         /// The request URL, stored redacted.
         url: RedactedUrl,
     },
+}
+
+/// What no registered ecosystem handles ([`DepsError::UnsupportedEcosystem`]).
+///
+/// Both payloads are redacted on construction, so neither `Display` nor `Debug` can leak a
+/// credential embedded in a client-supplied value.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::error::UnsupportedSubject;
+///
+/// let subject = UnsupportedSubject::Document("file://user:hunter2@host/x.toml".into());
+/// assert!(!subject.to_string().contains("hunter2"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsupportedSubject {
+    /// A string that names no [`EcosystemId`](crate::EcosystemId).
+    Id(RedactedName),
+    /// A document URI that no routing rule claims.
+    Document(RedactedUrl),
+}
+
+impl std::fmt::Display for UnsupportedSubject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Id(id) => id.fmt(f),
+            Self::Document(uri) => uri.fmt(f),
+        }
+    }
+}
+
+/// The value rejected by [`DepsError::InvalidUri`], redacted on construction.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::error::InvalidUriTarget;
+///
+/// let target = InvalidUriTarget::OwnerRepo("not-a-repo".into());
+/// assert_eq!(target.to_string(), "invalid owner/repo format: 'not-a-repo'");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidUriTarget {
+    /// A URI or URL that cannot be used as one: unparseable, or not a local file.
+    Url(RedactedUrl),
+    /// An `owner/repo` identifier that must not become part of a request URL.
+    OwnerRepo(RedactedName),
+}
+
+impl std::fmt::Display for InvalidUriTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url(url) => url.fmt(f),
+            Self::OwnerRepo(name) => write!(f, "invalid owner/repo format: '{name}'"),
+        }
+    }
 }
 
 /// Which budget a bounded lookup exceeded ([`DepsError::BudgetExceeded`]).
@@ -739,14 +796,14 @@ impl std::fmt::Debug for DepsError {
             }
             Self::Io(source) => f.debug_tuple("Io").field(source).finish(),
             Self::Json(source) => f.debug_tuple("Json").field(source).finish(),
-            Self::UnsupportedEcosystem(ecosystem) => f
+            Self::UnsupportedEcosystem(subject) => f
                 .debug_tuple("UnsupportedEcosystem")
-                .field(ecosystem)
+                .field(subject)
                 .finish(),
             Self::AmbiguousEcosystem(path) => {
                 f.debug_tuple("AmbiguousEcosystem").field(path).finish()
             }
-            Self::InvalidUri(uri) => f.debug_tuple("InvalidUri").field(uri).finish(),
+            Self::InvalidUri(target) => f.debug_tuple("InvalidUri").field(target).finish(),
             Self::Offline { url } => f.debug_struct("Offline").field("url", url).finish(),
             Self::ChainResolutionHalted => f.write_str("ChainResolutionHalted"),
             Self::PaginatedListIncomplete {
@@ -1483,7 +1540,8 @@ mod tests {
             (None, "json")
         );
         assert_eq!(
-            DepsError::UnsupportedEcosystem("unknown".into()).safe_tracing_summary(),
+            DepsError::UnsupportedEcosystem(UnsupportedSubject::Id("unknown".into()))
+                .safe_tracing_summary(),
             (None, "unsupported-ecosystem")
         );
         assert_eq!(
@@ -1491,7 +1549,7 @@ mod tests {
             (None, "ambiguous-ecosystem")
         );
         assert_eq!(
-            DepsError::InvalidUri("not a uri".into()).safe_tracing_summary(),
+            DepsError::InvalidUri(InvalidUriTarget::Url("not a uri".into())).safe_tracing_summary(),
             (None, "invalid-uri")
         );
         assert_eq!(
@@ -1711,7 +1769,7 @@ mod tests {
 
     #[test]
     fn test_unsupported_ecosystem() {
-        let error = DepsError::UnsupportedEcosystem("unknown".into());
+        let error = DepsError::UnsupportedEcosystem(UnsupportedSubject::Id("unknown".into()));
         assert_eq!(error.to_string(), "unsupported ecosystem: unknown");
     }
 
@@ -1726,8 +1784,22 @@ mod tests {
 
     #[test]
     fn test_invalid_uri() {
-        let error = DepsError::InvalidUri("http://example.com".into());
+        let error = DepsError::InvalidUri(InvalidUriTarget::Url("http://example.com".into()));
         assert_eq!(error.to_string(), "invalid URI: http://example.com");
+    }
+
+    #[test]
+    fn test_typed_uri_payloads_redact_credentials_in_display_and_debug() {
+        let raw = "https://user:hunter2@host.example/x?token=hunter2";
+        for error in [
+            DepsError::InvalidUri(InvalidUriTarget::Url(raw.into())),
+            DepsError::InvalidUri(InvalidUriTarget::OwnerRepo(raw.into())),
+            DepsError::UnsupportedEcosystem(UnsupportedSubject::Document(raw.into())),
+            DepsError::UnsupportedEcosystem(UnsupportedSubject::Id(raw.into())),
+        ] {
+            let rendered = format!("{error} {error:?}");
+            assert!(!rendered.contains("hunter2"), "leaked: {rendered}");
+        }
     }
 
     #[test]
@@ -2013,9 +2085,9 @@ mod tests {
             DepsError::InvalidVersionReq("bad range".into()),
             DepsError::Io(io_err),
             DepsError::Json(serde_json::from_str::<serde_json::Value>("{bad}").unwrap_err()),
-            DepsError::UnsupportedEcosystem("unknown".into()),
+            DepsError::UnsupportedEcosystem(UnsupportedSubject::Id("unknown".into())),
             DepsError::AmbiguousEcosystem("file.txt".into()),
-            DepsError::InvalidUri("not a uri".into()),
+            DepsError::InvalidUri(InvalidUriTarget::Url("not a uri".into())),
             DepsError::Offline {
                 url: "https://example.com".into(),
             },
@@ -2138,9 +2210,9 @@ mod tests {
             DepsError::Json(serde_json::from_str::<serde_json::Value>("{bad}").unwrap_err()),
             DepsError::InvalidVersionReq("bad".into()),
             DepsError::InvalidPackageName(InvalidPackageName::new("bad")),
-            DepsError::UnsupportedEcosystem("x".into()),
+            DepsError::UnsupportedEcosystem(UnsupportedSubject::Id("x".into())),
             DepsError::AmbiguousEcosystem("x".into()),
-            DepsError::InvalidUri("x".into()),
+            DepsError::InvalidUri(InvalidUriTarget::Url("x".into())),
             DepsError::HostBlockedByPolicy {
                 url: "https://r.example/".into(),
                 block: BlockedHost::new(HostClass::PrivateV4, WorkspaceRegistryAccess::PublicOnly),
