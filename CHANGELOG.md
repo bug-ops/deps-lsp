@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- **security**: `serde_json` updated to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#2420)
 - **deps-gradle**: deeply nested lists, `platform()` calls or repository braces no longer overflow the stack (#2420)
 - **deps-gradle**: long unterminated strings and many `buildscript` blocks parse in linear time (#2420)
 - **deps-gradle**: all `include*` content filters, `exclusiveContent` and filtered repositories with a variable URL keep private coordinates off public registries (#2420)
