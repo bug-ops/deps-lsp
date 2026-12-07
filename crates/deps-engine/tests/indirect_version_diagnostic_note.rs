@@ -23,7 +23,6 @@ async fn outdated_diagnostics(
     content: &str,
     package: &str,
 ) -> TestResult<Vec<Diagnostic>> {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),

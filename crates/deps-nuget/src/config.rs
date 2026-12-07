@@ -607,13 +607,19 @@ impl PackageSourceMapping {
 /// possibly not perfectly reconstructed.
 // `chars[i]` is guarded by the `i < chars.len()` loop condition, and `chars[i+2..i+6]` by
 // the preceding `chars.get(i + 6) == Some(&'_')` check.
-#[allow(clippy::indexing_slicing)]
 fn decode_xml_name(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '_' && chars.get(i + 1) == Some(&'x') && chars.get(i + 6) == Some(&'_') {
+        if chars.get(i) == Some(&'_')
+            && chars.get(i + 1) == Some(&'x')
+            && chars.get(i + 6) == Some(&'_')
+        {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "`i < len`, and the `get(i + 6)` check bounds `i + 2..i + 6`"
+            )]
             let hex: String = chars[i + 2..i + 6].iter().collect();
             if hex.chars().all(|c| c.is_ascii_hexdigit())
                 && let Ok(code) = u32::from_str_radix(&hex, 16)
@@ -624,6 +630,10 @@ fn decode_xml_name(raw: &str) -> String {
                 continue;
             }
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`i < len`, and the `get(i + 6)` check bounds `i + 2..i + 6`"
+        )]
         out.push(chars[i]);
         i += 1;
     }
@@ -1544,7 +1554,7 @@ pub struct NuGetConfigCache {
     /// reverting a config from X to Y and back to X does not re-warn on the revert to X, since
     /// that exact state was already seen and its hash is still in this set — only ever seeing
     /// a *new* state re-warns, not returning to an old one.
-    warned: dashmap::DashSet<u64>,
+    warned: dashmap::DashMap<u64, ()>,
 }
 
 impl Default for NuGetConfigCache {
@@ -1562,7 +1572,7 @@ impl NuGetConfigCache {
                 deps_core::DEFAULT_MAX_CACHED_FILES,
                 "nuget config",
             ),
-            warned: dashmap::DashSet::new(),
+            warned: dashmap::DashMap::new(),
         }
     }
 
@@ -1573,10 +1583,10 @@ impl NuGetConfigCache {
     /// Returns `true` the first time `key` is seen, `false` on every repeat — see
     /// [`Self::warned`]'s doc for the capacity/eviction policy.
     fn should_warn_once(&self, key: u64) -> bool {
-        if self.warned.len() >= WARNED_CAPACITY && !self.warned.contains(&key) {
-            self.warned.clear();
+        if !self.warned.contains_key(&key) {
+            deps_core::cache_policy::evict_arbitrary_if_full(&self.warned, WARNED_CAPACITY);
         }
-        self.warned.insert(key)
+        self.warned.insert(key, ()).is_none()
     }
 }
 
@@ -2580,9 +2590,6 @@ mod tests {
 
     #[test]
     fn test_single_alternate_source_no_clear_appends_implicit_public_fallback() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2604,9 +2611,6 @@ mod tests {
 
     #[test]
     fn test_clear_suppresses_implicit_public_fallback() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2628,9 +2632,6 @@ mod tests {
     /// `CustomRegistry`, never a fall-through to plain `Registry`.
     #[test]
     fn test_clear_with_nothing_readded_is_explicit_fail_closed() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2654,9 +2655,6 @@ mod tests {
     /// of its own, must never resurrect the implicit `nuget.org` hop (the #248 bug class).
     #[test]
     fn test_c1_root_clear_survives_leaf_without_clear() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let leaf = root.path().join("src").join("App");
         std::fs::create_dir_all(&leaf).unwrap();
@@ -2695,9 +2693,6 @@ mod tests {
     /// direction) — sticky-`cleared` is not a one-way ratchet against the leaf itself.
     #[test]
     fn test_leaf_clear_wipes_ancestor_source() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let leaf = root.path().join("src").join("App");
         std::fs::create_dir_all(&leaf).unwrap();
@@ -2728,9 +2723,6 @@ mod tests {
 
     #[test]
     fn test_disabled_source_case_insensitive_key_match() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2756,9 +2748,6 @@ mod tests {
 
     #[test]
     fn test_credentialed_source_dropped_with_decoded_name_match() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2829,9 +2818,6 @@ mod tests {
 
     #[test]
     fn test_mapping_unmatched_package_fails_closed() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2860,9 +2846,6 @@ mod tests {
 
     #[test]
     fn test_mapping_matched_private_pattern_never_falls_back_to_public() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2903,9 +2886,6 @@ mod tests {
     /// normalized URL, not by key name) resolves to plain `Registry` — keeping OSV/deps.dev.
     #[test]
     fn test_mapping_public_only_pattern_resolves_to_plain_registry() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2935,9 +2915,6 @@ mod tests {
     /// real public registry — identification is by normalized URL, never by key.
     #[test]
     fn test_mapping_source_named_nuget_org_but_different_url_is_not_public() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -2967,9 +2944,6 @@ mod tests {
     /// `MyCompany.Internal` to CorpFeed — "nearest file wins" would leak it to nuget.org.
     #[test]
     fn test_r1_mapping_merges_across_ancestor_and_leaf_not_nearest_wins() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let leaf = root.path().join("src").join("App");
         std::fs::create_dir_all(&leaf).unwrap();
@@ -3027,9 +3001,6 @@ mod tests {
 
     #[test]
     fn test_protocol_version_2_rejected() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3050,9 +3021,6 @@ mod tests {
 
     #[test]
     fn test_local_feed_path_rejected() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3073,9 +3041,6 @@ mod tests {
     /// query-string credential through both.
     #[test]
     fn test_source_entry_blocked_host_log_redacts_query_string() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3101,9 +3066,6 @@ mod tests {
     /// `CustomRegistry`.
     #[test]
     fn test_blocked_class_for_plain_chain_blocked_by_policy() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3144,9 +3106,6 @@ mod tests {
     /// form.
     #[test]
     fn test_blocked_class_for_no_clear_still_reported_despite_registry_fallback() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3183,9 +3142,6 @@ mod tests {
     /// `BlockedHost`) must therefore report nothing for it.
     #[test]
     fn test_blocked_class_for_s3_disabled_wins_over_blocked_host() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3215,7 +3171,6 @@ mod tests {
     /// with only a `tracing::warn!`.
     #[test]
     fn test_rejected_reason_for_plain_chain_non_https() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3245,7 +3200,6 @@ mod tests {
     /// case above), matching [`Self::blocked_class_for`]'s own mapping-branch tests.
     #[test]
     fn test_rejected_reason_for_mapping_user_info_present() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3282,7 +3236,6 @@ mod tests {
     /// `Insecure` (second key, non-https, actionable).
     #[test]
     fn test_rejected_reason_for_mapping_later_key_not_shadowed_by_earlier_quiet_key() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3325,7 +3278,6 @@ mod tests {
     /// before #1504 introduced the `UnsupportedFeedKind` fallback for the other quiet reasons.
     #[test]
     fn test_rejected_reason_for_mapping_later_key_not_shadowed_by_earlier_disabled_key() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3368,7 +3320,6 @@ mod tests {
     #[test]
     fn test_rejected_reason_for_mapping_unsupported_protocol_version_with_working_hop_not_reported()
     {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3407,7 +3358,6 @@ mod tests {
     /// rationale for staying silent does not apply.
     #[test]
     fn test_rejected_reason_for_mapping_unsupported_protocol_version() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3442,7 +3392,6 @@ mod tests {
     /// variant `mapped_unsupported_feed_kind_reason` classifies.
     #[test]
     fn test_rejected_reason_for_mapping_local_feed_unsupported() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3479,7 +3428,6 @@ mod tests {
     /// classify here too, not join the deliberately-quiet variants.
     #[test]
     fn test_rejected_reason_for_has_credentials() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3515,7 +3463,6 @@ mod tests {
     /// never a misconfiguration.
     #[test]
     fn test_rejected_reason_for_unsupported_shapes_not_reported() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3539,7 +3486,6 @@ mod tests {
     /// must not surface via `rejected_reason_for` either.
     #[test]
     fn test_rejected_reason_for_disabled_not_reported() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3570,7 +3516,6 @@ mod tests {
     /// `rejected_reason_for`).
     #[test]
     fn test_rejected_reason_for_encrypted_password() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -3665,7 +3610,6 @@ mod tests {
     /// read and an actionable, specific cause (the unset variable) was available.
     #[test]
     fn test_rejected_reason_for_undefined_env_var_in_credential() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -3715,7 +3659,6 @@ mod tests {
     /// fixture, one layer up at `rejected_reason_for`.
     #[test]
     fn test_rejected_reason_for_has_credentials_from_binding_mismatch() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -3765,9 +3708,6 @@ mod tests {
     /// no trace is worse than the plain-chain M6 case.
     #[test]
     fn test_blocked_class_for_mapping_s1_reported_alongside_valid_hop_in_same_group() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3813,9 +3753,6 @@ mod tests {
     /// is blocked by policy must also populate `blocked_class_for`, keyed by that package.
     #[test]
     fn test_blocked_class_for_mapping_blocked_by_policy() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3864,9 +3801,6 @@ mod tests {
     /// second source.
     #[test]
     fn test_blocked_class_for_two_sources_sharing_url_have_distinct_declaration_keys() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3909,9 +3843,6 @@ mod tests {
     /// most common real-world shape being one working feed plus one separately blocked one.
     #[test]
     fn test_blocked_class_for_plain_chain_m6_reported_alongside_valid_hop() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3945,9 +3876,6 @@ mod tests {
     /// plain-chain branch — the original `find` reported only the *first* invalid entry.
     #[test]
     fn test_blocked_class_for_plain_chain_m7_not_masked_by_earlier_invalid_source() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -3988,9 +3916,6 @@ mod tests {
     /// blocked source but the first.
     #[test]
     fn test_blocked_class_for_plain_chain_reports_all_blocked_sources() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4026,9 +3951,6 @@ mod tests {
     /// dependencies.
     #[test]
     fn test_blocked_class_for_plain_chain_caps_blocked_sources() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let source_count = MAX_BLOCKED_SOURCES_PER_PLAIN_CHAIN + 2;
         let sources = (0..source_count).fold(String::new(), |mut acc, i| {
@@ -4063,9 +3985,6 @@ mod tests {
 
     #[test]
     fn test_resolve_source_for_and_resolved_chains_agree_on_key() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4089,10 +4008,6 @@ mod tests {
 
     #[test]
     fn test_config_cache_reparses_after_mtime_change() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `NuGetConfigCache::get_or_parse`
-        // transitively touches fs_probe, and this test runs in the same binary as this
-        // file's own diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("NuGet.Config");
         std::fs::write(
@@ -4126,9 +4041,6 @@ mod tests {
 
     #[test]
     fn test_resolve_with_no_config_anywhere_is_default() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let cache = NuGetConfigCache::new();
         let policy = all_policy();
@@ -4206,9 +4118,6 @@ mod tests {
 
     #[test]
     fn test_h1_malformed_config_file_resolves_as_if_absent() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4231,9 +4140,6 @@ mod tests {
 
     #[test]
     fn test_s2_self_closing_credentials_section_does_not_swallow_later_elements() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4256,9 +4162,6 @@ mod tests {
 
     #[test]
     fn test_s2_self_closing_sources_section_does_not_latch() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4291,9 +4194,6 @@ mod tests {
 
     #[test]
     fn test_s1_mapping_undeclared_nuget_org_key_falls_back_to_real_public_source() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4331,9 +4231,6 @@ mod tests {
 
     #[test]
     fn test_s1_mapping_undeclared_key_other_than_nuget_org_still_fails_closed() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4367,9 +4264,6 @@ mod tests {
     /// already produced a non-empty, if wrong, hop list).
     #[test]
     fn test_mapping_explicitly_declared_nuget_org_blocked_fails_closed_not_public_fallback() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4412,9 +4306,6 @@ mod tests {
 
     #[test]
     fn test_s4_remove_excludes_previously_declared_source() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4436,9 +4327,6 @@ mod tests {
 
     #[test]
     fn test_s4_remove_across_ancestor_files() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let leaf = root.path().join("src").join("App");
         std::fs::create_dir_all(&leaf).unwrap();
@@ -4470,9 +4358,6 @@ mod tests {
     /// removed public source staying reachable).
     #[test]
     fn test_s4_remove_nuget_org_suppresses_implicit_fallback() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4497,9 +4382,6 @@ mod tests {
     /// not silently degrade to plain `Registry` the way "nothing declared at all" does.
     #[test]
     fn test_s4_remove_nuget_org_alone_fails_closed() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4522,9 +4404,6 @@ mod tests {
 
     #[test]
     fn test_m2_explicit_clear_plus_nuget_org_add_resolves_to_plain_registry() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4597,9 +4476,6 @@ mod tests {
     /// source or to plain `Registry`.
     #[test]
     fn test_r4_mapping_winning_pattern_resolves_only_to_disabled_source() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4634,9 +4510,6 @@ mod tests {
 
     #[test]
     fn test_upsert_source_dedupes_across_xml_encoded_key_variants() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let leaf = root.path().join("src").join("App");
         std::fs::create_dir_all(&leaf).unwrap();
@@ -4709,9 +4582,6 @@ mod tests {
     /// declares gets the credential attached.
     #[test]
     fn test_c2_exact_url_match_attaches_credential() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -4746,9 +4616,6 @@ mod tests {
     /// condition (3) is full-URL equality, not origin equality.
     #[test]
     fn test_c2_same_origin_different_path_fails_closed() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -4794,9 +4661,6 @@ mod tests {
     /// merely "unauthenticated", per condition (0)).
     #[test]
     fn test_c2_condition_0_suppressed_key_fails_closed_not_machine_disabled() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -4895,9 +4759,6 @@ mod tests {
     /// `HasCredentials`.
     #[test]
     fn test_dpapi_encrypted_password_rejected_distinctly() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5055,9 +4916,6 @@ mod tests {
     /// credentials the exact same URL.
     #[test]
     fn test_repo_tier_credential_always_fails_closed_even_with_matching_user_profile() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5098,9 +4956,6 @@ mod tests {
     /// with no other observable signal anywhere (no hover `Latest`, no diagnostic).
     #[test]
     fn test_fail_closed_logs_warning_with_key_and_reason() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5157,9 +5012,6 @@ mod tests {
     /// the two are no longer byte-identical in the log.
     #[test]
     fn test_fail_closed_repo_tier_and_c2_causes_are_distinguishable() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5199,9 +5051,6 @@ mod tests {
     /// `did_change` re-parse against unchanged `NuGet.Config` content).
     #[test]
     fn test_fail_closed_warning_debounced_across_repeat_resolves() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5286,9 +5135,6 @@ mod tests {
     /// its absence at a level that would hide it either way.
     #[test]
     fn test_disabled_source_fails_closed_at_debug_level_not_warn() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5341,9 +5187,6 @@ mod tests {
     /// `fail_closed` incorrectly emitted a second `debug!`).
     #[test]
     fn test_dpapi_encrypted_password_does_not_double_log() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5396,9 +5239,6 @@ mod tests {
     /// blocks, a repo entry resolving to the real public index.
     #[test]
     fn test_public_index_carve_out_never_blocks_or_authenticates() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5444,9 +5284,6 @@ mod tests {
     /// `valid_hops`/routing to a run with no user-profile file at all.
     #[test]
     fn test_flag_off_user_profile_routing_directives_have_zero_effect() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5503,9 +5340,6 @@ mod tests {
     /// declaring it) becomes an `AlternateRegistry` routing hop.
     #[test]
     fn test_flag_on_user_profile_only_source_becomes_routing_hop() {
-        // Held per `fs_probe::snapshot_guard`'s doc: any fs_probe-touching test in this file
-        // must hold it, not just ones that diff a snapshot.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5553,7 +5387,6 @@ mod tests {
         flag: UserProfileSources,
         policy: &RegistryAccessPolicy,
     ) -> NuGetConfig {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo_dir = root.path().join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
@@ -5782,14 +5615,12 @@ mod tests {
         std::fs::create_dir_all(&current).unwrap();
 
         let cache = NuGetConfigCache::new();
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let (stats_before, _) = deps_core::fs_probe::snapshot();
-        let ancestors = collect_config_ancestors(&current, &cache, None);
-        let (stats_after, _) = deps_core::fs_probe::snapshot();
+        let (ancestors, probes) =
+            deps_core::fs_probe::measure(|| collect_config_ancestors(&current, &cache, None));
 
         assert!(ancestors.is_empty());
         assert_eq!(
-            stats_after - stats_before,
+            probes.stats,
             CONFIG_FILENAMES.len() * MAX_CONFIG_ANCESTOR_DEPTH,
             "expected CONFIG_FILENAMES.len() stats per ancestor for all \
              MAX_CONFIG_ANCESTOR_DEPTH levels"
@@ -5851,7 +5682,6 @@ mod tests {
     /// repository-controlled `NuGet.config` content, not just a hand-built fixture.
     #[test]
     fn test_resolve_with_context_sanitizes_key_control_chars_from_xml_char_refs() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5887,7 +5717,6 @@ mod tests {
     // --- #1947: only a feed chain that drops nuget.org is a reported OSV coverage gap ---
 
     fn route_for_xml(sources: &str) -> (DependencySource, Option<NuGetFeedRoute>) {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),

@@ -365,7 +365,6 @@ fn assemble(segments: &[Segment<'_>]) -> Zeroizing<String> {
 
 // All indices come from `find(SHELL_PLACEHOLDER_START)`/`find('}')`, both ASCII tokens, so
 // every slice bound is always a char boundary.
-#[allow(clippy::string_slice)]
 fn scan_shell(
     raw: &str,
     lookup: &impl Fn(&str) -> Option<Zeroizing<String>>,
@@ -374,21 +373,42 @@ fn scan_shell(
     let mut rest = raw;
     while let Some(start) = rest.find(SHELL_PLACEHOLDER_START) {
         if start > 0 {
+            #[expect(
+                clippy::string_slice,
+                reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+            )]
             segments.push(Segment::Literal(&rest[..start]));
         }
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         let after = &rest[start + SHELL_PLACEHOLDER_START.len()..];
         let Some(end) = after.find('}') else {
             // No closing brace: keep the rest of the string literal.
+            #[expect(
+                clippy::string_slice,
+                reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+            )]
             segments.push(Segment::Literal(&rest[start..]));
             rest = "";
             break;
         };
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         let var_name = &after[..end];
         let value = lookup(var_name).ok_or_else(|| EnvExpansionError::UndefinedVar {
             name: var_name.to_string(),
         })?;
         segments.push(Segment::Value(value));
-        rest = &after[end + 1..];
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
+        let tail = &after[end + 1..];
+        rest = tail;
     }
     if !rest.is_empty() {
         segments.push(Segment::Literal(rest));
@@ -398,7 +418,6 @@ fn scan_shell(
 
 // All indices come from `find('%')`, an ASCII byte, so every slice bound is always a char
 // boundary.
-#[allow(clippy::string_slice)]
 fn scan_windows(
     raw: &str,
     lookup: &impl Fn(&str) -> Option<Zeroizing<String>>,
@@ -406,9 +425,21 @@ fn scan_windows(
     let mut segments = Vec::new();
     let mut rest = raw;
     while let Some(pct) = rest.find('%') {
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         let literal = &rest[..pct];
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         let after = &rest[pct + 1..];
         if let Some(end) = after.find('%') {
+            #[expect(
+                clippy::string_slice,
+                reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+            )]
             let name = &after[..end];
             if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 if !literal.is_empty() {
@@ -418,14 +449,28 @@ fn scan_windows(
                     name: name.to_string(),
                 })?;
                 segments.push(Segment::Value(value));
-                rest = &after[end + 1..];
+                #[expect(
+                    clippy::string_slice,
+                    reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+                )]
+                let tail = &after[end + 1..];
+                rest = tail;
                 continue;
             }
         }
         // Not a well-formed `%NAME%` reference: keep everything up to and including this `%`
         // as literal text, then keep scanning from just past it.
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
         segments.push(Segment::Literal(&rest[..=pct]));
-        rest = &rest[pct + 1..];
+        #[expect(
+            clippy::string_slice,
+            reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+        )]
+        let tail = &rest[pct + 1..];
+        rest = tail;
     }
     if !rest.is_empty() {
         segments.push(Segment::Literal(rest));

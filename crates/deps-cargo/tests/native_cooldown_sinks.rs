@@ -7,7 +7,6 @@
 
 #![cfg(feature = "lsp-responses")]
 #![expect(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::assert_matches;
 use std::collections::HashMap;

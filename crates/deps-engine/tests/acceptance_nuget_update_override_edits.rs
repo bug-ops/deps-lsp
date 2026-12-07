@@ -22,7 +22,6 @@ const LATEST: &str = "5.0.0";
 
 #[tokio::test]
 async fn unconditional_update_skips_demoted_include_in_diagnostics_and_updates_only_update() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),
@@ -81,7 +80,6 @@ async fn unconditional_update_skips_demoted_include_in_diagnostics_and_updates_o
 
 #[tokio::test]
 async fn cpm_version_override_is_bulk_updated_in_csproj() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),

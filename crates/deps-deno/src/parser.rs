@@ -28,7 +28,7 @@ use url::Url;
 /// classification (#1212).
 ///
 /// Mirrors the subset of `deps_npm::config::NpmParseContext` this crate actually needs — no
-/// `PnpmWorkspaceCache` equivalent, since Deno has no pnpm-catalog concept.
+/// `CatalogDefinitionCache` equivalent, since Deno has no pnpm-catalog concept.
 ///
 /// `deps_engine::setup::register_ecosystems` constructs one of these sharing the exact same
 /// `Arc<RegistryAccessPolicy>`/`Arc<NpmConfigCache>` handles it hands to `NpmEcosystem`'s own
@@ -382,7 +382,6 @@ fn collect_imports(
 /// same as an unparseable entry in any other ecosystem).
 // `partial_range` comes from `partial_name_range`, itself built from ASCII-find-derived
 // offsets, so it is always a char-boundary range.
-#[allow(clippy::string_slice)]
 fn build_dependency(
     value_lit: &StringLit,
     content: &str,
@@ -463,6 +462,10 @@ fn build_dependency(
     );
 
     Some(DenoDependency {
+        #[expect(
+            clippy::string_slice,
+            reason = "`partial_range` was computed on `raw_value` at ASCII delimiters"
+        )]
         name: PackageName::new(&raw_value[partial_range]),
         name_range,
         version_req: None,
@@ -852,7 +855,6 @@ mod tests {
     }
 
     fn registry_entry_of(npmrc: &str, import: &str) -> Option<deps_npm::types::NpmRegistryEntry> {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(".npmrc"), npmrc).unwrap();
         let uri = Url::from_file_path(root.path().join("deno.json")).unwrap();
@@ -899,7 +901,6 @@ mod tests {
     fn test_npm_scoped_import_resolves_via_npmrc() {
         use deps_core::lsp_helpers::{PackageRendering, SourcePolicy};
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -947,7 +948,6 @@ mod tests {
     fn test_npm_import_under_top_level_public_registry_stays_public() {
         use deps_core::lsp_helpers::SourcePolicy;
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{"imports": {"lodash": "npm:lodash@^4.17.0"}}"#;
         let parse_with_npmrc = |npmrc: &str| {
             let root = tempfile::tempdir().unwrap();
@@ -999,7 +999,6 @@ mod tests {
     fn test_parse_deno_json_with_context_uses_injected_policy_not_hardcoded_default() {
         use deps_core::net_policy::{RegistryAccessPolicy, WorkspaceRegistryAccess};
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1047,7 +1046,6 @@ mod tests {
     fn test_parse_deno_json_with_context_shares_config_cache_across_calls() {
         use deps_core::net_policy::RegistryAccessPolicy;
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1064,7 +1062,10 @@ mod tests {
         );
 
         // Prime the cache — this first call must read `.npmrc` from disk.
-        let first = parse_deno_json_with_context(json, &uri, &ctx).unwrap();
+        let (first, miss) = deps_core::fs_probe::measure(|| {
+            parse_deno_json_with_context(json, &uri, &ctx).unwrap()
+        });
+        assert!(miss.reads > 0, "the priming parse must be counted");
         assert_eq!(
             first.dependencies[0].source,
             deps_core::parser::DependencySource::CustomRegistry {
@@ -1072,12 +1073,12 @@ mod tests {
             }
         );
 
-        let (_, reads_before) = deps_core::fs_probe::snapshot();
-        let second = parse_deno_json_with_context(json, &uri, &ctx).unwrap();
-        let (_, reads_after) = deps_core::fs_probe::snapshot();
+        let (second, probes) = deps_core::fs_probe::measure(|| {
+            parse_deno_json_with_context(json, &uri, &ctx).unwrap()
+        });
 
         assert_eq!(
-            reads_after, reads_before,
+            probes.reads, 0,
             "a second parse sharing the same DenoParseContext must do zero additional file \
              reads — the cache must be genuinely threaded through, not accepted and ignored"
         );
@@ -1094,7 +1095,6 @@ mod tests {
     /// regression for the common case).
     #[test]
     fn test_no_npmrc_and_jsr_scheme_stay_registry() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let manifest_path = root.path().join("deno.json");
         let uri = Url::from_file_path(&manifest_path).unwrap();

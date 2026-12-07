@@ -6,7 +6,7 @@
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -68,17 +68,9 @@ impl LockFileProvider for ComposerLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing composer.lock: {}", lockfile_path.display());
-
             let packages =
-                read_and_parse_lockfile(lockfile_path, "composer.lock", parse_composer_lock)
+                read_and_parse_packages(lockfile_path, "composer.lock", parse_composer_lock)
                     .await?;
-
-            tracing::info!(
-                "Parsed composer.lock: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
 
             Ok(packages)
         })
@@ -99,10 +91,10 @@ fn is_packagist_notification_url(raw: &str) -> bool {
 /// Parses `composer.lock` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`ComposerLockParser::parse_lockfile`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_composer_lock(content: String) -> Result<ResolvedPackages> {
     let lock_data: ComposerLock = deps_core::parse_json_checked(content.as_bytes())
-        .map_err(|e| DepsError::parse_error("composer.lock", &e))?;
+        .map_err(|e| DepsError::parse_error_of_kind("composer.lock", e.kind(), &e))?;
 
     let mut packages = ResolvedPackages::new();
 
@@ -115,16 +107,10 @@ fn parse_composer_lock(content: String) -> Result<ResolvedPackages> {
             Some(s) if s.source_type == "path" => ResolvedSource::Path { path: s.url },
             Some(s) if s.source_type == "git" && !has_registry_evidence => ResolvedSource::Git {
                 url: s.url,
-                rev: s.reference.unwrap_or_default(),
+                rev: s.reference.and_then(deps_core::lockfile::GitRev::new),
             },
-            Some(LockSource { url, .. }) => ResolvedSource::Registry {
-                url,
-                checksum: String::new(),
-            },
-            None => ResolvedSource::Registry {
-                url: String::new(),
-                checksum: String::new(),
-            },
+            Some(LockSource { url, .. }) => ResolvedSource::Registry { url },
+            None => ResolvedSource::Registry { url: String::new() },
         };
 
         packages.insert(ResolvedPackage::new(
@@ -213,7 +199,10 @@ mod tests {
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/vendor/package.git");
-                assert_eq!(rev, "deadbeef");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("deadbeef")
+                );
             }
             _ => panic!("Expected Git source"),
         }

@@ -114,7 +114,7 @@ impl RubyGemsRegistry {
         let versions = self.get_versions(name).await?;
         Ok(versions
             .into_iter()
-            .find(|v| version_matches_requirement(v.number.as_str(), req_str) && !v.yanked))
+            .find(|v| version_matches_requirement(v.number.as_str(), req_str)))
     }
 
     /// Searches for gems by name/keywords.
@@ -143,14 +143,6 @@ struct VersionEntry {
     number: String,
     #[serde(default)]
     prerelease: bool,
-    // RubyGems' `versions.json` never sends this key: yanked versions are
-    // omitted from the response entirely rather than flagged (verified live
-    // 2026-08-24 against rest-client's known-yanked 1.6.2/1.6.10-1.6.13,
-    // absent from the API but shown yanked on the HTML versions page). This
-    // field is therefore permanently `false` in practice — see
-    // `reports_yanked` below (#298).
-    #[serde(default)]
-    yanked: bool,
     created_at: Option<String>,
     #[serde(default = "default_platform")]
     platform: String,
@@ -175,21 +167,17 @@ fn parse_versions_response(data: &[u8], _gem_name: &str) -> Result<Vec<BundlerVe
     let mut versions: Vec<BundlerVersion> = Vec::with_capacity(entries.len());
     let mut index_by_number: HashMap<String, usize> = HashMap::with_capacity(entries.len());
     for e in entries {
+        let is_ruby = e.platform == "ruby";
         let version = BundlerVersion {
             number: e.number.into(),
             prerelease: e.prerelease,
-            yanked: e.yanked,
             published_at: e
                 .created_at
                 .as_deref()
                 .and_then(deps_core::PublishTime::parse_rfc3339),
-            platform: e.platform,
         };
         if let Some(&idx) = index_by_number.get(version.number.as_str()) {
-            if let Some(slot) = versions.get_mut(idx)
-                && version.platform == "ruby"
-                && slot.platform != "ruby"
-            {
+            if is_ruby && let Some(slot) = versions.get_mut(idx) {
                 *slot = version;
             }
         } else {
@@ -208,8 +196,6 @@ struct SearchEntry {
     name: String,
     info: Option<String>,
     version: String,
-    #[serde(default)]
-    downloads: u64,
 }
 
 fn parse_search_response(data: &[u8]) -> Result<Vec<GemInfo>> {
@@ -220,13 +206,9 @@ fn parse_search_response(data: &[u8]) -> Result<Vec<GemInfo>> {
         .map(|e| GemInfo {
             name: e.name.into(),
             info: e.info,
-            homepage_uri: None,
             source_code_uri: None,
             documentation_uri: None,
             version: e.version.into(),
-            licenses: vec![],
-            authors: None,
-            downloads: e.downloads,
         })
         .collect())
 }
@@ -239,14 +221,8 @@ struct GemInfoResponse {
     name: String,
     info: Option<String>,
     version: String,
-    homepage_uri: Option<String>,
     source_code_uri: Option<String>,
     documentation_uri: Option<String>,
-    #[serde(default)]
-    licenses: Vec<String>,
-    authors: Option<String>,
-    #[serde(default)]
-    downloads: u64,
 }
 
 #[cfg(test)]
@@ -256,13 +232,9 @@ fn parse_gem_info(data: &[u8]) -> Result<GemInfo> {
     Ok(GemInfo {
         name: response.name.into(),
         info: response.info,
-        homepage_uri: response.homepage_uri,
         source_code_uri: response.source_code_uri,
         documentation_uri: response.documentation_uri,
         version: response.version.into(),
-        licenses: response.licenses,
-        authors: response.authors,
-        downloads: response.downloads,
     })
 }
 
@@ -272,7 +244,7 @@ impl deps_core::Version for BundlerVersion {
     }
 
     fn removal_status(&self) -> deps_core::RemovalStatus {
-        deps_core::RemovalStatus::from_yanked(self.yanked)
+        deps_core::RemovalStatus::from_yanked(false)
     }
 
     // RubyGems flags prereleases with dot notation (`7.1.0.beta1`, `7.1.0.rc1`), not the
@@ -370,8 +342,7 @@ impl deps_core::Registry for RubyGemsRegistry {
     // versions from the response entirely instead of flagging them with a
     // `yanked` key — confirmed live against rest-client's known-yanked
     // versions, which are absent from the JSON array but shown yanked on the
-    // HTML versions page. `VersionEntry.yanked` above is therefore
-    // permanently `false`, so the yanked-diagnostic path must be told this
+    // HTML versions page, so the yanked-diagnostic path must be told this
     // registry cannot answer rather than silently reporting "not yanked"
     // (#298).
     fn reports_yanked(&self) -> bool {
@@ -434,19 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_versions_response_with_yanked() {
-        let json = r#"[
-            {"number": "1.0.0", "prerelease": false, "yanked": true, "platform": "ruby"},
-            {"number": "0.9.0", "prerelease": false, "yanked": false, "platform": "ruby"}
-        ]"#;
-
-        let versions = parse_versions_response(json.as_bytes(), "test").unwrap();
-        assert_eq!(versions.len(), 2);
-        assert!(versions[0].yanked);
-        assert!(!versions[1].yanked);
-    }
-
-    #[test]
     fn test_parse_versions_response_with_created_at() {
         let json = r#"[
             {"number": "1.0.0", "prerelease": false, "yanked": false, "created_at": "2024-01-15T10:30:00Z", "platform": "ruby"}
@@ -488,12 +446,16 @@ mod tests {
     #[test]
     fn test_parse_versions_response_default_platform() {
         let json = r#"[
-            {"number": "1.0.0", "prerelease": false, "yanked": false}
+            {"number": "1.0.0", "platform": "java"},
+            {"number": "1.0.0", "created_at": "2024-01-15T10:30:00Z"}
         ]"#;
 
         let versions = parse_versions_response(json.as_bytes(), "test").unwrap();
         assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0].platform, "ruby");
+        assert!(
+            versions[0].published_at.is_some(),
+            "an entry without a platform is the ruby one and wins the dedup"
+        );
     }
 
     #[test]
@@ -514,7 +476,7 @@ mod tests {
     fn test_parse_versions_response_dedups_platform_duplicates() {
         let json = r#"[
             {"number": "1.19.4", "prerelease": false, "yanked": false, "platform": "x86_64-linux"},
-            {"number": "1.19.4", "prerelease": false, "yanked": false, "platform": "ruby"},
+            {"number": "1.19.4", "platform": "ruby", "created_at": "2024-01-15T10:30:00Z"},
             {"number": "1.19.4", "prerelease": false, "yanked": false, "platform": "x64-mingw32"},
             {"number": "1.19.3", "prerelease": false, "yanked": false, "platform": "java"}
         ]"#;
@@ -522,12 +484,11 @@ mod tests {
         let versions = parse_versions_response(json.as_bytes(), "nokogiri").unwrap();
         assert_eq!(versions.len(), 2);
         assert_eq!(versions[0].number, "1.19.4");
-        assert_eq!(
-            versions[0].platform, "ruby",
+        assert!(
+            versions[0].published_at.is_some(),
             "dedup should prefer the ruby platform entry"
         );
         assert_eq!(versions[1].number, "1.19.3");
-        assert_eq!(versions[1].platform, "java");
     }
 
     #[test]
@@ -552,7 +513,7 @@ mod tests {
             {"number": "1.0.0", "prerelease": false, "yanked": false, "platform": "x86_64-darwin"},
             {"number": "1.0.0", "prerelease": false, "yanked": false, "platform": "x64-mingw32"},
             {"number": "1.0.0", "prerelease": false, "yanked": false, "platform": "java"},
-            {"number": "1.0.0", "prerelease": false, "yanked": false, "platform": "ruby"}
+            {"number": "1.0.0", "platform": "ruby", "created_at": "2024-01-15T10:30:00Z"}
         ]"#;
 
         let versions = parse_versions_response(json.as_bytes(), "grpc").unwrap();
@@ -561,7 +522,7 @@ mod tests {
             1,
             "five platform entries for one version number must dedup to one distinct version"
         );
-        assert_eq!(versions[0].platform, "ruby");
+        assert!(versions[0].published_at.is_some());
     }
 
     #[test]
@@ -621,7 +582,6 @@ mod tests {
         assert_eq!(results[0].name, "rails");
         assert_eq!(results[0].info, Some("Ruby on Rails".to_string()));
         assert_eq!(results[0].version, "7.0.8");
-        assert_eq!(results[0].downloads, 500_000_000);
     }
 
     #[test]
@@ -634,7 +594,6 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "test");
         assert!(results[0].info.is_none());
-        assert_eq!(results[0].downloads, 0);
     }
 
     #[test]
@@ -677,10 +636,6 @@ mod tests {
         );
         assert_eq!(info.version, "7.0.8");
         assert_eq!(
-            info.homepage_uri,
-            Some("https://rubyonrails.org".to_string())
-        );
-        assert_eq!(
             info.source_code_uri,
             Some("https://github.com/rails/rails".to_string())
         );
@@ -688,9 +643,6 @@ mod tests {
             info.documentation_uri,
             Some("https://api.rubyonrails.org".to_string())
         );
-        assert_eq!(info.licenses, vec!["MIT"]);
-        assert_eq!(info.authors, Some("David Heinemeier Hansson".to_string()));
-        assert_eq!(info.downloads, 500_000_000);
     }
 
     #[test]
@@ -704,26 +656,8 @@ mod tests {
         assert_eq!(info.name, "minimal");
         assert_eq!(info.version, "0.1.0");
         assert!(info.info.is_none());
-        assert!(info.homepage_uri.is_none());
         assert!(info.source_code_uri.is_none());
         assert!(info.documentation_uri.is_none());
-        assert!(info.licenses.is_empty());
-        assert!(info.authors.is_none());
-        assert_eq!(info.downloads, 0);
-    }
-
-    #[test]
-    fn test_parse_gem_info_with_multiple_licenses() {
-        let json = r#"{
-            "name": "test",
-            "version": "1.0.0",
-            "licenses": ["MIT", "Apache-2.0", "BSD-3-Clause"]
-        }"#;
-
-        let info = parse_gem_info(json.as_bytes()).unwrap();
-        assert_eq!(info.licenses.len(), 3);
-        assert!(info.licenses.contains(&"MIT".to_string()));
-        assert!(info.licenses.contains(&"Apache-2.0".to_string()));
     }
 
     /// #349: `foo?callback=evil` must not inject a query string into the
@@ -788,13 +722,11 @@ mod tests {
         let version = BundlerVersion {
             number: "1.0.0".into(),
             prerelease: false,
-            yanked: true,
             published_at: None,
-            platform: "ruby".into(),
         };
 
         assert_eq!(version.version_string(), "1.0.0");
-        assert!(version.removal_status().blocks_resolution());
+        assert!(!version.removal_status().blocks_resolution());
         assert!(version.features().is_empty());
     }
 
@@ -807,9 +739,7 @@ mod tests {
         let prerelease = BundlerVersion {
             number: "7.1.0.beta1".into(),
             prerelease: true,
-            yanked: false,
             published_at: None,
-            platform: "ruby".into(),
         };
         assert!(
             prerelease.is_prerelease(),
@@ -819,9 +749,7 @@ mod tests {
         let stable = BundlerVersion {
             number: "7.1.0".into(),
             prerelease: false,
-            yanked: false,
             published_at: None,
-            platform: "ruby".into(),
         };
         assert!(!stable.is_prerelease());
     }
@@ -834,16 +762,12 @@ mod tests {
             Box::new(BundlerVersion {
                 number: "7.1.0.beta1".into(),
                 prerelease: true,
-                yanked: false,
                 published_at: None,
-                platform: "ruby".into(),
             }),
             Box::new(BundlerVersion {
                 number: "7.0.8".into(),
                 prerelease: false,
-                yanked: false,
                 published_at: None,
-                platform: "ruby".into(),
             }),
         ];
 
@@ -862,13 +786,9 @@ mod tests {
         let gem = GemInfo {
             name: "test".into(),
             info: Some("A test gem".into()),
-            homepage_uri: None,
             source_code_uri: Some("https://github.com/test/test".into()),
             documentation_uri: Some("https://docs.test.com".into()),
             version: "1.0.0".into(),
-            licenses: vec![],
-            authors: None,
-            downloads: 0,
         };
 
         assert_eq!(gem.name(), "test");
@@ -885,13 +805,9 @@ mod tests {
         let gem = GemInfo {
             name: "empty".into(),
             info: None,
-            homepage_uri: None,
             source_code_uri: None,
             documentation_uri: None,
             version: "0.1.0".into(),
-            licenses: vec![],
-            authors: None,
-            downloads: 0,
         };
 
         assert!(gem.description().is_none());
@@ -922,19 +838,15 @@ mod tests {
                 Box::new(BundlerVersion {
                     number: "2.0.0".into(),
                     prerelease: false,
-                    yanked: true,
                     published_at: None,
-                    platform: "ruby".into(),
                 }),
                 Box::new(BundlerVersion {
                     number: "1.0.0".into(),
                     prerelease: false,
-                    yanked: false,
                     published_at: None,
-                    platform: "ruby".into(),
                 }),
             ];
-            req: "*";
+            req: "~> 1.0";
             expected_index: 1;
         };
     }

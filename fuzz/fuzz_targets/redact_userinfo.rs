@@ -4,7 +4,7 @@
 //!
 //! Four invariants:
 //! (a) valid-UTF-8 input never panics `redact_userinfo`/`url_for_tracing` (guards every
-//!     `#[allow(clippy::string_slice)]` slice-bound reasoning in `net_policy.rs`) — non-UTF-8
+//!     `#[expect(clippy::string_slice, ..)]` slice-bound reasoning in `net_policy.rs`) — non-UTF-8
 //!     bytes are skipped (`str::from_utf8` guard), not exercised, so this invariant does not
 //!     cover raw non-UTF-8 input;
 //! (b) a credential that reaches the fallback scanner is never left unredacted, for templates

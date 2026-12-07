@@ -208,7 +208,10 @@ fn bench_registry_parsing(c: &mut Criterion) {
     use serde::Deserialize;
 
     #[derive(Deserialize)]
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "fields exist to give deserialization its real shape"
+    )]
     struct IndexEntry {
         name: String,
         vers: String,

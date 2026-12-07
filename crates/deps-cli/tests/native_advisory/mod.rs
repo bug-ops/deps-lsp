@@ -2,7 +2,6 @@
 //! OSV mock next to a registry reached through the public tier (#2053).
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(dead_code)]
 
 use serde_json::json;
 
@@ -101,3 +100,15 @@ pub(crate) async fn osv_with_advisory(
         .await;
     (osv, vec![batch, vuln])
 }
+
+// Test binaries each use a subset of these helpers; naming them all here keeps `dead_code` quiet without suppressing it.
+const _: () = {
+    let _ = DAY;
+    let _ = ADVISORY;
+    let _ = now_secs;
+    let _ = rfc3339;
+    let _ = osv_with_advisory;
+    let _ = |f: &AdvisoryFixture<'_>| {
+        std::hint::black_box((f.ecosystem, f.package, f.range_type, f.vulnerable, f.fixed));
+    };
+};

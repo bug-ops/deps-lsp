@@ -349,6 +349,8 @@ pub struct NpmRegistry {
     publish_flights: Arc<SingleFlight<String>>,
     /// This registry's share of [`FULL_PACKUMENT_DOWNLOADS`], acquired before it.
     download_slots: Arc<Semaphore>,
+    /// [`FULL_PACKUMENT_DOWNLOADS`], except in tests that assert on its permits.
+    process_slots: &'static Semaphore,
     /// Response limit of the full-packument download, on every tier.
     publish_times_limit: BodyLimit,
     /// Which transport [`Self::get_versions`]/[`Self::search`] fetch through (spec FR-008).
@@ -416,6 +418,7 @@ impl NpmRegistry {
             publish_times: Arc::new(DashMap::new()),
             publish_flights: Arc::default(),
             download_slots: Arc::new(Semaphore::new(PER_REGISTRY_DOWNLOADS)),
+            process_slots: &FULL_PACKUMENT_DOWNLOADS,
             publish_times_limit: FULL_PACKUMENT_MAX_BYTES,
             tier,
             alternates: Arc::new(DashMap::new()),
@@ -426,6 +429,13 @@ impl NpmRegistry {
     #[cfg(test)]
     const fn with_publish_times_limit(mut self, limit: BodyLimit) -> Self {
         self.publish_times_limit = limit;
+        self
+    }
+
+    /// Replaces the process-wide semaphore, which the other tests of this binary also use.
+    #[cfg(test)]
+    const fn with_process_slots(mut self, slots: &'static Semaphore) -> Self {
+        self.process_slots = slots;
         self
     }
 
@@ -676,7 +686,7 @@ impl NpmRegistry {
         let Ok(_slot) = self.download_slots.acquire().await else {
             return;
         };
-        let Ok(_permit) = FULL_PACKUMENT_DOWNLOADS.acquire().await else {
+        let Ok(_permit) = self.process_slots.acquire().await else {
             return;
         };
         let times = self.fetch_publish_times(&name, all_versions).await;
@@ -3496,12 +3506,20 @@ mod tests {
         (base, observed)
     }
 
+    /// A stand-in for [`FULL_PACKUMENT_DOWNLOADS`] that no other test holds permits of.
+    fn own_process_slots() -> &'static Semaphore {
+        Box::leak(Box::new(Semaphore::new(MAX_FULL_PACKUMENT_DOWNLOADS)))
+    }
+
     #[tokio::test]
     async fn test_full_packument_downloads_are_bounded_across_registries_and_all_land() {
         let (base, peak) = counting_packument_server();
         let cache = Arc::new(HttpCache::new());
-        let registries = [(); 2]
-            .map(|()| NpmRegistry::with_public_base_for_test(Arc::clone(&cache), base.clone()));
+        let slots = own_process_slots();
+        let registries = [(); 2].map(|()| {
+            NpmRegistry::with_public_base_for_test(Arc::clone(&cache), base.clone())
+                .with_process_slots(slots)
+        });
         let listed = vec!["1.0.0".to_string()];
         let wait = PublishTimeWait::Until(tokio::time::Instant::now() + Duration::from_secs(30));
 
@@ -3589,8 +3607,10 @@ mod tests {
     async fn test_a_hanging_registry_does_not_starve_another_one() {
         let cache = Arc::new(HttpCache::new());
         let base = stalling_packument_server(Duration::from_secs(60));
-        let hanging = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), base.clone());
-        let public = NpmRegistry::with_public_base_for_test(cache, base);
+        let slots = own_process_slots();
+        let hanging = NpmRegistry::with_public_base_for_test(Arc::clone(&cache), base.clone())
+            .with_process_slots(slots);
+        let public = NpmRegistry::with_public_base_for_test(cache, base).with_process_slots(slots);
 
         abandon_stuck_downloads(&hanging).await;
 
@@ -3607,7 +3627,8 @@ mod tests {
         let registry = NpmRegistry::with_public_base_for_test(
             Arc::new(HttpCache::new()),
             stalling_packument_server(Duration::from_millis(1_500)),
-        );
+        )
+        .with_process_slots(own_process_slots());
 
         abandon_stuck_downloads(&registry).await;
 

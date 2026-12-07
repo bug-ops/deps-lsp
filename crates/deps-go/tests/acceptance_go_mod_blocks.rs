@@ -9,7 +9,7 @@ use deps_go::{GoDependency, parse_go_mod};
 fn parse(body: &str) -> Vec<GoDependency> {
     let uri = url::Url::parse("file:///project/go.mod").expect("uri");
     let content = format!("module m\n\ngo 1.22\n\nrequire example.com/lib v1.0.0\n\n{body}");
-    parse_go_mod(&content, &uri).expect("parse").dependencies
+    parse_go_mod(&content, &uri).dependencies
 }
 
 fn shape(dependencies: &[GoDependency]) -> Vec<String> {

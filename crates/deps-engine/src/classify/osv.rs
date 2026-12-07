@@ -3154,7 +3154,7 @@ mod tests {
             let uri = url::Url::parse("file:///project/go.mod").unwrap();
             let content = "module m\n\nexclude github.com/gin-gonic/gin v1.6.0\n";
             let document = stub_document_with(
-                deps_go::parse_go_mod(content, &uri).unwrap(),
+                deps_go::parse_go_mod(content, &uri),
                 deps_go::GoFormatter,
                 EcosystemId::Go,
             );

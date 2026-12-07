@@ -198,7 +198,6 @@ fn normalize_and_separators(requirement: &str) -> Cow<'_, str> {
 /// precedent.
 // `start`/`i` come from `char_indices()`, and every split point sits immediately before/after
 // a single-byte ASCII `|`, always a char boundary.
-#[allow(clippy::string_slice)]
 pub(crate) fn split_or_branches(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -206,6 +205,10 @@ pub(crate) fn split_or_branches(s: &str) -> Vec<&str> {
     for (i, c) in s.char_indices() {
         if c == '|' {
             if !in_run {
+                #[expect(
+                    clippy::string_slice,
+                    reason = "`start` and `i` come from `char_indices`, or are 0 or `len`"
+                )]
                 parts.push(&s[start..i]);
                 in_run = true;
             }
@@ -214,6 +217,10 @@ pub(crate) fn split_or_branches(s: &str) -> Vec<&str> {
             in_run = false;
         }
     }
+    #[expect(
+        clippy::string_slice,
+        reason = "`start` and `i` come from `char_indices`, or are 0 or `len`"
+    )]
     parts.push(&s[if in_run { s.len() } else { start }..]);
     parts
 }
@@ -384,7 +391,7 @@ fn hyphen_range_edges(normalized: &str) -> Option<HyphenRangeMatch<'_>> {
 /// Only leaf evaluation and the AND-group's fold differ between the two callers — see
 /// [`RequirementLeaf`].
 fn walk_requirement<L: RequirementLeaf>(leaf: &L, version: &str, requirement: &str) -> bool {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let version = strip_bound_v(version);
     let Some(requirement) = strip_branch_affixes(requirement) else {
         return leaf.on_wildcard();
     };
@@ -500,15 +507,14 @@ impl RequirementLeaf for AdmitLeaf {
 
     // `version.starts_with(prefix)` short-circuits before `prefix.len()` is used as a slice
     // bound, so it is always a char boundary.
-    #[allow(clippy::string_slice)]
     fn eval_leaf(&self, version: &str, requirement: &str) -> bool {
         if let Some(req) = requirement.strip_prefix('^') {
-            let req = req.strip_prefix(['v', 'V']).unwrap_or(req);
+            let req = strip_bound_v(req);
             return satisfies_caret(version, req);
         }
 
         if let Some(req) = requirement.strip_prefix('~') {
-            let req = req.strip_prefix(['v', 'V']).unwrap_or(req);
+            let req = strip_bound_v(req);
             return satisfies_tilde_composer(version, req);
         }
 
@@ -529,7 +535,12 @@ impl RequirementLeaf for AdmitLeaf {
 
         if requirement.ends_with(".*") {
             let prefix = requirement.trim_end_matches(".*");
-            return version.starts_with(prefix) && version[prefix.len()..].starts_with('.');
+            #[expect(
+                clippy::string_slice,
+                reason = "`prefix.len()` is a boundary once `starts_with(prefix)` holds"
+            )]
+            let matched = version.starts_with(prefix) && version[prefix.len()..].starts_with('.');
+            return matched;
         }
 
         let req_parts: Vec<&str> = requirement.split('.').collect();
@@ -843,7 +854,7 @@ fn or_gap_branches(requirement: &str) -> Option<Vec<VersionRange<String>>> {
 /// un-stripped here (e.g. `v1.5.0`, common for `symfony/*`) would silently defeat every gap
 /// comparison.
 fn or_gap_excludes_version(branches: &[VersionRange<String>], version: &str) -> bool {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let version = strip_bound_v(version);
     let cmp = |a: &str, b: &String| compare_versions(a, b);
     deps_core::interval::union_gap_excludes(
         branches,
@@ -1320,7 +1331,12 @@ fn qualifier_stability(word: &str) -> StabilityFloor {
 ///
 /// [`effective_minimum_stability`]: crate::registry::effective_minimum_stability
 pub(crate) fn composer_version_stability(version: &str) -> StabilityFloor {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let version = strip_bound_v(version);
+    // Branch versions (`dev-main`, `1.x-dev`) are dev whatever their numeric core looks like.
+    let lower = version.to_ascii_lowercase();
+    if lower.starts_with("dev-") || lower.ends_with("-dev") {
+        return StabilityFloor::Dev;
+    }
     let (_, suffix) = split_composer_core_and_suffix(version);
     suffix.map_or(StabilityFloor::Stable, |s| parse_composer_qualifier(s).rank)
 }
@@ -1347,13 +1363,20 @@ pub(crate) fn composer_version_stability(version: &str) -> StabilityFloor {
 /// [`effective_minimum_stability`]: crate::registry::effective_minimum_stability
 // `at_idx` comes from `rfind('@')`, an ASCII byte, so both slice bounds are always char
 // boundaries.
-#[allow(clippy::string_slice)]
 pub(crate) fn strip_stability_flag(requirement: &str) -> (&str, Option<StabilityFloor>) {
     let Some(at_idx) = requirement.rfind('@') else {
         return (requirement, None);
     };
+    #[expect(
+        clippy::string_slice,
+        reason = "`at_idx` is the offset of the ASCII `@`"
+    )]
     let flag = &requirement[at_idx + 1..];
     match flag.parse::<StabilityFloor>() {
+        #[expect(
+            clippy::string_slice,
+            reason = "`at_idx` is the offset of the ASCII `@`"
+        )]
         Ok(floor) => (&requirement[..at_idx], Some(floor)),
         Err(_) => (requirement, None),
     }
@@ -1389,13 +1412,20 @@ fn parse_composer_qualifier(suffix: &str) -> ComposerQualifier {
 /// discarded first.
 // `split_at` comes from `find` of an ASCII predicate (non-digit, non-`.`) or `.len()`, so
 // it is always a char boundary.
-#[allow(clippy::string_slice)]
 fn split_composer_core_and_suffix(version: &str) -> (&str, Option<&str>) {
     let without_build = version.split('+').next().unwrap_or(version);
     let split_at = without_build
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(without_build.len());
+    #[expect(
+        clippy::string_slice,
+        reason = "`split_at` is a `find` result or `len`"
+    )]
     let core = &without_build[..split_at];
+    #[expect(
+        clippy::string_slice,
+        reason = "`split_at` is a `find` result or `len`"
+    )]
     let rest = without_build[split_at..].trim_start_matches(['-', '_', '.']);
     if rest.is_empty() {
         (core, None)

@@ -725,6 +725,34 @@ pub enum UnplannableReason {
     MultipleConstraints,
 }
 
+impl UnplannableReason {
+    /// Whether this reason is reported instead of a release-age hold on the same row.
+    ///
+    /// True for a declaration that must be edited by hand whatever the target, since naming the
+    /// hold would suggest that waiting fixes it. A [`Self::NonLiteralSpan`] row keeps the hold.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::edit::UnplannableReason;
+    ///
+    /// assert!(UnplannableReason::EntityEncodedLiteral.outranks_release_age_hold());
+    /// assert!(!UnplannableReason::NonLiteralSpan.outranks_release_age_hold());
+    /// ```
+    #[must_use]
+    pub const fn outranks_release_age_hold(self) -> bool {
+        match self {
+            Self::EntityEncodedLiteral | Self::AliasedSpecifier => true,
+            Self::UnsafeLatestVersion
+            | Self::NonLiteralSpan
+            | Self::NoOpRewrite
+            | Self::LatestFlaggedByOsv
+            | Self::LatestUnverified
+            | Self::MultipleConstraints => false,
+        }
+    }
+}
+
 /// Which release-age window keeps a `latest` from being written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CooldownHold {
@@ -805,7 +833,8 @@ pub enum UpdateCandidate {
         /// The in-use version, as for [`PlannedUpdate::current`]; the constraint's own
         /// requirement ([`PlannedCurrent::Declared`]) when none resolves.
         current: PlannedCurrent,
-        /// The safe, verified `latest`.
+        /// The safe, verified `latest`, or, while a release-age window holds it, the newest
+        /// eligible version the diagnostic names instead.
         target: ConcreteVersion,
     },
     /// The dependency is `Outdated` but no edit could be safely produced — callers that
@@ -820,10 +849,10 @@ pub enum UpdateCandidate {
         name_range: crate::position::Range,
         /// Why no edit could be planned.
         reason: UnplannableReason,
-        /// What is known of the in-use version: the decoded one for
+        /// What is known of the in-use version: the parsed requirement
+        /// ([`PlannedCurrent::Declared`]) for [`UnplannableReason::NonLiteralSpan`],
         /// [`UnplannableReason::EntityEncodedLiteral`] and [`UnplannableReason::AliasedSpecifier`],
-        /// otherwise
-        /// [`PlannedCurrent::Unresolved`].
+        /// otherwise [`PlannedCurrent::Unresolved`].
         current: PlannedCurrent,
     },
 }
@@ -1170,13 +1199,44 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 PlannedCurrent::Unresolved => PlannedCurrent::Declared(version_req.clone()),
                 known @ (PlannedCurrent::Resolved(_) | PlannedCurrent::Declared(_)) => known,
             };
+            let target = self.reported_target(dep, &key, &versions, cached);
             return Some(UpdateCandidate::ReportOnly {
                 reason,
                 current,
-                target: latest.clone(),
+                target,
                 name_range,
                 key,
             });
+        }
+
+        // Intentionally not calling `dependency_version_range_is_literal` (#919) —
+        // empty-requirement semantics differ (edit: nothing to update; completion: everything
+        // to offer).
+        let slice = slice_for_range(self.content, &self.line_offsets, version_range);
+        let literal_target = dep
+            .version_literal()
+            .unwrap_or_else(|| version_req.as_str());
+        let span_defect = (!literal_span_matches(slice, literal_target)).then(|| {
+            if is_entity_encoded_literal(slice, literal_target) {
+                UnplannableReason::EntityEncodedLiteral
+            } else if dep.indirect_version() == Some(crate::IndirectVersion::Alias) {
+                UnplannableReason::AliasedSpecifier
+            } else {
+                UnplannableReason::NonLiteralSpan
+            }
+        });
+        let unwritable_span = |key, reason| {
+            Some(UpdateCandidate::Unplannable {
+                key,
+                name_range,
+                reason,
+                current: PlannedCurrent::Declared(version_req.clone()),
+            })
+        };
+        if let Some(reason) = span_defect
+            && reason.outranks_release_age_hold()
+        {
+            return unwritable_span(key, reason);
         }
 
         // A held `latest` is reported, never written.
@@ -1190,31 +1250,8 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             });
         }
 
-        // Intentionally not calling `dependency_version_range_is_literal` (#919) —
-        // empty-requirement semantics differ (edit: nothing to update; completion: everything
-        // to offer).
-        let slice = slice_for_range(self.content, &self.line_offsets, version_range);
-        let literal_target = dep
-            .version_literal()
-            .unwrap_or_else(|| version_req.as_str());
-        if !literal_span_matches(slice, literal_target) {
-            if is_entity_encoded_literal(slice, literal_target) {
-                return Some(UpdateCandidate::Unplannable {
-                    key,
-                    name_range,
-                    reason: UnplannableReason::EntityEncodedLiteral,
-                    current: PlannedCurrent::Declared(version_req.clone()),
-                });
-            }
-            if dep.indirect_version() == Some(crate::IndirectVersion::Alias) {
-                return Some(UpdateCandidate::Unplannable {
-                    key,
-                    name_range,
-                    reason: UnplannableReason::AliasedSpecifier,
-                    current: PlannedCurrent::Declared(version_req.clone()),
-                });
-            }
-            return unplannable(key, UnplannableReason::NonLiteralSpan);
+        if let Some(reason) = span_defect {
+            return unwritable_span(key, reason);
         }
 
         // Unreachable after the gate above; fails closed rather than unwrapping.
@@ -1235,6 +1272,40 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 new_text,
             },
         }))
+    }
+
+    /// The version a never-written row names: `latest`, unless a release-age window holds it
+    /// and the diagnostic names an eligible version instead.
+    fn reported_target(
+        &self,
+        dep: &F::Dep,
+        key: &PackageKey,
+        versions: &VersionData<'_>,
+        cached: &PackageVersions,
+    ) -> ConcreteVersion {
+        use crate::lsp_helpers::{CooldownDisposition, HeldOutcome, judge_held_latest};
+
+        let newest = match disposition_of(dep, key, versions, self.freshness) {
+            Some(
+                CooldownDisposition::Blocked { newest, .. }
+                | CooldownDisposition::NativeHeld { newest, .. },
+            ) => newest,
+            Some(CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared) | None => {
+                return cached.latest.clone();
+            }
+        };
+        match judge_held_latest(
+            dep,
+            key,
+            versions,
+            self.formatter,
+            self.vuln_keys.as_ref(),
+            cached,
+            newest,
+        ) {
+            HeldOutcome::Name { version, .. } => version.clone(),
+            HeldOutcome::Silent | HeldOutcome::ReportLatest => cached.latest.clone(),
+        }
     }
 
     /// The update writing `dep`'s newest eligible version while its `latest` is not written,
@@ -2924,6 +2995,64 @@ mod tests {
             assert!(
                 planned_updates(&pr, content, versions).is_empty(),
                 "an unplannable candidate must never reach the writable subset"
+            );
+        }
+
+        /// #2375: a declaration that must be edited by hand is reported as such even while its
+        /// `latest` is inside the cooldown window.
+        #[test]
+        fn test_entity_encoded_literal_outranks_the_cooldown_hold() {
+            let content = "serde = \"1&#46;0\"\n";
+            let pr = parse_result(vec![dep("serde", "1.0", range(0, 9, 0, 16))]);
+            let cached = HashMap::from([(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("2.0.0").with_published_at(crate::PublishTime::now()),
+            )]);
+            let resolved: HashMap<NormalizedName, ConcreteVersion> = HashMap::new();
+
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                VersionData::new(&cached, &resolved),
+                crate::FreshnessSettings::default(),
+                &MOCK_FORMATTER,
+            );
+
+            assert_matches!(
+                candidates.as_slice(),
+                [UpdateCandidate::Unplannable {
+                    reason: UnplannableReason::EntityEncodedLiteral,
+                    ..
+                }]
+            );
+        }
+
+        /// #2388: a property reference still shows which version the row is on.
+        #[test]
+        fn test_non_literal_span_reports_the_parsed_requirement_as_current() {
+            let content = "junit = \"${v}\"\n";
+            let pr = parse_result(vec![dep("junit", "4.12", range(0, 9, 0, 13))]);
+            let cached = HashMap::from([(
+                NormalizedName::for_test("junit"),
+                PackageVersions::latest_only("5.0"),
+            )]);
+            let resolved: HashMap<NormalizedName, ConcreteVersion> = HashMap::new();
+
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                VersionData::new(&cached, &resolved),
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+            );
+
+            assert_matches!(
+                candidates.as_slice(),
+                [UpdateCandidate::Unplannable {
+                    reason: UnplannableReason::NonLiteralSpan,
+                    current: PlannedCurrent::Declared(req),
+                    ..
+                }] if req.as_str() == "4.12"
             );
         }
 

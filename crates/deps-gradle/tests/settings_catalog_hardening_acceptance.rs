@@ -43,7 +43,6 @@ fn bump_mtime(path: &Path, secs: u64) {
 
 #[test]
 fn absolute_declaration_is_rejected_even_when_its_relative_form_names_the_candidate() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     write(
         &root,
@@ -57,7 +56,6 @@ fn absolute_declaration_is_rejected_even_when_its_relative_form_names_the_candid
 
 #[test]
 fn interpolated_declaration_is_rejected_even_when_the_candidate_is_named_literally() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     write(&root, "settings.gradle.kts", &declaring("$x/deps.toml"));
     let candidate = write(&root, "$x/deps.toml", "[libraries]\n");
@@ -67,7 +65,6 @@ fn interpolated_declaration_is_rejected_even_when_the_candidate_is_named_literal
 
 #[test]
 fn empty_declaration_claims_nothing() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     write(&root, "settings.gradle.kts", &declaring(""));
     let candidate = write(&root, "gradle/deps.toml", "[libraries]\n");
@@ -77,7 +74,6 @@ fn empty_declaration_claims_nothing() {
 
 #[test]
 fn claim_matches_an_uppercase_toml_extension() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     write(&root, "settings.gradle.kts", &declaring("gradle/Deps.TOML"));
     let candidate = write(&root, "gradle/Deps.TOML", "[libraries]\n");
@@ -99,7 +95,6 @@ fn parse_gradle_treats_an_uppercase_toml_uri_as_a_catalog() {
 
 #[test]
 fn claim_honours_either_settings_file_in_the_same_directory() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     write(&root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
     write(&root, "settings.gradle", &declaring("gradle/deps.toml"));
@@ -110,7 +105,6 @@ fn claim_honours_either_settings_file_in_the_same_directory() {
 
 #[test]
 fn settings_edited_after_the_first_probe_is_picked_up() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     let settings = write(&root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
     let candidate = write(&root, "gradle/deps.toml", "[libraries]\n");
@@ -138,7 +132,6 @@ fn settings_edited_after_the_first_probe_is_picked_up() {
 
 #[test]
 fn deleting_the_settings_file_stops_the_claim() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let (_dir, root) = root();
     let settings = write(&root, "settings.gradle.kts", &declaring("gradle/deps.toml"));
     let candidate = write(&root, "gradle/deps.toml", "[libraries]\n");

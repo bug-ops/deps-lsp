@@ -233,7 +233,7 @@ async fn go_batch_matches_the_single_guard_for_a_module_required_twice() {
     );
     let dir = tempfile::tempdir().unwrap();
     let uri = Url::from_file_path(dir.path().join("go.mod")).unwrap();
-    let parsed = parse_go_mod_with_context(content, &uri, &ctx).unwrap();
+    let parsed = parse_go_mod_with_context(content, &uri, &ctx);
     let ecosystem: Arc<dyn Ecosystem> =
         Arc::new(GoEcosystem::new(Arc::new(deps_core::HttpCache::new())));
 

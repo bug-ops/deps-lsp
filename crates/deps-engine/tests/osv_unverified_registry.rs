@@ -86,7 +86,7 @@ fn go_verdicts(env: &MapEnv, go_mod: &str) -> HashMap<String, Verdict> {
     );
     let dir = tempfile::tempdir().unwrap();
     let uri = Url::from_file_path(dir.path().join("go.mod")).unwrap();
-    let result = parse_go_mod_with_context(go_mod, &uri, &ctx).unwrap();
+    let result = parse_go_mod_with_context(go_mod, &uri, &ctx);
     verdicts(result, GoFormatter, EcosystemId::Go)
 }
 

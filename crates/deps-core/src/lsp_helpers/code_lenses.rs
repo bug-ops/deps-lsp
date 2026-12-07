@@ -578,6 +578,37 @@ mod tests {
             assert_eq!(target.as_str(), "8.4.1");
         }
 
+        /// #2375: a never-written row names the same eligible version the diagnostic does.
+        #[test]
+        fn a_held_latest_reports_the_eligible_version_on_a_report_only_row() {
+            use crate::edit::{UpdateCandidate, collect_update_candidates};
+
+            let content = "vite = \"^3.0.0\"\n";
+            let pr = parse_result(vec![peer_dep("vite", "^3.0.0", range(0, 8, 0, 14))]);
+            let versions = PackageVersions::new(
+                "8.4.1".into(),
+                std::sync::Arc::from(vec!["8.4.1".into(), "8.4.0".into(), "3.0.0".into()]),
+            )
+            .with_published_at(crate::PublishTime::now())
+            .with_cooldown_fallback(crate::lsp_helpers::CooldownFallback::new(
+                "8.4.0".into(),
+                crate::PublishTime::from_unix_secs(1_000),
+            ));
+            let cached = HashMap::from([(NormalizedName::for_test("vite"), versions)]);
+            let resolved = HashMap::from([(NormalizedName::for_test("vite"), "3.0.0".into())]);
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                VersionData::new(&cached, &resolved).with_ecosystem(crate::EcosystemId::Cargo),
+                crate::FreshnessSettings::default(),
+                &MOCK_FORMATTER.for_dependency(),
+            );
+            let [UpdateCandidate::ReportOnly { target, .. }] = candidates.as_slice() else {
+                panic!("expected one report-only candidate, got {candidates:?}");
+            };
+            assert_eq!(target.as_str(), "8.4.0");
+        }
+
         #[test]
         fn a_scoped_edit_set_is_a_subset_of_the_unscoped_one() {
             use crate::edit::UpdateScope;

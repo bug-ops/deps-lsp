@@ -104,7 +104,6 @@ async fn run_pypi_check(
 
 #[tokio::test]
 async fn quarantined_empty_versions_fails_default_check_and_emits_error_not_deprecated() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let body = r#"{
   "meta": {"api-version": "1.4"},
   "name": "evil-pkg",
@@ -185,7 +184,6 @@ async fn quarantined_empty_versions_fails_default_check_and_emits_error_not_depr
 
 #[tokio::test]
 async fn quarantined_with_versions_is_orthogonal_to_outdated_and_unknown_status_is_ignored() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let both_body = r#"{
   "meta": {"api-version": "1.4"},
   "name": "evil-pkg",

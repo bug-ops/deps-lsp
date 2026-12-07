@@ -9,7 +9,6 @@
 //! which also declares the `regen_child` test calling [`regen_child_main`].
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(dead_code, clippy::panic)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -314,3 +313,16 @@ pub(crate) fn env(name: &str) -> String {
 pub(crate) fn exists(path: &Path) -> bool {
     path.exists()
 }
+
+// Test binaries each use a subset of these helpers; naming them all here keeps `dead_code` quiet without suppressing it.
+const _: () = {
+    let _ = lockfile_json_of;
+    let _ = run;
+    let _ = regen_child_main;
+    let _ = exists;
+    let _ = Ran::read;
+    let _ = Ran::calls_of;
+    let _ = |r: &Ran| {
+        std::hint::black_box((&r.root, &r.outcome, &r.lockfile_json, &r.calls));
+    };
+};

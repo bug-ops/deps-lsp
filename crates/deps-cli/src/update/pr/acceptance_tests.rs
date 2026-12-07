@@ -10,7 +10,6 @@
 //! process-per-test isolation (the project's runner).
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::assert_matches;
 use std::collections::HashSet;

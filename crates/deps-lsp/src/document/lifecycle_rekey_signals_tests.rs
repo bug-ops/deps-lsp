@@ -160,48 +160,42 @@ fn assert_every_channel_holds_django(state: &ServerState, uri: &Uri) {
     assert!(signals.candidate_status.contains_key(&vuln_key("django")));
 }
 
-#[test]
-fn deleting_one_spelling_keeps_every_channel_of_the_survivor() {
-    deps_core::test_util::block_on_guarded(async {
-        let (state, uri, ecosystem) =
-            open_fully_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
+#[tokio::test]
+async fn deleting_one_spelling_keeps_every_channel_of_the_survivor() {
+    let (state, uri, ecosystem) =
+        open_fully_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
 
-        let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
+    let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
 
-        assert!(diff.removed.is_empty(), "the package is still declared");
-        assert_every_channel_holds_django(&state, &uri);
-    });
+    assert!(diff.removed.is_empty(), "the package is still declared");
+    assert_every_channel_holds_django(&state, &uri);
 }
 
-#[test]
-fn renaming_the_spelling_keeps_every_channel() {
-    deps_core::test_util::block_on_guarded(async {
-        let (state, uri, ecosystem) = open_fully_seeded(&manifest(&[("Django", "==4.1")])).await;
+#[tokio::test]
+async fn renaming_the_spelling_keeps_every_channel() {
+    let (state, uri, ecosystem) = open_fully_seeded(&manifest(&[("Django", "==4.1")])).await;
 
-        let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
+    let diff = edit(&state, &uri, &ecosystem, &manifest(&[("django", "==4.1")])).await;
 
-        assert!(diff.removed.is_empty() && diff.version_changed.is_empty());
-        assert_every_channel_holds_django(&state, &uri);
-    });
+    assert!(diff.removed.is_empty() && diff.version_changed.is_empty());
+    assert_every_channel_holds_django(&state, &uri);
 }
 
-#[test]
-fn removing_every_spelling_empties_every_channel() {
-    deps_core::test_util::block_on_guarded(async {
-        let (state, uri, ecosystem) =
-            open_fully_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
+#[tokio::test]
+async fn removing_every_spelling_empties_every_channel() {
+    let (state, uri, ecosystem) =
+        open_fully_seeded(&manifest(&[("Django", "==4.0"), ("django", "==4.1")])).await;
 
-        let diff = edit(&state, &uri, &ecosystem, &manifest(&[])).await;
+    let diff = edit(&state, &uri, &ecosystem, &manifest(&[])).await;
 
-        assert_eq!(diff.removed.as_slice(), [django()]);
-        let signals = &state.get_document(&uri).unwrap().signals;
-        assert!(signals.cached_versions.is_empty());
-        assert!(signals.resolved_versions.is_empty());
-        assert!(signals.licenses.is_empty());
-        assert!(signals.typosquats.is_empty());
-        assert!(signals.gossip_findings.is_empty());
-        assert!(signals.vulnerabilities.is_empty());
-        assert!(signals.latest_status.is_empty());
-        assert!(signals.candidate_status.is_empty());
-    });
+    assert_eq!(diff.removed.as_slice(), [django()]);
+    let signals = &state.get_document(&uri).unwrap().signals;
+    assert!(signals.cached_versions.is_empty());
+    assert!(signals.resolved_versions.is_empty());
+    assert!(signals.licenses.is_empty());
+    assert!(signals.typosquats.is_empty());
+    assert!(signals.gossip_findings.is_empty());
+    assert!(signals.vulnerabilities.is_empty());
+    assert!(signals.latest_status.is_empty());
+    assert!(signals.candidate_status.is_empty());
 }

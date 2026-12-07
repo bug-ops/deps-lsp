@@ -70,7 +70,11 @@ impl MavenEcosystem {
             return rejected;
         }
 
-        let results = match self.registry.search(prefix, 20).await {
+        let results = match self
+            .registry
+            .search(prefix, deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
@@ -83,29 +87,6 @@ impl MavenEcosystem {
         };
 
         build_deduped_field_completions(&results, field, replace_range, prefix)
-    }
-
-    // Trait-completeness path for `complete_version` (unreachable from the real `Version`-arm
-    // dispatch below, which calls `complete_versions_generic_from` directly with `dep.source()`).
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_versions(
-        &self,
-        package_name: &deps_core::PackageName,
-        prefix: &str,
-        freshness: deps_core::FreshnessSettings,
-    ) -> Vec<CompletionItem> {
-        deps_core::completion::complete_versions_generic_from(
-            self.ecosystem_id(),
-            self.registry.as_ref(),
-            &self.formatter,
-            package_name,
-            &deps_core::parser::DependencySource::Registry,
-            prefix,
-            VERSION_OPERATOR_CHARS,
-            freshness,
-            &deps_core::SelectionContext::none(),
-        )
-        .await
     }
 
     /// Detects Maven XML completion context at the given position.
@@ -130,7 +111,6 @@ impl MavenEcosystem {
     // `col_idx` comes from `utf16_to_byte_offset` (char_indices-based); tag offsets come from
     // `rfind`/`find` of ASCII `<tag>`/`</` tokens. Every slice bound is always a char boundary.
     #[cfg(feature = "lsp-responses")]
-    #[allow(clippy::string_slice)]
     fn detect_xml_context<'a>(
         content: &'a str,
         position: Position,
@@ -145,6 +125,10 @@ impl MavenEcosystem {
         let col_idx = deps_core::completion::utf16_to_byte_offset(line, position.character)
             .unwrap_or(line.len());
 
+        #[expect(
+            clippy::string_slice,
+            reason = "`utf16_to_byte_offset` returns a char boundary, else `line.len()`"
+        )]
         let before_cursor = &line[..col_idx];
 
         // Self-closing `<version/>` has no cursor-insert position that lands inside the
@@ -188,9 +172,11 @@ impl MavenEcosystem {
                     character: deps_core::completion::byte_to_utf16_offset(line, tag_end),
                 },
             };
+            #[expect(clippy::string_slice, reason = "both bounds border ASCII tag bytes")]
+            let tag = &line[tag_start..tag_end];
             return (
                 MavenXmlContext::SelfClosingVersion { tag_span },
-                &line[tag_start..tag_end],
+                tag,
                 tag_span,
             );
         }
@@ -203,6 +189,10 @@ impl MavenEcosystem {
             let open = format!("<{tag}>");
             if let Some(start) = before_cursor.rfind(&open) {
                 let value_start = start + open.len();
+                #[expect(
+                    clippy::string_slice,
+                    reason = "bounds are ASCII tag offsets or the cursor from `utf16_to_byte_offset`"
+                )]
                 let between = &before_cursor[value_start..];
                 if !between.contains("</") {
                     // Check if cursor is on a dependency line (use parse_result for context)
@@ -236,7 +226,15 @@ impl MavenEcosystem {
                         continue;
                     }
 
+                    #[expect(
+                        clippy::string_slice,
+                        reason = "bounds are ASCII tag offsets or the cursor from `utf16_to_byte_offset`"
+                    )]
                     let value = &line[value_start..col_idx];
+                    #[expect(
+                        clippy::string_slice,
+                        reason = "bounds are ASCII tag offsets or the cursor from `utf16_to_byte_offset`"
+                    )]
                     let value_end = line[value_start..]
                         .find("</")
                         .map_or(col_idx, |rel| value_start + rel)
@@ -487,23 +485,6 @@ impl TypedEcosystem for MavenEcosystem {
                 }
             };
             Completions::from(items).with_origin(origin)
-        })
-    }
-
-    /// Required by [`TypedEcosystem`]; called only from this crate's own
-    /// [`Self::completions`] override (Maven does not use the shared default
-    /// dispatch — see that method's doc), for the `"version"` XML context.
-    #[cfg(feature = "lsp-responses")]
-    fn complete_version<'a>(
-        &'a self,
-        request: deps_core::completion::CompletionRequest<'a, MavenParseResult>,
-        package_name: deps_core::PackageName,
-        prefix: String,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move {
-            self.complete_versions(&package_name, &prefix, request.freshness)
-                .await
-                .into()
         })
     }
 }
@@ -2211,7 +2192,7 @@ mod tests {
             );
         }
 
-        // `complete_versions` has no offline guard for an already-well-formed package name, so
+        // `complete_versions_generic_from` has no offline guard for an already-well-formed package name, so
         // the "happy path" needs live Maven Central access, mirroring this codebase's existing
         // convention for such tests (e.g. `deps_maven::registry::tests`'s own `#[ignore]`d
         // network tests).
@@ -2235,7 +2216,18 @@ mod tests {
             let position: Position = dep.version_range().unwrap().start.into();
             let freshness = deps_core::FreshnessSettings::default();
 
-            let direct = eco.complete_versions(dep.name(), "", freshness).await;
+            let direct = deps_core::completion::complete_versions_generic_from(
+                eco.ecosystem_id(),
+                eco.registry.as_ref(),
+                &eco.formatter,
+                dep.name(),
+                &deps_core::parser::DependencySource::Registry,
+                "",
+                VERSION_OPERATOR_CHARS,
+                freshness,
+                &deps_core::SelectionContext::none(),
+            )
+            .await;
             let via_dispatch = eco
                 .completions(ParsedView::new(&parse_result), position, xml, freshness)
                 .await;

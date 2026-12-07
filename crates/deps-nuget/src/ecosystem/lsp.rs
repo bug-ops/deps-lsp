@@ -28,14 +28,18 @@ pub(super) const VERSION_OPERATOR_CHARS: &[char] = &['[', '('];
 /// pass through unchanged.
 // `tick` comes from `find('`')`, an ASCII byte, so both slice bounds are always char
 // boundaries.
-#[allow(clippy::string_slice)]
 pub(super) fn annotate_unlisted_versions(markdown: &str, unlisted: &HashSet<String>) -> String {
     let mut out = String::with_capacity(markdown.len() + unlisted.len() * 14);
     for line in markdown.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         let matched = body.strip_prefix("- `").and_then(|rest| {
             let tick = rest.find('`')?;
-            Some((&rest[..tick], &rest[tick + 1..]))
+            #[expect(
+                clippy::string_slice,
+                reason = "`tick` is the offset of an ASCII backtick"
+            )]
+            let parts = (&rest[..tick], &rest[tick + 1..]);
+            Some(parts)
         });
         match matched {
             Some((version, rest)) if unlisted.contains(version) => {

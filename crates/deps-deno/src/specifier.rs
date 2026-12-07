@@ -176,7 +176,6 @@ pub struct ParsedSpecifier {
 // Every slice bound (`name_range`, `name_end_in_rest`, `ver_end_rel`) comes from
 // `npm_style_name_boundary` or `find('/')` — both ASCII-derived — so all are always char
 // boundaries.
-#[allow(clippy::string_slice)]
 #[must_use]
 pub fn parse_specifier(value: &str) -> Option<ParsedSpecifier> {
     let (scheme, rest) = split_scheme(value)?;
@@ -187,16 +186,26 @@ pub fn parse_specifier(value: &str) -> Option<ParsedSpecifier> {
     let name_end_in_rest = deps_core::package::npm_style_name_boundary(rest)?;
 
     let name_range = 0..prefix_len + name_end_in_rest;
+    #[expect(
+        clippy::string_slice,
+        reason = "name and version bounds are ASCII delimiter offsets"
+    )]
     let name = value[name_range.clone()].to_string();
 
+    #[expect(
+        clippy::string_slice,
+        reason = "name and version bounds are ASCII delimiter offsets"
+    )]
     let after_name = &rest[name_end_in_rest..];
     let (version_req, version_range) = if let Some(after_at) = after_name.strip_prefix('@') {
         let ver_end_rel = after_at.find('/').unwrap_or(after_at.len());
         let ver_start = prefix_len + name_end_in_rest + 1;
-        (
-            Some(after_at[..ver_end_rel].to_string()),
-            Some(ver_start..ver_start + ver_end_rel),
-        )
+        #[expect(
+            clippy::string_slice,
+            reason = "`ver_end_rel` is the offset of an ASCII `/` or `len`"
+        )]
+        let version = after_at[..ver_end_rel].to_string();
+        (Some(version), Some(ver_start..ver_start + ver_end_rel))
     } else {
         (None, None)
     };
@@ -248,7 +257,6 @@ pub fn parse_specifier(value: &str) -> Option<ParsedSpecifier> {
 /// ```
 // `slash_rel` comes from `find('/')`, an ASCII byte, so both slice bounds are always char
 // boundaries.
-#[allow(clippy::string_slice)]
 #[must_use]
 pub fn partial_name_range(value: &str) -> Option<Range<usize>> {
     if parse_specifier(value).is_some() {
@@ -265,10 +273,18 @@ pub fn partial_name_range(value: &str) -> Option<Range<usize>> {
     match after_at.find('/') {
         None => Some(0..value.len()), // "jsr:@" or "jsr:@std" -- scope still being typed
         Some(slash_rel) => {
+            #[expect(
+                clippy::string_slice,
+                reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+            )]
             let scope = &after_at[..slash_rel];
             if scope.is_empty() {
                 return None; // "jsr:@/pkg" -- permanently malformed, not in-progress
             }
+            #[expect(
+                clippy::string_slice,
+                reason = "offsets come from `find` of ASCII tokens, so they are char boundaries"
+            )]
             let pkg = &after_at[slash_rel + 1..];
             let pkg_end_rel = pkg.find(['@', '/']).unwrap_or(pkg.len());
             if pkg_end_rel == 0 {
@@ -282,7 +298,10 @@ pub fn partial_name_range(value: &str) -> Option<Range<usize>> {
 
 #[cfg(test)]
 // Fixtures are single-line ASCII literals with hand-computed byte offsets.
-#[allow(clippy::string_slice)]
+#[expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 mod tests {
     use super::*;
 

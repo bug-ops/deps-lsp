@@ -2472,23 +2472,28 @@ impl ServerState {
         request: &str,
         reason: DocumentUnavailable,
     ) {
+        let document = deps_core::redact::url_for_tracing(uri.as_str());
         match reason {
             DocumentUnavailable::Unsupported => {
-                tracing::debug!("No ecosystem handles the document for {request}: {uri:?}");
+                tracing::debug!("No ecosystem handles the document for {request}: {document}");
             }
             DocumentUnavailable::ColdStartDisabled => {
-                tracing::debug!("Cold start disabled, document not loaded for {request}: {uri:?}");
+                tracing::debug!(
+                    "Cold start disabled, document not loaded for {request}: {document}"
+                );
             }
             DocumentUnavailable::LoadInFlight => {
                 tracing::debug!(
-                    "Document not tracked yet (open or cold start in flight) for {request}: {uri:?}"
+                    "Document not tracked yet (open or cold start in flight) for {request}: {document}"
                 );
             }
             DocumentUnavailable::NotLoaded if self.capture_open_epoch(uri).is_some() => {
-                tracing::debug!("Document not tracked yet (open in flight) for {request}: {uri:?}");
+                tracing::debug!(
+                    "Document not tracked yet (open in flight) for {request}: {document}"
+                );
             }
             DocumentUnavailable::NotLoaded => {
-                tracing::warn!("Could not load document for {request}: {uri:?}");
+                tracing::warn!("Could not load document for {request}: {document}");
             }
         }
     }
@@ -2792,7 +2797,10 @@ impl ServerState {
 
     /// Whether a change/open task is registered for `uri`.
     #[cfg(test)]
-    #[allow(dead_code, reason = "used only by feature-gated test modules")]
+    #[cfg_attr(
+        not(feature = "npm"),
+        expect(dead_code, reason = "its callers are feature-gated test modules")
+    )]
     pub(crate) async fn has_background_task(&self, uri: &Uri) -> bool {
         self.tasks.read().await.contains_key(uri)
     }
@@ -3245,56 +3253,53 @@ mod tests {
             assert!(duration2 > duration1, "Duration should increase over time");
         }
 
-        #[test]
-        fn test_concurrent_loading_state_mutations() {
-            deps_core::test_util::block_on_guarded(async {
-                use std::sync::Arc;
-                use tokio::sync::Barrier;
+        #[tokio::test]
+        async fn test_concurrent_loading_state_mutations() {
+            use std::sync::Arc;
+            use tokio::sync::Barrier;
 
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/concurrent-loading-test.toml",
-                ));
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/concurrent-loading-test.toml",
+            ));
 
-                let doc =
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-                state.update_document(uri.clone(), doc);
+            let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            state.update_document(uri.clone(), doc);
 
-                let barrier = Arc::new(Barrier::new(10));
-                let mut handles = vec![];
+            let barrier = Arc::new(Barrier::new(10));
+            let mut handles = vec![];
 
-                for i in 0..10 {
-                    let state_clone = Arc::clone(&state);
-                    let uri_clone = uri.clone();
-                    let barrier_clone = Arc::clone(&barrier);
+            for i in 0..10 {
+                let state_clone = Arc::clone(&state);
+                let uri_clone = uri.clone();
+                let barrier_clone = Arc::clone(&barrier);
 
-                    handles.push(tokio::spawn(async move {
-                        barrier_clone.wait().await;
-                        if let Some(mut doc) = state_clone.documents.get_mut(&uri_clone) {
-                            if i % 3 == 0 {
-                                doc.set_loading();
-                            } else if i % 3 == 1 {
-                                doc.set_loaded();
-                            } else {
-                                doc.set_failed();
-                            }
+                handles.push(tokio::spawn(async move {
+                    barrier_clone.wait().await;
+                    if let Some(mut doc) = state_clone.documents.get_mut(&uri_clone) {
+                        if i % 3 == 0 {
+                            doc.set_loading();
+                        } else if i % 3 == 1 {
+                            doc.set_loaded();
+                        } else {
+                            doc.set_failed();
                         }
-                    }));
-                }
+                    }
+                }));
+            }
 
-                for handle in handles {
-                    handle.await.unwrap();
-                }
+            for handle in handles {
+                handle.await.unwrap();
+            }
 
-                let doc = state.get_document(&uri).unwrap();
-                assert_matches!(
-                    doc.loading_state(),
-                    LoadingState::Idle
-                        | LoadingState::Loading
-                        | LoadingState::Loaded
-                        | LoadingState::Failed
-                );
-            });
+            let doc = state.get_document(&uri).unwrap();
+            assert_matches!(
+                doc.loading_state(),
+                LoadingState::Idle
+                    | LoadingState::Loading
+                    | LoadingState::Loaded
+                    | LoadingState::Failed
+            );
         }
 
         #[test]
@@ -3543,59 +3548,53 @@ mod tests {
         /// Security M3: a freshly queued change is never immediately overdue, but becomes
         /// so once real time exceeds `max_wait` — proven with a tiny `max_wait` rather than
         /// waiting out the real multi-second constant, since the threshold is a parameter.
-        #[test]
-        fn test_pending_reparse_overdue_becomes_true_after_max_wait_elapses() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                state.queue_reparse(ReparseScope::Ecosystems(vec![EcosystemId::Cargo]));
+        #[tokio::test]
+        async fn test_pending_reparse_overdue_becomes_true_after_max_wait_elapses() {
+            let state = ServerState::new();
+            state.queue_reparse(ReparseScope::Ecosystems(vec![EcosystemId::Cargo]));
 
-                assert!(
-                    !state.pending_reparse_overdue(Duration::from_secs(10)),
-                    "must not be overdue against a generous max_wait"
-                );
+            assert!(
+                !state.pending_reparse_overdue(Duration::from_secs(10)),
+                "must not be overdue against a generous max_wait"
+            );
 
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                assert!(
-                    state.pending_reparse_overdue(Duration::from_millis(1)),
-                    "must be overdue once real elapsed time exceeds max_wait"
-                );
-            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(
+                state.pending_reparse_overdue(Duration::from_millis(1)),
+                "must be overdue once real elapsed time exceeds max_wait"
+            );
         }
 
         /// Security M3's actual safety property: a union onto an already-pending entry must
         /// NOT reset the queued-at clock to the union's own time — otherwise a burst of
         /// changes arriving faster than `max_wait` would keep pushing the deadline out
         /// forever, exactly the starvation this mechanism exists to cap.
-        #[test]
-        fn test_queue_reparse_union_preserves_first_queued_at() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = ServerState::new();
-                state.queue_reparse(ReparseScope::Ecosystems(vec![EcosystemId::Cargo]));
+        #[tokio::test]
+        async fn test_queue_reparse_union_preserves_first_queued_at() {
+            let state = ServerState::new();
+            state.queue_reparse(ReparseScope::Ecosystems(vec![EcosystemId::Cargo]));
 
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                // A second change arrives well after the first — if this union reset the
-                // clock, `pending_reparse_overdue` below (checked against the first change's
-                // age) would wrongly read `false`.
-                state.queue_reparse(ReparseScope::Ecosystems(vec![EcosystemId::Npm]));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // A second change arrives well after the first — if this union reset the
+            // clock, `pending_reparse_overdue` below (checked against the first change's
+            // age) would wrongly read `false`.
+            state.queue_reparse(ReparseScope::Ecosystems(vec![EcosystemId::Npm]));
 
-                assert!(
-                    state.pending_reparse_overdue(Duration::from_millis(15)),
-                    "overdue must be measured from the first queued change, not the latest union"
-                );
-            });
+            assert!(
+                state.pending_reparse_overdue(Duration::from_millis(15)),
+                "overdue must be measured from the first queued change, not the latest union"
+            );
         }
 
-        #[test]
-        fn test_fetch_permits_bounds_concurrency() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                assert_eq!(state.fetch_permits.available_permits(), 4);
+        #[tokio::test]
+        async fn test_fetch_permits_bounds_concurrency() {
+            let state = Arc::new(ServerState::new());
+            assert_eq!(state.fetch_permits.available_permits(), 4);
 
-                let permit = state.fetch_permits.acquire().await.unwrap();
-                assert_eq!(state.fetch_permits.available_permits(), 3);
-                drop(permit);
-                assert_eq!(state.fetch_permits.available_permits(), 4);
-            });
+            let permit = state.fetch_permits.acquire().await.unwrap();
+            assert_eq!(state.fetch_permits.available_permits(), 3);
+            drop(permit);
+            assert_eq!(state.fetch_permits.available_permits(), 4);
         }
 
         /// Issue #592 critic S2/S3: `fetch_permits` must actually bound real concurrent
@@ -3604,127 +3603,117 @@ mod tests {
         /// share; the observed peak concurrency must never exceed `FETCH_PERMITS` (4),
         /// mirroring the `ConcurrencyTrackingRegistry` pattern `fetch_latest_versions_parallel`'s
         /// own tests use for the orthogonal per-document axis.
-        #[test]
-        fn test_fetch_permits_bounds_real_concurrent_contention() {
-            deps_core::test_util::block_on_guarded(async {
-                use std::sync::atomic::AtomicUsize;
+        #[tokio::test]
+        async fn test_fetch_permits_bounds_real_concurrent_contention() {
+            use std::sync::atomic::AtomicUsize;
 
-                let state = Arc::new(ServerState::new());
-                let current = Arc::new(AtomicUsize::new(0));
-                let max_seen = Arc::new(AtomicUsize::new(0));
+            let state = Arc::new(ServerState::new());
+            let current = Arc::new(AtomicUsize::new(0));
+            let max_seen = Arc::new(AtomicUsize::new(0));
 
-                let mut handles = Vec::new();
-                for _ in 0..10 {
-                    let state = Arc::clone(&state);
-                    let current = Arc::clone(&current);
-                    let max_seen = Arc::clone(&max_seen);
-                    handles.push(tokio::spawn(async move {
-                        let _permit = state.fetch_permits.acquire().await.unwrap();
-                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_seen.fetch_max(now, Ordering::SeqCst);
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                        current.fetch_sub(1, Ordering::SeqCst);
-                    }));
-                }
-                for handle in handles {
-                    handle.await.unwrap();
-                }
+            let mut handles = Vec::new();
+            for _ in 0..10 {
+                let state = Arc::clone(&state);
+                let current = Arc::clone(&current);
+                let max_seen = Arc::clone(&max_seen);
+                handles.push(tokio::spawn(async move {
+                    let _permit = state.fetch_permits.acquire().await.unwrap();
+                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    current.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for handle in handles {
+                handle.await.unwrap();
+            }
 
-                let peak = max_seen.load(Ordering::SeqCst);
-                assert!(
-                    peak <= 4,
-                    "peak concurrent permit-holders ({peak}) must never exceed FETCH_PERMITS \
+            let peak = max_seen.load(Ordering::SeqCst);
+            assert!(
+                peak <= 4,
+                "peak concurrent permit-holders ({peak}) must never exceed FETCH_PERMITS \
                  (4) — the semaphore failed to bound concurrency"
-                );
-                assert!(
-                    peak >= 2,
-                    "peak concurrent permit-holders ({peak}) is implausibly low for 10 tasks \
+            );
+            assert!(
+                peak >= 2,
+                "peak concurrent permit-holders ({peak}) is implausibly low for 10 tasks \
                  racing for 4 permits — this test isn't exercising real contention (a \
                  liveness check, not exact equality, since scheduler timing shouldn't pin \
                  the assertion to exactly 4)"
-                );
-            });
+            );
         }
     }
 
-    #[test]
-    fn test_server_state_background_tasks() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_server_state_background_tasks() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let task = tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            });
-
-            state.spawn_background_task(uri.clone(), task).await;
-            state.cancel_background_task(&uri).await;
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         });
+
+        state.spawn_background_task(uri.clone(), task).await;
+        state.cancel_background_task(&uri).await;
     }
 
-    #[test]
-    fn test_spawn_background_task_cancels_previous() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_spawn_background_task_cancels_previous() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let task1 = tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            });
-            state.spawn_background_task(uri.clone(), task1).await;
-
-            let task2 = tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            });
-            state.spawn_background_task(uri.clone(), task2).await;
-            state.cancel_background_task(&uri).await;
+        let task1 = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         });
+        state.spawn_background_task(uri.clone(), task1).await;
+
+        let task2 = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        });
+        state.spawn_background_task(uri.clone(), task2).await;
+        state.cancel_background_task(&uri).await;
     }
 
-    #[test]
-    fn test_cancel_background_task_nonexistent() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
-            state.cancel_background_task(&uri).await;
-        });
+    #[tokio::test]
+    async fn test_cancel_background_task_nonexistent() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+        state.cancel_background_task(&uri).await;
     }
 
     /// Issue #1455 batch item 1: `cancel_background_task` (the `did_close` path) must also
     /// abort a tracked typosquat pre-fetch, not just the main per-URI background task —
     /// otherwise a closed document's pre-fetch would keep running to completion for a
     /// document no longer open in the editor.
-    #[test]
-    fn test_cancel_background_task_aborts_tracked_typosquat_task() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_cancel_background_task_aborts_tracked_typosquat_task() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let worker = tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            });
-            let handle = worker.abort_handle();
-            let generation = state.next_typosquat_task_generation();
-            state
-                .track_typosquat_task(uri.clone(), generation, handle)
-                .await;
-
-            state.cancel_background_task(&uri).await;
-
-            assert!(
-                state.typosquat_task_id(&uri).await.is_none(),
-                "the typosquat task entry must be removed on did_close"
-            );
-            assert!(
-                poll_until(Duration::from_secs(1), || worker.is_finished()).await,
-                "the underlying typosquat pre-fetch task must actually be aborted, not merely \
-             forgotten"
-            );
+        let worker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
         });
+        let handle = worker.abort_handle();
+        let generation = state.next_typosquat_task_generation();
+        state
+            .track_typosquat_task(uri.clone(), generation, handle)
+            .await;
+
+        state.cancel_background_task(&uri).await;
+
+        assert!(
+            state.typosquat_task_id(&uri).await.is_none(),
+            "the typosquat task entry must be removed on did_close"
+        );
+        assert!(
+            poll_until(Duration::from_secs(1), || worker.is_finished()).await,
+            "the underlying typosquat pre-fetch task must actually be aborted, not merely \
+             forgotten"
+        );
     }
 
     /// Issue #1476 finding #4 (tester-flagged coverage gap): mirrors
@@ -3732,34 +3721,32 @@ mod tests {
     /// `did_close` must abort a tracked GOSSIP pre-fetch too, exactly like typosquat's, even
     /// though (unlike typosquat) a mere *supersession* must not (see
     /// `test_track_gossip_task_does_not_abort_superseded_predecessor` for that half).
-    #[test]
-    fn test_cancel_background_task_aborts_tracked_gossip_task() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_cancel_background_task_aborts_tracked_gossip_task() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let worker = tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            });
-            let handle = worker.abort_handle();
-            let generation = state.next_gossip_task_generation();
-            state
-                .track_gossip_task(uri.clone(), generation, handle)
-                .await;
-
-            state.cancel_background_task(&uri).await;
-
-            assert!(
-                state.gossip_task_id(&uri).await.is_none(),
-                "the GOSSIP task entry must be removed on did_close"
-            );
-            assert!(
-                poll_until(Duration::from_secs(1), || worker.is_finished()).await,
-                "the underlying GOSSIP pre-fetch task must actually be aborted on did_close, not \
-             merely forgotten"
-            );
+        let worker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
         });
+        let handle = worker.abort_handle();
+        let generation = state.next_gossip_task_generation();
+        state
+            .track_gossip_task(uri.clone(), generation, handle)
+            .await;
+
+        state.cancel_background_task(&uri).await;
+
+        assert!(
+            state.gossip_task_id(&uri).await.is_none(),
+            "the GOSSIP task entry must be removed on did_close"
+        );
+        assert!(
+            poll_until(Duration::from_secs(1), || worker.is_finished()).await,
+            "the underlying GOSSIP pre-fetch task must actually be aborted on did_close, not \
+             merely forgotten"
+        );
     }
 
     /// Issue #1455 critic M2: a newer-generation task must win even if its
@@ -3767,53 +3754,51 @@ mod tests {
     /// older-generation task's own call — mirroring `is_current_background_task`'s
     /// `tokio::task::Id`-based ordering rather than trusting call/registration order, since
     /// nothing guarantees the two calls' async scheduling matches their spawn-decision order.
-    #[test]
-    fn test_track_typosquat_task_orders_by_generation_not_registration_order() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_track_typosquat_task_orders_by_generation_not_registration_order() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            // Two spawn decisions: `older` is decided first (lower generation), `newer` second
-            // (higher generation) — but `newer` is *registered* first, simulating its
-            // `track_typosquat_task` call winning the write-lock race despite being decided
-            // later... no, despite `older` being decided first. The generation, not registration
-            // order, must decide the winner.
-            let older_generation = state.next_typosquat_task_generation();
-            let newer_generation = state.next_typosquat_task_generation();
-            assert!(newer_generation > older_generation);
+        // Two spawn decisions: `older` is decided first (lower generation), `newer` second
+        // (higher generation) — but `newer` is *registered* first, simulating its
+        // `track_typosquat_task` call winning the write-lock race despite being decided
+        // later... no, despite `older` being decided first. The generation, not registration
+        // order, must decide the winner.
+        let older_generation = state.next_typosquat_task_generation();
+        let newer_generation = state.next_typosquat_task_generation();
+        assert!(newer_generation > older_generation);
 
-            let newer_worker = tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            });
-            let newer_handle = newer_worker.abort_handle();
-            state
-                .track_typosquat_task(uri.clone(), newer_generation, newer_handle)
-                .await;
-
-            let older_worker = tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            });
-            let older_handle = older_worker.abort_handle();
-            state
-                .track_typosquat_task(uri.clone(), older_generation, older_handle)
-                .await;
-
-            assert_eq!(
-                state.typosquat_task_id(&uri).await,
-                Some(newer_worker.id()),
-                "the newer-generation task must remain registered even though the \
-             older-generation task's own track_typosquat_task call ran second"
-            );
-            assert!(
-                poll_until(Duration::from_secs(1), || older_worker.is_finished()).await,
-                "the older-generation task (a registration-order loser) must be aborted"
-            );
-            assert!(
-                !newer_worker.is_finished(),
-                "the newer-generation task (the rightful winner) must not be aborted"
-            );
+        let newer_worker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
         });
+        let newer_handle = newer_worker.abort_handle();
+        state
+            .track_typosquat_task(uri.clone(), newer_generation, newer_handle)
+            .await;
+
+        let older_worker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let older_handle = older_worker.abort_handle();
+        state
+            .track_typosquat_task(uri.clone(), older_generation, older_handle)
+            .await;
+
+        assert_eq!(
+            state.typosquat_task_id(&uri).await,
+            Some(newer_worker.id()),
+            "the newer-generation task must remain registered even though the \
+             older-generation task's own track_typosquat_task call ran second"
+        );
+        assert!(
+            poll_until(Duration::from_secs(1), || older_worker.is_finished()).await,
+            "the older-generation task (a registration-order loser) must be aborted"
+        );
+        assert!(
+            !newer_worker.is_finished(),
+            "the newer-generation task (the rightful winner) must not be aborted"
+        );
     }
 
     /// Issue #1476 critic S1 (blocking): unlike typosquat, a GOSSIP prefetch superseded by a
@@ -3823,63 +3808,61 @@ mod tests {
     /// return nothing) while the original call is cancelled before ever writing the memo,
     /// losing the document's GOSSIP data until an unrelated later edit. `track_gossip_task`
     /// must only ever cancel via `abort_gossip_task` (`did_close`), never via supersession.
-    #[test]
-    fn test_track_gossip_task_does_not_abort_superseded_predecessor() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_track_gossip_task_does_not_abort_superseded_predecessor() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let older_generation = state.next_gossip_task_generation();
-            let newer_generation = state.next_gossip_task_generation();
+        let older_generation = state.next_gossip_task_generation();
+        let newer_generation = state.next_gossip_task_generation();
 
-            // `is_finished()` alone can't tell "ran to natural completion" apart from "was
-            // aborted" (both make it true) — this flag is only ever set from *inside* the future,
-            // after its `sleep` returns, so it stays `false` if the task is aborted mid-sleep.
-            let older_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let older_completed_flag = Arc::clone(&older_completed);
-            let older_worker = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                older_completed_flag.store(true, Ordering::Relaxed);
-            });
-            let older_handle = older_worker.abort_handle();
-            state
-                .track_gossip_task(uri.clone(), older_generation, older_handle)
-                .await;
-
-            let newer_worker = tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            });
-            let newer_handle = newer_worker.abort_handle();
-            state
-                .track_gossip_task(uri.clone(), newer_generation, newer_handle)
-                .await;
-
-            assert_eq!(
-                state.gossip_task_id(&uri).await,
-                Some(newer_worker.id()),
-                "the newer-generation task becomes the tracked one for did_close purposes"
-            );
-            assert!(
-                poll_until(Duration::from_secs(1), || older_worker.is_finished()).await,
-                "the superseded task must still run to its own natural completion, not be aborted"
-            );
-            assert!(
-                older_completed.load(Ordering::Relaxed),
-                "the superseded task must have actually reached the end of its own future, proving \
-             it was not aborted mid-flight"
-            );
-            assert!(
-                !newer_worker.is_finished(),
-                "the newly-tracked task must be unaffected"
-            );
-
-            state.cancel_background_task(&uri).await;
-            assert!(
-                poll_until(Duration::from_secs(1), || newer_worker.is_finished()).await,
-                "did_close must still be able to cancel whichever task ends up tracked"
-            );
+        // `is_finished()` alone can't tell "ran to natural completion" apart from "was
+        // aborted" (both make it true) — this flag is only ever set from *inside* the future,
+        // after its `sleep` returns, so it stays `false` if the task is aborted mid-sleep.
+        let older_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let older_completed_flag = Arc::clone(&older_completed);
+        let older_worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            older_completed_flag.store(true, Ordering::Relaxed);
         });
+        let older_handle = older_worker.abort_handle();
+        state
+            .track_gossip_task(uri.clone(), older_generation, older_handle)
+            .await;
+
+        let newer_worker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let newer_handle = newer_worker.abort_handle();
+        state
+            .track_gossip_task(uri.clone(), newer_generation, newer_handle)
+            .await;
+
+        assert_eq!(
+            state.gossip_task_id(&uri).await,
+            Some(newer_worker.id()),
+            "the newer-generation task becomes the tracked one for did_close purposes"
+        );
+        assert!(
+            poll_until(Duration::from_secs(1), || older_worker.is_finished()).await,
+            "the superseded task must still run to its own natural completion, not be aborted"
+        );
+        assert!(
+            older_completed.load(Ordering::Relaxed),
+            "the superseded task must have actually reached the end of its own future, proving \
+             it was not aborted mid-flight"
+        );
+        assert!(
+            !newer_worker.is_finished(),
+            "the newly-tracked task must be unaffected"
+        );
+
+        state.cancel_background_task(&uri).await;
+        assert!(
+            poll_until(Duration::from_secs(1), || newer_worker.is_finished()).await,
+            "did_close must still be able to cancel whichever task ends up tracked"
+        );
     }
 
     /// Polls every 5ms until `condition` returns true or `timeout` elapses (issue #632
@@ -3903,112 +3886,104 @@ mod tests {
     /// being aborted) must not leave the document stuck in `LoadingState::Loading`
     /// forever — the supervisor spawned by `spawn_background_task` must force it to
     /// `Failed`.
-    #[test]
-    fn test_spawn_background_task_panic_marks_document_failed() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_spawn_background_task_panic_marks_document_failed() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let mut doc =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            doc.set_loading();
-            state.update_document(uri.clone(), doc);
+        let mut doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+        doc.set_loading();
+        state.update_document(uri.clone(), doc);
 
-            let task = tokio::spawn(async {
-                panic!("simulated background task panic");
-            });
-            state.spawn_background_task(uri.clone(), task).await;
-
-            let reached_failed = poll_until(std::time::Duration::from_secs(1), || {
-                state
-                    .get_document(&uri)
-                    .is_some_and(|d| d.loading_state() == LoadingState::Failed)
-            })
-            .await;
-            assert!(
-                reached_failed,
-                "supervisor did not force loading_state to Failed within 1s"
-            );
+        let task = tokio::spawn(async {
+            panic!("simulated background task panic");
         });
+        state.spawn_background_task(uri.clone(), task).await;
+
+        let reached_failed = poll_until(std::time::Duration::from_secs(1), || {
+            state
+                .get_document(&uri)
+                .is_some_and(|d| d.loading_state() == LoadingState::Failed)
+        })
+        .await;
+        assert!(
+            reached_failed,
+            "supervisor did not force loading_state to Failed within 1s"
+        );
     }
 
     /// Issue #632 critic M3: a task that panics *before* the document ever reaches
     /// `Loading` (e.g. a panic during setup, prior to the first `set_loading` call) must
     /// not force it into `Failed` — there is no in-flight load to fail, and doing so
     /// would misrepresent an `Idle` document as a failed fetch attempt.
-    #[test]
-    fn test_spawn_background_task_panic_does_not_mark_idle_document_failed() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_spawn_background_task_panic_does_not_mark_idle_document_failed() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            assert_eq!(doc.loading_state(), LoadingState::Idle);
-            state.update_document(uri.clone(), doc);
+        let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+        assert_eq!(doc.loading_state(), LoadingState::Idle);
+        state.update_document(uri.clone(), doc);
 
-            let task = tokio::spawn(async {
-                panic!("simulated pre-loading panic");
-            });
-            state.spawn_background_task(uri.clone(), task).await;
-
-            // Give the supervisor ample time to (incorrectly, pre-fix) act.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.loading_state(),
-                LoadingState::Idle,
-                "a panic before the document ever reached Loading must not force it to Failed"
-            );
+        let task = tokio::spawn(async {
+            panic!("simulated pre-loading panic");
         });
+        state.spawn_background_task(uri.clone(), task).await;
+
+        // Give the supervisor ample time to (incorrectly, pre-fix) act.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let doc = state.get_document(&uri).unwrap();
+        assert_eq!(
+            doc.loading_state(),
+            LoadingState::Idle,
+            "a panic before the document ever reached Loading must not force it to Failed"
+        );
     }
 
     /// Issue #632 companion: an intentionally aborted task (superseded by a newer
     /// `spawn_background_task` call) must NOT be treated as a failure — the new task
     /// owns the document state from this point on.
-    #[test]
-    fn test_spawn_background_task_abort_does_not_mark_document_failed() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_spawn_background_task_abort_does_not_mark_document_failed() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let mut doc =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            doc.set_loading();
-            state.update_document(uri.clone(), doc);
+        let mut doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+        doc.set_loading();
+        state.update_document(uri.clone(), doc);
 
-            let task1 = tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            });
-            state.spawn_background_task(uri.clone(), task1).await;
-
-            // Superseding the task aborts it — this must not be mistaken for a panic.
-            let task2_done = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&task2_done);
-            let task2 = tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                flag.store(true, Ordering::SeqCst);
-            });
-            state.spawn_background_task(uri.clone(), task2).await;
-
-            poll_until(std::time::Duration::from_secs(1), || {
-                task2_done.load(Ordering::SeqCst)
-            })
-            .await;
-            // Give task1's supervisor a further moment to (incorrectly, pre-fix) act on the
-            // cancellation it observes.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-            let doc = state.get_document(&uri).unwrap();
-            assert_eq!(
-                doc.loading_state(),
-                LoadingState::Loading,
-                "an aborted (superseded) task must not force the document to Failed"
-            );
+        let task1 = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         });
+        state.spawn_background_task(uri.clone(), task1).await;
+
+        // Superseding the task aborts it — this must not be mistaken for a panic.
+        let task2_done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&task2_done);
+        let task2 = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        state.spawn_background_task(uri.clone(), task2).await;
+
+        poll_until(std::time::Duration::from_secs(1), || {
+            task2_done.load(Ordering::SeqCst)
+        })
+        .await;
+        // Give task1's supervisor a further moment to (incorrectly, pre-fix) act on the
+        // cancellation it observes.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let doc = state.get_document(&uri).unwrap();
+        assert_eq!(
+            doc.loading_state(),
+            LoadingState::Loading,
+            "an aborted (superseded) task must not force the document to Failed"
+        );
     }
 
     /// Issue #632 critic S3: a supervisor for a task that has already been superseded by
@@ -4017,37 +3992,35 @@ mod tests {
     /// than racing a real panic against a real re-registration — that race's winner
     /// depends on scheduler timing, but the identity check must be correct regardless of
     /// who wins it.
-    #[test]
-    fn test_is_current_background_task_detects_supersession() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri =
-                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+    #[tokio::test]
+    async fn test_is_current_background_task_detects_supersession() {
+        let state = Arc::new(ServerState::new());
+        let uri =
+            crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
 
-            let task_a = tokio::spawn(std::future::pending::<()>());
-            let id_a = task_a.id();
-            state.spawn_background_task(uri.clone(), task_a).await;
-            assert!(
-                state.is_current_background_task(&uri, id_a).await,
-                "A must be current right after being registered"
-            );
+        let task_a = tokio::spawn(std::future::pending::<()>());
+        let id_a = task_a.id();
+        state.spawn_background_task(uri.clone(), task_a).await;
+        assert!(
+            state.is_current_background_task(&uri, id_a).await,
+            "A must be current right after being registered"
+        );
 
-            let task_b = tokio::spawn(std::future::pending::<()>());
-            let id_b = task_b.id();
-            state.spawn_background_task(uri.clone(), task_b).await;
+        let task_b = tokio::spawn(std::future::pending::<()>());
+        let id_b = task_b.id();
+        state.spawn_background_task(uri.clone(), task_b).await;
 
-            assert!(
-                !state.is_current_background_task(&uri, id_a).await,
-                "A's id must no longer be current once B supersedes it — a belated \
+        assert!(
+            !state.is_current_background_task(&uri, id_a).await,
+            "A's id must no longer be current once B supersedes it — a belated \
              supervisor for A must not force-fail B's in-flight load"
-            );
-            assert!(
-                state.is_current_background_task(&uri, id_b).await,
-                "B must be the current task after superseding A"
-            );
+        );
+        assert!(
+            state.is_current_background_task(&uri, id_b).await,
+            "B must be the current task after superseding A"
+        );
 
-            state.cancel_background_task(&uri).await;
-        });
+        state.cancel_background_task(&uri).await;
     }
 
     // =========================================================================
@@ -4324,10 +4297,6 @@ mod tests {
 
         #[test]
         fn test_document_state_new_from_parse_result() {
-            // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `ecosystem.parse_manifest`
-            // transitively touches fs_probe, and this test runs in the same binary as
-            // `document/loader.rs`'s diffing test.
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let state = ServerState::new();
             let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
             let ecosystem = state
@@ -4407,8 +4376,6 @@ mod tests {
         /// carries a cheap `Arc` clone of the *same* parse result rather than losing it.
         #[test]
         fn test_document_state_clone_preserves_parse_result() {
-            // See the comment in `test_document_state_new_from_parse_result` on why this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let uri = deps_core::test_util::test_uri("/test/Cargo.toml");
             let ecosystem = ServerState::new()
                 .ecosystem_registry
@@ -4653,99 +4620,72 @@ mod tests {
             assert!(!state.is_revision_current(&uri, captured));
         }
 
-        #[test]
-        fn a_current_document_settles_without_waiting() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(Some(1));
-                    let started = tokio::time::Instant::now();
+        #[tokio::test(start_paused = true)]
+        async fn a_current_document_settles_without_waiting() {
+            let (state, uri) = state_at_version(Some(1));
+            let started = tokio::time::Instant::now();
 
-                    let outcome = state.settle_pending_change(&uri, WAIT).await;
+            let outcome = state.settle_pending_change(&uri, WAIT).await;
 
-                    assert_eq!(outcome, PendingChange::Settled);
-                    assert_eq!(started.elapsed(), Duration::ZERO);
-                },
-            );
+            assert_eq!(outcome, PendingChange::Settled);
+            assert_eq!(started.elapsed(), Duration::ZERO);
         }
 
-        #[test]
-        fn a_change_that_never_commits_times_out() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(Some(1));
-                    let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
-                    let started = tokio::time::Instant::now();
+        #[tokio::test(start_paused = true)]
+        async fn a_change_that_never_commits_times_out() {
+            let (state, uri) = state_at_version(Some(1));
+            let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+            let started = tokio::time::Instant::now();
 
-                    let outcome = state.settle_pending_change(&uri, WAIT).await;
+            let outcome = state.settle_pending_change(&uri, WAIT).await;
 
-                    assert_eq!(outcome, PendingChange::TimedOut);
-                    assert!(started.elapsed() >= WAIT);
-                },
-            );
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert!(started.elapsed() >= WAIT);
         }
 
         /// #2281: a recorded version with no open or change in flight can never settle.
-        #[test]
-        fn a_dropped_change_times_out_without_waiting() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(None);
-                    drop(state.begin_received_change(&uri, ReceivedVersion::new(1)));
-                    let started = tokio::time::Instant::now();
+        #[tokio::test(start_paused = true)]
+        async fn a_dropped_change_times_out_without_waiting() {
+            let (state, uri) = state_at_version(None);
+            drop(state.begin_received_change(&uri, ReceivedVersion::new(1)));
+            let started = tokio::time::Instant::now();
 
-                    let outcome = state.settle_pending_change(&uri, WAIT).await;
+            let outcome = state.settle_pending_change(&uri, WAIT).await;
 
-                    assert_eq!(outcome, PendingChange::TimedOut);
-                    assert_eq!(started.elapsed(), Duration::ZERO);
-                },
-            );
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert_eq!(started.elapsed(), Duration::ZERO);
         }
 
-        #[test]
-        fn a_change_dropped_during_the_wait_ends_it() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(Some(1));
-                    let in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
-                    let started = tokio::time::Instant::now();
+        #[tokio::test(start_paused = true)]
+        async fn a_change_dropped_during_the_wait_ends_it() {
+            let (state, uri) = state_at_version(Some(1));
+            let in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+            let started = tokio::time::Instant::now();
 
-                    let (outcome, ()) =
-                        tokio::join!(state.settle_pending_change(&uri, WAIT), async {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            drop(in_flight);
-                        });
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(in_flight);
+            });
 
-                    assert_eq!(outcome, PendingChange::TimedOut);
-                    assert!(started.elapsed() < WAIT);
-                },
-            );
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert!(started.elapsed() < WAIT);
         }
 
         /// A change that commits and then releases its guard between two polls settles; the exact
         /// interleaving inside one poll cannot be forced from a test, so the re-check in
         /// `settle_pending_change` is not pinned by it.
-        #[test]
-        fn a_change_committed_then_released_between_polls_settles() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(Some(1));
-                    let in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+        #[tokio::test(start_paused = true)]
+        async fn a_change_committed_then_released_between_polls_settles() {
+            let (state, uri) = state_at_version(Some(1));
+            let in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
 
-                    let (outcome, ()) =
-                        tokio::join!(state.settle_pending_change(&uri, WAIT), async {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            commit_version(&state, &uri, 2);
-                            drop(in_flight);
-                        });
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                commit_version(&state, &uri, 2);
+                drop(in_flight);
+            });
 
-                    assert_eq!(outcome, PendingChange::Settled);
-                },
-            );
+            assert_eq!(outcome, PendingChange::Settled);
         }
 
         #[test]
@@ -4760,45 +4700,33 @@ mod tests {
             assert!(!state.in_flight_changes.contains_key(&uri));
         }
 
-        #[test]
-        fn a_document_closed_during_the_wait_times_out() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(Some(1));
-                    let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
-                    let started = tokio::time::Instant::now();
+        #[tokio::test(start_paused = true)]
+        async fn a_document_closed_during_the_wait_times_out() {
+            let (state, uri) = state_at_version(Some(1));
+            let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+            let started = tokio::time::Instant::now();
 
-                    let (outcome, ()) =
-                        tokio::join!(state.settle_pending_change(&uri, WAIT), async {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            state.remove_document(&uri);
-                            state.forget_received_version(&uri);
-                        });
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                state.remove_document(&uri);
+                state.forget_received_version(&uri);
+            });
 
-                    assert_eq!(outcome, PendingChange::TimedOut);
-                    assert!(started.elapsed() >= WAIT);
-                },
-            );
+            assert_eq!(outcome, PendingChange::TimedOut);
+            assert!(started.elapsed() >= WAIT);
         }
 
-        #[test]
-        fn a_change_committed_during_the_wait_settles() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let (state, uri) = state_at_version(Some(1));
-                    let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
+        #[tokio::test(start_paused = true)]
+        async fn a_change_committed_during_the_wait_settles() {
+            let (state, uri) = state_at_version(Some(1));
+            let _in_flight = state.begin_received_change(&uri, ReceivedVersion::new(2));
 
-                    let (outcome, ()) =
-                        tokio::join!(state.settle_pending_change(&uri, WAIT), async {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            commit_version(&state, &uri, 2);
-                        });
+            let (outcome, ()) = tokio::join!(state.settle_pending_change(&uri, WAIT), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                commit_version(&state, &uri, 2);
+            });
 
-                    assert_eq!(outcome, PendingChange::Settled);
-                },
-            );
+            assert_eq!(outcome, PendingChange::Settled);
         }
     }
 }

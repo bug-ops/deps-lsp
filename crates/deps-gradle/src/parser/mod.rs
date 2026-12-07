@@ -5,15 +5,17 @@
 pub mod catalog;
 pub mod groovy;
 pub mod kotlin;
+mod mask;
 mod notation;
 pub mod properties;
 pub mod settings;
 
+use crate::parser::mask::{Masked, MaskedSource};
 use crate::types::GradleDependency;
+use deps_core::DependencyKind;
 use deps_core::Result;
 use deps_core::interpolation::PropertyValue;
 use deps_core::position::{Position, Range};
-use deps_core::quote_scan::ScanSyntax;
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -31,9 +33,14 @@ pub use deps_core::lsp_helpers::LineOffsetTable;
 /// (or targeting a project not yet updated) can legitimately contain them.
 /// Restricting recognition to one DSL would be silent drift, not an
 /// intentional scoping decision. `classpath` has no variant form at all.
-const CONFIGURATION_LITERALS: &[&str] = &["classpath", "compile", "testCompile", "provided"];
+const CONFIGURATION_LITERALS: &[(&str, DependencyKind)] = &[
+    ("classpath", DependencyKind::Build),
+    ("compile", DependencyKind::Normal),
+    ("testCompile", DependencyKind::Normal),
+    ("provided", DependencyKind::Normal),
+];
 
-/// `(bare, suffix)` pairs for configuration base words that Gradle core
+/// `(bare, suffix, kind)` rows for configuration base words that Gradle core
 /// plugins (`java`, `java-library`) and common first-party plugins (Android
 /// Gradle Plugin, `java-test-fixtures`) combine with an arbitrary
 /// variant/source-set prefix, e.g. `debugImplementation`,
@@ -47,12 +54,16 @@ const CONFIGURATION_LITERALS: &[&str] = &["classpath", "compile", "testCompile",
 /// sets), so membership is decided by suffix instead — safe because Gradle
 /// itself treats any name ending in one of these words as that kind of
 /// configuration.
-const CONFIGURATION_SUFFIXES: &[(&str, &str)] = &[
-    ("implementation", "Implementation"),
-    ("api", "Api"),
-    ("compileOnly", "CompileOnly"),
-    ("runtimeOnly", "RuntimeOnly"),
-    ("annotationProcessor", "AnnotationProcessor"),
+const CONFIGURATION_SUFFIXES: &[(&str, &str, DependencyKind)] = &[
+    ("implementation", "Implementation", DependencyKind::Normal),
+    ("api", "Api", DependencyKind::Normal),
+    ("compileOnly", "CompileOnly", DependencyKind::Normal),
+    ("runtimeOnly", "RuntimeOnly", DependencyKind::Normal),
+    (
+        "annotationProcessor",
+        "AnnotationProcessor",
+        DependencyKind::Build,
+    ),
 ];
 
 /// Kotlin annotation-processing plugin configurations (`kapt`, KSP's `ksp`)
@@ -62,34 +73,67 @@ const CONFIGURATION_SUFFIXES: &[(&str, &str)] = &[
 /// express this since the variant comes after the word, not before it.
 const CONFIGURATION_PREFIXES: &[&str] = &["kapt", "ksp"];
 
-/// Returns whether `config` is a recognized Gradle dependency configuration
-/// word: a legacy literal ([`CONFIGURATION_LITERALS`]), a name ending in one
-/// of [`CONFIGURATION_SUFFIXES`]'s base words, or a name starting with one of
-/// [`CONFIGURATION_PREFIXES`]'s words followed by a capitalized variant.
-pub(crate) fn is_dependency_configuration(config: &str) -> bool {
-    CONFIGURATION_LITERALS.contains(&config)
-        || CONFIGURATION_SUFFIXES
-            .iter()
-            .any(|(bare, suffix)| config == *bare || config.ends_with(suffix))
-        || CONFIGURATION_PREFIXES.iter().any(|prefix| {
-            config == *prefix
-                || config
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+/// Classifies `config` if it is a recognized Gradle dependency configuration word: a legacy
+/// literal ([`CONFIGURATION_LITERALS`]), a name ending in one of [`CONFIGURATION_SUFFIXES`]'s
+/// base words, or one of [`CONFIGURATION_PREFIXES`]'s words with an optional capitalized
+/// variant. A `test` word makes any of them a development dependency.
+pub(crate) fn dependency_configuration_kind(config: &str) -> Option<DependencyKind> {
+    let literal = CONFIGURATION_LITERALS
+        .iter()
+        .find_map(|(word, kind)| (config == *word).then_some(*kind));
+    let kind = literal
+        .or_else(|| {
+            CONFIGURATION_SUFFIXES
+                .iter()
+                .find_map(|(bare, suffix, kind)| {
+                    (config == *bare || config.ends_with(suffix)).then_some(*kind)
+                })
         })
+        .or_else(|| {
+            CONFIGURATION_PREFIXES
+                .iter()
+                .any(|prefix| {
+                    config == *prefix
+                        || config
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
+                })
+                .then_some(DependencyKind::Build)
+        })?;
+    Some(if has_test_word(config) {
+        DependencyKind::Development
+    } else {
+        kind
+    })
 }
 
-/// Returns whether `trimmed` (a line with surrounding whitespace stripped)
-/// opens a Gradle `dependencies { }` block.
-///
-/// Requires the brace to follow the `dependencies` keyword (any amount of
-/// whitespace, including none, in between) so that unrelated blocks whose
-/// name merely starts with the word — e.g. Android's `dependenciesInfo { }`
-/// — aren't mistaken for it.
-pub(crate) fn opens_dependencies_block(trimmed: &str) -> bool {
-    trimmed
-        .strip_prefix("dependencies")
-        .is_some_and(|rest| rest.trim_start().starts_with('{'))
+/// Returns whether `config` is a recognized Gradle dependency configuration word.
+#[cfg(any(test, feature = "lsp-responses"))]
+pub(crate) fn is_dependency_configuration(config: &str) -> bool {
+    dependency_configuration_kind(config).is_some()
+}
+
+/// Whether a camelCase configuration name has a standalone `test` word (`testImplementation`,
+/// `androidTestImplementation`), so a name that merely contains the letters (`latestApi`) is
+/// not a test configuration.
+fn has_test_word(configuration: &str) -> bool {
+    let mut word = String::new();
+    let mut previous_lower_or_digit = false;
+    for ch in configuration.chars().chain(std::iter::once('_')) {
+        let boundary =
+            !ch.is_ascii_alphanumeric() || (ch.is_ascii_uppercase() && previous_lower_or_digit);
+        if boundary {
+            if word.eq_ignore_ascii_case("test") {
+                return true;
+            }
+            word.clear();
+        }
+        if ch.is_ascii_alphanumeric() {
+            word.push(ch);
+        }
+        previous_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    false
 }
 
 /// Result of parsing a Gradle build script, settings file, or version catalog.
@@ -146,12 +190,15 @@ fn resolve_variable_ref(
 pub(crate) enum BlockKeyword {
     /// `buildscript { }`.
     Buildscript,
+    /// `dependencies { }`.
+    Dependencies,
 }
 
 impl BlockKeyword {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Buildscript => "buildscript",
+            Self::Dependencies => "dependencies",
         }
     }
 }
@@ -229,9 +276,9 @@ pub fn parse_gradle_with_cache(
     let kind = GradleManifestKind::from_uri(uri);
     let mut result = match kind {
         GradleManifestKind::Catalog => catalog::parse_version_catalog(content, uri)?,
-        GradleManifestKind::Settings => settings::parse_settings(content, uri)?,
-        GradleManifestKind::KotlinBuild => kotlin::parse_kotlin_dsl(content, uri)?,
-        GradleManifestKind::GroovyBuild => groovy::parse_groovy_dsl(content, uri)?,
+        GradleManifestKind::Settings => settings::parse_settings(content, uri),
+        GradleManifestKind::KotlinBuild => kotlin::parse_kotlin_dsl(content, uri),
+        GradleManifestKind::GroovyBuild => groovy::parse_groovy_dsl(content, uri),
         GradleManifestKind::Other => {
             return Ok(GradleParseResult {
                 dependencies: vec![],
@@ -246,10 +293,8 @@ pub fn parse_gradle_with_cache(
         kind,
         GradleManifestKind::KotlinBuild | GradleManifestKind::GroovyBuild
     ) {
-        // Comment-blanked, byte-offset-preserving copy: a `{`, `}` or keyword inside a comment
-        // must not shift block tracking or produce a restriction.
-        let code = deps_core::quote_scan::blank_comments(content, ScanSyntax::Groovy);
-        tag_buildscript_scope(&mut result.dependencies, content, &code);
+        let masked = MaskedSource::new(content);
+        tag_buildscript_scope(&mut result.dependencies, content, masked.view().structure);
 
         // Directory derived via `resolve_manifest_file_path` (#1090), not the raw `uri.path()`
         // string used for dispatch above: that string has no scheme/host check, so joining it
@@ -268,7 +313,7 @@ pub fn parse_gradle_with_cache(
         // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
         // real static per-group binding, unlike general-purpose `repositories { }` DSL
         // evaluation — pure text analysis, no filesystem access needed.
-        let restrictions = parse_repository_content_restrictions(&code);
+        let restrictions = parse_repository_content_restrictions(content);
         if !restrictions.is_empty() {
             apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
         }
@@ -304,10 +349,45 @@ pub(crate) struct RepositoryContentRestriction {
 enum ContentFilter {
     /// `includeGroup`: the dependency's exact group id.
     Group(String),
+    /// `includeGroupAndSubgroups`: the group id itself or any group below it.
+    GroupAndSubgroups(String),
     /// `includeGroupByRegex`: a regular expression matching the whole group id.
     GroupRegex(GroupRegex),
     /// `includeModule`: the dependency's exact group id and artifact id.
     Module { group: String, module: String },
+}
+
+/// Order in which filters claim a dependency: a less exact one never outranks a more exact one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FilterPrecedence {
+    Literal,
+    Regex,
+    Unevaluable,
+}
+
+impl ContentFilter {
+    const fn precedence(&self) -> FilterPrecedence {
+        match self {
+            Self::Group(_) | Self::GroupAndSubgroups(_) | Self::Module { .. } => {
+                FilterPrecedence::Literal
+            }
+            Self::GroupRegex(GroupRegex::Exact(_) | GroupRegex::Superset(_)) => {
+                FilterPrecedence::Regex
+            }
+            Self::GroupRegex(GroupRegex::Unevaluable) => FilterPrecedence::Unevaluable,
+        }
+    }
+
+    fn matches(&self, group_id: &str, artifact_id: &str) -> bool {
+        match self {
+            Self::Group(group) => group_id == group,
+            Self::GroupAndSubgroups(group) => group_id
+                .strip_prefix(group.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.')),
+            Self::GroupRegex(regex) => regex.is_match(group_id),
+            Self::Module { group, module } => group_id == group && artifact_id == module,
+        }
+    }
 }
 
 /// An `includeGroupByRegex` pattern, compiled once at parse time.
@@ -352,6 +432,12 @@ static RE_INCLUDE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
 });
 // Same guarantee as RE_INCLUDE_GROUP above.
 #[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_INCLUDE_GROUP_AND_SUBGROUPS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"includeGroupAndSubgroups(?:\s*\(\s*|\s+)["']([^"']+)["']"#)
+        .expect("RE_INCLUDE_GROUP_AND_SUBGROUPS")
+});
+// Same guarantee as RE_INCLUDE_GROUP above.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
 static RE_INCLUDE_GROUP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"includeGroupByRegex(?:\s*\(\s*|\s+)["']([^"']+)["']"#)
         .expect("RE_INCLUDE_GROUP_REGEX")
@@ -387,12 +473,9 @@ static RE_REPO_CALL_URL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Returns the byte index of the `}` matching the `{` at `open` (which must be a `{` byte),
-/// tracking brace depth only — no string/comment awareness, the same fidelity as the rest of
-/// this parser's line-scanning (a full Groovy/Kotlin lexer is out of scope, see
-/// [`GradleDependency`]'s `source` doc). `None` if the file has no matching close.
+/// counting braces only; `None` if the file has no matching close.
 ///
-/// Callers pass comment-blanked text (`deps_core::quote_scan::blank_comments`), so a brace inside
-/// a comment is never counted; a brace inside a string literal still is.
+/// Callers pass [`Masked::structure`], so braces inside comments and strings are not counted.
 fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0i32;
     for (i, b) in text.as_bytes().iter().enumerate().skip(open) {
@@ -414,8 +497,8 @@ fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
 /// [`deps_core::LockScope::BuildScript`]: those are locked in `buildscript-gradle.lockfile`,
 /// apart from the project's own `gradle.lockfile`. Positional, so a `classpath` string outside
 /// the block stays [`deps_core::LockScope::Project`].
-fn tag_buildscript_scope(dependencies: &mut [GradleDependency], content: &str, code: &str) {
-    let spans = find_block_spans(code, BlockKeyword::Buildscript);
+fn tag_buildscript_scope(dependencies: &mut [GradleDependency], content: &str, structure: &str) {
+    let spans = find_block_spans(structure, BlockKeyword::Buildscript);
     if spans.is_empty() {
         return;
     }
@@ -437,75 +520,89 @@ fn tag_buildscript_scope(dependencies: &mut [GradleDependency], content: &str, c
     }
 }
 
-/// Byte ranges of every `<keyword> { }` block found anywhere in `content`.
+/// A `<keyword> { }` block: where the keyword and the braces sit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Block {
+    pub(crate) keyword_start: usize,
+    pub(crate) open: usize,
+    /// `None` when the file never closes the block.
+    pub(crate) close: Option<usize>,
+}
+
+/// Every `<keyword> { }` block of `structure` ([`Masked::structure`]) that is not nested in
+/// another block of the same keyword. Whitespace, newlines included, may precede the `{`.
 ///
 /// A linear text scan, not a depth-aware walk: blocks are found regardless of nesting depth, and
-/// an unmatched `{` ends the scan. Used for `buildscript` (#1212 impl-critic S1) and for a
-/// settings file's `versionCatalogs` (#2161).
-///
-/// For `buildscript`, the spans keep a `content { }` restriction declared inside
-/// `buildscript { repositories { ... } }` from reclassifying an unrelated project dependency:
-/// it scopes *plugin* resolution, not the project's own `dependencies { }` (see
-/// [`parse_repository_content_restrictions`]).
-// Every slice bound comes from `str::find` of the ASCII `keyword`/"{" (plus its length) or from
-// `find_matching_brace`'s brace byte position — always a char boundary.
-#[allow(clippy::string_slice)]
-pub(crate) fn find_block_spans(content: &str, keyword: BlockKeyword) -> Vec<(usize, usize)> {
+/// an unmatched `{` ends the scan.
+// Every slice bound comes from `str::find` of the ASCII `keyword` (plus its length).
+#[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
+pub(crate) fn find_blocks(structure: &str, keyword: BlockKeyword) -> Vec<Block> {
     let keyword = keyword.as_str();
-    let mut spans = Vec::new();
+    let mut blocks = Vec::new();
     let mut search_from = 0usize;
 
-    while let Some(rel) = content[search_from..].find(keyword) {
-        let kw_start = search_from + rel;
-        let after_kw = kw_start + keyword.len();
+    while let Some(rel) = structure[search_from..].find(keyword) {
+        let keyword_start = search_from + rel;
+        let after_kw = keyword_start + keyword.len();
+        search_from = after_kw;
 
-        let preceded_by_ident_char = content
+        let preceded_by_ident_char = structure
             .as_bytes()
-            .get(kw_start.wrapping_sub(1))
+            .get(keyword_start.wrapping_sub(1))
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        if kw_start > 0 && preceded_by_ident_char {
-            search_from = after_kw;
-            continue;
-        }
-
-        let rest = &content[after_kw..];
+        let rest = &structure[after_kw..];
         let trimmed = rest.trim_start();
-        if !trimmed.starts_with('{') {
-            search_from = after_kw;
+        if preceded_by_ident_char || !trimmed.starts_with('{') {
             continue;
         }
         let open = after_kw + (rest.len() - trimmed.len());
-        let Some(close) = find_matching_brace(content, open) else {
+        let close = find_matching_brace(structure, open);
+        blocks.push(Block {
+            keyword_start,
+            open,
+            close,
+        });
+        let Some(close) = close else {
             break;
         };
-
-        spans.push((kw_start, close));
         search_from = close + 1;
     }
 
-    spans
+    blocks
+}
+
+/// Byte ranges (keyword through closing brace) of every closed [`find_blocks`] block.
+///
+/// Used for `buildscript` (#1212 impl-critic S1): a `content { }` restriction declared inside
+/// `buildscript { repositories { ... } }` scopes *plugin* resolution, so it must not reclassify
+/// a project dependency (see [`parse_repository_content_restrictions`]).
+pub(crate) fn find_block_spans(structure: &str, keyword: BlockKeyword) -> Vec<(usize, usize)> {
+    find_blocks(structure, keyword)
+        .into_iter()
+        .filter_map(|block| Some((block.keyword_start, block.close?)))
+        .collect()
 }
 
 /// Scans `content` for every `repositories { }` block and, within each, every nested
 /// repository entry (`maven { ... }`, `ivy { ... }`, etc.) that declares a `content { }`
 /// restriction, returning one [`RepositoryContentRestriction`] per `includeGroup`/
-/// `includeGroupByRegex`/`includeModule` call found.
+/// `includeGroupAndSubgroups`/`includeGroupByRegex`/`includeModule` call found.
 ///
 /// Skips any `repositories { }` block nested inside a `buildscript { }` block (#1212
 /// impl-critic S1, see [`find_block_spans`]) — that scopes plugin resolution, not the
 /// project's own dependencies.
 ///
-/// Known limitations (impl-critic minor, documented not fixed): only `includeGroup`/
-/// `includeGroupByRegex`/`includeModule` are read — Gradle's `exclusiveContent { }` wrapper and
-/// `includeGroupAndSubgroups` are not, narrower than the full `content { }` DSL surface. See
-/// also [`find_matching_brace`]'s doc for the comment-blindness limitation.
+/// Known limitation: Gradle's `exclusiveContent { }` wrapper is not read.
 // Every slice bound here comes from `str::find` of an ASCII literal ("repositories", "{") or
 // from `find_matching_brace`'s brace byte position — always a char boundary.
-#[allow(clippy::string_slice)]
+#[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
 pub(crate) fn parse_repository_content_restrictions(
     content: &str,
 ) -> Vec<RepositoryContentRestriction> {
     let mut restrictions = Vec::new();
+    let masked = MaskedSource::new(content);
+    let source = masked.view();
+    let content = source.structure;
     let buildscript_spans = find_block_spans(content, BlockKeyword::Buildscript);
     let mut search_from = 0usize;
 
@@ -545,7 +642,7 @@ pub(crate) fn parse_repository_content_restrictions(
             break;
         };
 
-        extract_repository_entries(&content[open + 1..close], &mut restrictions);
+        extract_repository_entries(source.slice(open + 1..close), &mut restrictions);
         search_from = close + 1;
     }
 
@@ -598,24 +695,21 @@ fn extract_call_paren_url(body: &str, open: usize) -> Option<String> {
 
 /// Splits a `repositories { }` block's body into its individual `name { ... }` entries (via
 /// [`find_matching_brace`]) and extracts each entry's content restrictions, if any.
-// Every slice bound comes from `str::find('{')` or `find_matching_brace`'s brace byte
-// position — always a char boundary.
-#[allow(clippy::string_slice)]
-fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestriction>) {
+fn extract_repository_entries(body: Masked<'_>, out: &mut Vec<RepositoryContentRestriction>) {
     let mut pos = 0usize;
-    while let Some(rel) = body[pos..].find('{') {
+    while let Some(rel) = body.structure.get(pos..).and_then(|rest| rest.find('{')) {
         let open = pos + rel;
-        let Some(close) = find_matching_brace(body, open) else {
+        let Some(close) = find_matching_brace(body.structure, open) else {
             break;
         };
-        let entry = &body[open..=close];
+        let entry = body.slice(open..close + 1);
 
         if let Some(content_body) = find_content_block(entry) {
             let url = RE_REPOSITORY_URL
-                .captures(entry)
+                .captures(entry.code)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string())
-                .or_else(|| extract_call_paren_url(body, open))
+                .or_else(|| extract_call_paren_url(body.code, open))
                 .unwrap_or_default();
 
             // C1 (impl-critic): a shorthand repo call with no explicit `url = ...` literal —
@@ -631,6 +725,14 @@ fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestric
                     if let Some(group) = caps.get(1) {
                         out.push(RepositoryContentRestriction {
                             filter: ContentFilter::Group(group.as_str().to_string()),
+                            repository_url: url.clone(),
+                        });
+                    }
+                }
+                for caps in RE_INCLUDE_GROUP_AND_SUBGROUPS.captures_iter(content_body) {
+                    if let Some(group) = caps.get(1) {
+                        out.push(RepositoryContentRestriction {
+                            filter: ContentFilter::GroupAndSubgroups(group.as_str().to_string()),
                             repository_url: url.clone(),
                         });
                     }
@@ -676,9 +778,7 @@ fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestric
         // entries, not classification behavior — `apply_repository_content_restrictions` is
         // idempotent per dependency), not a second bug — see
         // `test_multiple_maven_blocks_under_shared_wrapper_brace_all_collected`.
-        if let Some(inner) = entry.get(1..entry.len().saturating_sub(1)) {
-            extract_repository_entries(inner, out);
-        }
+        extract_repository_entries(body.slice(open + 1..close), out);
 
         pos = close + 1;
     }
@@ -686,27 +786,25 @@ fn extract_repository_entries(body: &str, out: &mut Vec<RepositoryContentRestric
 
 /// Finds a nested `content { }` block's own body within a single repository entry's text
 /// (which itself already includes its outer `{`/`}` pair).
-// Every slice bound comes from `str::find` of the ASCII literal "content"/"{" or from
-// `find_matching_brace`'s brace byte position — always a char boundary.
-#[allow(clippy::string_slice)]
-fn find_content_block(entry: &str) -> Option<&str> {
-    let rel = entry.find("content")?;
+fn find_content_block(entry: Masked<'_>) -> Option<&str> {
+    let rel = entry.structure.find("content")?;
     let after = rel + "content".len();
     let preceded_by_ident_char = entry
+        .structure
         .as_bytes()
         .get(rel.wrapping_sub(1))
         .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
     if rel > 0 && preceded_by_ident_char {
         return None;
     }
-    let rest = &entry[after..];
+    let rest = entry.structure.get(after..)?;
     let trimmed = rest.trim_start();
     if !trimmed.starts_with('{') {
         return None;
     }
     let open = after + (rest.len() - trimmed.len());
-    let close = find_matching_brace(entry, open)?;
-    Some(&entry[open + 1..close])
+    let close = find_matching_brace(entry.structure, open)?;
+    entry.code.get(open + 1..close)
 }
 
 /// Compiles an unescaped `includeGroupByRegex` pattern into a [`Regex`] matching Gradle's own
@@ -800,31 +898,22 @@ fn skip_group(text: &str) -> &str {
 
 /// Applies every [`RepositoryContentRestriction`] to `dependencies`, reclassifying a matching
 /// dependency's `source` to [`deps_core::parser::DependencySource::CustomRegistry`] (#1212).
-/// First matching restriction wins, mirroring Composer's own declaration-order classification
-/// (`deps_composer::parser::classify_repositories`) — achieved here by iterating restrictions
-/// in the outer loop and skipping a dependency once it is no longer `Registry`, rather than the
-/// reverse nesting. An `includeGroupByRegex` pattern is compiled once, when the restriction is
-/// parsed (#1212 impl-critic S2 perf finding); one it cannot evaluate degrades toward
-/// matching more (see `GroupRegex`), never less.
+/// Literal filters are tried first, then regexes, then unevaluable regexes (#2389); within one
+/// precedence the first declared restriction wins. An `includeGroupByRegex` pattern that cannot
+/// be evaluated degrades toward matching more (see `GroupRegex`), never less.
 pub(crate) fn apply_repository_content_restrictions(
     dependencies: &mut [GradleDependency],
     restrictions: &[RepositoryContentRestriction],
 ) {
-    for restriction in restrictions {
+    let mut ordered: Vec<_> = restrictions.iter().collect();
+    ordered.sort_by_key(|restriction| restriction.filter.precedence());
+    for restriction in ordered {
         for dep in dependencies.iter_mut() {
-            if !matches!(dep.source, deps_core::parser::DependencySource::Registry) {
-                continue;
-            }
-
-            let is_match = match &restriction.filter {
-                ContentFilter::Group(group) => dep.group_id == *group,
-                ContentFilter::GroupRegex(regex) => regex.is_match(&dep.group_id),
-                ContentFilter::Module { group, module } => {
-                    dep.group_id == *group && dep.artifact_id == *module
-                }
-            };
-
-            if is_match {
+            if matches!(dep.source, deps_core::parser::DependencySource::Registry)
+                && restriction
+                    .filter
+                    .matches(dep.group_id(), dep.artifact_id())
+            {
                 dep.source = deps_core::parser::DependencySource::CustomRegistry {
                     url: restriction.repository_url.clone(),
                 };
@@ -928,11 +1017,6 @@ mod tests {
 
     #[test]
     fn test_dispatch_kotlin() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `parse_gradle` calls
-        // `properties::load_gradle_properties` for a `build.gradle`/`.kts` URI, which
-        // transitively touches fs_probe, and this test runs in the same binary as
-        // `parser/properties.rs`'s diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "dependencies {\n    implementation(\"org.springframework.boot:spring-boot-starter:3.2.0\")\n}\n";
         let uri = make_uri("/project/build.gradle.kts");
         let result = parse_gradle(content, &uri).unwrap();
@@ -941,8 +1025,6 @@ mod tests {
 
     #[test]
     fn test_dispatch_groovy() {
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = "dependencies {\n    implementation 'org.springframework.boot:spring-boot-starter:3.2.0'\n}\n";
         let uri = make_uri("/project/build.gradle");
         let result = parse_gradle(content, &uri).unwrap();
@@ -980,13 +1062,13 @@ mod tests {
         )]
         .into();
         let mut deps = vec![GradleDependency {
-            group_id: "org.jetbrains.kotlin".into(),
-            artifact_id: "kotlin-stdlib".into(),
             name: "org.jetbrains.kotlin:kotlin-stdlib".into(),
             name_range: Range::default(),
             version_req: Some("${kotlinVersion}".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1003,13 +1085,13 @@ mod tests {
         )]
         .into();
         let mut deps = vec![GradleDependency {
-            group_id: "org.springframework.boot".into(),
-            artifact_id: "spring-boot-starter".into(),
             name: "org.springframework.boot:spring-boot-starter".into(),
             name_range: Range::default(),
             version_req: Some("$springVersion".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1026,13 +1108,13 @@ mod tests {
     fn test_resolve_variables_not_found_keeps_raw() {
         let props: HashMap<String, PropertyValue> = HashMap::new();
         let mut deps = vec![GradleDependency {
-            group_id: "com.example".into(),
-            artifact_id: "lib".into(),
             name: "com.example:lib".into(),
             name_range: Range::default(),
             version_req: Some("$unknownVar".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1049,13 +1131,13 @@ mod tests {
         )]
         .into();
         let mut deps = vec![GradleDependency {
-            group_id: "com.example".into(),
-            artifact_id: "lib".into(),
             name: "com.example:lib".into(),
             name_range: Range::default(),
             version_req: Some("1.2.3".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1081,13 +1163,13 @@ mod tests {
         );
 
         let mut deps = vec![GradleDependency {
-            group_id: "com.example".into(),
-            artifact_id: "lib".into(),
             name: "com.example:lib".into(),
             name_range: Range::default(),
             version_req: Some("${bigVersion}".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1104,8 +1186,6 @@ mod tests {
     /// (not merely a missing-directory coincidence) blocks it.
     #[test]
     fn test_parse_gradle_rejects_malicious_uri_for_property_resolution() {
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             temp_dir.path().join("gradle.properties"),
@@ -1158,8 +1238,6 @@ mod tests {
     fn test_parse_result_trait() {
         use deps_core::ParseResult;
 
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let uri = make_uri("/project/build.gradle");
         let result = parse_gradle("", &uri).unwrap();
         assert!(result.dependencies().is_empty());
@@ -1196,13 +1274,19 @@ mod tests {
     }
 
     #[test]
-    fn test_opens_dependencies_block_tolerates_extra_whitespace() {
-        assert!(opens_dependencies_block("dependencies  {"));
-        assert!(opens_dependencies_block("dependencies\t{"));
-        assert!(opens_dependencies_block("dependencies {"));
-        assert!(opens_dependencies_block("dependencies{"));
-        assert!(!opens_dependencies_block("dependenciesInfo {"));
-        assert!(!opens_dependencies_block("dependenciesInfo{"));
+    fn test_dependencies_block_tolerates_any_whitespace_before_brace() {
+        let found = |text| find_block_spans(text, BlockKeyword::Dependencies).len();
+        for text in [
+            "dependencies  {}",
+            "dependencies\t{}",
+            "dependencies {}",
+            "dependencies{}",
+            "dependencies\n{}",
+        ] {
+            assert_eq!(found(text), 1, "{text:?}");
+        }
+        assert_eq!(found("dependenciesInfo {}"), 0);
+        assert_eq!(found("dependenciesInfo{}"), 0);
     }
 
     /// `SourceLine::range_of` on a document mixing ASCII, non-ASCII and CRLF lines: the column
@@ -1258,25 +1342,25 @@ repositories {
 
         let mut deps = vec![
             GradleDependency {
-                group_id: "com.acme".into(),
-                artifact_id: "secretlib".into(),
                 name: "com.acme:secretlib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "org.springframework.boot".into(),
-                artifact_id: "spring-boot-starter".into(),
                 name: "org.springframework.boot:spring-boot-starter".into(),
                 name_range: Range::default(),
                 version_req: Some("3.2.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -1360,13 +1444,13 @@ repositories {
         );
 
         let mut deps = vec![GradleDependency {
-            group_id: "com.acme".into(),
-            artifact_id: "secretlib".into(),
             name: "com.acme:secretlib".into(),
             name_range: Range::default(),
             version_req: Some("1.0.0".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1420,13 +1504,13 @@ repositories {
         assert_matches!(restrictions[0].filter, ContentFilter::GroupRegex(_));
 
         let mut deps = vec![GradleDependency {
-            group_id: "com.acme.internal".into(),
-            artifact_id: "lib".into(),
             name: "com.acme.internal:lib".into(),
             name_range: Range::default(),
             version_req: Some("1.0.0".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1462,25 +1546,25 @@ repositories {
 
         let mut deps = vec![
             GradleDependency {
-                group_id: "com.acme".into(),
-                artifact_id: "secretlib".into(),
                 name: "com.acme:secretlib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.acme".into(),
-                artifact_id: "otherlib".into(),
                 name: "com.acme:otherlib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -1544,13 +1628,13 @@ repositories {
         );
 
         let mut deps = vec![GradleDependency {
-            group_id: "androidx.core".into(),
-            artifact_id: "core-ktx".into(),
             name: "androidx.core:core-ktx".into(),
             name_range: Range::default(),
             version_req: Some("1.12.0".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1604,13 +1688,13 @@ repositories {
         );
 
         let mut deps = vec![GradleDependency {
-            group_id: "com.acme".into(),
-            artifact_id: "secretlib".into(),
             name: "com.acme:secretlib".into(),
             name_range: Range::default(),
             version_req: Some("1.0.0".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1645,37 +1729,37 @@ repositories {
 
         let mut deps = vec![
             GradleDependency {
-                group_id: "com.acme".into(),
-                artifact_id: "secretlib".into(),
                 name: "com.acme:secretlib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.acme.internal".into(),
-                artifact_id: "lib".into(),
                 name: "com.acme.internal:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.notacme.other".into(),
-                artifact_id: "lib".into(),
                 name: "com.notacme.other:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -1686,13 +1770,13 @@ repositories {
             // `is_match` would incorrectly accept it, so this is the case that actually
             // discriminates the anchoring fix from a no-op.
             GradleDependency {
-                group_id: "xcom.acme".into(),
-                artifact_id: "lib".into(),
                 name: "xcom.acme:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -1760,13 +1844,13 @@ dependencies {
         );
 
         let mut deps = vec![GradleDependency {
-            group_id: "com.acme".into(),
-            artifact_id: "runtime-lib".into(),
             name: "com.acme:runtime-lib".into(),
             name_range: Range::default(),
             version_req: Some("1.0.0".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1819,37 +1903,37 @@ repositories {
 
         let mut deps = vec![
             GradleDependency {
-                group_id: "com.acme".into(),
-                artifact_id: "lib".into(),
                 name: "com.acme:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.other".into(),
-                artifact_id: "lib".into(),
                 name: "com.other:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.third".into(),
-                artifact_id: "lib".into(),
                 name: "com.third:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -1928,25 +2012,25 @@ repositories {
 
         let mut deps = vec![
             GradleDependency {
-                group_id: "com.a".into(),
-                artifact_id: "lib".into(),
                 name: "com.a:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.b".into(),
-                artifact_id: "lib".into(),
                 name: "com.b:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -2017,37 +2101,37 @@ repositories {
 
         let mut deps = vec![
             GradleDependency {
-                group_id: "com.a".into(),
-                artifact_id: "lib".into(),
                 name: "com.a:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.b".into(),
-                artifact_id: "lib".into(),
                 name: "com.b:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
             },
             GradleDependency {
-                group_id: "com.c".into(),
-                artifact_id: "lib".into(),
                 name: "com.c:lib".into(),
                 name_range: Range::default(),
                 version_req: Some("1.0.0".into()),
                 version_range: None,
-                configuration: "implementation".into(),
+                configuration: crate::types::GradleConfiguration::Declared(
+                    crate::types::ConfigurationName::parse("implementation").unwrap(),
+                ),
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -2081,8 +2165,6 @@ repositories {
     /// parsing and application together.
     #[test]
     fn test_parse_gradle_applies_repository_content_restriction_end_to_end() {
-        // See the comment in `test_dispatch_kotlin` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let content = r#"
 repositories {
     maven {
@@ -2104,12 +2186,12 @@ dependencies {
         let secret = result
             .dependencies
             .iter()
-            .find(|d| d.group_id == "com.acme")
+            .find(|d| d.group_id() == "com.acme")
             .unwrap();
         let spring = result
             .dependencies
             .iter()
-            .find(|d| d.group_id == "org.springframework.boot")
+            .find(|d| d.group_id() == "org.springframework.boot")
             .unwrap();
 
         assert_eq!(
@@ -2123,13 +2205,13 @@ dependencies {
 
     fn registry_dep(group: &str, artifact: &str) -> GradleDependency {
         GradleDependency {
-            group_id: group.into(),
-            artifact_id: artifact.into(),
             name: format!("{group}:{artifact}").into(),
             name_range: Range::default(),
             version_req: Some("1.0".into()),
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -2138,8 +2220,7 @@ dependencies {
 
     fn is_private(content: &str, group: &str, artifact: &str) -> bool {
         let mut deps = vec![registry_dep(group, artifact)];
-        let code = deps_core::quote_scan::blank_comments(content, ScanSyntax::Groovy);
-        let restrictions = parse_repository_content_restrictions(&code);
+        let restrictions = parse_repository_content_restrictions(content);
         apply_repository_content_restrictions(&mut deps, &restrictions);
         matches!(
             deps[0].source,
@@ -2269,5 +2350,170 @@ repositories {
 "#;
         assert!(!is_private(content, "com.acme", "x"));
         assert!(is_private(content, "com.corp", "x"));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use deps_core::parser::DependencySource;
+
+    fn parse(file: &str, content: &str) -> GradleParseResult {
+        let uri = Url::parse(&format!("file:///nonexistent-gradle-test/{file}")).unwrap();
+        parse_gradle(content, &uri).unwrap()
+    }
+
+    fn names(content: &str) -> Vec<String> {
+        parse("build.gradle.kts", content)
+            .dependencies
+            .iter()
+            .map(|d| d.artifact_id().to_string())
+            .collect()
+    }
+
+    fn custom(url: &str) -> DependencySource {
+        DependencySource::CustomRegistry { url: url.into() }
+    }
+
+    #[test]
+    fn include_group_and_subgroups_binds_group_tree_only() {
+        for filter in [
+            "includeGroupAndSubgroups(\"com.acme\")",
+            "includeGroupAndSubgroups 'com.acme'",
+        ] {
+            let content = format!(
+                "repositories {{\n maven {{\n  url \"https://repo.example.com/m2\"\n  content {{ {filter} }}\n }}\n}}\n\
+                 dependencies {{\n implementation \"com.acme:a:1\"\n implementation \"com.acme.x.y:b:1\"\n implementation \"com.acmex:c:1\"\n}}\n"
+            );
+            let deps = parse("build.gradle", &content).dependencies;
+            let sources: Vec<_> = deps.iter().map(|d| d.source.clone()).collect();
+            let private = custom("https://repo.example.com/m2");
+            assert_eq!(
+                sources,
+                [private.clone(), private, DependencySource::Registry],
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_filter_outranks_earlier_regex_filters() {
+        let content = r#"repositories {
+    maven { url "https://a.example.com/m2"; content { includeGroupByRegex("(a)\\1") } }
+    maven { url "https://r.example.com/m2"; content { includeGroupByRegex("com\\..*") } }
+    maven { url "https://b.example.com/m2"; content { includeGroup("com.b") } }
+}
+dependencies {
+    implementation "com.b:lib:1.0"
+    implementation "com.r:lib:1.0"
+    implementation "org.other:lib:1.0"
+}
+"#;
+        let sources: Vec<_> = parse("build.gradle", content)
+            .dependencies
+            .iter()
+            .map(|d| d.source.clone())
+            .collect();
+        assert_eq!(
+            sources,
+            ["b", "r", "a"].map(|host| custom(&format!("https://{host}.example.com/m2")))
+        );
+    }
+
+    #[test]
+    fn braces_inside_strings_do_not_move_block_depth() {
+        for reason in ["see }", "{", "${uri(\"http://h\")} }"] {
+            let content = format!(
+                "dependencies {{\n implementation(\"g:a:1\") {{ because(\"{reason}\") }}\n implementation(\"g:b:2\")\n}}\ntasks {{ implementation(\"g:d:4\") }}\n"
+            );
+            assert_eq!(names(&content), ["a", "b"], "{reason}");
+        }
+    }
+
+    #[test]
+    fn braces_inside_strings_do_not_cut_repository_blocks() {
+        let content = r#"repositories {
+    maven {
+        name = "odd }"
+        url = uri("https://repo.example.com/m2")
+        content { includeGroup("com.acme") }
+    }
+}
+dependencies { implementation("com.acme:lib:1.0") }
+"#;
+        let deps = parse("build.gradle.kts", content).dependencies;
+        assert_eq!(deps[0].source, custom("https://repo.example.com/m2"));
+    }
+
+    #[test]
+    fn call_paren_url_is_read_for_every_repository_entry() {
+        let content = r#"repositories {
+    maven("https://a.example.com/m2") { content { includeGroup("com.a") } }
+    maven("https://b.example.com/m2") { content { includeGroup("com.b") } }
+}
+dependencies {
+    implementation("com.a:lib:1.0")
+    implementation("com.b:lib:1.0")
+}
+"#;
+        let deps = parse("build.gradle.kts", content).dependencies;
+        assert_eq!(deps[0].source, custom("https://a.example.com/m2"));
+        assert_eq!(deps[1].source, custom("https://b.example.com/m2"));
+    }
+
+    #[test]
+    fn brace_in_a_string_nested_in_an_interpolation_keeps_the_block_open() {
+        let content = r#"dependencies {
+    implementation("g:a:1") { because("${f("}")}") }
+    implementation("g:b:2")
+}
+"#;
+        assert_eq!(names(content), ["a", "b"]);
+    }
+
+    #[test]
+    fn flat_dir_artifact_without_group_is_silently_skipped() {
+        for (file, declaration) in [
+            (
+                "build.gradle",
+                "implementation(name: 'vendor-sdk', ext: 'aar')",
+            ),
+            (
+                "build.gradle",
+                "implementation name: 'vendor-sdk', ext: 'aar'",
+            ),
+            (
+                "build.gradle.kts",
+                "implementation(name = \"vendor-sdk\", ext = \"aar\")",
+            ),
+        ] {
+            let result = parse(file, &format!("dependencies {{\n {declaration}\n}}\n"));
+            assert!(result.dependencies.is_empty(), "{declaration}");
+            assert!(result.invalid_declarations.is_empty(), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn positional_group_with_named_name_stays_unsupported() {
+        let result = parse(
+            "build.gradle.kts",
+            "dependencies {\n implementation(\"org.apache.logging.log4j\", name = \"log4j-core\", version = \"2.14.1\")\n}\n",
+        );
+        assert!(result.dependencies.is_empty());
+        assert_eq!(result.invalid_declarations.len(), 1);
+    }
+
+    #[test]
+    fn allman_brace_and_closing_line_declarations_are_found() {
+        assert_eq!(
+            names("dependencies\n{\n implementation(\"g:a:1\")\n}\n"),
+            ["a"]
+        );
+        assert_eq!(
+            names("dependencies {\n implementation(\"g:a:1\")\n implementation(\"g:b:2\") }\n"),
+            ["a", "b"]
+        );
+        let groovy = "dependencies {\n implementation 'g:a:1'\n implementation 'g:b:2' }\n";
+        assert_eq!(parse("build.gradle", groovy).dependencies.len(), 2);
     }
 }

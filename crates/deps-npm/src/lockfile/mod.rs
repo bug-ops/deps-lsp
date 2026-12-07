@@ -30,7 +30,7 @@
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     EntryOwner, EntryPlacement, ImporterPath, LockFileProvider, ResolvedPackage, ResolvedPackages,
-    ResolvedSource, locate_lockfile_for_manifest, read_and_parse_lockfile,
+    ResolvedSource, locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use deps_core::yaml_scalar_string;
 use serde::Deserialize;
@@ -146,9 +146,6 @@ struct PackageEntry {
     /// Registry URL where package was downloaded from
     resolved: Option<String>,
 
-    /// Integrity hash (sha512-... format)
-    integrity: Option<String>,
-
     /// True for local packages
     link: Option<bool>,
 
@@ -212,20 +209,12 @@ impl LockFileProvider for NpmLockParser {
 /// Parses a `yarn.lock` at `lockfile_path` into resolved packages (spec 089).
 ///
 /// Parsing runs on the blocking-thread pool inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`], not the calling tokio worker.
+/// [`deps_core::lockfile::read_and_parse_packages`], not the calling tokio worker.
 async fn parse_yarn_lock_file(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing yarn.lock: {}", lockfile_path.display());
-
-    let packages = read_and_parse_lockfile(lockfile_path, "yarn.lock", |content| {
+    let packages = read_and_parse_packages(lockfile_path, "yarn.lock", |content| {
         yarn::parse_yarn_lock(&content)
     })
     .await?;
-
-    tracing::info!(
-        "Parsed yarn.lock: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
@@ -233,20 +222,12 @@ async fn parse_yarn_lock_file(lockfile_path: &Path) -> Result<ResolvedPackages> 
 /// Parses a `bun.lock` at `lockfile_path` into resolved packages (spec 090).
 ///
 /// Parsing runs on the blocking-thread pool inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`], not the calling tokio worker.
+/// [`deps_core::lockfile::read_and_parse_packages`], not the calling tokio worker.
 async fn parse_bun_lock_file(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing bun.lock: {}", lockfile_path.display());
-
-    let packages = read_and_parse_lockfile(lockfile_path, "bun.lock", |content| {
+    let packages = read_and_parse_packages(lockfile_path, "bun.lock", |content| {
         bun::parse_bun_lock(&content)
     })
     .await?;
-
-    tracing::info!(
-        "Parsed bun.lock: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
@@ -280,20 +261,12 @@ pub fn fuzz_parse_yarn_lock(content: &str) {
 
 /// Parses a `package-lock.json` at `lockfile_path` into resolved packages.
 async fn parse_package_lock_json(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing package-lock.json: {}", lockfile_path.display());
-
-    let packages = read_and_parse_lockfile(
+    let packages = read_and_parse_packages(
         lockfile_path,
         "package-lock.json",
         parse_package_lock_json_content,
     )
     .await?;
-
-    tracing::info!(
-        "Parsed package-lock.json: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
@@ -306,10 +279,10 @@ pub(super) fn lockfile_parse_error(file_type: &'static str, message: &str) -> De
 /// Parses `package-lock.json` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`parse_package_lock_json`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_package_lock_json_content(content: String) -> Result<ResolvedPackages> {
     let lock_data: PackageLockJson = deps_core::parse_json_checked(content.as_bytes())
-        .map_err(|e| lockfile_parse_error("package-lock.json", &e.to_string()))?;
+        .map_err(|e| DepsError::parse_error_of_kind("package-lock.json", e.kind(), &e))?;
 
     let mut packages = ResolvedPackages::new();
 
@@ -365,26 +338,18 @@ const MIN_PNPM_LOCKFILE_MAJOR_VERSION: u32 = 6;
 /// resolving one `package.json` selects its own importer's version (nearest ancestor importer
 /// when the manifest is not itself an importer) instead of another importer's (#1993).
 async fn parse_pnpm_lock(lockfile_path: &Path) -> Result<ResolvedPackages> {
-    tracing::debug!("Parsing pnpm-lock.yaml: {}", lockfile_path.display());
-
-    // NFR-001: `read_and_parse_lockfile` runs `parse_pnpm_lock_yaml` on the blocking-thread
+    // NFR-001: `read_and_parse_packages` runs `parse_pnpm_lock_yaml` on the blocking-thread
     // pool, not the calling tokio worker, so a large `pnpm-lock.yaml` can't stall the executor.
-    let packages = read_and_parse_lockfile(lockfile_path, "pnpm-lock.yaml", |content| {
+    let packages = read_and_parse_packages(lockfile_path, "pnpm-lock.yaml", |content| {
         parse_pnpm_lock_yaml(&content)
     })
     .await?;
-
-    tracing::info!(
-        "Parsed pnpm-lock.yaml: {} packages from {}",
-        packages.len(),
-        lockfile_path.display()
-    );
 
     Ok(packages)
 }
 
 /// The CPU-bound half of [`parse_pnpm_lock`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_pnpm_lock_yaml(content: &str) -> Result<ResolvedPackages> {
     deps_core::check_yaml_bounds(content, "pnpm-lock.yaml")?;
 
@@ -474,10 +439,7 @@ fn parse_pnpm_lock_yaml(content: &str) -> Result<ResolvedPackages> {
                     ResolvedPackage::new(
                         name.to_string(),
                         version.to_string(),
-                        ResolvedSource::Registry {
-                            url: String::new(),
-                            checksum: String::new(),
-                        },
+                        ResolvedSource::Registry { url: String::new() },
                     )
                     .with_placement(EntryPlacement::Hoisted {
                         owner: owner.clone(),
@@ -576,10 +538,7 @@ fn package_lock_source(key: &str, entry: &PackageEntry, version: &str) -> Resolv
         && installed_under_node_modules
         && node_semver::Version::parse(version).is_ok()
     {
-        return ResolvedSource::Registry {
-            url: String::new(),
-            checksum: String::new(),
-        };
+        return ResolvedSource::Registry { url: String::new() };
     }
     source
 }
@@ -608,17 +567,8 @@ fn parse_npm_source(entry: &PackageEntry) -> ResolvedSource {
             return parse_git_source(resolved_url);
         }
 
-        if let Some(integrity) = &entry.integrity {
-            return ResolvedSource::Registry {
-                url: resolved_url.clone(),
-                checksum: integrity.clone(),
-            };
-        }
-
-        // Fallback: shouldn't happen in v2+, but handle it.
         return ResolvedSource::Registry {
             url: resolved_url.clone(),
-            checksum: String::new(),
         };
     }
 
@@ -636,13 +586,14 @@ fn parse_npm_source(entry: &PackageEntry) -> ResolvedSource {
 /// - `git://github.com/user/repo.git#v1.0.0` → rev: v1.0.0
 // `idx` comes from `rfind("/tarball/")`, an ASCII token, so `idx` and `idx + 9` are always
 // char boundaries.
-#[allow(clippy::string_slice)]
 fn parse_git_source(url: &str) -> ResolvedSource {
     let (clean_url, rev) = if let Some((base, hash)) = url.split_once('#') {
         (base.to_string(), hash.to_string())
     } else if url.contains("/tarball/") {
         if let Some(idx) = url.rfind("/tarball/") {
+            #[expect(clippy::string_slice, reason = "`idx` locates the ASCII `/tarball/`")]
             let base = &url[..idx];
+            #[expect(clippy::string_slice, reason = "`idx` locates the ASCII `/tarball/`")]
             let hash = &url[idx + 9..]; // len("/tarball/") = 9
             (base.to_string(), hash.to_string())
         } else {
@@ -659,7 +610,7 @@ fn parse_git_source(url: &str) -> ResolvedSource {
 
     ResolvedSource::Git {
         url: clean_url,
-        rev,
+        rev: deps_core::lockfile::GitRev::new(rev),
     }
 }
 
@@ -931,7 +882,6 @@ importers:
             name: None,
             version: Some("4.18.2".into()),
             resolved: Some("https://registry.npmjs.org/express/-/express-4.18.2.tgz".into()),
-            integrity: Some("sha512-abc123".into()),
             link: None,
             dependencies: HashMap::new(),
         };
@@ -939,12 +889,11 @@ importers:
         let source = parse_npm_source(&entry);
 
         match source {
-            ResolvedSource::Registry { url, checksum } => {
+            ResolvedSource::Registry { url } => {
                 assert_eq!(
                     url,
                     "https://registry.npmjs.org/express/-/express-4.18.2.tgz"
                 );
-                assert_eq!(checksum, "sha512-abc123");
             }
             _ => panic!("Expected Registry source"),
         }
@@ -956,7 +905,6 @@ importers:
             name: None,
             version: Some("1.0.0".into()),
             resolved: None,
-            integrity: None,
             link: Some(true),
             dependencies: HashMap::new(),
         };
@@ -976,7 +924,10 @@ importers:
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -989,7 +940,10 @@ importers:
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -1002,7 +956,7 @@ importers:
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert!(rev.is_empty());
+                assert!(rev.is_none());
             }
             _ => panic!("Expected Git source"),
         }
@@ -1010,9 +964,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_simple_package_lock() {
-        // `parse_lockfile` transitively touches fs_probe; shares a binary with config.rs's
-        // diffing test (snapshot_guard).
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"{
   "name": "my-project",
   "lockfileVersion": 3,
@@ -1062,8 +1013,6 @@ importers:
     /// key-derived alias basename, so `Dependency::name()` (the real name) finds this entry.
     #[tokio::test]
     async fn test_parse_package_lock_with_npm_alias_resolves_real_name() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"{
   "name": "my-project",
   "lockfileVersion": 3,
@@ -1103,8 +1052,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_package_lock_with_git() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"{
   "lockfileVersion": 3,
   "packages": {
@@ -1136,7 +1083,10 @@ importers:
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -1144,8 +1094,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_package_lock_with_local() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"{
   "lockfileVersion": 3,
   "packages": {
@@ -1181,8 +1129,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_empty_package_lock() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"{
   "lockfileVersion": 3,
   "packages": {
@@ -1207,8 +1153,6 @@ importers:
 
     #[tokio::test]
     async fn test_nesting_at_max_depth_accepted() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let depth = deps_core::MAX_JSON_NESTING_DEPTH;
         let content = format!(
             r#"{{"packages": {{}}, "extra": {}1{}}}"#,
@@ -1225,8 +1169,6 @@ importers:
 
     #[tokio::test]
     async fn test_nesting_over_max_depth_rejected() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let depth = deps_core::MAX_JSON_NESTING_DEPTH + 1;
         let content = format!(
             r#"{{"packages": {{}}, "extra": {}1{}}}"#,
@@ -1260,9 +1202,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_workspace_root() {
-        // `locate_lockfile` transitively touches fs_probe (via `is_file`); shares a binary
-        // with config.rs's diffing test (snapshot_guard).
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let workspace_lock = temp_dir.path().join("package-lock.json");
         let member_dir = temp_dir.path().join("packages").join("member");
@@ -1284,8 +1223,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_single_importer() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1315,8 +1252,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_monorepo_multi_importer_aggregation() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1351,8 +1286,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_strips_peer_suffix() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1376,8 +1309,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_skips_link_entries() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1406,8 +1337,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_malformed_yaml_is_parse_error() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = "importers: [unterminated";
 
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1428,7 +1357,6 @@ importers:
     #[tokio::test]
     async fn test_parse_pnpm_lock_nesting_over_max_depth_rejected() {
         // #1245: pins that this guard reports the specific bound tripped, not a generic message.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = format!("{}1", "- ".repeat(deps_core::MAX_YAML_NESTING_DEPTH + 1));
 
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1450,7 +1378,7 @@ importers:
     #[tokio::test]
     async fn test_parse_pnpm_lock_expansion_over_max_bytes_rejected() {
         // #1245: same as the nesting-depth test above, for the expansion bound.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
+        // #1245: same as the nesting-depth test above, for the expansion bound.
         let mut lockfile_content = String::from("a0: &a0 [x, x]\n");
         for i in 1..=30 {
             lockfile_content.push_str(&format!("a{i}: &a{i} [*a{prev}, *a{prev}]\n", prev = i - 1));
@@ -1474,8 +1402,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_empty_importers_is_empty_not_error() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = "lockfileVersion: '9.0'\n";
 
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1492,8 +1418,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_explicit_empty_importers_map_is_empty_not_error() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = "lockfileVersion: '9.0'\nimporters: {}\n";
 
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1510,8 +1434,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_unsupported_lockfile_version_is_parse_error() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '5.4'
 importers:
@@ -1542,8 +1464,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_non_scalar_lockfile_version_is_parse_error() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion:
   - 9
@@ -1569,8 +1489,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_pnpm_lock_optional_dependencies() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1596,8 +1514,6 @@ importers:
     /// present — every section must contribute its entries to the same aggregated result.
     #[tokio::test]
     async fn test_parse_pnpm_lock_all_three_sections_in_one_importer() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1636,8 +1552,6 @@ importers:
     /// #654's `package-lock.json` handling).
     #[tokio::test]
     async fn test_parse_pnpm_lock_npm_alias_resolves_real_name() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1669,8 +1583,6 @@ importers:
     /// the *last* `@`, not the first (which would land inside the scope segment).
     #[tokio::test]
     async fn test_parse_pnpm_lock_npm_alias_resolves_scoped_real_name() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1698,8 +1610,6 @@ importers:
     /// verbatim into hover text and OSV vulnerability-lookup queries.
     #[tokio::test]
     async fn test_parse_pnpm_lock_skips_non_semver_versions() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1743,8 +1653,6 @@ importers:
     /// for looking like the wrong YAML type.
     #[tokio::test]
     async fn test_parse_pnpm_lock_coerces_unquoted_numeric_version_then_semver_gate_skips_it() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1774,8 +1682,6 @@ importers:
     /// skipped without panicking, and must not affect resolution of sibling entries.
     #[tokio::test]
     async fn test_parse_pnpm_lock_non_scalar_version_field_is_skipped_without_panic() {
-        // See the comment in `test_parse_simple_package_lock` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 lockfileVersion: '9.0'
 importers:
@@ -1804,8 +1710,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_prefers_package_lock_json_over_pnpm() {
-        // See the comment in `test_locate_lockfile_workspace_root` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("package.json");
         let npm_lock = temp_dir.path().join("package-lock.json");
@@ -1823,8 +1727,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_falls_back_to_pnpm_when_no_package_lock() {
-        // See the comment in `test_locate_lockfile_workspace_root` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("package.json");
         let pnpm_lock = temp_dir.path().join("pnpm-lock.yaml");
@@ -1842,7 +1744,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_prefers_pnpm_over_yarn() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("package.json");
         let pnpm_lock = temp_dir.path().join("pnpm-lock.yaml");
@@ -1860,7 +1761,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_finds_yarn_lock_in_ancestor() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let member_dir = temp_dir.path().join("packages").join("member");
         std::fs::create_dir_all(&member_dir).unwrap();
@@ -1878,7 +1778,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_yarn_lock_v1_and_berry_via_provider() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
 
         let v1_path = temp_dir.path().join("v1-yarn.lock");
@@ -1920,7 +1819,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_ranks_bun_lock_last() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("package.json");
         let yarn_lock = temp_dir.path().join("yarn.lock");
@@ -1937,7 +1835,6 @@ importers:
 
     #[test]
     fn test_locate_lockfile_finds_bun_lock_in_ancestor_and_ignores_bun_lockb() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let member_dir = temp_dir.path().join("packages").join("member");
         std::fs::create_dir_all(&member_dir).unwrap();
@@ -1958,7 +1855,6 @@ importers:
 
     #[tokio::test]
     async fn test_parse_bun_lock_via_provider() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("bun.lock");
         std::fs::write(

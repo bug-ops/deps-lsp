@@ -390,7 +390,6 @@ impl FetchResult {
     /// packages), `lookup_misses` (answered, but no usable version),
     /// `failure_summary`, `licenses`.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         versions: HashMap<NormalizedName, PackageVersions>,
         yanked_versions: HashMap<NormalizedName, (ConcreteVersion, RemovalStatus)>,
@@ -575,7 +574,7 @@ impl FetchResult {
 ///     );
 /// }
 /// ```
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "call-site-controlled fetch tuning + ecosystem-context \
               parameters; grouping into a config struct would only move, not reduce, the \
@@ -839,7 +838,7 @@ impl Pick {
 /// version list, an in-memory "latest" pick with a `get_latest_matching_from` fallback
 /// when the list-based pick fails on a non-empty list, yanked/deprecation extraction, and
 /// an update to the shared `fetched` progress counter.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors the per-package async closure this was extracted from — every \
               parameter is either call-site fetch tuning already threaded through \
@@ -1168,7 +1167,7 @@ async fn fetch_and_classify_package(
 /// Returns the final list-based pick (`None` means the `get_latest_matching_from` fallback
 /// must run) and the FR-005 attribution field (the version excluded by the floor filter, when
 /// one was).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "every parameter is either data already owned by the caller (versions, the \
               in-use floor inputs) or a piece of the unfiltered pick the caller computed \

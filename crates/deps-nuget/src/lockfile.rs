@@ -34,7 +34,7 @@ use deps_core::PackageName;
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest_with_max_depth, read_and_parse_lockfile,
+    locate_lockfile_for_manifest_with_max_depth, read_and_parse_packages,
     resolve_manifest_file_path,
 };
 use deps_core::lsp_helpers::PackageNaming;
@@ -82,15 +82,12 @@ struct PackagesLock {
 struct LockEntry {
     #[serde(default)]
     resolved: Option<String>,
-    #[serde(default, rename = "contentHash")]
-    content_hash: Option<String>,
 }
 
 /// One target framework's resolution of a package, before the cross-TFM tie-break.
 struct LockCandidate {
     name: String,
     version: String,
-    content_hash: Option<String>,
 }
 
 impl LockFileProvider for NuGetLockParser {
@@ -112,20 +109,12 @@ impl LockFileProvider for NuGetLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing packages.lock.json: {}", lockfile_path.display());
-
-            let packages = read_and_parse_lockfile(
+            let packages = read_and_parse_packages(
                 lockfile_path,
                 "packages.lock.json",
                 parse_packages_lock_json,
             )
             .await?;
-
-            tracing::info!(
-                "Parsed packages.lock.json: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
 
             Ok(packages)
         })
@@ -135,10 +124,10 @@ impl LockFileProvider for NuGetLockParser {
 /// Parses `packages.lock.json` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`NuGetLockParser::parse_lockfile`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
     let lock_data: PackagesLock = deps_core::parse_json_checked(content.as_bytes())
-        .map_err(|e| DepsError::parse_error("packages.lock.json", &e))?;
+        .map_err(|e| DepsError::parse_error_of_kind("packages.lock.json", e.kind(), &e))?;
 
     // Collapse case variants and pick the newest with NuGet's own comparator: the shared
     // string fallback mis-orders 4-component versions (#1873).
@@ -152,7 +141,6 @@ fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
                 candidates.entry(id).or_default().push(LockCandidate {
                     name,
                     version: resolved,
-                    content_hash: entry.content_hash,
                 });
             }
         }
@@ -165,12 +153,7 @@ fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
             crate::version::compare_versions(&a.version, &b.version)
                 .then_with(|| b.name.cmp(&a.name))
         });
-        if let Some(LockCandidate {
-            name,
-            version,
-            content_hash,
-        }) = best
-        {
+        if let Some(LockCandidate { name, version }) = best {
             packages.insert(ResolvedPackage::new(
                 name,
                 version,
@@ -181,7 +164,6 @@ fn parse_packages_lock_json(content: String) -> Result<ResolvedPackages> {
                     // (issue #523's config resolution intentionally stops at
                     // `NuGetDependency::source`, not `ResolvedPackage::source`).
                     url: crate::registry::NUGET_ORG_INDEX_URL.into(),
-                    checksum: content_hash.unwrap_or_default(),
                 },
             ));
         }
@@ -205,10 +187,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_single_tfm() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `parse_lockfile` transitively
-        // touches fs_probe, and this test runs in the same binary as `deps-nuget/src/config.rs`'s
-        // diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let content = r#"{
   "version": 1,
   "dependencies": {
@@ -234,8 +212,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_project_reference_entry_skipped() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let content = r#"{
   "version": 2,
   "dependencies": {
@@ -258,8 +234,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_tfm_tie_break_uses_nuget_comparator() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         // 4-component versions where "1.10.0.0" > "1.9.0.0" numerically but would sort the
         // other way under a broken semver-then-string fallback.
         let content = r#"{
@@ -284,8 +258,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_case_variants_across_tfms_collapse_before_normalized_split() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         // "1.10.0.0" vs "1.9.0.0" is the pair a string comparison orders backwards, so the
         // newest version only wins if the NuGet comparator decides before `split_normalized`.
         let content = r#"{
@@ -315,8 +287,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_equal_versions_under_different_spellings_pick_the_same_winner() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let tmp = tempfile::tempdir().unwrap();
         for (first, second) in [("net472", "net8.0"), ("net8.0", "net472")] {
             let spelling = |tfm: &str| if tfm == "net472" { "Foo" } else { "foo" };
@@ -340,8 +310,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_missing_optional_fields() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let content = r#"{
   "dependencies": {
     "net8.0": {
@@ -360,8 +328,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalid_json_returns_error() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("packages.lock.json");
         tokio::fs::write(&path, b"not valid json").await.unwrap();
@@ -373,8 +339,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_nesting_at_max_depth_accepted() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let depth = deps_core::MAX_JSON_NESTING_DEPTH;
         let content = format!(
             r#"{{"dependencies": {{}}, "extra": {}1{}}}"#,
@@ -391,8 +355,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_nesting_over_max_depth_rejected() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let depth = deps_core::MAX_JSON_NESTING_DEPTH + 1;
         let content = format!(
             r#"{{"dependencies": {{}}, "extra": {}1{}}}"#,
@@ -409,8 +371,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_empty_dependencies_returns_empty() {
-        // See the comment in `test_parse_single_tfm` on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let content = r#"{"version": 1, "dependencies": {}}"#;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("packages.lock.json");
@@ -440,10 +400,6 @@ mod tests {
     /// `packages.*.lock.json` a directory scan happens to find.
     #[test]
     fn test_locate_lockfile_multi_project_matches_own_project_not_first_found() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: `locate_lockfile` transitively
-        // touches fs_probe (via `fs_probe::is_file`), and this test runs in the same binary as
-        // `deps-nuget/src/config.rs`'s diffing test.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let app1_manifest = temp_dir.path().join("App1.csproj");
         let app2_manifest = temp_dir.path().join("App2.csproj");
@@ -469,9 +425,6 @@ mod tests {
     /// return `None` rather than wrongly attaching an unrelated project's resolved versions.
     #[test]
     fn test_locate_lockfile_multi_project_does_not_match_other_projects_lock_file() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let app1_manifest = temp_dir.path().join("App1.csproj");
         let app2_lock = temp_dir.path().join("packages.App2.lock.json");
@@ -485,9 +438,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_finds_multi_project_name_in_manifest_dir() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("MyApp.csproj");
         let lock_path = temp_dir.path().join("packages.MyApp.lock.json");
@@ -506,9 +456,6 @@ mod tests {
     /// backwards; this test now pins the corrected order.
     #[test]
     fn test_locate_lockfile_prefers_multi_project_name_over_exact() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("MyApp.csproj");
         let exact_lock_path = temp_dir.path().join("packages.lock.json");
@@ -526,9 +473,6 @@ mod tests {
     /// (`projectName.Replace(' ', '_')`) when building the per-project lock file name.
     #[test]
     fn test_locate_lockfile_multi_project_name_replaces_spaces_with_underscores() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("My App.csproj");
         let lock_path = temp_dir.path().join("packages.My_App.lock.json");
@@ -545,9 +489,6 @@ mod tests {
     /// lock file of its own — even one that matches this manifest's own project name.
     #[test]
     fn test_locate_lockfile_does_not_find_ancestor_lock_file() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let project_dir = temp_dir.path().join("src").join("MyApp");
         std::fs::create_dir_all(&project_dir).unwrap();
@@ -571,9 +512,6 @@ mod tests {
     /// ```
     #[test]
     fn test_locate_lockfile_returns_none_when_project_has_no_own_lockfile() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root_dir = tempfile::tempdir().unwrap();
         let a_dir = root_dir.path().join("src").join("A");
         std::fs::create_dir_all(&a_dir).unwrap();
@@ -601,7 +539,6 @@ mod tests {
     /// despite the non-`file:` scheme — this pins the fixed, safe behavior.
     #[test]
     fn test_locate_lockfile_multi_project_fallback_rejects_non_file_uri() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("MyApp.csproj");
         let lock_path = temp_dir.path().join("packages.MyApp.lock.json");
@@ -637,9 +574,6 @@ mod tests {
     /// ```
     #[test]
     fn test_locate_lockfile_own_multi_project_file_wins_over_ancestor_exact_name() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root_dir = tempfile::tempdir().unwrap();
         let a_dir = root_dir.path().join("src").join("A");
         std::fs::create_dir_all(&a_dir).unwrap();
@@ -671,9 +605,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_ignores_unrelated_files_in_dir() {
-        // See the comment in `test_locate_lockfile_multi_project_matches_own_project_not_first_found`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("MyApp.csproj");
         std::fs::write(&manifest_path, "<Project></Project>").unwrap();

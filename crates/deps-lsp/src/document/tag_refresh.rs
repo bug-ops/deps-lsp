@@ -511,135 +511,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sweep_rescans_only_documents_using_a_refreshed_repo() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let peer =
-                open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
-            open_document(
-                &state,
-                "/b/.github/workflows/b.yml",
-                &workflow("o/unrelated"),
-            )
-            .await;
-            let seen = Arc::default();
+    #[tokio::test]
+    async fn sweep_rescans_only_documents_using_a_refreshed_repo() {
+        let state = ServerState::new();
+        let peer = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
+        open_document(
+            &state,
+            "/b/.github/workflows/b.yml",
+            &workflow("o/unrelated"),
+        )
+        .await;
+        let seen = Arc::default();
 
-            let needs_refresh = sweep(
-                &state,
-                EcosystemId::GithubActions,
-                &RefreshedRepos::Only(HashSet::from([NormalizedName::for_test("o/shared")])),
-                counting_rescan(&seen, RescanOutcome::Unchanged),
-            )
-            .await;
+        let needs_refresh = sweep(
+            &state,
+            EcosystemId::GithubActions,
+            &RefreshedRepos::Only(HashSet::from([NormalizedName::for_test("o/shared")])),
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+        )
+        .await;
 
-            assert!(needs_refresh);
-            assert_eq!(*seen.lock().unwrap(), vec![peer]);
-        });
+        assert!(needs_refresh);
+        assert_eq!(*seen.lock().unwrap(), vec![peer]);
     }
 
-    #[test]
-    fn sweep_all_covers_every_open_document_of_the_ecosystem() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
-            let seen = Arc::default();
+    #[tokio::test]
+    async fn sweep_all_covers_every_open_document_of_the_ecosystem() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
+        let seen = Arc::default();
 
-            sweep(
-                &state,
-                EcosystemId::GithubActions,
-                &RefreshedRepos::All,
-                counting_rescan(&seen, RescanOutcome::Unchanged),
-            )
-            .await;
+        sweep(
+            &state,
+            EcosystemId::GithubActions,
+            &RefreshedRepos::All,
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+        )
+        .await;
 
-            assert_eq!(seen.lock().unwrap().len(), 2);
-        });
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     /// #1765: the sweep is ecosystem-generic, so a GitLab peer document that uses a refreshed
     /// project is rescanned too.
     #[cfg(feature = "gitlab-ci")]
-    #[test]
-    fn sweep_rescans_a_gitlab_peer_document_using_a_refreshed_project() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let url = deps_core::test_util::test_uri("/a/.gitlab-ci.yml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let ecosystem =
-                deps_gitlab_ci::GitlabCiEcosystem::new(Arc::new(deps_core::HttpCache::new()));
-            let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n    file: a.yml\n";
-            let parse_result = Arc::new(ecosystem)
-                .parse_manifest(content, &url)
-                .await
-                .unwrap();
-            let project = parse_result.dependencies()[0].name().clone();
-            state.update_document(
-                uri.clone(),
-                DocumentState::new_from_parse_result(
-                    EcosystemId::GitlabCi,
-                    content.to_string(),
-                    parse_result,
-                ),
-            );
-            let seen = Arc::default();
-
-            sweep(
-                &state,
+    #[tokio::test]
+    async fn sweep_rescans_a_gitlab_peer_document_using_a_refreshed_project() {
+        let state = ServerState::new();
+        let url = deps_core::test_util::test_uri("/a/.gitlab-ci.yml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let ecosystem =
+            deps_gitlab_ci::GitlabCiEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let content = "include:\n  - project: org/proj\n    ref: v1.0.0\n    file: a.yml\n";
+        let parse_result = Arc::new(ecosystem)
+            .parse_manifest(content, &url)
+            .await
+            .unwrap();
+        let project = parse_result.dependencies()[0].name().clone();
+        state.update_document(
+            uri.clone(),
+            DocumentState::new_from_parse_result(
                 EcosystemId::GitlabCi,
-                &RefreshedRepos::Only(HashSet::from([NormalizedName::for_test(project.as_str())])),
-                counting_rescan(&seen, RescanOutcome::Unchanged),
-            )
-            .await;
+                content.to_string(),
+                parse_result,
+            ),
+        );
+        let seen = Arc::default();
 
-            assert_eq!(*seen.lock().unwrap(), vec![uri]);
-        });
+        sweep(
+            &state,
+            EcosystemId::GitlabCi,
+            &RefreshedRepos::Only(HashSet::from([NormalizedName::for_test(project.as_str())])),
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+        )
+        .await;
+
+        assert_eq!(*seen.lock().unwrap(), vec![uri]);
     }
 
-    #[test]
-    fn sweep_ignores_documents_of_other_ecosystems() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            let seen = Arc::default();
+    #[tokio::test]
+    async fn sweep_ignores_documents_of_other_ecosystems() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        let seen = Arc::default();
 
-            sweep(
-                &state,
-                EcosystemId::Cargo,
-                &RefreshedRepos::All,
-                counting_rescan(&seen, RescanOutcome::Unchanged),
-            )
-            .await;
+        sweep(
+            &state,
+            EcosystemId::Cargo,
+            &RefreshedRepos::All,
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+        )
+        .await;
 
-            assert!(seen.lock().unwrap().is_empty());
-        });
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// #1761: the OSV gate lives inside the per-document rescan, so a sweep still visits every
     /// affected document with vulnerabilities disabled.
-    #[test]
-    fn sweep_visits_documents_while_the_osv_latest_check_is_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            state.set_osv_checks(deps_core::policy_config::OsvChecks::resolve(
-                false,
-                deps_core::NetworkMode::Online,
-            ));
-            let seen = Arc::default();
+    #[tokio::test]
+    async fn sweep_visits_documents_while_the_osv_latest_check_is_disabled() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        state.set_osv_checks(deps_core::policy_config::OsvChecks::resolve(
+            false,
+            deps_core::NetworkMode::Online,
+        ));
+        let seen = Arc::default();
 
-            let visited = sweep(
-                &state,
-                EcosystemId::GithubActions,
-                &RefreshedRepos::All,
-                counting_rescan(&seen, RescanOutcome::Unchanged),
-            )
-            .await;
+        let visited = sweep(
+            &state,
+            EcosystemId::GithubActions,
+            &RefreshedRepos::All,
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+        )
+        .await;
 
-            assert_eq!(seen.lock().unwrap().len(), 1);
-            assert!(visited);
-        });
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(visited);
     }
 
     async fn run(state: &ServerState, outcome: RescanOutcome) -> bool {
@@ -652,20 +641,18 @@ mod tests {
         .await
     }
 
-    #[test]
-    fn sweep_counts_neither_rescanned_nor_loading_documents_as_needing_a_refresh() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let a = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            let b = open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
+    #[tokio::test]
+    async fn sweep_counts_neither_rescanned_nor_loading_documents_as_needing_a_refresh() {
+        let state = ServerState::new();
+        let a = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        let b = open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
 
-            assert!(!run(&state, RescanOutcome::Rescanned).await);
-            assert!(run(&state, RescanOutcome::Unchanged).await);
-            state.documents.get_mut(&a).unwrap().set_loading();
-            assert!(run(&state, RescanOutcome::Unchanged).await);
-            state.documents.get_mut(&b).unwrap().set_loading();
-            assert!(!run(&state, RescanOutcome::Unchanged).await);
-        });
+        assert!(!run(&state, RescanOutcome::Rescanned).await);
+        assert!(run(&state, RescanOutcome::Unchanged).await);
+        state.documents.get_mut(&a).unwrap().set_loading();
+        assert!(run(&state, RescanOutcome::Unchanged).await);
+        state.documents.get_mut(&b).unwrap().set_loading();
+        assert!(!run(&state, RescanOutcome::Unchanged).await);
     }
 
     async fn republish_count(state: &ServerState, uri: &Uri, outcome: RescanOutcome) -> usize {
@@ -678,52 +665,46 @@ mod tests {
         published.load(Ordering::SeqCst)
     }
 
-    #[test]
-    fn republish_happens_for_unchanged_and_rescanned_outcomes() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            for outcome in [RescanOutcome::Unchanged, RescanOutcome::Rescanned] {
-                assert_eq!(republish_count(&state, &uri, outcome).await, 1);
-            }
-        });
+    #[tokio::test]
+    async fn republish_happens_for_unchanged_and_rescanned_outcomes() {
+        let state = ServerState::new();
+        let uri = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        for outcome in [RescanOutcome::Unchanged, RescanOutcome::Rescanned] {
+            assert_eq!(republish_count(&state, &uri, outcome).await, 1);
+        }
     }
 
-    #[test]
-    fn republish_happens_while_offline_or_vulnerabilities_are_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            state.set_osv_checks(deps_core::policy_config::OsvChecks::resolve(
-                false,
-                deps_core::NetworkMode::Online,
-            ));
-            assert_eq!(
-                republish_count(&state, &uri, RescanOutcome::Unchanged).await,
-                1
-            );
-        });
+    #[tokio::test]
+    async fn republish_happens_while_offline_or_vulnerabilities_are_disabled() {
+        let state = ServerState::new();
+        let uri = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        state.set_osv_checks(deps_core::policy_config::OsvChecks::resolve(
+            false,
+            deps_core::NetworkMode::Online,
+        ));
+        assert_eq!(
+            republish_count(&state, &uri, RescanOutcome::Unchanged).await,
+            1
+        );
     }
 
     /// M1: publishing for a loading document would wipe its diagnostics.
-    #[test]
-    fn republish_skips_a_loading_or_closed_document() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let uri = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            state.documents.get_mut(&uri).unwrap().set_loading();
-            assert_eq!(
-                republish_count(&state, &uri, RescanOutcome::Unchanged).await,
-                0
-            );
+    #[tokio::test]
+    async fn republish_skips_a_loading_or_closed_document() {
+        let state = ServerState::new();
+        let uri = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        state.documents.get_mut(&uri).unwrap().set_loading();
+        assert_eq!(
+            republish_count(&state, &uri, RescanOutcome::Unchanged).await,
+            0
+        );
 
-            let closed = deps_core::test_util::test_uri("/never/.github/workflows/x.yml");
-            let closed = crate::lsp_types_interop::to_lsp_uri(&closed);
-            assert_eq!(
-                republish_count(&state, &closed, RescanOutcome::Rescanned).await,
-                0
-            );
-        });
+        let closed = deps_core::test_util::test_uri("/never/.github/workflows/x.yml");
+        let closed = crate::lsp_types_interop::to_lsp_uri(&closed);
+        assert_eq!(
+            republish_count(&state, &closed, RescanOutcome::Rescanned).await,
+            0
+        );
     }
 
     /// Drains one batch of refresh events for `repos`, returning how many `after_sweep` calls it made.
@@ -747,250 +728,220 @@ mod tests {
         refreshes.load(Ordering::SeqCst)
     }
 
-    #[test]
-    fn drain_requests_one_refresh_per_sweep_that_touched_a_document() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                let state = ServerState::new();
-                open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
-                open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/shared")).await;
+    #[tokio::test(start_paused = true)]
+    async fn drain_requests_one_refresh_per_sweep_that_touched_a_document() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
+        open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/shared")).await;
 
-                assert_eq!(
-                    drain_refresh_calls(&state, &["o/shared", "o/unrelated"]).await,
-                    1
-                );
-                assert_eq!(
-                    drain_refresh_calls(&state, &["o/unrelated"]).await,
-                    0,
-                    "no document, no refresh"
-                );
-            },
+        assert_eq!(
+            drain_refresh_calls(&state, &["o/shared", "o/unrelated"]).await,
+            1
+        );
+        assert_eq!(
+            drain_refresh_calls(&state, &["o/unrelated"]).await,
+            0,
+            "no document, no refresh"
         );
     }
 
-    #[test]
-    fn sweep_runs_rescans_concurrently_up_to_the_bound() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            for i in 0..8 {
-                open_document(
+    #[tokio::test]
+    async fn sweep_runs_rescans_concurrently_up_to_the_bound() {
+        let state = ServerState::new();
+        for i in 0..8 {
+            open_document(
+                &state,
+                &format!("/d{i}/.github/workflows/w.yml"),
+                &workflow("o/shared"),
+            )
+            .await;
+        }
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        sweep(
+            &state,
+            EcosystemId::GithubActions,
+            &RefreshedRepos::All,
+            |_uri| {
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    RescanOutcome::Unchanged
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), RESCAN_CONCURRENCY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_coalesces_events_and_rescans_the_peer_once() {
+        let state = ServerState::new();
+        let peer = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
+        open_document(
+            &state,
+            "/b/.github/workflows/b.yml",
+            &workflow("o/unrelated"),
+        )
+        .await;
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let seen = Arc::default();
+
+        tx.send(tag_event("o/shared")).unwrap();
+        tx.send(tag_event("o/shared")).unwrap();
+        drop(tx);
+        drain_refreshes(
+            &state,
+            EcosystemId::GithubActions,
+            rx,
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+            || {},
+        )
+        .await;
+
+        assert_eq!(*seen.lock().unwrap(), vec![peer]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_treats_lag_as_a_full_sweep() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let seen = Arc::default();
+
+        for i in 0..5 {
+            tx.send(tag_event(format!("o/other{i}"))).unwrap();
+        }
+        drop(tx);
+        drain_refreshes(
+            &state,
+            EcosystemId::GithubActions,
+            rx,
+            counting_rescan(&seen, RescanOutcome::Unchanged),
+            || {},
+        )
+        .await;
+
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_sweeps_a_late_event_after_the_first_window() {
+        let state = Arc::new(ServerState::new());
+        let peer = open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let seen = Arc::default();
+        let task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let seen = Arc::clone(&seen);
+            async move {
+                drain_refreshes(
                     &state,
-                    &format!("/d{i}/.github/workflows/w.yml"),
-                    &workflow("o/shared"),
+                    EcosystemId::GithubActions,
+                    rx,
+                    counting_rescan(&seen, RescanOutcome::Unchanged),
+                    || {},
                 )
                 .await;
             }
-            let in_flight = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-
-            sweep(
-                &state,
-                EcosystemId::GithubActions,
-                &RefreshedRepos::All,
-                |_uri| {
-                    let in_flight = Arc::clone(&in_flight);
-                    let peak = Arc::clone(&peak);
-                    async move {
-                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        in_flight.fetch_sub(1, Ordering::SeqCst);
-                        RescanOutcome::Unchanged
-                    }
-                },
-            )
-            .await;
-
-            assert_eq!(peak.load(Ordering::SeqCst), RESCAN_CONCURRENCY);
         });
-    }
 
-    #[test]
-    fn drain_coalesces_events_and_rescans_the_peer_once() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                let state = ServerState::new();
-                let peer =
-                    open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared"))
-                        .await;
-                open_document(
-                    &state,
-                    "/b/.github/workflows/b.yml",
-                    &workflow("o/unrelated"),
-                )
-                .await;
-                let (tx, rx) = tokio::sync::broadcast::channel(16);
-                let seen = Arc::default();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        tx.send(tag_event("o/shared")).unwrap();
+        tokio::time::sleep(COALESCE_WINDOW * 2).await;
+        assert_eq!(*seen.lock().unwrap(), vec![peer]);
 
-                tx.send(tag_event("o/shared")).unwrap();
-                tx.send(tag_event("o/shared")).unwrap();
-                drop(tx);
-                drain_refreshes(
-                    &state,
-                    EcosystemId::GithubActions,
-                    rx,
-                    counting_rescan(&seen, RescanOutcome::Unchanged),
-                    || {},
-                )
-                .await;
-
-                assert_eq!(*seen.lock().unwrap(), vec![peer]);
-            },
-        );
-    }
-
-    #[test]
-    fn drain_treats_lag_as_a_full_sweep() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                let state = ServerState::new();
-                open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-                open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
-                let (tx, rx) = tokio::sync::broadcast::channel(2);
-                let seen = Arc::default();
-
-                for i in 0..5 {
-                    tx.send(tag_event(format!("o/other{i}"))).unwrap();
-                }
-                drop(tx);
-                drain_refreshes(
-                    &state,
-                    EcosystemId::GithubActions,
-                    rx,
-                    counting_rescan(&seen, RescanOutcome::Unchanged),
-                    || {},
-                )
-                .await;
-
-                assert_eq!(seen.lock().unwrap().len(), 2);
-            },
-        );
-    }
-
-    #[test]
-    fn drain_sweeps_a_late_event_after_the_first_window() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                let state = Arc::new(ServerState::new());
-                let peer =
-                    open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared"))
-                        .await;
-                let (tx, rx) = tokio::sync::broadcast::channel(16);
-                let seen = Arc::default();
-                let task = tokio::spawn({
-                    let state = Arc::clone(&state);
-                    let seen = Arc::clone(&seen);
-                    async move {
-                        drain_refreshes(
-                            &state,
-                            EcosystemId::GithubActions,
-                            rx,
-                            counting_rescan(&seen, RescanOutcome::Unchanged),
-                            || {},
-                        )
-                        .await;
-                    }
-                });
-
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                tx.send(tag_event("o/shared")).unwrap();
-                tokio::time::sleep(COALESCE_WINDOW * 2).await;
-                assert_eq!(*seen.lock().unwrap(), vec![peer]);
-
-                drop(tx);
-                task.await.unwrap();
-            },
-        );
+        drop(tx);
+        task.await.unwrap();
     }
 
     /// End to end: an event for a repository whose index warmed through some other document
     /// makes the listener rescan this cold peer, replacing its stale skip with a real result.
-    #[test]
-    fn listener_rescans_cold_peer_after_refresh_event() {
+    #[tokio::test]
+    async fn listener_rescans_cold_peer_after_refresh_event() {
         use deps_core::lsp_helpers::{CommitSha, ResolvedPin, TagIndex};
         use deps_core::osv::{OsvClient, ScanOutcome, SkipReason};
 
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let batch = server
-                .mock("POST", "/v1/querybatch")
-                .with_status(200)
-                .with_body(r#"{"results":[{}]}"#)
-                .expect(1)
-                .create_async()
-                .await;
-
-            let mut state = ServerState::new();
-            state.osv = Arc::new(OsvClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let state = Arc::new(state);
-            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
-            let ecosystem: Arc<dyn Ecosystem> =
-                Arc::new(deps_github_actions::GithubActionsEcosystem::new(Arc::new(
-                    deps_core::HttpCache::new(),
-                )));
-
-            let sha = "f".repeat(40);
-            let uri = open_document_with(
-                &state,
-                &ecosystem,
-                "/repo/.github/workflows/ci.yml",
-                &format!("steps:\n  - uses: actions/checkout@{sha} # v1\n"),
-            )
+        let mut server = mockito::Server::new_async().await;
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_status(200)
+            .with_body(r#"{"results":[{}]}"#)
+            .expect(1)
+            .create_async()
             .await;
-            let cold = run_osv_scan_phase_a_for_test(&state, &uri, &ecosystem).await;
-            assert_matches!(
-                cold,
-                Some(ScanOutcome::Skipped(SkipReason::NoConcreteVersion))
-            );
 
-            let mut index = TagIndex::default();
-            index.insert_sha_pin(
-                CommitSha::parse(&sha).unwrap(),
-                ResolvedPin::most_specific(deps_core::ConcreteVersion::new("v1.3.0")),
-            );
-            let index = index.with_canonical_repo_name(
-                deps_core::github::CanonicalRepoName::from_commit_url(
-                    "https://api.github.com/repos/actions/checkout/commits/abc",
-                ),
-            );
-            let registry = ecosystem.registry();
-            registry
-                .as_any()
-                .downcast_ref::<deps_github_actions::GithubActionsRegistry>()
-                .unwrap()
-                .tag_index()
-                .insert(PackageName::new("actions/checkout"), Arc::new(index));
+        let mut state = ServerState::new();
+        state.osv = Arc::new(OsvClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let state = Arc::new(state);
+        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+        let ecosystem: Arc<dyn Ecosystem> = Arc::new(
+            deps_github_actions::GithubActionsEcosystem::new(Arc::new(deps_core::HttpCache::new())),
+        );
 
-            let (tx, rx) = tokio::sync::broadcast::channel(16);
-            let listener = tokio::spawn(run_listener(
-                Arc::clone(&state),
-                client,
-                config,
-                Arc::clone(&ecosystem),
-                rx,
+        let sha = "f".repeat(40);
+        let uri = open_document_with(
+            &state,
+            &ecosystem,
+            "/repo/.github/workflows/ci.yml",
+            &format!("steps:\n  - uses: actions/checkout@{sha} # v1\n"),
+        )
+        .await;
+        let cold = run_osv_scan_phase_a_for_test(&state, &uri, &ecosystem).await;
+        assert_matches!(
+            cold,
+            Some(ScanOutcome::Skipped(SkipReason::NoConcreteVersion))
+        );
+
+        let mut index = TagIndex::default();
+        index.insert_sha_pin(
+            CommitSha::parse(&sha).unwrap(),
+            ResolvedPin::most_specific(deps_core::ConcreteVersion::new("v1.3.0")),
+        );
+        let index =
+            index.with_canonical_repo_name(deps_core::github::CanonicalRepoName::from_commit_url(
+                "https://api.github.com/repos/actions/checkout/commits/abc",
             ));
-            tx.send(tag_event("actions/checkout")).unwrap();
-            drop(tx);
-            tokio::time::timeout(Duration::from_secs(10), listener)
-                .await
-                .expect("listener must finish once the channel closes")
-                .unwrap();
+        let registry = ecosystem.registry();
+        registry
+            .as_any()
+            .downcast_ref::<deps_github_actions::GithubActionsRegistry>()
+            .unwrap()
+            .tag_index()
+            .insert(PackageName::new("actions/checkout"), Arc::new(index));
 
-            batch.assert_async().await;
-            let key = deps_core::test_util::vuln_key("actions/checkout");
-            let doc = state.get_document(&uri).unwrap();
-            assert_matches!(
-                doc.signals.vulnerabilities.get(&key),
-                Some(ScanOutcome::Clean)
-            );
-        });
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let listener = tokio::spawn(run_listener(
+            Arc::clone(&state),
+            client,
+            config,
+            Arc::clone(&ecosystem),
+            rx,
+        ));
+        tx.send(tag_event("actions/checkout")).unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), listener)
+            .await
+            .expect("listener must finish once the channel closes")
+            .unwrap();
+
+        batch.assert_async().await;
+        let key = deps_core::test_util::vuln_key("actions/checkout");
+        let doc = state.get_document(&uri).unwrap();
+        assert_matches!(
+            doc.signals.vulnerabilities.get(&key),
+            Some(ScanOutcome::Clean)
+        );
     }
 
     /// Runs the cold OSV pipeline for `uri` and returns its `actions/checkout` outcome.
@@ -1024,70 +975,63 @@ mod tests {
             .cloned()
     }
 
-    #[test]
-    fn sweep_survives_a_panicking_rescan() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
-            open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
-            let calls = Arc::new(AtomicUsize::new(0));
+    #[tokio::test]
+    async fn sweep_survives_a_panicking_rescan() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/one")).await;
+        open_document(&state, "/b/.github/workflows/b.yml", &workflow("o/two")).await;
+        let calls = Arc::new(AtomicUsize::new(0));
 
-            let needs_refresh = sweep(
-                &state,
-                EcosystemId::GithubActions,
-                &RefreshedRepos::All,
-                |_uri| {
-                    let calls = Arc::clone(&calls);
-                    async move {
-                        assert!(
-                            calls.fetch_add(1, Ordering::SeqCst) != 0,
-                            "injected rescan panic"
-                        );
-                        RescanOutcome::Unchanged
-                    }
-                },
-            )
-            .await;
+        let needs_refresh = sweep(
+            &state,
+            EcosystemId::GithubActions,
+            &RefreshedRepos::All,
+            |_uri| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    assert!(
+                        calls.fetch_add(1, Ordering::SeqCst) != 0,
+                        "injected rescan panic"
+                    );
+                    RescanOutcome::Unchanged
+                }
+            },
+        )
+        .await;
 
-            assert_eq!(calls.load(Ordering::SeqCst), 2);
-            assert!(needs_refresh);
-        });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(needs_refresh);
     }
 
-    #[test]
-    fn drain_keeps_serving_events_after_a_panicking_rescan() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                let state = ServerState::new();
-                open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
-                let (tx, rx) = tokio::sync::broadcast::channel(16);
-                let calls = Arc::new(AtomicUsize::new(0));
+    #[tokio::test(start_paused = true)]
+    async fn drain_keeps_serving_events_after_a_panicking_rescan() {
+        let state = ServerState::new();
+        open_document(&state, "/a/.github/workflows/a.yml", &workflow("o/shared")).await;
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let calls = Arc::new(AtomicUsize::new(0));
 
-                let calls_in_rescan = Arc::clone(&calls);
-                let drain = drain_refreshes(
-                    &state,
-                    EcosystemId::GithubActions,
-                    rx,
-                    move |_uri| {
-                        let calls = Arc::clone(&calls_in_rescan);
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            panic!("injected rescan panic");
-                        }
-                    },
-                    || {},
-                );
-                let producer = async {
-                    tx.send(tag_event("o/shared")).unwrap();
-                    tokio::time::sleep(COALESCE_WINDOW * 4).await;
-                    tx.send(tag_event("o/shared")).unwrap();
-                    drop(tx);
-                };
-                tokio::join!(drain, producer);
-
-                assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let calls_in_rescan = Arc::clone(&calls);
+        let drain = drain_refreshes(
+            &state,
+            EcosystemId::GithubActions,
+            rx,
+            move |_uri| {
+                let calls = Arc::clone(&calls_in_rescan);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("injected rescan panic");
+                }
             },
+            || {},
         );
+        let producer = async {
+            tx.send(tag_event("o/shared")).unwrap();
+            tokio::time::sleep(COALESCE_WINDOW * 4).await;
+            tx.send(tag_event("o/shared")).unwrap();
+            drop(tx);
+        };
+        tokio::join!(drain, producer);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

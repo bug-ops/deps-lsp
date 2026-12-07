@@ -400,7 +400,6 @@ ecosystem!(
         CargoFormatter,
         CargoLockParser,
         CargoParseResult,
-        CargoParser,
         CargoRegistry,
         CargoVersion,
         CrateInfo,
@@ -734,7 +733,7 @@ pub fn register_ecosystems(
         let npm_context = deps_npm::config::NpmParseContext::new(
             Arc::clone(&policy),
             Arc::clone(&npm_config_cache),
-            Arc::new(deps_npm::catalog::PnpmWorkspaceCache::new()),
+            Arc::new(deps_npm::catalog::CatalogDefinitionCache::new()),
         )
         .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown));
         let deno_context =
@@ -766,7 +765,7 @@ pub fn register_ecosystems(
         let npm_context = deps_npm::config::NpmParseContext::new(
             Arc::clone(&policy),
             Arc::new(deps_npm::config::NpmConfigCache::new()),
-            Arc::new(deps_npm::catalog::PnpmWorkspaceCache::new()),
+            Arc::new(deps_npm::catalog::CatalogDefinitionCache::new()),
         )
         .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown));
         registry.register(Arc::new(NpmEcosystem::with_context(
@@ -1004,11 +1003,6 @@ mod tests {
     /// an id was pushed for an ecosystem that no longer receives the policy (harmless
     /// over-scoping, but signals the two facts drifted anyway).
     #[test]
-    #[allow(
-        clippy::vec_init_then_push,
-        reason = "each push is independently feature-gated, so a `vec![]` literal can't \
-                  express the feature-conditional membership"
-    )]
     fn test_register_ecosystems_workspace_registry_list_matches_registered_ecosystems() {
         let registry = Arc::new(EcosystemRegistry::new());
         let cache = Arc::new(HttpCache::new());
@@ -1022,21 +1016,18 @@ mod tests {
             );
         }
 
-        let mut expected: Vec<&str> = Vec::new();
-        #[cfg(feature = "cargo")]
-        expected.push("cargo");
-        #[cfg(feature = "npm")]
-        expected.push("npm");
-        #[cfg(feature = "deno")]
-        expected.push("deno");
-        #[cfg(feature = "pypi")]
-        expected.push("pypi");
-        #[cfg(feature = "go")]
-        expected.push("go");
-        #[cfg(feature = "swift")]
-        expected.push("swift");
-        #[cfg(feature = "nuget")]
-        expected.push("nuget");
+        let mut expected: Vec<&str> = [
+            (cfg!(feature = "cargo"), "cargo"),
+            (cfg!(feature = "npm"), "npm"),
+            (cfg!(feature = "deno"), "deno"),
+            (cfg!(feature = "pypi"), "pypi"),
+            (cfg!(feature = "go"), "go"),
+            (cfg!(feature = "swift"), "swift"),
+            (cfg!(feature = "nuget"), "nuget"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, id)| enabled.then_some(id))
+        .collect();
         expected.sort_unstable();
         let mut actual: Vec<&str> = workspace_registry_ecosystems
             .iter()

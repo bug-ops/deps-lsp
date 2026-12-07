@@ -25,7 +25,6 @@ const MANIFEST: &str = r#"<Project><ItemGroup>
 
 #[tokio::test]
 async fn unresolved_candidate_is_scanned_as_unchecked_and_noted_in_diagnostics() {
-    let _guard = deps_core::fs_probe::snapshot_guard_async().await;
     let registry = EcosystemRegistry::new();
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),

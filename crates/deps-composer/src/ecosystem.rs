@@ -3,12 +3,8 @@
 //! This module implements the `Ecosystem` trait for PHP/Composer projects,
 //! providing LSP functionality for `composer.json` files.
 
-#[cfg(feature = "lsp-responses")]
-use deps_core::completion::Completions;
 use deps_core::{EcosystemBase, Registry, Result, TypedEcosystem};
 use std::sync::Arc;
-#[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{CompletionItem, Range};
 
 use crate::formatter::ComposerFormatter;
 use crate::parser::ComposerParseResult;
@@ -74,17 +70,6 @@ impl ComposerEcosystem {
             formatter: ComposerFormatter,
             lockfile_cache,
         }
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
-        deps_core::completion::complete_package_names_generic(
-            self.registry.as_ref(),
-            prefix,
-            20,
-            range,
-        )
-        .await
     }
 }
 
@@ -180,16 +165,6 @@ impl TypedEcosystem for ComposerEcosystem {
     /// with no lockfile I/O at all.
     fn parse_sync(&self, content: &str, uri: &url::Url) -> Option<ComposerParseResult> {
         crate::parser::parse_composer_json(content, uri).ok()
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, ComposerParseResult>,
-        prefix: String,
-        range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix, range).await.into() })
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -636,6 +611,7 @@ mod tests {
     #[cfg(feature = "lsp-responses")]
     mod lsp_tests {
         use super::*;
+        use tower_lsp_server::ls_types::Range;
 
         use deps_core::{EcosystemConfig, ParsedView, VersionData};
 

@@ -10,7 +10,6 @@
 
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 #[path = "common/isolated.rs"]
 mod isolated;

@@ -5,7 +5,6 @@
 use crate::parser::{GradleParseResult, LineOffsetTable, SourceLine};
 use crate::settings_catalogs::{DeclaredCatalogFile, DeclaredCatalogs, MAX_DECLARED_CATALOGS};
 use crate::types::GradleDependency;
-use deps_core::Result;
 use deps_core::quote_scan::{CodeSpans, ScanSyntax, blank_comments, read_string_literal};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -194,11 +193,9 @@ pub(crate) fn declared_catalog_files(content: &str) -> DeclaredCatalogs {
 
 /// Parses `pluginManagement { plugins { ... } }` blocks from settings.gradle / settings.gradle.kts.
 ///
-/// # Errors
-///
-/// Infallible by construction: unrecognized lines are skipped rather than erroring.
-/// Returns [`Result`] only to match the shared parser signature every ecosystem implements.
-pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
+/// Unrecognized lines are skipped.
+#[must_use]
+pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
     let mut dependencies = Vec::new();
     let line_table = LineOffsetTable::new(content);
     let code = blank_comments(content, ScanSyntax::Groovy);
@@ -267,13 +264,11 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
             let version_range = src.range_of(version_start + leading_ws, version);
 
             dependencies.extend(budget.admit(GradleDependency {
-                group_id: plugin_id.to_string(),
-                artifact_id,
                 name: name.into(),
                 name_range,
                 version_req: Some(version.to_string().into()),
                 version_range: Some(version_range),
-                configuration: "plugin".to_string(),
+                configuration: crate::types::GradleConfiguration::Plugin,
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
                 indirect_version: None,
@@ -281,12 +276,12 @@ pub fn parse_settings(content: &str, uri: &Url) -> Result<GradleParseResult> {
         }
     }
 
-    Ok(GradleParseResult {
+    GradleParseResult {
         dependencies,
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
         invalid_declarations: Vec::new(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -337,21 +332,21 @@ mod tests {
     }
 }
 "#;
-        let result = parse_settings(content, &make_uri("settings.gradle")).unwrap();
+        let result = parse_settings(content, &make_uri("settings.gradle"));
         assert_eq!(result.dependencies.len(), 2);
 
         let dep = &result.dependencies[0];
-        assert_eq!(dep.group_id, "org.jetbrains.kotlin.jvm");
-        assert_eq!(dep.artifact_id, "org.jetbrains.kotlin.jvm.gradle.plugin");
+        assert_eq!(dep.group_id(), "org.jetbrains.kotlin.jvm");
+        assert_eq!(dep.artifact_id(), "org.jetbrains.kotlin.jvm.gradle.plugin");
         assert_eq!(
             dep.name,
             "org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin"
         );
         assert_eq!(dep.version_req, Some("2.1.10".into()));
-        assert_eq!(dep.configuration, "plugin");
+        assert_eq!(dep.configuration.as_str(), "plugin");
 
         let dep2 = &result.dependencies[1];
-        assert_eq!(dep2.group_id, "com.google.devtools.ksp");
+        assert_eq!(dep2.group_id(), "com.google.devtools.ksp");
         assert_eq!(dep2.version_req, Some("2.1.10-1.0.31".into()));
     }
 
@@ -363,16 +358,19 @@ mod tests {
     }
 }
 "#;
-        let result = parse_settings(content, &make_uri("settings.gradle.kts")).unwrap();
+        let result = parse_settings(content, &make_uri("settings.gradle.kts"));
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].group_id, "org.springframework.boot");
+        assert_eq!(
+            result.dependencies[0].group_id(),
+            "org.springframework.boot"
+        );
         assert_eq!(result.dependencies[0].version_req, Some("3.2.0".into()));
     }
 
     #[test]
     fn test_no_plugin_management_block() {
         let content = "rootProject.name = \"my-project\"\n";
-        let result = parse_settings(content, &make_uri("settings.gradle")).unwrap();
+        let result = parse_settings(content, &make_uri("settings.gradle"));
         assert!(result.dependencies.is_empty());
     }
 
@@ -384,7 +382,7 @@ mod tests {
     }
 }
 "#;
-        let result = parse_settings(content, &make_uri("settings.gradle")).unwrap();
+        let result = parse_settings(content, &make_uri("settings.gradle"));
         assert!(result.dependencies.is_empty());
     }
 
@@ -396,7 +394,7 @@ mod tests {
     }
 }
 "#;
-        let result = parse_settings(content, &make_uri("settings.gradle")).unwrap();
+        let result = parse_settings(content, &make_uri("settings.gradle"));
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name_range.start.line, 2);
@@ -407,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_empty_content() {
-        let result = parse_settings("", &make_uri("settings.gradle")).unwrap();
+        let result = parse_settings("", &make_uri("settings.gradle"));
         assert!(result.dependencies.is_empty());
     }
 
@@ -435,7 +433,7 @@ mod tests {
         }
         let content = format!("pluginManagement {{\n    plugins {{\n{body}\n    }}\n}}\n");
 
-        let result = parse_settings(&content, &make_uri("settings.gradle.kts")).unwrap();
+        let result = parse_settings(&content, &make_uri("settings.gradle.kts"));
 
         assert_eq!(result.dependencies.len(), N);
         let got: Vec<_> = result
@@ -458,7 +456,7 @@ mod tests {
     fn test_prefix_sharing_ids_get_own_ranges() {
         let line = r#"        id("org.a.b") version "1.0"; id("org.a") version "1.0""#;
         let content = format!("pluginManagement {{\n    plugins {{\n{line}\n    }}\n}}\n");
-        let result = parse_settings(&content, &make_uri("settings.gradle.kts")).unwrap();
+        let result = parse_settings(&content, &make_uri("settings.gradle.kts"));
         assert_eq!(result.dependencies.len(), 2);
         let second = &result.dependencies[1];
         let id_col = u32::try_from(line.rfind("org.a\"").unwrap()).unwrap();
@@ -472,12 +470,8 @@ mod tests {
     #[test]
     fn test_comments_are_ignored() {
         let content = "pluginManagement {\n    plugins {\n        // id(\"org.a\") version \"1.0\"\n        id(\"org.b\") version \"2.0\" // }\n        id(\"org.c\") version \"3.0\"\n    }\n}\n";
-        let result = parse_settings(content, &make_uri("settings.gradle.kts")).unwrap();
-        let ids: Vec<_> = result
-            .dependencies
-            .iter()
-            .map(|d| d.group_id.as_str())
-            .collect();
+        let result = parse_settings(content, &make_uri("settings.gradle.kts"));
+        let ids: Vec<_> = result.dependencies.iter().map(|d| d.group_id()).collect();
         assert_eq!(ids, ["org.b", "org.c"]);
     }
 }

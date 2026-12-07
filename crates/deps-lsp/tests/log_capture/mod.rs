@@ -73,7 +73,6 @@ impl LogCapture {
     }
 
     /// Every captured DEBUG line containing `needle`.
-    #[allow(dead_code)] // used by a subset of the test binaries
     pub(crate) fn debug_containing(&self, needle: &str) -> Vec<String> {
         self.lines()
             .into_iter()
@@ -81,3 +80,8 @@ impl LogCapture {
             .collect()
     }
 }
+
+// Test binaries each use a subset of these helpers; naming them all here keeps `dead_code` quiet without suppressing it.
+const _: () = {
+    let _ = LogCapture::debug_containing;
+};

@@ -95,7 +95,6 @@ pub(super) fn byte_range(line: &str, line_idx: u32, start_byte: usize, end_byte:
 /// non-ASCII custom source-set name (e.g. `kaptDébug`) degrades to pre-#1191 behavior for
 /// that one call — `Outside` instead of `Within` — losing the pass-2 rescue but never
 /// misattributing to an unrelated dependency.
-#[allow(clippy::string_slice)]
 pub(super) fn dsl_declaration_scope(
     line: &str,
     line_idx: u32,
@@ -104,6 +103,10 @@ pub(super) fn dsl_declaration_scope(
 ) -> deps_core::completion::DeclarationScope {
     use deps_core::completion::DeclarationScope;
 
+    #[expect(
+        clippy::string_slice,
+        reason = "`open_pos` is the offset of an ASCII quote, so these bounds are char boundaries"
+    )]
     let blanked = quote_scan::blank_comments(&line[..open_pos], ScanSyntax::Groovy);
     let code = CodeSpans::new(&blanked, ScanSyntax::Groovy);
 
@@ -148,8 +151,11 @@ pub(super) fn enclosing_open_paren(text: &str, code: &CodeSpans<'_>) -> Option<u
 /// governing whatever sits inside that paren — after stripping one optional
 /// `platform`/`enforcedPlatform` wrapper keyword and its own enclosing `(`, covering
 /// `implementation(platform("g:a:v"))`.
-#[allow(clippy::string_slice)]
 pub(super) fn call_word_before_paren(blanked: &str, paren_pos: usize) -> &str {
+    #[expect(
+        clippy::string_slice,
+        reason = "bounds are offsets from `char_indices` or the quote scanner"
+    )]
     let mut rest = blanked[..paren_pos].trim_end();
     if let Some(stripped) = rest
         .strip_suffix("platform")
@@ -165,14 +171,18 @@ pub(super) fn call_word_before_paren(blanked: &str, paren_pos: usize) -> &str {
 
 /// Extracts the trailing ASCII `[A-Za-z0-9_]+` identifier word `rest` ends with (empty if
 /// `rest` doesn't end in one).
-#[allow(clippy::string_slice)]
 pub(super) fn word_before(rest: &str) -> &str {
     let word_start = rest
         .char_indices()
         .rev()
         .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
         .map_or(0, |(i, c)| i + c.len_utf8());
-    &rest[word_start..]
+    #[expect(
+        clippy::string_slice,
+        reason = "`word_start` is a `char_indices` offset plus that char's length"
+    )]
+    let word = &rest[word_start..];
+    word
 }
 
 /// Upper bound on the sibling arguments [`skip_vararg_siblings`] walks over in one call.
@@ -190,7 +200,6 @@ pub(super) const MAX_VARARG_SIBLINGS: usize = 32;
 /// sibling arguments — Gradle Groovy's vararg form of a dependency-configuration call,
 /// `implementation "a:b:1.0", "c:d:2.0<cursor>` — returning what remains before the first
 /// non-sibling boundary, and whether at least one `,` was actually consumed.
-#[allow(clippy::string_slice)]
 pub(super) fn skip_vararg_siblings(mut rest: &str) -> (&str, bool) {
     let mut consumed = false;
     for _ in 0..MAX_VARARG_SIBLINGS {
@@ -205,7 +214,12 @@ pub(super) fn skip_vararg_siblings(mut rest: &str) -> (&str, bool) {
         if sibling.close != Some(rest.len()) {
             break;
         }
-        rest = rest[..sibling.open].trim_end();
+        #[expect(
+            clippy::string_slice,
+            reason = "`sibling.open` comes from the quote scanner"
+        )]
+        let head = &rest[..sibling.open];
+        rest = head.trim_end();
     }
     (rest, consumed)
 }
@@ -342,8 +356,11 @@ pub(super) fn classify_word(word: &str) -> PackageGate {
 // `open_pos` is always the byte offset of a literal's opening quote, from
 // `quote_scan::last_string_literal` — always a char boundary (same guarantee
 // `detect_dsl_context` and `dsl_declaration_scope` rely on for identical slicing).
-#[allow(clippy::string_slice)]
 pub(super) fn package_completion_gate(line: &str, open_pos: usize) -> PackageGate {
+    #[expect(
+        clippy::string_slice,
+        reason = "`open_pos` is the offset of an ASCII quote, so these bounds are char boundaries"
+    )]
     let blanked = quote_scan::blank_comments(&line[..open_pos], ScanSyntax::Groovy);
     let code = CodeSpans::new(&blanked, ScanSyntax::Groovy);
 
@@ -387,7 +404,6 @@ pub(super) fn current_field_start(before_cursor: &str) -> usize {
 /// character fields are UTF-16 code unit offsets.
 // Every offset below derives from `char_indices()` or `find`/`rfind` of an ASCII token, so every
 // slice bound is always a char boundary.
-#[allow(clippy::string_slice)]
 pub(super) fn detect_catalog_context<'a>(
     before_cursor: &str,
     line: &'a str,
@@ -398,6 +414,10 @@ pub(super) fn detect_catalog_context<'a>(
     // Scoped to the current inline-table field so an earlier field on the same line isn't
     // mistaken for the one the cursor is in (see `current_field_start`'s doc).
     let field_start = current_field_start(before_cursor);
+    #[expect(
+        clippy::string_slice,
+        reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+    )]
     let field = &before_cursor[field_start..];
 
     // version = "..." or version.ref = "..." — also '...' (#1175): a single-`"`-parity check
@@ -405,7 +425,7 @@ pub(super) fn detect_catalog_context<'a>(
     // "1.0-o'brien` has both an odd `'` count and an odd `"` count), so this scans left to
     // right toggling between the two styles as alternatives instead of picking one.
     if let Some(rel_eq_pos) = field.rfind("version")
-        && let after = &field[rel_eq_pos..]
+        && let Some(after) = field.get(rel_eq_pos..)
         && after.contains('=')
         && let Some(literal) =
             quote_scan::last_string_literal(after, ScanSyntax::Toml).filter(|l| l.close.is_none())
@@ -430,6 +450,10 @@ pub(super) fn detect_catalog_context<'a>(
                 // `Range::default()`, rejecting every completion here). Comment-aware (#1175,
                 // same defect class #1168 fixed on the DSL side): `version = "1.0   # a "quoted"
                 // note` must not overspan the completion range into the trailing comment.
+                #[expect(
+                    clippy::string_slice,
+                    reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+                )]
                 let value_end = quote_scan::find_closing_quote_before_comment(
                     &line[value_start..],
                     literal.quote,
@@ -439,17 +463,18 @@ pub(super) fn detect_catalog_context<'a>(
                 .max(cursor);
                 byte_range(line, line_idx, value_start, value_end)
             };
-            return (
-                GradleCompletionContext::Version,
-                &line[value_start..cursor],
-                range,
-            );
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
+            let typed = &line[value_start..cursor];
+            return (GradleCompletionContext::Version, typed, range);
         }
     }
 
     // module = "..." or '...' (#1175, same fix as the version arm above)
     if let Some(rel_eq_pos) = field.rfind("module")
-        && let after = &field[rel_eq_pos..]
+        && let Some(after) = field.get(rel_eq_pos..)
         && after.contains('=')
         && let Some(literal) =
             quote_scan::last_string_literal(after, ScanSyntax::Toml).filter(|l| l.close.is_none())
@@ -458,6 +483,10 @@ pub(super) fn detect_catalog_context<'a>(
         if value_start <= cursor {
             // Fall back to the cursor, not end-of-line, when unterminated (mirrors
             // `MavenEcosystem::detect_xml_context`'s no-closing-tag fallback).
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
             let value_end = quote_scan::find_closing_quote_before_comment(
                 &line[value_start..],
                 literal.quote,
@@ -466,11 +495,12 @@ pub(super) fn detect_catalog_context<'a>(
             .map_or(cursor, |rel| value_start + rel)
             .max(cursor);
             let range = byte_range(line, line_idx, value_start, value_end);
-            return (
-                GradleCompletionContext::Package,
-                &line[value_start..cursor],
-                range,
-            );
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
+            let typed = &line[value_start..cursor];
+            return (GradleCompletionContext::Package, typed, range);
         }
     }
 
@@ -492,7 +522,6 @@ pub(super) fn detect_catalog_context<'a>(
 /// means a value already sits there — e.g. a ternary's true branch (`cond ? "a" : "b"`) or
 /// an arithmetic expression (`c ? p + "a" : "b"`) — so those fall through and are NOT
 /// treated as a map key. A blocklist that only excluded `?` missed the latter shape.
-#[allow(clippy::string_slice)]
 pub(super) fn quoted_key_precedes_colon(before_colon: &str) -> bool {
     let Some(literal) = quote_scan::last_string_literal(before_colon, ScanSyntax::Groovy) else {
         return false;
@@ -500,6 +529,10 @@ pub(super) fn quoted_key_precedes_colon(before_colon: &str) -> bool {
     if literal.close != Some(before_colon.len()) {
         return false;
     }
+    #[expect(
+        clippy::string_slice,
+        reason = "`literal.open` is the offset of an ASCII quote"
+    )]
     let before_key = before_colon[..literal.open].trim_end();
     before_key.is_empty()
         || before_key
@@ -514,7 +547,6 @@ pub(super) fn quoted_key_precedes_colon(before_colon: &str) -> bool {
 // Every offset below (`open_pos`, `end_rel`, `version_start`) derives from `rfind`/`find` of
 // an ASCII `'"'`/`'\''`/`':'` token or `char_indices()`, so every slice bound is always a
 // char boundary.
-#[allow(clippy::string_slice)]
 pub(super) fn detect_dsl_context<'a>(
     before_cursor: &str,
     line: &'a str,
@@ -554,7 +586,12 @@ pub(super) fn detect_dsl_context<'a>(
     // ternary's or Elvis operator's colon (`cond ? "a:b:1.0" : "c:d:2.0`, `value ?: "a:b:1.0"`)
     // also leaves a trailing `:` before a legitimate compact-coordinate string, but is preceded
     // by a ternary branch or `?`, never a map key (see `quoted_key_precedes_colon`).
-    if let Some(before_colon) = before_cursor[..open_pos].trim_end().strip_suffix(':') {
+    #[expect(
+        clippy::string_slice,
+        reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+    )]
+    let before_quote = before_cursor[..open_pos].trim_end();
+    if let Some(before_colon) = before_quote.strip_suffix(':') {
         let before_colon = before_colon.trim_end();
         let is_map_key = before_colon.ends_with(|c: char| c.is_alphanumeric() || c == '_')
             || quoted_key_precedes_colon(before_colon);
@@ -574,6 +611,10 @@ pub(super) fn detect_dsl_context<'a>(
     // already-closed dependency's colons leak into this one's colon count and `version_start`
     // computation, causing both a wrong context (Package vs Version) and, in the Version arm,
     // a `value_range` that overspans back into the earlier dependency's text (#1160).
+    #[expect(
+        clippy::string_slice,
+        reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+    )]
     let in_string_before_cursor = &before_cursor[open_pos + 1..];
     let colon_count = in_string_before_cursor
         .chars()
@@ -585,10 +626,18 @@ pub(super) fn detect_dsl_context<'a>(
             // Package range covers "group" or "group:artifact", up to a second colon (an
             // already-typed version) if any, else the closing quote; bounded by the cursor when
             // unterminated (mirrors `MavenEcosystem::detect_xml_context`'s fallback).
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
             let rest = &line[open_pos + 1..];
             let closing_quote_rel =
                 quote_scan::find_closing_quote_before_comment(rest, quote_char, ScanSyntax::Groovy);
             let scan_limit_rel = closing_quote_rel.unwrap_or(cursor - (open_pos + 1));
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
             let end_rel = rest[..scan_limit_rel]
                 .char_indices()
                 .filter(|&(_, c)| c == ':')
@@ -616,9 +665,14 @@ pub(super) fn detect_dsl_context<'a>(
             }
 
             let range = byte_range(line, line_idx, open_pos + 1, value_end);
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
+            let typed = &line[open_pos + 1..cursor];
             (
                 GradleCompletionContext::Package,
-                &line[open_pos + 1..cursor],
+                typed,
                 range,
                 deps_core::completion::DeclarationScope::Unchecked,
             )
@@ -633,6 +687,10 @@ pub(super) fn detect_dsl_context<'a>(
             // Same unterminated-string fallback as the `colon_count 0 | 1` arm above (#931 —
             // this arm previously returned `Range::default()`, rejecting every compact-coordinate
             // completion here).
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
             let rest = &line[version_start..];
             let closing_quote_rel =
                 quote_scan::find_closing_quote_before_comment(rest, quote_char, ScanSyntax::Groovy);
@@ -641,12 +699,12 @@ pub(super) fn detect_dsl_context<'a>(
                 .max(cursor);
             let range = byte_range(line, line_idx, version_start, value_end);
             let scope = dsl_declaration_scope(line, line_idx, open_pos, value_end);
-            (
-                GradleCompletionContext::Version,
-                &line[version_start..cursor],
-                range,
-                scope,
-            )
+            #[expect(
+                clippy::string_slice,
+                reason = "bounds are ASCII quote offsets and the clamped cursor, all char boundaries"
+            )]
+            let typed = &line[version_start..cursor];
+            (GradleCompletionContext::Version, typed, range, scope)
         }
     }
 }

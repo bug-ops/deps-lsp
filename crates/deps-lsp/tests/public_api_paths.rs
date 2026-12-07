@@ -13,7 +13,7 @@
 //! layout changed on an existing type (see the architecture decision doc's own account of a
 //! real field-layout break this style of test cannot catch).
 
-#![allow(unused_imports)]
+#![expect(unused_imports, reason = "the imports themselves are the assertion")]
 
 use deps_lsp::config::{
     CodeLensConfig, ColdStartConfig, DepsConfig, InlayHintsConfig, LoadingIndicatorConfig,
@@ -24,8 +24,7 @@ use deps_lsp::{EcosystemRuntime, register_ecosystems};
 #[cfg(feature = "cargo")]
 use deps_lsp::{
     CargoDependency, CargoDependencySection, CargoEcosystem, CargoFormatter, CargoLockParser,
-    CargoParseResult, CargoParser, CargoRegistry, CargoVersion, CrateInfo, CratesIoRegistry,
-    parse_cargo_toml,
+    CargoParseResult, CargoRegistry, CargoVersion, CrateInfo, CratesIoRegistry, parse_cargo_toml,
 };
 
 #[cfg(feature = "npm")]

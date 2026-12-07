@@ -42,7 +42,7 @@
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use deps_core::parser::parse_json_checked;
 use serde::Deserialize;
@@ -150,20 +150,12 @@ impl LockFileProvider for PypiLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing lock file: {}", lockfile_path.display());
-
             // An unrecognised file name keeps the historical Poetry/uv TOML behaviour.
             let parse = PypiLockFormat::of_path(lockfile_path).map_or(
                 parse_pypi_lock as fn(String) -> Result<ResolvedPackages>,
                 PypiLockFormat::parser,
             );
-            let packages = read_and_parse_lockfile(lockfile_path, "lock file", parse).await?;
-
-            tracing::info!(
-                "Parsed lock file: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
+            let packages = read_and_parse_packages(lockfile_path, "lock file", parse).await?;
 
             Ok(packages)
         })
@@ -174,7 +166,7 @@ impl LockFileProvider for PypiLockParser {
 /// packages.
 ///
 /// The CPU-bound half of [`PypiLockParser::parse_lockfile`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_pypi_lock(content: String) -> Result<ResolvedPackages> {
     // toml_span::Error::Display echoes raw key/table names (see PypiError::reason_for_log's
     // doc) — redacted here (#1228 S3) via `DepsError::parse_error`'s internal
@@ -241,7 +233,6 @@ const DEFAULT_INDEX_URL: &str = "https://pypi.org/simple";
 fn pypi_registry_source() -> ResolvedSource {
     ResolvedSource::Registry {
         url: DEFAULT_INDEX_URL.to_string(),
-        checksum: String::new(),
     }
 }
 
@@ -318,7 +309,7 @@ fn parse_pdm_source(table: &Table<'_>) -> ResolvedSource {
             .unwrap_or_default();
         return ResolvedSource::Git {
             url: url.to_string(),
-            rev: rev.to_string(),
+            rev: deps_core::lockfile::GitRev::new(rev),
         };
     }
     // No URL-source variant exists; a direct wheel/sdist URL must still not claim the registry.
@@ -453,7 +444,6 @@ fn parse_pypi_source(table: &Table<'_>) -> ResolvedSource {
     let Some(source_val) = table.get("source") else {
         return ResolvedSource::Registry {
             url: "https://pypi.org/simple".to_string(),
-            checksum: String::new(),
         };
     };
 
@@ -462,7 +452,6 @@ fn parse_pypi_source(table: &Table<'_>) -> ResolvedSource {
         if let Some(registry) = source_table.get("registry").and_then(|v| v.as_str()) {
             return ResolvedSource::Registry {
                 url: registry.to_string(),
-                checksum: String::new(),
             };
         }
 
@@ -475,7 +464,7 @@ fn parse_pypi_source(table: &Table<'_>) -> ResolvedSource {
 
             return ResolvedSource::Git {
                 url: git_url.to_string(),
-                rev,
+                rev: deps_core::lockfile::GitRev::new(rev),
             };
         }
 
@@ -501,7 +490,10 @@ fn parse_pypi_source(table: &Table<'_>) -> ResolvedSource {
                         .unwrap_or("")
                         .to_string();
 
-                    return ResolvedSource::Git { url, rev };
+                    return ResolvedSource::Git {
+                        url,
+                        rev: deps_core::lockfile::GitRev::new(rev),
+                    };
                 }
                 "directory" | "file" => {
                     let path = source_table
@@ -519,7 +511,6 @@ fn parse_pypi_source(table: &Table<'_>) -> ResolvedSource {
 
     ResolvedSource::Registry {
         url: "https://pypi.org/simple".to_string(),
-        checksum: String::new(),
     }
 }
 
@@ -733,7 +724,10 @@ resolved_reference = "abc123def456"
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert_eq!(rev, "abc123def456");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123def456")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -764,7 +758,10 @@ source = { git = "https://github.com/user/repo", rev = "abc123" }
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -989,7 +986,7 @@ name = "missing-version"
     ///
     /// Exercises `parse_pypi_lock` directly rather than the full `PypiLockParser::parse_lockfile`
     /// — the latter runs its parse closure on the `spawn_blocking` pool (see
-    /// `deps_core::lockfile::read_and_parse_lockfile`), a different OS thread than this test's,
+    /// `deps_core::lockfile::read_and_parse_packages`), a different OS thread than this test's,
     /// which the `tracing` capture helper (thread-local, see `deps_core::test_util`) can't see
     /// into. `parse_pypi_lock` itself is the plain, synchronous function that actually emits the
     /// WARN under test, so calling it directly on this thread is both simpler and correct.

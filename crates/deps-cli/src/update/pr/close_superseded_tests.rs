@@ -4,7 +4,6 @@
 //! never contacted.
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use deps_core::EcosystemId;
 use deps_engine::setup::CargoFormatter;

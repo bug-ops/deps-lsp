@@ -41,7 +41,7 @@ fn vulnerable() -> ScanOutcome {
 #[tokio::test]
 async fn quickfix_writes_and_names_the_incompatible_version() {
     let uri = Url::parse("file:///project/go.mod").expect("uri");
-    let parsed = parse_go_mod(GO_MOD, &uri).expect("parse");
+    let parsed = parse_go_mod(GO_MOD, &uri);
     let vulnerabilities: VulnerabilityMap = parsed
         .dependencies
         .iter()

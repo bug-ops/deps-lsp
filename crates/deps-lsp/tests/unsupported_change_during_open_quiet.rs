@@ -21,10 +21,7 @@ use tower_lsp_server::ls_types::{
 
 #[test]
 fn change_during_unsupported_open_is_not_reported_to_the_client() {
-    blocking_pool::block_on_guarded_with(
-        tokio::runtime::Builder::new_current_thread().max_blocking_threads(1),
-        unsupported_change_during_open(),
-    );
+    blocking_pool::run_with_one_blocking_thread(unsupported_change_during_open());
 }
 
 async fn unsupported_change_during_open() {

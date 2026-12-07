@@ -202,95 +202,89 @@ mod tests {
 
     /// #1830: a routing change empties the interactive failure memo; a requirements-only
     /// (`Diff`) reparse keeps it.
-    #[test]
-    fn test_reparse_empties_failure_memo_only_for_routing_changes() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let (client, config) = create_test_client_and_config();
-            assert_eq!(seeded_gate_entries(&state).await, 1);
+    #[tokio::test]
+    async fn test_reparse_empties_failure_memo_only_for_routing_changes() {
+        let state = Arc::new(ServerState::new());
+        let (client, config) = create_test_client_and_config();
+        assert_eq!(seeded_gate_entries(&state).await, 1);
 
-            reparse_open_documents(
-                ReparseScope::All,
-                RefetchPolicy::Diff,
-                "test",
-                Arc::clone(&state),
-                client.clone(),
-                Arc::clone(&config),
-            )
-            .await;
-            assert_eq!(state.interactive_fetch.len(), 1);
+        reparse_open_documents(
+            ReparseScope::All,
+            RefetchPolicy::Diff,
+            "test",
+            Arc::clone(&state),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await;
+        assert_eq!(state.interactive_fetch.len(), 1);
 
-            reparse_open_documents(
-                ReparseScope::All,
-                RefetchPolicy::AllDependencies,
-                "test",
-                Arc::clone(&state),
-                client,
-                config,
-            )
-            .await;
-            assert!(state.interactive_fetch.is_empty());
-        });
+        reparse_open_documents(
+            ReparseScope::All,
+            RefetchPolicy::AllDependencies,
+            "test",
+            Arc::clone(&state),
+            client,
+            config,
+        )
+        .await;
+        assert!(state.interactive_fetch.is_empty());
     }
 
     /// A `scope` that matches no open document must be a quiet no-op.
-    #[test]
-    fn test_reparse_open_documents_with_no_matching_documents_is_noop() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let (client, config) = create_test_client_and_config();
+    #[tokio::test]
+    async fn test_reparse_open_documents_with_no_matching_documents_is_noop() {
+        let state = Arc::new(ServerState::new());
+        let (client, config) = create_test_client_and_config();
 
-            // Empty `state.documents` — nothing to match regardless of scope.
-            reparse_open_documents(
-                ReparseScope::All,
-                RefetchPolicy::Diff,
-                "test",
-                state,
-                client,
-                config,
-            )
-            .await;
-        });
+        // Empty `state.documents` — nothing to match regardless of scope.
+        reparse_open_documents(
+            ReparseScope::All,
+            RefetchPolicy::Diff,
+            "test",
+            state,
+            client,
+            config,
+        )
+        .await;
     }
 
     /// A scope that matches no open document's ecosystem is also a no-op, even when
     /// documents exist — proving `ReparseScope::matches` is actually consulted, not just
     /// the emptiness of `state.documents`.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_reparse_open_documents_scope_excluding_every_document_is_noop() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let (client, config) = create_test_client_and_config();
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+    #[tokio::test]
+    async fn test_reparse_open_documents_scope_excluding_every_document_is_noop() {
+        let state = Arc::new(ServerState::new());
+        let (client, config) = create_test_client_and_config();
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
 
-            let ecosystem = state.ecosystem_registry.get(EcosystemId::Cargo).unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc_state =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            doc_state.set_version(Some(1));
-            state.update_document(uri.clone(), doc_state);
+        let ecosystem = state.ecosystem_registry.get(EcosystemId::Cargo).unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc_state =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        doc_state.set_version(Some(1));
+        state.update_document(uri.clone(), doc_state);
 
-            // "npm" matches no document here — the cargo document must be left untouched
-            // (still present, still version 1, no background task installed for it).
-            reparse_open_documents(
-                ReparseScope::Ecosystems(vec![EcosystemId::Npm]),
-                RefetchPolicy::Diff,
-                "test",
-                Arc::clone(&state),
-                client,
-                config,
-            )
-            .await;
+        // "npm" matches no document here — the cargo document must be left untouched
+        // (still present, still version 1, no background task installed for it).
+        reparse_open_documents(
+            ReparseScope::Ecosystems(vec![EcosystemId::Npm]),
+            RefetchPolicy::Diff,
+            "test",
+            Arc::clone(&state),
+            client,
+            config,
+        )
+        .await;
 
-            let doc = state.get_document(&uri).unwrap();
-            assert_eq!(doc.version, Some(1));
-            assert_eq!(doc.ecosystem, EcosystemId::Cargo);
-        });
+        let doc = state.get_document(&uri).unwrap();
+        assert_eq!(doc.version, Some(1));
+        assert_eq!(doc.ecosystem, EcosystemId::Cargo);
     }
 }

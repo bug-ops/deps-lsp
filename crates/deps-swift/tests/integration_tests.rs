@@ -17,7 +17,10 @@ use url::Url;
 // `position_to_byte_offset` returns char-boundary offsets by construction (same guarantee
 // `parse_package_swift` itself relies on for its own slicing).
 #[expect(clippy::unwrap_used, reason = "test code")]
-#[allow(clippy::string_slice)]
+#[expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 fn version_range_text<'a>(content: &'a str, dep: &dyn Dependency) -> &'a str {
     let range = dep.version_range().unwrap();
     let table = LineOffsetTable::new(content);
@@ -46,7 +49,7 @@ fn load_fixture(name: &str) -> String {
 #[test]
 fn test_fixture_simple() {
     let content = load_fixture("simple.swift");
-    let result = parse_package_swift(&content, &fixture_uri("simple.swift")).unwrap();
+    let result = parse_package_swift(&content, &fixture_uri("simple.swift"));
 
     assert_eq!(result.dependencies.len(), 2);
     assert_eq!(result.dependencies[0].name().as_str(), "apple/swift-nio");
@@ -58,7 +61,7 @@ fn test_fixture_simple() {
 #[test]
 fn test_fixture_complex() {
     let content = load_fixture("complex.swift");
-    let result = parse_package_swift(&content, &fixture_uri("complex.swift")).unwrap();
+    let result = parse_package_swift(&content, &fixture_uri("complex.swift"));
 
     assert_eq!(result.dependencies.len(), 9);
 
@@ -117,7 +120,7 @@ fn test_fixture_complex() {
 #[test]
 fn test_fixture_commented() {
     let content = load_fixture("commented.swift");
-    let result = parse_package_swift(&content, &fixture_uri("commented.swift")).unwrap();
+    let result = parse_package_swift(&content, &fixture_uri("commented.swift"));
 
     assert_eq!(result.dependencies.len(), 1);
     assert_eq!(result.dependencies[0].name().as_str(), "real/dep");

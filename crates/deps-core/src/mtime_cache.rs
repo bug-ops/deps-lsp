@@ -341,10 +341,6 @@ mod tests {
         let path = dir.path().join("file.txt");
         std::fs::write(&path, "hello").unwrap();
 
-        // Held even without diffing here: `get_or_parse` bumps the same process-global
-        // fs_probe counters `hit_does_zero_reads_and_exactly_one_stat` diffs elsewhere, which
-        // a concurrent test thread could otherwise corrupt mid-diff.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         let first = cache.get_or_parse(&path, parse_upper).unwrap();
         let second = cache.get_or_parse(&path, parse_upper).unwrap();
@@ -361,24 +357,18 @@ mod tests {
         let path = dir.path().join("file.txt");
         std::fs::write(&path, "hello").unwrap();
 
-        // Acquired before the priming call too: that warm-up still does one real stat/read
-        // through fs_probe, which must not race a sibling test's own measured window either.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
-        cache.get_or_parse(&path, parse_upper).unwrap();
+        let (_, miss) = fs_probe::measure(|| cache.get_or_parse(&path, parse_upper).unwrap());
+        assert_eq!(miss.reads, 1);
 
-        let (stats_before, reads_before) = fs_probe::snapshot();
-        let hit = cache.get_or_parse(&path, parse_upper).unwrap();
-        let (stats_after, reads_after) = fs_probe::snapshot();
+        let (hit, probes) = fs_probe::measure(|| cache.get_or_parse(&path, parse_upper).unwrap());
 
         assert_eq!(
-            reads_after - reads_before,
-            0,
+            probes.reads, 0,
             "a cache hit must perform zero content reads"
         );
         assert_eq!(
-            stats_after - stats_before,
-            1,
+            probes.stats, 1,
             "a cache hit still pays exactly one mtime stat"
         );
         assert_eq!(hit.0, "HELLO");
@@ -390,9 +380,6 @@ mod tests {
         let path = dir.path().join("file.txt");
         std::fs::write(&path, "one").unwrap();
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         let first = cache.get_or_parse(&path, parse_upper).unwrap();
 
@@ -431,9 +418,6 @@ mod tests {
             .set_modified(future)
             .unwrap();
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         let first = cache.get_or_parse(&path, parse_upper).unwrap();
 
@@ -470,7 +454,6 @@ mod tests {
                 .unwrap();
         };
 
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         write_pinned("");
         let first = cache.get_or_parse(&path, parse_upper).unwrap();
@@ -484,9 +467,6 @@ mod tests {
 
     #[test]
     fn missing_path_returns_none() {
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         assert!(
             cache
@@ -501,9 +481,6 @@ mod tests {
     #[test]
     fn directory_path_returns_none() {
         let dir = tempfile::tempdir().unwrap();
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         assert!(cache.get_or_parse(dir.path(), parse_upper).is_none());
     }
@@ -520,9 +497,6 @@ mod tests {
         file.set_len(MAX_CACHED_FILE_BYTES + 1).unwrap();
         drop(file);
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         let parse_calls = std::cell::Cell::new(0);
         let result = cache.get_or_parse(&path, |content| {
@@ -548,9 +522,6 @@ mod tests {
         let content = "a".repeat(MAX_CACHED_FILE_BYTES as usize);
         std::fs::write(&path, &content).unwrap();
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
         let result = cache.get_or_parse(&path, parse_upper);
 
@@ -569,9 +540,6 @@ mod tests {
         file.set_len(MAX_CACHED_FILE_BYTES + 1).unwrap();
         drop(file);
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
 
         let log = crate::test_util::capture_tracing_output(|| {
@@ -599,9 +567,6 @@ mod tests {
         file.set_len(MAX_CACHED_FILE_BYTES + 1).unwrap();
         drop(file);
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "test");
 
         let log = crate::test_util::capture_tracing_output(|| {
@@ -632,9 +597,6 @@ mod tests {
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "a").unwrap();
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(0, "test");
         let first = cache.get_or_parse(&path, parse_upper).unwrap();
         let second = cache.get_or_parse(&path, parse_upper).unwrap();
@@ -652,9 +614,6 @@ mod tests {
         std::fs::write(&path_a, "a").unwrap();
         std::fs::write(&path_b, "b").unwrap();
 
-        // See the comment in `hit_reuses_same_arc_without_reparsing` on why a non-diffing
-        // test still needs this guard.
-        let _guard = fs_probe::snapshot_guard();
         let cache: MtimeFileCache<Parsed> = MtimeFileCache::new(2, "test");
         cache.get_or_parse(&path_a, parse_upper).unwrap();
         let first_b = cache.get_or_parse(&path_b, parse_upper).unwrap();

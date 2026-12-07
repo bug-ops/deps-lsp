@@ -130,28 +130,25 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn lifecycle_starts_once_and_stop_is_terminal() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            let mut lifecycle = KeychainRefreshLifecycle::Subscribed(
-                KeychainRefreshSubscription::subscribe(&state),
-            );
-            let starts = Arc::new(AtomicUsize::new(0));
-            let spawn = |starts: &Arc<AtomicUsize>| {
-                let starts = Arc::clone(starts);
-                move |_: KeychainRefreshSubscription| {
-                    starts.fetch_add(1, Ordering::SeqCst);
-                    tokio::spawn(std::future::pending::<()>()).abort_handle()
-                }
-            };
-            lifecycle.start(spawn(&starts));
-            lifecycle.start(spawn(&starts));
-            assert_matches!(lifecycle, KeychainRefreshLifecycle::Running(_));
-            lifecycle.stop();
-            lifecycle.start(spawn(&starts));
-            assert_matches!(lifecycle, KeychainRefreshLifecycle::Stopped);
-            assert_eq!(starts.load(Ordering::SeqCst), 1);
-        });
+    #[tokio::test]
+    async fn lifecycle_starts_once_and_stop_is_terminal() {
+        let state = ServerState::new();
+        let mut lifecycle =
+            KeychainRefreshLifecycle::Subscribed(KeychainRefreshSubscription::subscribe(&state));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let spawn = |starts: &Arc<AtomicUsize>| {
+            let starts = Arc::clone(starts);
+            move |_: KeychainRefreshSubscription| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(std::future::pending::<()>()).abort_handle()
+            }
+        };
+        lifecycle.start(spawn(&starts));
+        lifecycle.start(spawn(&starts));
+        assert_matches!(lifecycle, KeychainRefreshLifecycle::Running(_));
+        lifecycle.stop();
+        lifecycle.start(spawn(&starts));
+        assert_matches!(lifecycle, KeychainRefreshLifecycle::Stopped);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 }

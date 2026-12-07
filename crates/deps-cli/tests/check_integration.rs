@@ -1357,9 +1357,6 @@ mod tier3_license_prefetch_parity {
     #[tokio::test]
     #[ignore = "hits the real Maven Central API"]
     async fn test_live_gradle_tier3_license_feeds_check_license_policy() {
-        // Held per `deps_core::fs_probe::snapshot_guard`'s doc: gradle's `parse_manifest`
-        // transitively touches fs_probe, and other tests in this binary do too.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let (registry, ctx) =
             live_context(LicensePolicyConfig::new().with_allow(vec!["0BSD".to_string()]));
         let url = deps_core::test_util::test_uri("/test/build.gradle.kts");

@@ -327,25 +327,23 @@ mod tests {
         assert_eq!(ProbeSlots::default().finish(&uri("/a.yml")), Finish::Done);
     }
 
-    #[test]
-    fn a_panicking_task_releases_its_slot() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let a = uri("/a.yml");
-            assert_eq!(state.probe_slots.claim(&a), Claim::Started);
-            let guard = SlotGuard {
-                state: Arc::clone(&state),
-                uri: a.clone(),
-                finished: false,
-            };
-            let joined = tokio::spawn(async move {
-                let _guard = guard;
-                panic!("probe task failed");
-            })
-            .await;
-            assert!(joined.is_err());
-            assert_eq!(state.probe_slots.claim(&a), Claim::Started);
-        });
+    #[tokio::test]
+    async fn a_panicking_task_releases_its_slot() {
+        let state = Arc::new(ServerState::new());
+        let a = uri("/a.yml");
+        assert_eq!(state.probe_slots.claim(&a), Claim::Started);
+        let guard = SlotGuard {
+            state: Arc::clone(&state),
+            uri: a.clone(),
+            finished: false,
+        };
+        let joined = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("probe task failed");
+        })
+        .await;
+        assert!(joined.is_err());
+        assert_eq!(state.probe_slots.claim(&a), Claim::Started);
     }
 
     async fn open_stub_document(state: &ServerState, path: &str) -> (Uri, Arc<TestTier3Ecosystem>) {
@@ -374,56 +372,50 @@ mod tests {
     }
 
     /// FR-006: overlapping triggers never abort the running pass; they ask for one more.
-    #[test]
-    fn overlapping_triggers_run_one_pass_and_one_rerun() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let (uri, ecosystem) = open_stub_document(&state, "/a/pubspec.yaml").await;
+    #[tokio::test]
+    async fn overlapping_triggers_run_one_pass_and_one_rerun() {
+        let state = Arc::new(ServerState::new());
+        let (uri, ecosystem) = open_stub_document(&state, "/a/pubspec.yaml").await;
 
-            for _ in 0..5 {
-                spawn_background_probes(&state, &uri);
-            }
-            settle().await;
-
-            assert_eq!(
-                ecosystem.probe_calls(),
-                [ProbePhase::PostFetch, ProbePhase::PostFetch]
-            );
+        for _ in 0..5 {
             spawn_background_probes(&state, &uri);
-            settle().await;
-            assert_eq!(ecosystem.probe_calls().len(), 3, "the slot was released");
-        });
+        }
+        settle().await;
+
+        assert_eq!(
+            ecosystem.probe_calls(),
+            [ProbePhase::PostFetch, ProbePhase::PostFetch]
+        );
+        spawn_background_probes(&state, &uri);
+        settle().await;
+        assert_eq!(ecosystem.probe_calls().len(), 3, "the slot was released");
     }
 
-    #[test]
-    fn a_closed_document_is_not_probed() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let (uri, ecosystem) = open_stub_document(&state, "/a/pubspec.yaml").await;
-            state.documents.remove(&uri);
+    #[tokio::test]
+    async fn a_closed_document_is_not_probed() {
+        let state = Arc::new(ServerState::new());
+        let (uri, ecosystem) = open_stub_document(&state, "/a/pubspec.yaml").await;
+        state.documents.remove(&uri);
 
-            spawn_background_probes(&state, &uri);
-            settle().await;
+        spawn_background_probes(&state, &uri);
+        settle().await;
 
-            assert!(ecosystem.probe_calls().is_empty());
-        });
+        assert!(ecosystem.probe_calls().is_empty());
     }
 
-    #[test]
-    fn offline_spawns_nothing() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            state.cache.set_offline(deps_core::NetworkMode::Offline);
-            let a = uri("/a.yml");
+    #[tokio::test]
+    async fn offline_spawns_nothing() {
+        let state = Arc::new(ServerState::new());
+        state.cache.set_offline(deps_core::NetworkMode::Offline);
+        let a = uri("/a.yml");
 
-            spawn_background_probes(&state, &a);
+        spawn_background_probes(&state, &a);
 
-            assert_eq!(
-                state.probe_slots.claim(&a),
-                Claim::Started,
-                "slot was never taken"
-            );
-        });
+        assert_eq!(
+            state.probe_slots.claim(&a),
+            Claim::Started,
+            "slot was never taken"
+        );
     }
 
     #[cfg(feature = "github-actions")]
@@ -497,111 +489,86 @@ mod tests {
             RefreshEvent::ProbeEvidence(NormalizedName::for_test(repo))
         }
 
-        #[test]
-        fn tag_index_event_probes_documents_of_that_repository_only() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let state = ServerState::new();
-                    let shared = open(&state, "/a/.github/workflows/a.yml", "o/shared").await;
-                    open(&state, "/b/.github/workflows/b.yml", "o/other").await;
+        #[tokio::test(start_paused = true)]
+        async fn tag_index_event_probes_documents_of_that_repository_only() {
+            let state = ServerState::new();
+            let shared = open(&state, "/a/.github/workflows/a.yml", "o/shared").await;
+            open(&state, "/b/.github/workflows/b.yml", "o/other").await;
 
-                    let (probed, republished, afters) =
-                        drain(&state, &[tag_index("o/shared")]).await;
+            let (probed, republished, afters) = drain(&state, &[tag_index("o/shared")]).await;
 
-                    assert_eq!(probed, vec![shared]);
-                    assert!(republished.is_empty());
-                    assert_eq!(afters, 0);
-                },
-            );
+            assert_eq!(probed, vec![shared]);
+            assert!(republished.is_empty());
+            assert_eq!(afters, 0);
         }
 
         /// FR-007: a probe's own evidence only republishes; it never starts another probe.
-        #[test]
-        fn probe_evidence_republishes_without_probing_again() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let state = ServerState::new();
-                    let shared = open(&state, "/a/.github/workflows/a.yml", "o/shared").await;
-                    open(&state, "/b/.github/workflows/b.yml", "o/other").await;
+        #[tokio::test(start_paused = true)]
+        async fn probe_evidence_republishes_without_probing_again() {
+            let state = ServerState::new();
+            let shared = open(&state, "/a/.github/workflows/a.yml", "o/shared").await;
+            open(&state, "/b/.github/workflows/b.yml", "o/other").await;
 
-                    let (probed, republished, afters) =
-                        drain(&state, &[evidence("o/shared")]).await;
+            let (probed, republished, afters) = drain(&state, &[evidence("o/shared")]).await;
 
-                    assert!(probed.is_empty());
-                    assert_eq!(republished, vec![shared]);
-                    assert_eq!(afters, 1);
-                },
-            );
+            assert!(probed.is_empty());
+            assert_eq!(republished, vec![shared]);
+            assert_eq!(afters, 1);
         }
 
-        #[test]
-        fn events_of_one_window_are_coalesced_and_reparse_is_ignored() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let state = ServerState::new();
-                    open(&state, "/a/.github/workflows/a.yml", "o/shared").await;
+        #[tokio::test(start_paused = true)]
+        async fn events_of_one_window_are_coalesced_and_reparse_is_ignored() {
+            let state = ServerState::new();
+            open(&state, "/a/.github/workflows/a.yml", "o/shared").await;
 
-                    let (probed, republished, afters) = drain(
-                        &state,
-                        &[
-                            tag_index("o/shared"),
-                            tag_index("o/shared"),
-                            evidence("o/shared"),
-                            evidence("o/shared"),
-                            RefreshEvent::ReparseOpenDocuments {
-                                generation: 1,
-                                input: deps_core::ParseInputKey::minted_by(
-                                    EcosystemId::Swift,
-                                    "o/shared",
-                                ),
-                            },
-                        ],
-                    )
-                    .await;
+            let (probed, republished, afters) = drain(
+                &state,
+                &[
+                    tag_index("o/shared"),
+                    tag_index("o/shared"),
+                    evidence("o/shared"),
+                    evidence("o/shared"),
+                    RefreshEvent::ReparseOpenDocuments {
+                        generation: 1,
+                        input: deps_core::ParseInputKey::minted_by(EcosystemId::Swift, "o/shared"),
+                    },
+                ],
+            )
+            .await;
 
-                    assert_eq!((probed.len(), republished.len(), afters), (1, 1, 1));
-                },
-            );
+            assert_eq!((probed.len(), republished.len(), afters), (1, 1, 1));
         }
 
-        #[test]
-        fn lag_is_a_full_sweep_for_both_kinds() {
-            deps_core::test_util::block_on_guarded_with(
-                tokio::runtime::Builder::new_current_thread().start_paused(true),
-                async {
-                    let state = ServerState::new();
-                    open(&state, "/a/.github/workflows/a.yml", "o/one").await;
-                    open(&state, "/b/.github/workflows/b.yml", "o/two").await;
-                    let (tx, rx) = tokio::sync::broadcast::channel(2);
-                    for n in 0..5 {
-                        tx.send(tag_index(&format!("o/other{n}"))).unwrap();
-                    }
-                    drop(tx);
-                    let probed = AtomicUsize::new(0);
-                    let republished = AtomicUsize::new(0);
+        #[tokio::test(start_paused = true)]
+        async fn lag_is_a_full_sweep_for_both_kinds() {
+            let state = ServerState::new();
+            open(&state, "/a/.github/workflows/a.yml", "o/one").await;
+            open(&state, "/b/.github/workflows/b.yml", "o/two").await;
+            let (tx, rx) = tokio::sync::broadcast::channel(2);
+            for n in 0..5 {
+                tx.send(tag_index(&format!("o/other{n}"))).unwrap();
+            }
+            drop(tx);
+            let probed = AtomicUsize::new(0);
+            let republished = AtomicUsize::new(0);
 
-                    drain_probe_events(
-                        &state,
-                        EcosystemId::GithubActions,
-                        rx,
-                        |_| {
-                            probed.fetch_add(1, Ordering::SeqCst);
-                        },
-                        |_| {
-                            republished.fetch_add(1, Ordering::SeqCst);
-                            std::future::ready(())
-                        },
-                        || {},
-                    )
-                    .await;
-
-                    assert_eq!(probed.load(Ordering::SeqCst), 2);
-                    assert_eq!(republished.load(Ordering::SeqCst), 2);
+            drain_probe_events(
+                &state,
+                EcosystemId::GithubActions,
+                rx,
+                |_| {
+                    probed.fetch_add(1, Ordering::SeqCst);
                 },
-            );
+                |_| {
+                    republished.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(())
+                },
+                || {},
+            )
+            .await;
+
+            assert_eq!(probed.load(Ordering::SeqCst), 2);
+            assert_eq!(republished.load(Ordering::SeqCst), 2);
         }
     }
 }

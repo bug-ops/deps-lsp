@@ -8,8 +8,7 @@ fn kind_is_normal_for_every_requirement() {
     let result = deps_go::parse_go_mod(
         "module example.com/m\n\ngo 1.21\n\nrequire github.com/foo/bar v1.2.3\n",
         &uri,
-    )
-    .expect("parse");
+    );
 
     let dependencies = result.dependencies();
     assert_eq!(dependencies.len(), 1);

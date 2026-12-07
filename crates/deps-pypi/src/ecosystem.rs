@@ -176,7 +176,7 @@ impl PypiEcosystem {
         deps_core::completion::complete_package_names_generic(
             self.registry.as_ref(),
             prefix,
-            20,
+            deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
             range,
         )
         .await
@@ -644,7 +644,7 @@ fn extract_prefix(line: &str, character: u32) -> &str {
     }
     // `count` odd (so >= 1) guarantees `count_real_quotes` found a real quote; `"` is
     // a single-byte ASCII char, so `pos + 1` is always a char boundary.
-    #[allow(clippy::string_slice)]
+    #[expect(clippy::string_slice, reason = "`pos` is the offset of an ASCII quote")]
     last_quote.map_or("", |pos| &prefix[pos + 1..])
 }
 

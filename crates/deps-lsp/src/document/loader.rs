@@ -91,7 +91,9 @@ pub async fn load_document_from_disk(uri: &Url) -> Result<String> {
         Some(p) => p,
         None => {
             tracing::debug!("Cannot load non-file URI: {:?}", uri);
-            return Err(DepsError::InvalidUri(format!("{uri:?}")));
+            return Err(DepsError::InvalidUri(deps_core::redact::url_for_tracing(
+                uri.as_str(),
+            )));
         }
     };
 
@@ -221,183 +223,164 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    #[test]
-    fn test_load_existing_file() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut temp_file = NamedTempFile::new().unwrap();
-            let content = "test content";
-            temp_file.write_all(content.as_bytes()).unwrap();
-            temp_file.flush().unwrap();
+    #[tokio::test]
+    async fn test_load_existing_file() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let content = "test content";
+        temp_file.write_all(content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let loaded = load_document_from_disk(&uri).await.unwrap();
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let loaded = load_document_from_disk(&uri).await.unwrap();
 
-            assert_eq!(loaded, content);
-        });
+        assert_eq!(loaded, content);
     }
 
-    #[test]
-    fn test_load_nonexistent_file() {
-        deps_core::test_util::block_on_guarded(async {
-            let uri = deps_core::test_util::test_uri("/nonexistent/file/path.toml");
-            let result = load_document_from_disk(&uri).await;
+    #[tokio::test]
+    async fn test_load_nonexistent_file() {
+        let uri = deps_core::test_util::test_uri("/nonexistent/file/path.toml");
+        let result = load_document_from_disk(&uri).await;
 
-            assert!(result.is_err());
-            match result {
-                Err(DepsError::Io(_)) => {}
-                _ => panic!("Expected Io error"),
-            }
-        });
+        assert!(result.is_err());
+        match result {
+            Err(DepsError::Io(_)) => {}
+            _ => panic!("Expected Io error"),
+        }
     }
 
-    #[test]
-    fn test_load_empty_file() {
-        deps_core::test_util::block_on_guarded(async {
-            let temp_file = NamedTempFile::new().unwrap();
+    #[tokio::test]
+    async fn test_load_empty_file() {
+        let temp_file = NamedTempFile::new().unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let loaded = load_document_from_disk(&uri).await.unwrap();
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let loaded = load_document_from_disk(&uri).await.unwrap();
 
-            assert_eq!(loaded, "");
-        });
+        assert_eq!(loaded, "");
     }
 
     /// #1090: a non-`file:`-scheme (or remote-host `file:`) URI whose path names a real,
     /// existing file must still be rejected — proves the guard, not merely that
     /// `to_file_path()` already refuses an empty/degenerate path.
-    #[test]
-    fn test_load_rejects_malicious_uri_for_real_file() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut temp_file = NamedTempFile::new().unwrap();
-            temp_file.write_all(b"test content").unwrap();
-            temp_file.flush().unwrap();
+    #[tokio::test]
+    async fn test_load_rejects_malicious_uri_for_real_file() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(b"test content").unwrap();
+        temp_file.flush().unwrap();
 
-            let file_uri = Url::from_file_path(temp_file.path()).unwrap();
-            let path_part = file_uri.as_str().strip_prefix("file://").unwrap();
+        let file_uri = Url::from_file_path(temp_file.path()).unwrap();
+        let path_part = file_uri.as_str().strip_prefix("file://").unwrap();
 
-            // `"file://attacker.example"` used to be a second prefix in this loop. It was removed
-            // (#1090 guard-gap follow-up): when the real temp file's path is
-            // Windows-drive-letter-shaped (`C:\...`, as a real Windows machine's temp directory
-            // is), a `file:` URI with a non-empty host and that path cannot be represented by a
-            // parsed `url::Url` at all — the WHATWG URL Standard's file-host parsing rule
-            // (`SyntaxViolation::FileWithHostAndWindowsDrive`) strips the host before
-            // `load_document_from_disk` (or any code holding only a `&Url`) can see it, so that
-            // sub-case asserted an unreachable invariant and failed on `windows-latest` CI. On
-            // Unix the path is never drive-letter-shaped, so the host survives parsing and the
-            // per-layer host guard stays live and testable there — this comment only concerns the
-            // Windows-shaped case, not a claim that the guard is dead on every platform. This
-            // exact bypass is guarded and tested platform-independently at the point where
-            // untrusted URIs are first parsed: `deps_lsp::lsp_types_interop::from_lsp_uri`, see
-            // its test `test_from_lsp_uri_rejects_windows_drive_host_bypass`.
-            let uri: Url = format!("untitled:{path_part}").parse().unwrap();
-            let result = load_document_from_disk(&uri).await;
-            assert_matches!(
-                result,
-                Err(DepsError::InvalidUri(_)),
-                "expected InvalidUri for untitled: scheme, got {result:?}"
-            );
-        });
+        // `"file://attacker.example"` used to be a second prefix in this loop. It was removed
+        // (#1090 guard-gap follow-up): when the real temp file's path is
+        // Windows-drive-letter-shaped (`C:\...`, as a real Windows machine's temp directory
+        // is), a `file:` URI with a non-empty host and that path cannot be represented by a
+        // parsed `url::Url` at all — the WHATWG URL Standard's file-host parsing rule
+        // (`SyntaxViolation::FileWithHostAndWindowsDrive`) strips the host before
+        // `load_document_from_disk` (or any code holding only a `&Url`) can see it, so that
+        // sub-case asserted an unreachable invariant and failed on `windows-latest` CI. On
+        // Unix the path is never drive-letter-shaped, so the host survives parsing and the
+        // per-layer host guard stays live and testable there — this comment only concerns the
+        // Windows-shaped case, not a claim that the guard is dead on every platform. This
+        // exact bypass is guarded and tested platform-independently at the point where
+        // untrusted URIs are first parsed: `deps_lsp::lsp_types_interop::from_lsp_uri`, see
+        // its test `test_from_lsp_uri_rejects_windows_drive_host_bypass`.
+        let uri: Url = format!("untitled:{path_part}").parse().unwrap();
+        let result = load_document_from_disk(&uri).await;
+        assert_matches!(
+            result,
+            Err(DepsError::InvalidUri(message)) if message == uri.as_str()
+        );
     }
 
-    #[test]
-    fn test_load_utf8_file() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut temp_file = NamedTempFile::new().unwrap();
-            let content = "Hello 世界 🌍 Привет";
-            temp_file.write_all(content.as_bytes()).unwrap();
-            temp_file.flush().unwrap();
+    #[tokio::test]
+    async fn test_load_utf8_file() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let content = "Hello 世界 🌍 Привет";
+        temp_file.write_all(content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let loaded = load_document_from_disk(&uri).await.unwrap();
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let loaded = load_document_from_disk(&uri).await.unwrap();
 
-            assert_eq!(loaded, content);
-        });
+        assert_eq!(loaded, content);
     }
 
-    #[test]
-    fn test_load_non_utf8_file() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut temp_file = NamedTempFile::new().unwrap();
-            temp_file.write_all(&[0xFF, 0xFE, 0xFD]).unwrap();
-            temp_file.flush().unwrap();
+    #[tokio::test]
+    async fn test_load_non_utf8_file() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(&[0xFF, 0xFE, 0xFD]).unwrap();
+        temp_file.flush().unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let result = load_document_from_disk(&uri).await;
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let result = load_document_from_disk(&uri).await;
 
-            assert!(result.is_err());
-            match result {
-                Err(DepsError::Io(_)) => {}
-                _ => panic!("Expected Io error for non-UTF8 content"),
-            }
-        });
+        assert!(result.is_err());
+        match result {
+            Err(DepsError::Io(_)) => {}
+            _ => panic!("Expected Io error for non-UTF8 content"),
+        }
     }
 
     #[cfg(unix)]
-    #[test]
-    fn test_load_permission_denied() {
-        deps_core::test_util::block_on_guarded(async {
-            use std::fs;
-            use std::os::unix::fs::PermissionsExt;
+    #[tokio::test]
+    async fn test_load_permission_denied() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
 
-            let mut temp_file = NamedTempFile::new().unwrap();
-            temp_file.write_all(b"test").unwrap();
-            temp_file.flush().unwrap();
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(b"test").unwrap();
+        temp_file.flush().unwrap();
 
-            let mut perms = fs::metadata(temp_file.path()).unwrap().permissions();
-            perms.set_mode(0o000);
-            fs::set_permissions(temp_file.path(), perms.clone()).unwrap();
+        let mut perms = fs::metadata(temp_file.path()).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(temp_file.path(), perms.clone()).unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let result = load_document_from_disk(&uri).await;
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let result = load_document_from_disk(&uri).await;
 
-            perms.set_mode(0o644);
-            let _ = fs::set_permissions(temp_file.path(), perms);
+        perms.set_mode(0o644);
+        let _ = fs::set_permissions(temp_file.path(), perms);
 
-            assert!(result.is_err());
-            match result {
-                Err(DepsError::Io(_)) => {}
-                _ => panic!("Expected Io error for permission denied"),
-            }
-        });
+        assert!(result.is_err());
+        match result {
+            Err(DepsError::Io(_)) => {}
+            _ => panic!("Expected Io error for permission denied"),
+        }
     }
 
-    #[test]
-    fn test_load_large_file_warning() {
-        deps_core::test_util::block_on_guarded(async {
-            // No 10MB+ file here to avoid slow tests; a normal-sized file still exercises
-            // the warning-eligible path successfully.
-            let mut temp_file = NamedTempFile::new().unwrap();
-            let content = "a".repeat(1000); // 1KB, well under the warning threshold
-            temp_file.write_all(content.as_bytes()).unwrap();
-            temp_file.flush().unwrap();
+    #[tokio::test]
+    async fn test_load_large_file_warning() {
+        // No 10MB+ file here to avoid slow tests; a normal-sized file still exercises
+        // the warning-eligible path successfully.
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let content = "a".repeat(1000); // 1KB, well under the warning threshold
+        temp_file.write_all(content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let loaded = load_document_from_disk(&uri).await.unwrap();
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let loaded = load_document_from_disk(&uri).await.unwrap();
 
-            assert_eq!(loaded.len(), 1000);
-        });
+        assert_eq!(loaded.len(), 1000);
     }
 
-    #[test]
-    fn test_load_cargo_toml() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut temp_file = NamedTempFile::new().unwrap();
-            let content = r#"[package]
+    #[tokio::test]
+    async fn test_load_cargo_toml() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let content = r#"[package]
 name = "test"
 version = "0.1.0"
 
 [dependencies]
 serde = "1.0"
 "#;
-            temp_file.write_all(content.as_bytes()).unwrap();
-            temp_file.flush().unwrap();
+        temp_file.write_all(content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
 
-            let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let loaded = load_document_from_disk(&uri).await.unwrap();
+        let uri = Url::from_file_path(temp_file.path()).unwrap();
+        let loaded = load_document_from_disk(&uri).await.unwrap();
 
-            assert_eq!(loaded, content);
-            assert!(loaded.contains("[dependencies]"));
-        });
+        assert_eq!(loaded, content);
+        assert!(loaded.contains("[dependencies]"));
     }
 
     #[tokio::test]
@@ -407,43 +390,39 @@ serde = "1.0"
     }
 
     #[cfg(unix)]
-    #[test]
-    fn test_load_symlink_to_valid_file() {
-        deps_core::test_util::block_on_guarded(async {
-            use std::os::unix::fs::symlink;
-            use tempfile::TempDir;
+    #[tokio::test]
+    async fn test_load_symlink_to_valid_file() {
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
 
-            let temp_dir = TempDir::new().unwrap();
-            let target = temp_dir.path().join("target.toml");
-            let link = temp_dir.path().join("link.toml");
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("target.toml");
+        let link = temp_dir.path().join("link.toml");
 
-            std::fs::write(&target, "[dependencies]").unwrap();
-            symlink(&target, &link).unwrap();
+        std::fs::write(&target, "[dependencies]").unwrap();
+        symlink(&target, &link).unwrap();
 
-            let uri = Url::from_file_path(&link).unwrap();
-            let content = load_document_from_disk(&uri).await.unwrap();
-            assert_eq!(content, "[dependencies]");
-        });
+        let uri = Url::from_file_path(&link).unwrap();
+        let content = load_document_from_disk(&uri).await.unwrap();
+        assert_eq!(content, "[dependencies]");
     }
 
     #[cfg(unix)]
-    #[test]
-    fn test_load_circular_symlink() {
-        deps_core::test_util::block_on_guarded(async {
-            use std::os::unix::fs::symlink;
-            use tempfile::TempDir;
+    #[tokio::test]
+    async fn test_load_circular_symlink() {
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
 
-            let temp_dir = TempDir::new().unwrap();
-            let link1 = temp_dir.path().join("link1.toml");
-            let link2 = temp_dir.path().join("link2.toml");
+        let temp_dir = TempDir::new().unwrap();
+        let link1 = temp_dir.path().join("link1.toml");
+        let link2 = temp_dir.path().join("link2.toml");
 
-            symlink(&link2, &link1).unwrap();
-            symlink(&link1, &link2).unwrap();
+        symlink(&link2, &link1).unwrap();
+        symlink(&link1, &link2).unwrap();
 
-            let uri = Url::from_file_path(&link1).unwrap();
-            let result = load_document_from_disk(&uri).await;
-            assert!(result.is_err(), "Circular symlink should fail");
-        });
+        let uri = Url::from_file_path(&link1).unwrap();
+        let result = load_document_from_disk(&uri).await;
+        assert!(result.is_err(), "Circular symlink should fail");
     }
 
     /// A FIFO reports `len() == 0` from `metadata`, which would pass the size gate — without
@@ -451,101 +430,95 @@ serde = "1.0"
     /// indefinitely (a writerless FIFO never yields EOF). Wrapped in a timeout so a
     /// regression fails this test in seconds instead of hanging the whole suite.
     #[cfg(unix)]
-    #[test]
-    fn test_load_fifo_does_not_hang() {
-        deps_core::test_util::block_on_guarded(async {
+    #[tokio::test]
+    async fn test_load_fifo_does_not_hang() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let fifo_path = temp_dir.path().join("Cargo.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "mkfifo must succeed for this test to be meaningful"
+        );
+
+        let uri = Url::from_file_path(&fifo_path).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            load_document_from_disk(&uri),
+        )
+        .await
+        .expect("a FIFO must be rejected by the is_file gate, not block trying to open it");
+
+        assert!(
+            result.is_err(),
+            "a FIFO must never be treated as a loadable document"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_file_exceeding_max_size() {
+        use std::io::Write;
+
+        let mut temp_file = NamedTempFile::new().unwrap();
+
+        let content = "test content";
+        temp_file.write_all(content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        assert_eq!(MAX_FILE_SIZE, 10_000_000, "MAX_FILE_SIZE constant changed");
+
+        // For platforms supporting sparse files, create a file > 10MB
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
             use tempfile::TempDir;
 
             let temp_dir = TempDir::new().unwrap();
-            let fifo_path = temp_dir.path().join("Cargo.toml");
-            let status = std::process::Command::new("mkfifo")
-                .arg(&fifo_path)
-                .status()
-                .unwrap();
-            assert!(
-                status.success(),
-                "mkfifo must succeed for this test to be meaningful"
-            );
+            let large_file = temp_dir.path().join("large.toml");
 
-            let uri = Url::from_file_path(&fifo_path).unwrap();
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                load_document_from_disk(&uri),
-            )
-            .await
-            .expect("a FIFO must be rejected by the is_file gate, not block trying to open it");
+            // Writing one byte past the limit creates a sparse file, avoiding a real 10MB allocation.
+            let file = std::fs::File::create(&large_file).unwrap();
+            let beyond_limit = MAX_FILE_SIZE + 1;
+            file.write_at(b"x", beyond_limit).unwrap();
 
-            assert!(
-                result.is_err(),
-                "a FIFO must never be treated as a loadable document"
-            );
-        });
-    }
+            let uri = Url::from_file_path(&large_file).unwrap();
+            let result = load_document_from_disk(&uri).await;
 
-    #[test]
-    fn test_load_file_exceeding_max_size() {
-        deps_core::test_util::block_on_guarded(async {
-            use std::io::Write;
-
-            let mut temp_file = NamedTempFile::new().unwrap();
-
-            let content = "test content";
-            temp_file.write_all(content.as_bytes()).unwrap();
-            temp_file.flush().unwrap();
-
-            assert_eq!(MAX_FILE_SIZE, 10_000_000, "MAX_FILE_SIZE constant changed");
-
-            // For platforms supporting sparse files, create a file > 10MB
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                use tempfile::TempDir;
-
-                let temp_dir = TempDir::new().unwrap();
-                let large_file = temp_dir.path().join("large.toml");
-
-                // Writing one byte past the limit creates a sparse file, avoiding a real 10MB allocation.
-                let file = std::fs::File::create(&large_file).unwrap();
-                let beyond_limit = MAX_FILE_SIZE + 1;
-                file.write_at(b"x", beyond_limit).unwrap();
-
-                let uri = Url::from_file_path(&large_file).unwrap();
-                let result = load_document_from_disk(&uri).await;
-
-                assert!(result.is_err(), "Should reject files > MAX_FILE_SIZE");
-                match result {
-                    Err(DepsError::Io(error)) => {
-                        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
-                        let msg = error.to_string();
-                        assert!(
-                            msg.contains(&beyond_limit.to_string())
-                                || msg.contains(&(beyond_limit + 1).to_string()),
-                            "Error should mention actual file size: {msg}"
-                        );
-                    }
-                    _ => panic!("Expected an Io error for oversized file"),
+            assert!(result.is_err(), "Should reject files > MAX_FILE_SIZE");
+            match result {
+                Err(DepsError::Io(error)) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+                    let msg = error.to_string();
+                    assert!(
+                        msg.contains(&beyond_limit.to_string())
+                            || msg.contains(&(beyond_limit + 1).to_string()),
+                        "Error should mention actual file size: {msg}"
+                    );
                 }
+                _ => panic!("Expected an Io error for oversized file"),
             }
-        });
+        }
     }
 
     /// A file exactly at `MAX_FILE_SIZE` must still load in full: `read_to_string_capped`
     /// reads one byte past the cap to detect an overage, and an off-by-one there would
     /// falsely reject a file that lands exactly on the boundary (mirrors
     /// `deps_core::mtime_cache::tests::file_exactly_at_cap_is_still_cached`).
-    #[test]
-    fn test_load_file_exactly_at_max_size() {
-        deps_core::test_util::block_on_guarded(async {
-            let temp_dir = tempfile::TempDir::new().unwrap();
-            let path = temp_dir.path().join("exact.toml");
-            let content = "a".repeat(MAX_FILE_SIZE as usize);
-            std::fs::write(&path, &content).unwrap();
+    #[tokio::test]
+    async fn test_load_file_exactly_at_max_size() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("exact.toml");
+        let content = "a".repeat(MAX_FILE_SIZE as usize);
+        std::fs::write(&path, &content).unwrap();
 
-            let uri = Url::from_file_path(&path).unwrap();
-            let loaded = load_document_from_disk(&uri).await.unwrap();
+        let uri = Url::from_file_path(&path).unwrap();
+        let loaded = load_document_from_disk(&uri).await.unwrap();
 
-            assert_eq!(loaded.len(), MAX_FILE_SIZE as usize);
-        });
+        assert_eq!(loaded.len(), MAX_FILE_SIZE as usize);
     }
 
     /// Proves the read goes through the counted `fs_probe::read_to_string_capped`, not a raw
@@ -554,18 +527,16 @@ serde = "1.0"
     /// `MtimeFileCache`.
     #[test]
     fn test_load_routes_through_capped_read() {
-        deps_core::test_util::block_on_guarded(async {
+        deps_core::test_util::block_on_probed(|probes| async move {
             let mut temp_file = NamedTempFile::new().unwrap();
             temp_file.write_all(b"test content").unwrap();
             temp_file.flush().unwrap();
 
             let uri = Url::from_file_path(temp_file.path()).unwrap();
-            let (_, reads_before) = deps_core::fs_probe::snapshot();
             load_document_from_disk(&uri).await.unwrap();
-            let (_, reads_after) = deps_core::fs_probe::snapshot();
 
             assert_eq!(
-                reads_after - reads_before,
+                probes.counts().reads,
                 1,
                 "load_document_from_disk must read exactly once through the counted fs_probe path"
             );

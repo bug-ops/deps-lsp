@@ -300,7 +300,7 @@ impl DependencyFormatter for SwiftFormatter {
                 .map(|content| format!("github.com/{}", content.name.as_str()))
                 .and_then(OsvPackageName::new_or_skip),
             SwiftOrigin::Declared => {
-                let host = reqwest::Url::parse(&dep.url).ok()?;
+                let host = reqwest::Url::parse(dep.url.as_ref()?.expose_secret()).ok()?;
                 host.host_str()
                     .is_some_and(crate::is_github_host)
                     .then(|| format!("github.com/{}", dep.name.as_str()))
@@ -610,7 +610,7 @@ mod tests {
             version_req: Some(">=1.0.0".into()),
             version_range: None,
             version_literal: None,
-            url: url.to_string(),
+            url: Some(url.into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -688,7 +688,7 @@ mod tests {
         );
         let pinned = SwiftDependency {
             source: deps_core::parser::DependencySource::Git {
-                url: registry.url.clone(),
+                url: "https://github.com/apple/swift-nio".into(),
                 rev: Some("main".into()),
             },
             ..registry
@@ -748,9 +748,8 @@ mod tests {
         let parsed = crate::parser::parse_package_swift(
             r#".package(id: "mona.LinkedList", from: "1.0.0")"#,
             &deps_core::test_util::test_uri("/test/Package.swift"),
-        )
-        .unwrap();
-        assert_eq!(parsed.dependencies[0].url, "");
+        );
+        assert!(parsed.dependencies[0].url.is_none());
         assert_eq!(
             SwiftFormatter.osv_package_name(&parsed.dependencies[0]),
             None
@@ -886,7 +885,7 @@ mod tests {
             version_req: None,
             version_range: None,
             version_literal: None,
-            url: "https://github.com/apple/swift-nio".to_string(),
+            url: Some("https://github.com/apple/swift-nio".into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -921,7 +920,7 @@ mod tests {
             version_req: Some(">=\\(v), <1.0.0".into()),
             version_range: None,
             version_literal: Some("\\(v)".to_string()),
-            url: "https://github.com/apple/swift-nio".to_string(),
+            url: Some("https://github.com/apple/swift-nio".into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -948,7 +947,7 @@ mod tests {
             version_req: Some(">=1.5.0, <2.0.0".into()),
             version_range: None,
             version_literal: Some("1.5.0".to_string()),
-            url: "https://github.com/apple/swift-nio".to_string(),
+            url: Some("https://github.com/apple/swift-nio".into()),
             source: DependencySource::Registry,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -986,7 +985,7 @@ mod tests {
 
         let manifest = r#".package(url: "https://github.com/apple/swift-nio", from: "\(v)")"#;
         let uri = deps_core::test_util::test_uri("/test/Package.swift");
-        let result = crate::parser::parse_package_swift(manifest, &uri).expect("valid manifest");
+        let result = crate::parser::parse_package_swift(manifest, &uri);
         let dep = result.dependencies.first().expect("one dependency parsed");
         let current = dep
             .version_requirement()
@@ -1047,7 +1046,7 @@ mod tests {
 
         let manifest = r#".package(url: "https://github.com/apple/swift-argument-parser", from: "{{ ap_version }}")"#;
         let uri = deps_core::test_util::test_uri("/test/Package.swift");
-        let result = crate::parser::parse_package_swift(manifest, &uri).expect("valid manifest");
+        let result = crate::parser::parse_package_swift(manifest, &uri);
         let dep = result.dependencies.first().expect("one dependency parsed");
         let current = dep
             .version_requirement()

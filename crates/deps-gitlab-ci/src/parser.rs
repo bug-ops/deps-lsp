@@ -285,7 +285,10 @@ impl RawField {
 // markers (`has_template`/`has_remote`/`has_local`, pre-existing) plus two orthogonal
 // replay-provenance markers (`abandoned`/`merge_poison`, spec 058 critic S2/M4) that can be
 // set in any combination — an enum would force a false ordering/exclusivity between them.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent presence flags of raw YAML keys"
+)]
 #[derive(Default)]
 struct RawEntry {
     project: Option<RawField>,
@@ -1800,7 +1803,7 @@ mod tests {
         (policy, instance_host)
     }
 
-    #[allow(clippy::string_slice)] // single-line ASCII fixtures
+    #[expect(clippy::string_slice, reason = "single-line ASCII fixtures")]
     fn slice(content: &str, range: Range) -> String {
         let start_line = range.start.line as usize;
         let end_line = range.end.line as usize;

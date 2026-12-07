@@ -449,9 +449,12 @@ fn collect_index_config(content: &str, policy: &RegistryAccessPolicy) -> PypiInd
 // Sound only because every caller passes a `text` whose leading token IS `first_token`
 // (verified by construction at the single call site), so `first_token.len()` and
 // `eq_idx`/`value_end`/`leading_ws` (all ASCII-byte offsets) are always char boundaries.
-#[allow(clippy::string_slice)]
 fn extract_option_target<'a>(first_token: &str, text: &'a str) -> Option<(&'a str, usize)> {
     if let Some(eq_idx) = first_token.find('=') {
+        #[expect(
+            clippy::string_slice,
+            reason = "the caller passes `text` starting with `first_token`; the other bounds are ASCII"
+        )]
         let after_eq = &text[eq_idx + 1..];
         // Bounded to just this token's own value (validator finding S2) — a later option on
         // the same line (e.g. `--index-url=https://x --trusted-host x`) must not be swallowed
@@ -459,17 +462,33 @@ fn extract_option_target<'a>(first_token: &str, text: &'a str) -> Option<(&'a st
         // parseable URL once whitespace gets percent-encoded rather than a clean parse
         // failure.
         let value_end = after_eq.find(char::is_whitespace).unwrap_or(after_eq.len());
+        #[expect(
+            clippy::string_slice,
+            reason = "the caller passes `text` starting with `first_token`; the other bounds are ASCII"
+        )]
         let target = &after_eq[..value_end];
         return (!target.is_empty()).then_some((target, eq_idx + 1));
     }
 
+    #[expect(
+        clippy::string_slice,
+        reason = "the caller passes `text` starting with `first_token`; the other bounds are ASCII"
+    )]
     let rest = &text[first_token.len()..];
     let leading_ws = rest.len() - rest.trim_start().len();
+    #[expect(
+        clippy::string_slice,
+        reason = "the caller passes `text` starting with `first_token`; the other bounds are ASCII"
+    )]
     let after_ws = &rest[leading_ws..];
     // Same bound as the `=`-spelling branch above — stop at the next whitespace run rather
     // than capturing the rest of the line, which would otherwise include any further option
     // present on the same line.
     let value_end = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
+    #[expect(
+        clippy::string_slice,
+        reason = "the caller passes `text` starting with `first_token`; the other bounds are ASCII"
+    )]
     let target = &after_ws[..value_end];
     (!target.is_empty()).then_some((target, first_token.len() + leading_ws))
 }
@@ -477,14 +496,19 @@ fn extract_option_target<'a>(first_token: &str, text: &'a str) -> Option<(&'a st
 /// Cuts `line` at the first `#` that is at index 0 or preceded by ASCII
 /// whitespace, matching pip's `COMMENT_RE = r'(^|\s+)#.*$'`.
 // `i` is a byte index that holds ASCII `b'#'`, so it is always a char boundary.
-#[allow(clippy::string_slice)]
 fn strip_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     // `i == 0` short-circuits before `bytes[i - 1]` is evaluated whenever `i == 0`.
-    #[allow(clippy::indexing_slicing)]
     for (i, &b) in bytes.iter().enumerate() {
-        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return &line[..i];
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`i - 1` is evaluated only when `i > 0`"
+        )]
+        let starts_comment = b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace());
+        if starts_comment {
+            #[expect(clippy::string_slice, reason = "`i` is the offset of an ASCII `#`")]
+            let code = &line[..i];
+            return code;
         }
     }
     line
@@ -496,7 +520,6 @@ fn strip_comment(line: &str) -> &str {
 /// present anywhere on the line.
 // `offset` is derived by pointer arithmetic from `token`, a genuine subslice of `text`
 // produced by `split_whitespace`, so it is always a char boundary.
-#[allow(clippy::string_slice)]
 fn split_requirement_options(text: &str) -> (&str, bool) {
     let had_hash = text
         .split_whitespace()
@@ -507,7 +530,12 @@ fn split_requirement_options(text: &str) -> (&str, bool) {
             // SAFETY-free pointer arithmetic: `token` is a genuine subslice of
             // `text` produced by `split_whitespace`, so this offset is valid.
             let offset = token.as_ptr() as usize - text.as_ptr() as usize;
-            return (text[..offset].trim_end(), had_hash);
+            #[expect(
+                clippy::string_slice,
+                reason = "`token` is a subslice of `text`, so its offset is a char boundary"
+            )]
+            let head = text[..offset].trim_end();
+            return (head, had_hash);
         }
     }
 
@@ -546,7 +574,10 @@ fn looks_like_requirement(text: &str) -> bool {
 
 #[cfg(test)]
 // Fixtures are single-line ASCII literals with hand-computed byte offsets.
-#[allow(clippy::string_slice)]
+#[expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 mod tests {
     use super::*;
 

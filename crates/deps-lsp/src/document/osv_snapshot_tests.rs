@@ -114,14 +114,11 @@ async fn diagnostics_snapshot_for(
 macro_rules! ecosystem_snapshot_test {
     ($test_name:ident, $feature:literal, $ecosystem_id:literal, $manifest_filename:literal, $content:expr) => {
         #[cfg(feature = $feature)]
-        #[test]
-        fn $test_name() {
-            // Every ecosystem here transitively touches fs_probe, so the test holds the
-            // snapshot guard outside its runtime.
-            let rendered = deps_core::test_util::block_on_guarded(async {
-                let ecosystem_id: deps_core::EcosystemId = $ecosystem_id.parse().unwrap();
-                diagnostics_snapshot_for(ecosystem_id, $manifest_filename, $content).await
-            });
+        #[tokio::test]
+        async fn $test_name() {
+            let ecosystem_id: deps_core::EcosystemId = $ecosystem_id.parse().unwrap();
+            let rendered =
+                diagnostics_snapshot_for(ecosystem_id, $manifest_filename, $content).await;
             insta::assert_snapshot!(rendered);
         }
     };

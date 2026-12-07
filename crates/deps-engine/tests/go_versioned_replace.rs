@@ -29,7 +29,7 @@ fn findings(replaced: &str) -> (Vec<String>, Vec<u32>) {
     let content =
         format!("module m\n\nrequire {GIN} v1.7.0\n\nreplace {GIN} {replaced} => ../local\n");
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let parse = parse_go_mod(&content, &uri).unwrap();
+    let parse = parse_go_mod(&content, &uri);
     let cached = HashMap::from([(
         NormalizedName::for_test(GIN),
         PackageVersions::new(
@@ -150,7 +150,7 @@ where
 fn gin_writes(directives: &str) -> Writes {
     let content = format!("module m\n\nrequire {GIN} v1.7.0\n\n{directives}");
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let parse = parse_go_mod(&content, &uri).unwrap();
+    let parse = parse_go_mod(&content, &uri);
     writes(
         &parse,
         &GoFormatter,

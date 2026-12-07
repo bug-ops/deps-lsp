@@ -12,7 +12,6 @@
 
 #![cfg(feature = "npm")]
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::path::PathBuf;
 use std::sync::Arc;

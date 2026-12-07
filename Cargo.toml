@@ -106,6 +106,10 @@ unwrap_used = "warn"
 expect_used = "warn"
 string_slice = "warn"
 
+# Suppressions must be scoped `#[expect(..., reason = "...")]`, so a stale one fails the build (#2367)
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
 # Allowed lints - too noisy for this codebase
 module_name_repetitions = "allow"
 similar_names = "allow"

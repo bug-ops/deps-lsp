@@ -6,7 +6,6 @@
 
 #![cfg(feature = "test-util")]
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::assert_matches;
 use std::path::{Path, PathBuf};

@@ -1096,6 +1096,7 @@ mod tests {
             source: DependencySource::Registry,
             is_plain_scalar: true,
             is_last_on_line: true,
+            mutable_workflow_ref: None,
         }
     }
 

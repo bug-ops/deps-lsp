@@ -3,7 +3,7 @@
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -27,9 +27,7 @@ impl LockFileProvider for PubspecLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing pubspec.lock: {}", lockfile_path.display());
-
-            read_and_parse_lockfile(lockfile_path, "pubspec.lock", |content| {
+            read_and_parse_packages(lockfile_path, "pubspec.lock", |content| {
                 parse_pubspec_lock(&content)
             })
             .await
@@ -76,10 +74,7 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
                         .as_str()
                         .unwrap_or("https://pub.dev")
                         .to_string();
-                    ResolvedSource::Registry {
-                        url,
-                        checksum: String::new(),
-                    }
+                    ResolvedSource::Registry { url }
                 }
                 "git" => {
                     let url = entry["description"]["url"]
@@ -90,7 +85,10 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
                         .as_str()
                         .unwrap_or("")
                         .to_string();
-                    ResolvedSource::Git { url, rev }
+                    ResolvedSource::Git {
+                        url,
+                        rev: deps_core::lockfile::GitRev::new(rev),
+                    }
                 }
                 "path" => {
                     let path = entry["description"]["path"]
@@ -101,7 +99,6 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
                 }
                 _ => ResolvedSource::Registry {
                     url: "https://pub.dev".to_string(),
-                    checksum: String::new(),
                 },
             };
 
@@ -110,8 +107,6 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
             packages.insert(ResolvedPackage::new(name.to_string(), version, source));
         }
     }
-
-    tracing::info!("Parsed pubspec.lock: {} packages", packages.len());
 
     Ok(packages)
 }
@@ -219,7 +214,10 @@ packages:
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }

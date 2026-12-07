@@ -17,7 +17,7 @@ use crate::types::{GoDependency, GoDirective};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::parser::DependencySource;
 use deps_core::position::Range;
-use deps_core::{PackageName, Result, VersionOverride, VersionReq};
+use deps_core::{PackageName, VersionOverride, VersionReq};
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use url::Url;
@@ -73,12 +73,8 @@ pub struct GoParseResult {
 /// No live `$GOENV` policy handle — every dependency resolves to plain
 /// [`deps_core::parser::DependencySource::Registry`], byte-identical to pre-#519 behavior.
 /// Production parsing goes through [`parse_go_mod_with_context`] instead.
-///
-/// # Errors
-///
-/// Infallible by construction: unrecognized lines are skipped rather than erroring.
-/// Returns [`Result`] only to match the shared parser signature every ecosystem implements.
-pub fn parse_go_mod(content: &str, doc_uri: &Url) -> Result<GoParseResult> {
+#[must_use]
+pub fn parse_go_mod(content: &str, doc_uri: &Url) -> GoParseResult {
     parse_go_mod_with_context(content, doc_uri, &GoParseContext::default())
 }
 
@@ -149,15 +145,12 @@ impl GoBlock {
 /// Only the file itself is read: a `go < 1.17` file that omits transitive requirements gets no
 /// target for their replacements, and an excluded `require` with an unversioned `replace` gets a
 /// target even if nothing else keeps the module in the build.
-///
-/// # Errors
-///
-/// Same as [`parse_go_mod`].
+#[must_use]
 pub fn parse_go_mod_with_context(
     content: &str,
     doc_uri: &Url,
     ctx: &GoParseContext,
-) -> Result<GoParseResult> {
+) -> GoParseResult {
     tracing::debug!(uri = ?doc_uri, "Parsing go.mod file");
 
     let line_table = LineOffsetTable::new(content);
@@ -317,7 +310,7 @@ pub fn parse_go_mod_with_context(
     let (blocked_registries, rejected_registries) =
         goproxy_failure_occurrences(&go_config, &affected_ranges);
 
-    Ok(GoParseResult {
+    GoParseResult {
         dependencies,
         module_path,
         go_version,
@@ -327,7 +320,7 @@ pub fn parse_go_mod_with_context(
         rejected_registries,
         dependency_truncation: budget.truncation(),
         invalid_declarations,
-    })
+    }
 }
 
 /// Resolves each entry's source and appends one entry per replacement target in effect.
@@ -546,19 +539,28 @@ fn goproxy_failure_occurrences(
 ///
 /// Handles URL schemes (e.g., https://) to avoid stripping URL paths.
 // `i` comes from `char_indices()`, always a char boundary.
-#[allow(clippy::string_slice)]
 fn strip_line_comment(line: &str) -> &str {
     let mut in_url = false;
     for (i, c) in line.char_indices() {
-        if c == ':' && line[i..].starts_with("://") {
+        #[expect(
+            clippy::string_slice,
+            reason = "`char_indices` offsets are char boundaries"
+        )]
+        let scheme = line[i..].starts_with("://");
+        if c == ':' && scheme {
             in_url = true;
             continue;
         }
         if in_url && c.is_whitespace() {
             in_url = false;
         }
-        if !in_url && line[i..].starts_with("//") {
-            return &line[..i];
+        #[expect(
+            clippy::string_slice,
+            reason = "`char_indices` offsets are char boundaries"
+        )]
+        let (code, tail) = (&line[..i], &line[i..]);
+        if !in_url && tail.starts_with("//") {
+            return code;
         }
     }
     line
@@ -913,7 +915,7 @@ go 1.21
 
 require github.com/gin-gonic/gin v1.9.1
 ";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].module_path,
@@ -937,7 +939,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_require_mustache_placeholder_captures_full_text_not_first_token() {
         let content = "require golang.org/x/net {{ .NetVersion }}\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.module_path, "golang.org/x/net");
@@ -955,7 +957,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_require_block_mustache_placeholder_captures_full_text() {
         let content = "require (\n\tgolang.org/x/net {{ .NetVersion }}\n)\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0]
@@ -972,7 +974,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_require_ordinary_pseudo_version_unaffected_by_widening() {
         let content = "require golang.org/x/crypto v0.0.0-20191109021931-daa7c04131f5\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(
             result.dependencies[0]
                 .version
@@ -992,7 +994,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_require_placeholder_embedded_in_version_shaped_token_widens_fully() {
         let content = "require golang.org/x/net v0.{{ .Minor }}.0\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.module_path, "golang.org/x/net");
@@ -1018,7 +1020,7 @@ require github.com/gin-gonic/gin v1.9.1
                 "v0.<%= Minor %>.0",
             ),
         ] {
-            let result = parse_go_mod(content, &test_uri()).unwrap();
+            let result = parse_go_mod(content, &test_uri());
             assert_eq!(
                 result.dependencies[0]
                     .version
@@ -1033,14 +1035,14 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_module_directive() {
         let content = "module example.com/myapp\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.module_path, Some("example.com/myapp".to_string()));
     }
 
     #[test]
     fn test_parse_go_version() {
         let content = "go 1.21\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.go_version, Some("1.21".to_string()));
     }
 
@@ -1051,7 +1053,7 @@ require github.com/gin-gonic/gin v1.9.1
     golang.org/x/crypto v0.17.0 // indirect
 )
 ";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
         assert!(!result.dependencies[0].indirect);
         assert!(result.dependencies[1].indirect);
@@ -1060,7 +1062,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_replace_directive() {
         let content = "replace github.com/old/module => github.com/new/module v1.2.3\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].directive, GoDirective::Replace);
         assert_eq!(result.dependencies[0].module_path, "github.com/old/module");
@@ -1072,7 +1074,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_replace_directive_to_local_path() {
         let content = "replace github.com/acme/secretmod => ./local/secretmod\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].directive, GoDirective::Replace);
         assert_eq!(
@@ -1090,7 +1092,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_parse_replace_directive_to_absolute_path() {
         let content = "replace github.com/acme/secretmod => /abs/local/secretmod\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(
             result.dependencies[0].source,
             deps_core::parser::DependencySource::Path {
@@ -1107,7 +1109,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_replace_to_local_path_also_reclassifies_the_require_entry() {
         let content = "module example.com/myapp\n\nrequire github.com/acme/secretmod v1.0.0\n\nreplace github.com/acme/secretmod => ./local/secretmod\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
 
         let require = result
             .dependencies
@@ -1133,7 +1135,6 @@ require github.com/gin-gonic/gin v1.9.1
     /// The source of every `require` entry, in order, as `true` for a filesystem path.
     fn required_from_path(content: &str) -> Vec<bool> {
         parse_go_mod(content, &test_uri())
-            .unwrap()
             .dependencies
             .iter()
             .filter(|dep| {
@@ -1218,7 +1219,7 @@ require github.com/gin-gonic/gin v1.9.1
                 "require example.com/mod v1.7.0\n\nexclude example.com/mod v1.7.0\n\n\
                  replace example.com/mod v1.7.0 => ../local\n{unversioned}"
             );
-            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            let result = parse_go_mod(&content, &test_uri());
             let require = &result.dependencies[0];
 
             assert_eq!(
@@ -1238,7 +1239,7 @@ require github.com/gin-gonic/gin v1.9.1
             "replace example.com/a => ../local",
         ] {
             let content = format!("require example.com/a v1.0.0\n\n{replace}\n");
-            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            let result = parse_go_mod(&content, &test_uri());
             assert!(
                 result
                     .dependencies
@@ -1263,7 +1264,7 @@ require github.com/gin-gonic/gin v1.9.1
 {}",
                 "require example.com/a v1.0.0\n".repeat(100)
             );
-            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            let result = parse_go_mod(&content, &test_uri());
 
             assert!(
                 result.dependencies.iter().all(|dep| matches!(
@@ -1293,7 +1294,7 @@ require github.com/gin-gonic/gin v1.9.1
     #[test]
     fn test_replace_target_without_version_leaves_the_require_judged() {
         let content = "require example.com/a v1.0.0\n\nreplace example.com/a => example.com/t\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
 
         let directives: Vec<_> = result
             .dependencies
@@ -1337,7 +1338,7 @@ require github.com/gin-gonic/gin v1.9.1
         ] {
             let content =
                 format!("require example.com/a v1.0.0\n\nreplace example.com/a => {target}\n");
-            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            let result = parse_go_mod(&content, &test_uri());
 
             assert_eq!(
                 result.invalid_declarations.is_empty(),
@@ -1355,7 +1356,7 @@ require github.com/gin-gonic/gin v1.9.1
             "é".repeat(100_000),
             "require example.com/a v1.0.0\n".repeat(100)
         );
-        let result = parse_go_mod(&content, &test_uri()).unwrap();
+        let result = parse_go_mod(&content, &test_uri());
 
         assert_eq!(result.invalid_declarations.len(), 1);
         for require in result
@@ -1387,7 +1388,7 @@ require github.com/gin-gonic/gin v1.9.1
                     .with_var("GOPROXY", "http://insecure.example"),
             )),
         );
-        let result = parse_go_mod_with_context(&content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(&content, &test_uri(), &ctx);
 
         let target_start = content.find("example.com/t").unwrap() as u32;
         assert!(!result.rejected_registries.is_empty());
@@ -1404,7 +1405,7 @@ require github.com/gin-gonic/gin v1.9.1
     fn test_replace_target_placeholder_version_is_captured_whole() {
         let content = "require example.com/a v1.0.0\n\n\
 replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         let target = result
             .dependencies
             .iter()
@@ -1430,7 +1431,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
         }
         content.push_str("require example.com/last v1.0.0\n");
 
-        let result = parse_go_mod(&content, &test_uri()).unwrap();
+        let result = parse_go_mod(&content, &test_uri());
 
         assert_eq!(result.dependencies.len(), limit);
         assert!(result.dependency_truncation.is_some());
@@ -1447,7 +1448,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
     #[test]
     fn test_parse_replace_directive_to_module_stays_registry() {
         let content = "replace github.com/old/module => github.com/new/module v1.2.3\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(
             result.dependencies[0].source,
             deps_core::parser::DependencySource::Registry
@@ -1457,7 +1458,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
     #[test]
     fn test_parse_exclude_directive() {
         let content = "exclude github.com/bad/module v0.1.0\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].directive, GoDirective::Exclude);
         assert_eq!(result.dependencies[0].module_path, "github.com/bad/module");
@@ -1473,7 +1474,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
     #[test]
     fn test_parse_pseudo_version() {
         let content = "require golang.org/x/crypto v0.0.0-20191109021931-daa7c04131f5\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(
             result.dependencies[0].version,
             Some(deps_core::VersionReq::new(
@@ -1485,7 +1486,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
     #[test]
     fn test_position_tracking() {
         let content = "require github.com/gin-gonic/gin v1.9.1";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         let dep = &result.dependencies[0];
 
         assert_eq!(dep.module_path_range.start.line, 0);
@@ -1495,7 +1496,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
     #[test]
     fn test_empty_file() {
         let content = "";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 0);
         assert_eq!(result.module_path, None);
         assert_eq!(result.go_version, None);
@@ -1505,7 +1506,7 @@ replace example.com/a => example.com/t v0.{{ .Minor }}.0 // note\n";
     fn test_comments_stripped() {
         let content =
             "// This is a comment\nrequire github.com/pkg/errors v0.9.1 // inline comment\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].module_path, "github.com/pkg/errors");
     }
@@ -1525,7 +1526,7 @@ replace github.com/old/module => github.com/new/module v1.2.3
 
 exclude github.com/bad/module v0.1.0
 ";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 4);
         assert_eq!(result.module_path, Some("example.com/myapp".to_string()));
         assert_eq!(result.go_version, Some("1.21".to_string()));
@@ -1555,7 +1556,7 @@ exclude github.com/bad/module v0.1.0
     #[test]
     fn test_position_tracking_no_trailing_newline() {
         let content = "require github.com/gin-gonic/gin v1.9.1";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         let dep = &result.dependencies[0];
 
         assert_eq!(dep.module_path_range.start.character, 8);
@@ -1579,7 +1580,7 @@ replace github.com/old/module => github.com/new/module v1.2.3
 
 exclude github.com/bad/module v0.1.0
 ";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
 
         assert_eq!(result.module_path, Some("example.com/myapp".to_string()));
         assert_eq!(result.go_version, Some("1.21".to_string()));
@@ -1625,7 +1626,7 @@ exclude github.com/bad/module v0.1.0
     #[test]
     fn test_require_block_line_missing_version_with_comment_yields_no_dependency() {
         let content = "require (\n\tgithub.com/foo/bar // indirect\n\t// github.com/foo/bar v1.0.0\n\t// TODO check this\n)\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 0);
     }
 
@@ -1635,7 +1636,7 @@ exclude github.com/bad/module v0.1.0
     #[test]
     fn test_parse_replace_directive_with_trailing_comment() {
         let content = "replace github.com/old/module => github.com/new/module v1.2.3 // pinned\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].directive, GoDirective::Replace);
         assert_eq!(result.dependencies[0].module_path, "github.com/old/module");
@@ -1647,7 +1648,7 @@ exclude github.com/bad/module v0.1.0
     #[test]
     fn test_parse_exclude_directive_with_trailing_comment() {
         let content = "exclude github.com/bad/module v0.1.0 // known vulnerability\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].directive, GoDirective::Exclude);
         assert_eq!(result.dependencies[0].module_path, "github.com/bad/module");
@@ -1705,7 +1706,7 @@ exclude github.com/bad/module v0.1.0
         };
 
         let content = "module example.com/myapp\n\nrequire github.com/gin-gonic/gin v1.9.0\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
         assert_eq!(result.resolved_chains.len(), 1);
 
         let registry = Arc::new(GoRegistry::new(Arc::clone(&cache)));
@@ -1749,7 +1750,7 @@ exclude github.com/bad/module v0.1.0
         );
 
         let content = "module example.com/myapp\n\nrequire github.com/gin-gonic/gin v1.9.0\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
 
         assert_eq!(
             result.dependencies[0].source,
@@ -1793,7 +1794,7 @@ exclude github.com/bad/module v0.1.0
         );
 
         let content = "module example.com/myapp\n\nrequire github.com/gin-gonic/gin v1.9.0\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
 
         assert_eq!(
             result.dependencies[0].source,
@@ -1845,7 +1846,7 @@ require (
     golang.org/x/crypto v0.17.0
 )
 ";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
         let blocked = result.blocked_registries();
         assert_eq!(blocked.len(), 3);
         assert_eq!(blocked[0].range, Range::default());
@@ -1885,7 +1886,7 @@ require (
 
         let content =
             "module example.com/myapp\n\nrequire git.mycorp.example/internal/lib v1.0.0\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
 
         assert_eq!(
             result.dependencies[0].source,
@@ -1913,7 +1914,7 @@ require (
             Arc::new(GoProcessEnv::from_env(&env)),
         );
         let content = "module example.com/myapp\n\nrequire github.com/pkg/errors v0.9.1\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
 
         assert_eq!(result.rejected_registries.len(), 2);
         assert_eq!(result.rejected_registries[0].range, Range::default());
@@ -1946,7 +1947,7 @@ require (
             "module example.com/myapp\n\nrequire git.mycorp.example/internal/lib v1.0.0\n",
             "module example.com/myapp\n",
         ] {
-            let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+            let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
             assert!(result.rejected_registries.is_empty());
             assert!(result.blocked_registries.is_empty());
         }
@@ -1969,7 +1970,7 @@ require (
         );
 
         let content = "module example.com/myapp\n\nrequire (\n    git.mycorp.example/internal/lib v1.0.0\n    github.com/gin-gonic/gin v1.9.1\n)\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
 
         assert_eq!(
             result.dependencies[0].source,
@@ -2006,7 +2007,7 @@ require (
         );
 
         let content = "module example.com/myapp\n\nrequire (\n    git.mycorp.example/internal/lib v1.0.0\n    github.com/gin-gonic/gin v1.9.1\n)\n";
-        let result = parse_go_mod_with_context(content, &test_uri(), &ctx).unwrap();
+        let result = parse_go_mod_with_context(content, &test_uri(), &ctx);
 
         assert!(
             GoFormatter
@@ -2027,8 +2028,7 @@ require (
         let result = parse_go_mod(
             "module m\n\nrequire (\n\tgithub.com/a/b\n\n\tgithub.com/c/d v1.0.0\n)\nrequire github.com/e/f\n",
             &test_uri(),
-        )
-        .unwrap();
+        );
 
         assert_eq!(result.dependencies.len(), 1);
         let keys: Vec<_> = reported(&result).into_iter().map(|(key, _)| key).collect();
@@ -2038,7 +2038,7 @@ require (
     #[test]
     fn test_block_entries_have_the_ranges_of_their_own_line() {
         let content = "module m\n\nreplace (\n\texample.com/a v1.0.0 => example.com/b v1.1.0 // why\n)\nexclude(\n\texample.com/c v0.2.0\n)\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
 
         let [replace, exclude] = result.dependencies.as_slice() else {
             panic!("expected two entries: {:?}", result.dependencies);
@@ -2056,7 +2056,7 @@ require (
     fn test_one_line_empty_block_does_not_stay_open() {
         for opening in ["require ()", "replace ()", "exclude ( )"] {
             let content = format!("{opening}\nrequire example.com/b v1.0.0\n");
-            let result = parse_go_mod(&content, &test_uri()).unwrap();
+            let result = parse_go_mod(&content, &test_uri());
 
             let [dependency] = result.dependencies.as_slice() else {
                 panic!("{opening}: {:?}", result.dependencies);
@@ -2070,7 +2070,7 @@ require (
     #[test]
     fn test_directives_resume_after_a_block_closes() {
         let content = "replace (\n\texample.com/a => ../a\n)\nrequire example.com/b v1.0.0\nexclude example.com/c v0.1.0\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
 
         let directives: Vec<_> = result
             .dependencies
@@ -2089,7 +2089,7 @@ require (
 
     /// Module path range, version range and invalid-declaration ranges of a parse.
     fn parsed_ranges(content: &str) -> (Vec<(Range, Option<Range>)>, Vec<Range>) {
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         (
             result
                 .dependencies
@@ -2124,7 +2124,7 @@ require (
     #[test]
     fn test_crlf_version_range_covers_the_version() {
         let content = "module m\r\n\r\ngo 1.22\r\n\r\nrequire github.com/pkg/errors v0.8.0\r\n";
-        let result = parse_go_mod(content, &test_uri()).unwrap();
+        let result = parse_go_mod(content, &test_uri());
         let range = result.dependencies[0].version_range.unwrap();
 
         assert_eq!((range.start.line, range.start.character), (4, 30));

@@ -1,9 +1,9 @@
-// `unwrap_used` only fires inside this module's own `#[cfg(all(test, feature = "test-util"))]
-// mod tests`, which isn't compiled in a plain `--lib` build, so `#[expect]` would be
-// unfulfilled there; kept as a plain `#[allow]`.
-#![allow(
-    clippy::unwrap_used,
-    reason = "fires only in test builds with the test-util feature"
+#![cfg_attr(
+    feature = "test-util",
+    expect(
+        clippy::unwrap_used,
+        reason = "fixture helpers behind the feature unwrap"
+    )
 )]
 #![expect(
     clippy::expect_used,
@@ -42,7 +42,7 @@
 //! result rather than surfacing a `Result` directly.
 
 mod blocking_pool;
-mod guarded_runtime;
+mod probed_runtime;
 mod requirement_matching;
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub mod scaling;
@@ -51,7 +51,7 @@ mod stub_formatter;
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub use blocking_pool::{hold_blocking_pool, run_with_one_blocking_thread};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
-pub use guarded_runtime::{block_on_guarded, block_on_guarded_with};
+pub use probed_runtime::block_on_probed;
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub use requirement_matching::{assert_candidate_set_consistent, assert_matchers_equivalent};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]

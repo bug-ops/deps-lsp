@@ -9,7 +9,6 @@
 
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::path::Path;
 use std::sync::Arc;
@@ -122,7 +121,7 @@ async fn scan(records: &[(&str, Option<&str>, &[&str])], exemptions_toml: Option
         .expect_at_least(1)
         .create_async()
         .await;
-    #[allow(
+    #[expect(
         clippy::collection_is_never_read,
         reason = "mocks must outlive the scan"
     )]

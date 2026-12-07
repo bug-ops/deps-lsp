@@ -55,7 +55,10 @@ pub(in crate::update) async fn read_capped<R: AsyncRead + Unpin>(
 }
 
 /// How long a tool gets to exit after SIGTERM before it is killed with SIGKILL.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only the unix termination path waits")
+)]
 pub(in crate::update) const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 
 /// How often the grace period checks whether the tool's leader has exited.
@@ -79,10 +82,6 @@ pub(super) enum SearchPath {
     /// Fake tools live in this directory: executables are resolved there only, and the child's
     /// `PATH` is this directory followed by the inherited one so scripts keep coreutils.
     #[cfg(all(test, unix))]
-    #[cfg_attr(
-        not(all(feature = "cargo", feature = "npm", feature = "go")),
-        allow(dead_code)
-    )]
     Override(OsString),
 }
 
@@ -140,7 +139,10 @@ impl ProcessGroup {
 /// recycled for an unrelated process.
 pub(in crate::update) struct ChildGuard {
     child: Child,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only unix signals a process group")
+    )]
     group: ProcessGroup,
 }
 

@@ -462,26 +462,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_handle_code_actions_missing_document() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+    #[tokio::test]
+    async fn test_handle_code_actions_missing_document() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
 
-            let params = CodeActionParams {
-                text_document: TextDocumentIdentifier { uri },
-                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                context: Default::default(),
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            };
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+            context: Default::default(),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_code_actions(state, params, client, config).await;
-            assert!(result.is_empty());
-        });
+        let (client, config) = create_test_client_and_config();
+        let result = handle_code_actions(state, params, client, config).await;
+        assert!(result.is_empty());
     }
 
     /// Issue #1819: the advisory quickfix follows `vulnerabilities_enabled` at runtime, and
@@ -525,26 +523,24 @@ mod tests {
             .is_empty()
         }
 
-        #[test]
-        fn code_actions_follow_the_vulnerability_toggle() {
-            deps_core::test_util::block_on_guarded(async {
-                let (state, uri) = advisory_state().await;
-                let (client, config) = create_test_client_and_config();
-                for (enabled, offline, shown) in [
-                    (true, false, true),
-                    (false, false, false),
-                    (true, false, true),
-                    (true, true, true),
-                    (false, true, false),
-                ] {
-                    set_advisory_gates(&config, enabled, offline).await;
-                    assert_eq!(
-                        advisory_shown(&state, &uri, &client, &config).await,
-                        shown,
-                        "vulnerabilities_enabled={enabled}, offline={offline}"
-                    );
-                }
-            });
+        #[tokio::test]
+        async fn code_actions_follow_the_vulnerability_toggle() {
+            let (state, uri) = advisory_state().await;
+            let (client, config) = create_test_client_and_config();
+            for (enabled, offline, shown) in [
+                (true, false, true),
+                (false, false, false),
+                (true, false, true),
+                (true, true, true),
+                (false, true, false),
+            ] {
+                set_advisory_gates(&config, enabled, offline).await;
+                assert_eq!(
+                    advisory_shown(&state, &uri, &client, &config).await,
+                    shown,
+                    "vulnerabilities_enabled={enabled}, offline={offline}"
+                );
+            }
         }
     }
 
@@ -557,77 +553,26 @@ mod tests {
         };
 
         /// #2229: a version announced by the client but not committed yet withholds the edits.
-        #[test]
-        fn actions_are_withheld_while_a_received_version_is_ahead() {
-            deps_core::test_util::block_on_guarded(async {
-                for (committed, received, offered) in [
-                    (Some(1), Some(2), false),
-                    (Some(1), Some(1), true),
-                    (Some(1), None, true),
-                    (None, None, true),
-                ] {
-                    let (state, uri) = advisory_state().await;
-                    let (client, config) = create_test_client_and_config();
-                    // Offline: the quickfix comes from cached advisories only.
-                    set_advisory_gates(&config, true, true).await;
-                    state
-                        .documents
-                        .get_mut(&uri)
-                        .expect("document is tracked")
-                        .set_version(committed);
-                    if let Some(version) = received {
-                        state.record_received_version(&uri, ReceivedVersion::new(version));
-                    }
-                    let params = CodeActionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                        context: Default::default(),
-                        work_done_progress_params: Default::default(),
-                        partial_result_params: Default::default(),
-                    };
-
-                    let actions = handle_code_actions(state, params, client, config).await;
-
-                    assert_eq!(
-                        !actions.is_empty(),
-                        offered,
-                        "committed={committed:?}, received={received:?}"
-                    );
+        #[tokio::test]
+        async fn actions_are_withheld_while_a_received_version_is_ahead() {
+            for (committed, received, offered) in [
+                (Some(1), Some(2), false),
+                (Some(1), Some(1), true),
+                (Some(1), None, true),
+                (None, None, true),
+            ] {
+                let (state, uri) = advisory_state().await;
+                let (client, config) = create_test_client_and_config();
+                // Offline: the quickfix comes from cached advisories only.
+                set_advisory_gates(&config, true, true).await;
+                state
+                    .documents
+                    .get_mut(&uri)
+                    .expect("document is tracked")
+                    .set_version(committed);
+                if let Some(version) = received {
+                    state.record_received_version(&uri, ReceivedVersion::new(version));
                 }
-            });
-        }
-    }
-
-    #[cfg(feature = "cargo")]
-    mod cargo_tests {
-        use super::*;
-        use crate::document::DocumentState;
-
-        #[test]
-        fn test_handle_code_actions() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
-serde = "1.0.0"
-"#
-                .to_string();
-
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
-
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
-
                 let params = CodeActionParams {
                     text_document: TextDocumentIdentifier { uri },
                     range: Range::new(Position::new(1, 9), Position::new(1, 16)),
@@ -636,111 +581,154 @@ serde = "1.0.0"
                     partial_result_params: Default::default(),
                 };
 
-                let (client, config) = create_test_client_and_config();
-                let _result = handle_code_actions(state, params, client, config).await;
-            });
-        }
-
-        #[test]
-        fn test_handle_code_actions_end_to_end_composition() {
-            deps_core::test_util::block_on_guarded(async {
-                // Confirms the wiring order (generate -> attach -> filter) end-to-end, not just
-                // at the helper-unit level.
-                use deps_core::osv::{
-                    Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
-                    UpgradeStatus, VulnSeverity, VulnerabilityMap,
-                };
-                use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
-
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                // #1344: "0.9.0" (not "1.0.0"), so the fix action's own gate — the declared
-                // requirement must not already admit the fix target ("1.0.5", which "^1.0.0"
-                // would admit) — doesn't suppress the quickfix this test is exercising.
-                let content = r#"[dependencies]
-serde = "0.9.0"
-"#
-                .to_string();
-
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
-
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-
-                let mut vulnerabilities = VulnerabilityMap::new();
-                vulnerabilities.insert(
-                    deps_core::test_util::vuln_key("serde"),
-                    ScanOutcome::Vulnerable(
-                        DependencyVulnerabilities::new(Capped::new(
-                            vec![Arc::new(
-                                Advisory::new(
-                                    "RUSTSEC-2020-0071".to_string(),
-                                    "2023-01-01T00:00:00Z".to_string(),
-                                    VulnSeverity::High,
-                                )
-                                .expect("valid osv id")
-                                .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
-                            )],
-                            1,
-                        ))
-                        .with_fix_target_status(
-                            UpgradeStatus::CandidateClean {
-                                version: ConcreteVersion::new("1.0.5"),
-                            },
-                        ),
-                    ),
-                );
-                doc_state.signals.vulnerabilities = vulnerabilities;
-                state.update_document(uri.clone(), doc_state);
-
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                    context: CodeActionContext {
-                        diagnostics: vec![Diagnostic {
-                            source: Some("deps-lsp".to_string()),
-                            code: Some(NumberOrString::String("RUSTSEC-2020-0071".to_string())),
-                            ..Default::default()
-                        }],
-                        only: Some(vec![CodeActionKind::QUICKFIX]),
-                        ..Default::default()
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
-
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_actions(state, params, client, config).await;
+                let actions = handle_code_actions(state, params, client, config).await;
 
                 assert_eq!(
-                    result.len(),
-                    1,
-                    "context.only=[quickfix] must filter out the plain REFACTOR items: {result:?}"
+                    !actions.is_empty(),
+                    offered,
+                    "committed={committed:?}, received={received:?}"
                 );
-                let CodeActionOrCommand::CodeAction(action) = &result[0] else {
-                    panic!("expected a CodeAction, got {:?}", result[0]);
-                };
-                assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
-                assert!(action.title.starts_with("Update to 1.0.5"));
-                assert!(
-                    action.data.is_none(),
-                    "data must be cleared once its ids are transferred into diagnostics"
-                );
-                let diagnostics = action
-                    .diagnostics
-                    .as_ref()
-                    .expect("expected the matching client-supplied diagnostic to be bound");
-                assert_eq!(diagnostics.len(), 1);
-            });
+            }
+        }
+    }
+
+    #[cfg(feature = "cargo")]
+    mod cargo_tests {
+        use super::*;
+        use crate::document::DocumentState;
+
+        #[tokio::test]
+        async fn test_handle_code_actions() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
+serde = "1.0.0"
+"#
+            .to_string();
+
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
+
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
+
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                context: Default::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+
+            let (client, config) = create_test_client_and_config();
+            let _result = handle_code_actions(state, params, client, config).await;
+        }
+
+        #[tokio::test]
+        async fn test_handle_code_actions_end_to_end_composition() {
+            // Confirms the wiring order (generate -> attach -> filter) end-to-end, not just
+            // at the helper-unit level.
+            use deps_core::osv::{
+                Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
+                UpgradeStatus, VulnSeverity, VulnerabilityMap,
+            };
+            use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
+
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            // #1344: "0.9.0" (not "1.0.0"), so the fix action's own gate — the declared
+            // requirement must not already admit the fix target ("1.0.5", which "^1.0.0"
+            // would admit) — doesn't suppress the quickfix this test is exercising.
+            let content = r#"[dependencies]
+serde = "0.9.0"
+"#
+            .to_string();
+
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
+
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+
+            let mut vulnerabilities = VulnerabilityMap::new();
+            vulnerabilities.insert(
+                deps_core::test_util::vuln_key("serde"),
+                ScanOutcome::Vulnerable(
+                    DependencyVulnerabilities::new(Capped::new(
+                        vec![Arc::new(
+                            Advisory::new(
+                                "RUSTSEC-2020-0071".to_string(),
+                                "2023-01-01T00:00:00Z".to_string(),
+                                VulnSeverity::High,
+                            )
+                            .expect("valid osv id")
+                            .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
+                        )],
+                        1,
+                    ))
+                    .with_fix_target_status(UpgradeStatus::CandidateClean {
+                        version: ConcreteVersion::new("1.0.5"),
+                    }),
+                ),
+            );
+            doc_state.signals.vulnerabilities = vulnerabilities;
+            state.update_document(uri.clone(), doc_state);
+
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                context: CodeActionContext {
+                    diagnostics: vec![Diagnostic {
+                        source: Some("deps-lsp".to_string()),
+                        code: Some(NumberOrString::String("RUSTSEC-2020-0071".to_string())),
+                        ..Default::default()
+                    }],
+                    only: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
+
+            assert_eq!(
+                result.len(),
+                1,
+                "context.only=[quickfix] must filter out the plain REFACTOR items: {result:?}"
+            );
+            let CodeActionOrCommand::CodeAction(action) = &result[0] else {
+                panic!("expected a CodeAction, got {:?}", result[0]);
+            };
+            assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
+            assert!(action.title.starts_with("Update to 1.0.5"));
+            assert!(
+                action.data.is_none(),
+                "data must be cleared once its ids are transferred into diagnostics"
+            );
+            let diagnostics = action
+                .diagnostics
+                .as_ref()
+                .expect("expected the matching client-supplied diagnostic to be bound");
+            assert_eq!(diagnostics.len(), 1);
         }
 
         /// #1344 C4: the deps-lsp-level sibling of
@@ -749,87 +737,83 @@ serde = "0.9.0"
         /// "1.0.5") so the vulnerability-fix quickfix must be withheld end-to-end, not just at
         /// the `deps-core` unit level. Without this test, deleting the #1344 gate entirely
         /// would leave every deps-lsp test green.
-        #[test]
-        fn test_handle_code_actions_withholds_quickfix_when_requirement_already_admits_fix() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::osv::{
-                    Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
-                    UpgradeStatus, VulnSeverity, VulnerabilityMap,
-                };
-                use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
+        #[tokio::test]
+        async fn test_handle_code_actions_withholds_quickfix_when_requirement_already_admits_fix() {
+            use deps_core::osv::{
+                Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
+                UpgradeStatus, VulnSeverity, VulnerabilityMap,
+            };
+            use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "1.0.0"
 "#
-                .to_string();
+            .to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-                let mut vulnerabilities = VulnerabilityMap::new();
-                vulnerabilities.insert(
-                    deps_core::test_util::vuln_key("serde"),
-                    ScanOutcome::Vulnerable(
-                        DependencyVulnerabilities::new(Capped::new(
-                            vec![Arc::new(
-                                Advisory::new(
-                                    "RUSTSEC-2020-0071".to_string(),
-                                    "2023-01-01T00:00:00Z".to_string(),
-                                    VulnSeverity::High,
-                                )
-                                .expect("valid osv id")
-                                .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
-                            )],
-                            1,
-                        ))
-                        .with_fix_target_status(
-                            UpgradeStatus::CandidateClean {
-                                version: ConcreteVersion::new("1.0.5"),
-                            },
-                        ),
-                    ),
-                );
-                doc_state.signals.vulnerabilities = vulnerabilities;
-                state.update_document(uri.clone(), doc_state);
+            let mut vulnerabilities = VulnerabilityMap::new();
+            vulnerabilities.insert(
+                deps_core::test_util::vuln_key("serde"),
+                ScanOutcome::Vulnerable(
+                    DependencyVulnerabilities::new(Capped::new(
+                        vec![Arc::new(
+                            Advisory::new(
+                                "RUSTSEC-2020-0071".to_string(),
+                                "2023-01-01T00:00:00Z".to_string(),
+                                VulnSeverity::High,
+                            )
+                            .expect("valid osv id")
+                            .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
+                        )],
+                        1,
+                    ))
+                    .with_fix_target_status(UpgradeStatus::CandidateClean {
+                        version: ConcreteVersion::new("1.0.5"),
+                    }),
+                ),
+            );
+            doc_state.signals.vulnerabilities = vulnerabilities;
+            state.update_document(uri.clone(), doc_state);
 
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                    context: CodeActionContext {
-                        diagnostics: vec![Diagnostic {
-                            source: Some("deps-lsp".to_string()),
-                            code: Some(NumberOrString::String("RUSTSEC-2020-0071".to_string())),
-                            ..Default::default()
-                        }],
-                        only: Some(vec![CodeActionKind::QUICKFIX]),
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                context: CodeActionContext {
+                    diagnostics: vec![Diagnostic {
+                        source: Some("deps-lsp".to_string()),
+                        code: Some(NumberOrString::String("RUSTSEC-2020-0071".to_string())),
                         ..Default::default()
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+                    }],
+                    only: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_actions(state, params, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
 
-                assert!(
-                    result.is_empty(),
-                    "the requirement (\"1.0.0\" -> \"^1.0.0\") already admits the fix target \
+            assert!(
+                result.is_empty(),
+                "the requirement (\"1.0.0\" -> \"^1.0.0\") already admits the fix target \
                  (\"1.0.5\"), so no quickfix should be offered: {result:?}"
-                );
-            });
+            );
         }
 
         /// #1422 follow-up (lead-side review finding): end-to-end regression for the
@@ -842,159 +826,38 @@ serde = "1.0.0"
         /// must not be bound to any of the unrelated A1-A5 diagnostics — `deps-core` restricts
         /// `data.diagnostic_codes` to the displayed set, so `bind_diagnostics` finds no
         /// candidate and correctly leaves `action.diagnostics` unset rather than mis-binding.
-        #[test]
-        fn test_handle_code_actions_vulnerability_fix_beyond_display_cap_is_returned_unbound() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::osv::{
-                    Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
-                    UpgradeStatus, VulnSeverity, VulnerabilityMap,
-                };
-                use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
+        #[tokio::test]
+        async fn test_handle_code_actions_vulnerability_fix_beyond_display_cap_is_returned_unbound()
+        {
+            use deps_core::osv::{
+                Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
+                UpgradeStatus, VulnSeverity, VulnerabilityMap,
+            };
+            use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
 serde = "0.9.0"
 "#
-                .to_string();
+            .to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-                let mut advisories: Vec<Arc<Advisory>> = (1..=5)
-                    .map(|i| {
-                        Arc::new(
-                            Advisory::new(
-                                format!("A{i}"),
-                                "2023-01-01T00:00:00Z".to_string(),
-                                VulnSeverity::High,
-                            )
-                            .expect("valid osv id"),
-                        )
-                    })
-                    .collect();
-                advisories.push(Arc::new(
-                    Advisory::new(
-                        "A6".to_string(),
-                        "2023-01-01T00:00:00Z".to_string(),
-                        VulnSeverity::Low,
-                    )
-                    .expect("valid osv id")
-                    .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
-                ));
-                let total = advisories.len();
-
-                let mut vulnerabilities = VulnerabilityMap::new();
-                vulnerabilities.insert(
-                    deps_core::test_util::vuln_key("serde"),
-                    ScanOutcome::Vulnerable(
-                        DependencyVulnerabilities::new(Capped::new(advisories, total))
-                            .with_fix_target_status(UpgradeStatus::CandidateClean {
-                                version: ConcreteVersion::new("1.0.5"),
-                            }),
-                    ),
-                );
-                doc_state.signals.vulnerabilities = vulnerabilities;
-                state.update_document(uri.clone(), doc_state);
-
-                // Exactly what `push_vulnerability_diagnostics` would have published: A1-A5 only.
-                let diagnostics: Vec<Diagnostic> = (1..=5)
-                    .map(|i| Diagnostic {
-                        source: Some("deps-lsp".to_string()),
-                        code: Some(NumberOrString::String(format!("A{i}"))),
-                        ..Default::default()
-                    })
-                    .collect();
-
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                    context: CodeActionContext {
-                        diagnostics,
-                        only: Some(vec![CodeActionKind::QUICKFIX]),
-                        ..Default::default()
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
-
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_actions(state, params, client, config).await;
-
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "the true fix (A6, beyond the display cap) must still be offered: {result:?}"
-                );
-                let CodeActionOrCommand::CodeAction(action) = &result[0] else {
-                    panic!("expected a CodeAction, got {:?}", result[0]);
-                };
-                assert!(action.title.starts_with("Update to 1.0.5"));
-                assert!(
-                    action.diagnostics.is_none(),
-                    "must not be bound to any of the A1-A5 diagnostics, none of which A6's fix \
-                 was published under: {:?}",
-                    action.diagnostics
-                );
-            });
-        }
-
-        /// Sibling of the test above: when the true fix *does* claim a displayed advisory
-        /// (not just one beyond the cap), binding must still succeed end-to-end.
-        #[test]
-        fn test_handle_code_actions_vulnerability_fix_with_displayed_advisory_still_binds() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::osv::{
-                    Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
-                    UpgradeStatus, VulnSeverity, VulnerabilityMap,
-                };
-                use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
-
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Cargo)
-                    .unwrap();
-                let content = r#"[dependencies]
-serde = "0.9.0"
-"#
-                .to_string();
-
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
-
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-
-                // A1 (High, displayed) carries a fix; A2-A5 (High, displayed) do not; A6 (Low,
-                // beyond the cap) carries a higher fix. The recommended version (1.0.6, from A6)
-                // still claims A1 too, so `diagnostic_codes` retains A1 and binding succeeds.
-                let mut advisories: Vec<Arc<Advisory>> = vec![Arc::new(
-                    Advisory::new(
-                        "A1".to_string(),
-                        "2023-01-01T00:00:00Z".to_string(),
-                        VulnSeverity::High,
-                    )
-                    .expect("valid osv id")
-                    .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
-                )];
-                advisories.extend((2..=5).map(|i| {
+            let mut advisories: Vec<Arc<Advisory>> = (1..=5)
+                .map(|i| {
                     Arc::new(
                         Advisory::new(
                             format!("A{i}"),
@@ -1003,95 +866,211 @@ serde = "0.9.0"
                         )
                         .expect("valid osv id"),
                     )
-                }));
-                advisories.push(Arc::new(
-                    Advisory::new(
-                        "A6".to_string(),
-                        "2023-01-01T00:00:00Z".to_string(),
-                        VulnSeverity::Low,
-                    )
-                    .expect("valid osv id")
-                    .with_fixed_versions(vec![OsvVersion::new("1.0.6")]),
-                ));
-                let total = advisories.len();
+                })
+                .collect();
+            advisories.push(Arc::new(
+                Advisory::new(
+                    "A6".to_string(),
+                    "2023-01-01T00:00:00Z".to_string(),
+                    VulnSeverity::Low,
+                )
+                .expect("valid osv id")
+                .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
+            ));
+            let total = advisories.len();
 
-                let mut vulnerabilities = VulnerabilityMap::new();
-                vulnerabilities.insert(
-                    deps_core::test_util::vuln_key("serde"),
-                    ScanOutcome::Vulnerable(
-                        DependencyVulnerabilities::new(Capped::new(advisories, total))
-                            .with_fix_target_status(UpgradeStatus::CandidateClean {
-                                version: ConcreteVersion::new("1.0.6"),
-                            }),
-                    ),
-                );
-                doc_state.signals.vulnerabilities = vulnerabilities;
-                state.update_document(uri.clone(), doc_state);
+            let mut vulnerabilities = VulnerabilityMap::new();
+            vulnerabilities.insert(
+                deps_core::test_util::vuln_key("serde"),
+                ScanOutcome::Vulnerable(
+                    DependencyVulnerabilities::new(Capped::new(advisories, total))
+                        .with_fix_target_status(UpgradeStatus::CandidateClean {
+                            version: ConcreteVersion::new("1.0.5"),
+                        }),
+                ),
+            );
+            doc_state.signals.vulnerabilities = vulnerabilities;
+            state.update_document(uri.clone(), doc_state);
 
-                let diagnostics: Vec<Diagnostic> = (1..=5)
-                    .map(|i| Diagnostic {
-                        source: Some("deps-lsp".to_string()),
-                        code: Some(NumberOrString::String(format!("A{i}"))),
-                        ..Default::default()
-                    })
-                    .collect();
+            // Exactly what `push_vulnerability_diagnostics` would have published: A1-A5 only.
+            let diagnostics: Vec<Diagnostic> = (1..=5)
+                .map(|i| Diagnostic {
+                    source: Some("deps-lsp".to_string()),
+                    code: Some(NumberOrString::String(format!("A{i}"))),
+                    ..Default::default()
+                })
+                .collect();
 
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                    context: CodeActionContext {
-                        diagnostics,
-                        only: Some(vec![CodeActionKind::QUICKFIX]),
-                        ..Default::default()
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                context: CodeActionContext {
+                    diagnostics,
+                    only: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_actions(state, params, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
 
-                assert_eq!(result.len(), 1, "{result:?}");
-                let CodeActionOrCommand::CodeAction(action) = &result[0] else {
-                    panic!("expected a CodeAction, got {:?}", result[0]);
-                };
-                assert!(action.title.starts_with("Update to 1.0.6"));
-                let diagnostics = action
-                    .diagnostics
-                    .as_ref()
-                    .expect("A1 is claimed and displayed, so binding must succeed");
-                assert_eq!(diagnostics.len(), 1);
-                assert_eq!(
-                    diagnostics[0].code,
-                    Some(NumberOrString::String("A1".to_string()))
-                );
-            });
+            assert_eq!(
+                result.len(),
+                1,
+                "the true fix (A6, beyond the display cap) must still be offered: {result:?}"
+            );
+            let CodeActionOrCommand::CodeAction(action) = &result[0] else {
+                panic!("expected a CodeAction, got {:?}", result[0]);
+            };
+            assert!(action.title.starts_with("Update to 1.0.5"));
+            assert!(
+                action.diagnostics.is_none(),
+                "must not be bound to any of the A1-A5 diagnostics, none of which A6's fix \
+                 was published under: {:?}",
+                action.diagnostics
+            );
         }
 
-        #[test]
-        fn test_handle_code_actions_no_parse_result() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                    "/test/Cargo.toml",
-                ));
+        /// Sibling of the test above: when the true fix *does* claim a displayed advisory
+        /// (not just one beyond the cap), binding must still succeed end-to-end.
+        #[tokio::test]
+        async fn test_handle_code_actions_vulnerability_fix_with_displayed_advisory_still_binds() {
+            use deps_core::osv::{
+                Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
+                UpgradeStatus, VulnSeverity, VulnerabilityMap,
+            };
+            use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
 
-                let doc_state =
-                    DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-                state.update_document(uri.clone(), doc_state);
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                    context: Default::default(),
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Cargo)
+                .unwrap();
+            let content = r#"[dependencies]
+serde = "0.9.0"
+"#
+            .to_string();
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_actions(state, params, client, config).await;
-                assert!(result.is_empty());
-            });
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
+
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+
+            // A1 (High, displayed) carries a fix; A2-A5 (High, displayed) do not; A6 (Low,
+            // beyond the cap) carries a higher fix. The recommended version (1.0.6, from A6)
+            // still claims A1 too, so `diagnostic_codes` retains A1 and binding succeeds.
+            let mut advisories: Vec<Arc<Advisory>> = vec![Arc::new(
+                Advisory::new(
+                    "A1".to_string(),
+                    "2023-01-01T00:00:00Z".to_string(),
+                    VulnSeverity::High,
+                )
+                .expect("valid osv id")
+                .with_fixed_versions(vec![OsvVersion::new("1.0.5")]),
+            )];
+            advisories.extend((2..=5).map(|i| {
+                Arc::new(
+                    Advisory::new(
+                        format!("A{i}"),
+                        "2023-01-01T00:00:00Z".to_string(),
+                        VulnSeverity::High,
+                    )
+                    .expect("valid osv id"),
+                )
+            }));
+            advisories.push(Arc::new(
+                Advisory::new(
+                    "A6".to_string(),
+                    "2023-01-01T00:00:00Z".to_string(),
+                    VulnSeverity::Low,
+                )
+                .expect("valid osv id")
+                .with_fixed_versions(vec![OsvVersion::new("1.0.6")]),
+            ));
+            let total = advisories.len();
+
+            let mut vulnerabilities = VulnerabilityMap::new();
+            vulnerabilities.insert(
+                deps_core::test_util::vuln_key("serde"),
+                ScanOutcome::Vulnerable(
+                    DependencyVulnerabilities::new(Capped::new(advisories, total))
+                        .with_fix_target_status(UpgradeStatus::CandidateClean {
+                            version: ConcreteVersion::new("1.0.6"),
+                        }),
+                ),
+            );
+            doc_state.signals.vulnerabilities = vulnerabilities;
+            state.update_document(uri.clone(), doc_state);
+
+            let diagnostics: Vec<Diagnostic> = (1..=5)
+                .map(|i| Diagnostic {
+                    source: Some("deps-lsp".to_string()),
+                    code: Some(NumberOrString::String(format!("A{i}"))),
+                    ..Default::default()
+                })
+                .collect();
+
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                context: CodeActionContext {
+                    diagnostics,
+                    only: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
+
+            assert_eq!(result.len(), 1, "{result:?}");
+            let CodeActionOrCommand::CodeAction(action) = &result[0] else {
+                panic!("expected a CodeAction, got {:?}", result[0]);
+            };
+            assert!(action.title.starts_with("Update to 1.0.6"));
+            let diagnostics = action
+                .diagnostics
+                .as_ref()
+                .expect("A1 is claimed and displayed, so binding must succeed");
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(
+                diagnostics[0].code,
+                Some(NumberOrString::String("A1".to_string()))
+            );
+        }
+
+        #[tokio::test]
+        async fn test_handle_code_actions_no_parse_result() {
+            let state = Arc::new(ServerState::new());
+            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+                "/test/Cargo.toml",
+            ));
+
+            let doc_state =
+                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+            state.update_document(uri.clone(), doc_state);
+
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                context: Default::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
+            assert!(result.is_empty());
         }
 
         /// Canonical-in/canonical-out regression (issue #1086, replaces #1071's
@@ -1113,91 +1092,86 @@ serde = "0.9.0"
         /// this is a fixture-portability limit, not a difference in the canonicalization
         /// mechanism under test, which the cross-platform `lsp_types_interop` round-trip
         /// tests already cover on Windows.
-        #[test]
+        #[tokio::test]
         #[cfg(not(windows))]
-        fn test_handle_code_actions_keys_edit_by_canonical_uri_for_non_canonical_input() {
-            deps_core::test_util::block_on_guarded(async {
-                let raw_uris = [
-                    "file://localhost/test/Cargo.toml",
-                    "FILE:///test/Cargo.toml",
-                    "file:///test/./a/../Cargo.toml",
-                    "file:////server/share/Cargo.toml",
-                ];
+        async fn test_handle_code_actions_keys_edit_by_canonical_uri_for_non_canonical_input() {
+            let raw_uris = [
+                "file://localhost/test/Cargo.toml",
+                "FILE:///test/Cargo.toml",
+                "file:///test/./a/../Cargo.toml",
+                "file:////server/share/Cargo.toml",
+            ];
 
-                for raw in raw_uris {
-                    let state = Arc::new(ServerState::new());
-                    let raw_uri: tower_lsp_server::ls_types::Uri = raw
-                        .parse()
-                        .unwrap_or_else(|e| panic!("{raw:?} must parse as an ls_types::Uri: {e}"));
-                    // Mirrors the canonicalization `server.rs`'s `code_action` trait method
-                    // performs before this handler ever sees a `Uri`.
-                    let uri = crate::lsp_types_interop::canonicalize_uri(&raw_uri);
-                    let url = crate::lsp_types_interop::from_lsp_uri(&uri)
-                        .unwrap_or_else(|| panic!("{raw:?} must canonicalize to a valid url::Url"));
-                    // Sanity: each of these is exactly a shape `canonicalize_uri` normalizes,
-                    // otherwise this case would pass vacuously.
-                    assert_ne!(
-                        uri.as_str(),
-                        raw_uri.as_str(),
-                        "expected {raw:?} to be normalized by canonicalize_uri"
-                    );
+            for raw in raw_uris {
+                let state = Arc::new(ServerState::new());
+                let raw_uri: tower_lsp_server::ls_types::Uri = raw
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{raw:?} must parse as an ls_types::Uri: {e}"));
+                // Mirrors the canonicalization `server.rs`'s `code_action` trait method
+                // performs before this handler ever sees a `Uri`.
+                let uri = crate::lsp_types_interop::canonicalize_uri(&raw_uri);
+                let url = crate::lsp_types_interop::from_lsp_uri(&uri)
+                    .unwrap_or_else(|| panic!("{raw:?} must canonicalize to a valid url::Url"));
+                // Sanity: each of these is exactly a shape `canonicalize_uri` normalizes,
+                // otherwise this case would pass vacuously.
+                assert_ne!(
+                    uri.as_str(),
+                    raw_uri.as_str(),
+                    "expected {raw:?} to be normalized by canonicalize_uri"
+                );
 
-                    let ecosystem = state
-                        .ecosystem_registry
-                        .get(deps_core::EcosystemId::Cargo)
-                        .unwrap();
-                    let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-                    let parse_result = Arc::clone(&ecosystem)
-                        .parse_manifest(&content, &url)
-                        .await
-                        .unwrap_or_else(|e| panic!("{raw:?}: failed to parse manifest: {e}"));
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(&content, &url)
+                    .await
+                    .unwrap_or_else(|e| panic!("{raw:?}: failed to parse manifest: {e}"));
 
-                    let doc_state = DocumentState::new_from_parse_result(
-                        EcosystemId::Cargo,
-                        content,
-                        parse_result,
-                    );
-                    state.update_document(uri.clone(), doc_state);
+                let doc_state =
+                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+                state.update_document(uri.clone(), doc_state);
 
-                    let params = CodeActionParams {
-                        text_document: TextDocumentIdentifier { uri: uri.clone() },
-                        range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                        context: Default::default(),
-                        work_done_progress_params: Default::default(),
-                        partial_result_params: Default::default(),
+                let params = CodeActionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                    context: Default::default(),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+
+                let (client, config) = create_test_client_and_config();
+                // This test is about canonical-URI edit keying, not OSV verification — with
+                // vulnerability checking on by default (#1517/#1524), every REFACTOR item
+                // would otherwise fail closed as `Unverified` (no `latest_status`/
+                // `candidate_status` entry is ever populated here), leaving `result` empty
+                // regardless of canonicalization and defeating this test's own purpose.
+                config
+                    .write()
+                    .await
+                    .policy
+                    .diagnostics
+                    .vulnerabilities_enabled = false;
+                let result = handle_code_actions(state, params, client, config).await;
+
+                let has_correctly_keyed_edit = result.iter().any(|action| {
+                    let CodeActionOrCommand::CodeAction(action) = action else {
+                        return false;
                     };
-
-                    let (client, config) = create_test_client_and_config();
-                    // This test is about canonical-URI edit keying, not OSV verification — with
-                    // vulnerability checking on by default (#1517/#1524), every REFACTOR item
-                    // would otherwise fail closed as `Unverified` (no `latest_status`/
-                    // `candidate_status` entry is ever populated here), leaving `result` empty
-                    // regardless of canonicalization and defeating this test's own purpose.
-                    config
-                        .write()
-                        .await
-                        .policy
-                        .diagnostics
-                        .vulnerabilities_enabled = false;
-                    let result = handle_code_actions(state, params, client, config).await;
-
-                    let has_correctly_keyed_edit = result.iter().any(|action| {
-                        let CodeActionOrCommand::CodeAction(action) = action else {
-                            return false;
-                        };
-                        action
-                            .edit
-                            .as_ref()
-                            .and_then(|e| e.changes.as_ref())
-                            .is_some_and(|changes| changes.contains_key(&uri))
-                    });
-                    assert!(
-                        has_correctly_keyed_edit,
-                        "for input {raw:?}: expected at least one action whose edit is keyed \
+                    action
+                        .edit
+                        .as_ref()
+                        .and_then(|e| e.changes.as_ref())
+                        .is_some_and(|changes| changes.contains_key(&uri))
+                });
+                assert!(
+                    has_correctly_keyed_edit,
+                    "for input {raw:?}: expected at least one action whose edit is keyed \
                      by the canonical Uri: {result:?}"
-                    );
-                }
-            });
+                );
+            }
         }
 
         /// Impl-critic S3 (#1524): guards the actual `.with_candidate_status(...)` call site in
@@ -1207,120 +1181,118 @@ serde = "0.9.0"
         /// here). A dropped `.with_candidate_status(...)` would silently fail *open*:
         /// `candidate_verdict` reads a `None` map as `NotApplicable`, which offers every
         /// candidate, not `Unverified`.
-        #[test]
-        fn test_handle_code_actions_candidate_status_gates_non_latest_refactor_items() {
-            deps_core::test_util::block_on_guarded(async {
-                use deps_core::ConcreteVersion;
-                use deps_core::osv::{CandidateStatusMap, CandidateStatuses, UpgradeStatus};
+        #[tokio::test]
+        async fn test_handle_code_actions_candidate_status_gates_non_latest_refactor_items() {
+            use deps_core::ConcreteVersion;
+            use deps_core::osv::{CandidateStatusMap, CandidateStatuses, UpgradeStatus};
 
-                let content = "[dependencies]\nserde = \"0.9.0\"\n".to_string();
+            let content = "[dependencies]\nserde = \"0.9.0\"\n".to_string();
 
-                /// Runs `handle_code_actions` against a fresh document/state and returns every
-                /// REFACTOR action's title (which is exactly the offered version string, "(latest)"
-                /// suffix included for that one item — see `generate_code_actions`'s REFACTOR-loop
-                /// `title: item.label`).
-                async fn refactor_titles(
-                    content: &str,
-                    vulnerabilities_enabled: bool,
-                    populate_candidate: Option<&str>,
-                ) -> Vec<String> {
-                    let state = Arc::new(ServerState::new());
-                    let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                    let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                    let ecosystem = state
-                        .ecosystem_registry
-                        .get(deps_core::EcosystemId::Cargo)
-                        .unwrap();
-                    let parse_result = Arc::clone(&ecosystem)
-                        .parse_manifest(content, &url)
-                        .await
-                        .expect("Failed to parse manifest");
-                    let mut doc_state = DocumentState::new_from_parse_result(
-                        EcosystemId::Cargo,
-                        content.to_string(),
-                        parse_result,
+            /// Runs `handle_code_actions` against a fresh document/state and returns every
+            /// REFACTOR action's title (which is exactly the offered version string, "(latest)"
+            /// suffix included for that one item — see `generate_code_actions`'s REFACTOR-loop
+            /// `title: item.label`).
+            async fn refactor_titles(
+                content: &str,
+                vulnerabilities_enabled: bool,
+                populate_candidate: Option<&str>,
+            ) -> Vec<String> {
+                let state = Arc::new(ServerState::new());
+                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+                let ecosystem = state
+                    .ecosystem_registry
+                    .get(deps_core::EcosystemId::Cargo)
+                    .unwrap();
+                let parse_result = Arc::clone(&ecosystem)
+                    .parse_manifest(content, &url)
+                    .await
+                    .expect("Failed to parse manifest");
+                let mut doc_state = DocumentState::new_from_parse_result(
+                    EcosystemId::Cargo,
+                    content.to_string(),
+                    parse_result,
+                );
+                if let Some(version) = populate_candidate {
+                    let mut candidate_status = CandidateStatusMap::new();
+                    candidate_status.insert(
+                        deps_core::test_util::vuln_key("serde"),
+                        CandidateStatuses::PerVersion(
+                            std::iter::once((
+                                ConcreteVersion::new(version),
+                                UpgradeStatus::CandidateClean {
+                                    version: ConcreteVersion::new(version),
+                                },
+                            ))
+                            .collect(),
+                        ),
                     );
-                    if let Some(version) = populate_candidate {
-                        let mut candidate_status = CandidateStatusMap::new();
-                        candidate_status.insert(
-                            deps_core::test_util::vuln_key("serde"),
-                            CandidateStatuses::PerVersion(
-                                std::iter::once((
-                                    ConcreteVersion::new(version),
-                                    UpgradeStatus::CandidateClean {
-                                        version: ConcreteVersion::new(version),
-                                    },
-                                ))
-                                .collect(),
-                            ),
-                        );
-                        doc_state.signals.candidate_status = candidate_status;
-                    }
-                    state.update_document(uri.clone(), doc_state);
-
-                    let params = CodeActionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        range: Range::new(Position::new(1, 9), Position::new(1, 16)),
-                        context: Default::default(),
-                        work_done_progress_params: Default::default(),
-                        partial_result_params: Default::default(),
-                    };
-                    let (client, config) = create_test_client_and_config();
-                    config
-                        .write()
-                        .await
-                        .policy
-                        .diagnostics
-                        .vulnerabilities_enabled = vulnerabilities_enabled;
-                    let result = handle_code_actions(state, params, client, config).await;
-                    result
-                        .into_iter()
-                        .filter_map(|action| {
-                            let CodeActionOrCommand::CodeAction(action) = action else {
-                                return None;
-                            };
-                            (action.kind == Some(CodeActionKind::REFACTOR)).then_some(action.title)
-                        })
-                        .collect()
+                    doc_state.signals.candidate_status = candidate_status;
                 }
+                state.update_document(uri.clone(), doc_state);
 
-                // (a) Vulnerabilities on, `candidate_status` left at its unpopulated default: every
-                // REFACTOR item — including the one identified as latest, equally unpopulated via
-                // `latest_status` — must fail closed and be excluded entirely.
-                let gated_titles = refactor_titles(&content, true, None).await;
-                assert!(
-                    gated_titles.is_empty(),
-                    "an unpopulated candidate_status/latest_status must exclude every REFACTOR \
-                 item: {gated_titles:?}"
-                );
-
-                // Discover a real, live-registry-reported non-latest version to mark clean without
-                // hardcoding one that will go stale as crates.io publishes new serde releases:
-                // vulnerabilities off entirely means every item passes through unconditionally
-                // (pre-#1517/#1524 behavior), so pick any one that isn't the "(latest)" item.
-                let unfiltered_titles = refactor_titles(&content, false, None).await;
-                let some_non_latest_version = unfiltered_titles
-                    .iter()
-                    .find(|title| !title.ends_with(" (latest)"))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "expected at least one non-latest REFACTOR item from a live registry \
-                         fetch to test against: {unfiltered_titles:?}"
-                        )
+                let params = CodeActionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    range: Range::new(Position::new(1, 9), Position::new(1, 16)),
+                    context: Default::default(),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                let (client, config) = create_test_client_and_config();
+                config
+                    .write()
+                    .await
+                    .policy
+                    .diagnostics
+                    .vulnerabilities_enabled = vulnerabilities_enabled;
+                let result = handle_code_actions(state, params, client, config).await;
+                result
+                    .into_iter()
+                    .filter_map(|action| {
+                        let CodeActionOrCommand::CodeAction(action) = action else {
+                            return None;
+                        };
+                        (action.kind == Some(CodeActionKind::REFACTOR)).then_some(action.title)
                     })
-                    .clone();
+                    .collect()
+            }
 
-                // (b) That exact version marked `CandidateClean`: it must now be offered again,
-                // proving the populated map path (not just the fail-closed default) is reached
-                // through this same handler-level wiring.
-                let cleared_titles =
-                    refactor_titles(&content, true, Some(&some_non_latest_version)).await;
-                assert!(
-                    cleared_titles.contains(&some_non_latest_version),
-                    "a version marked CandidateClean in candidate_status must be offered again: \
+            // (a) Vulnerabilities on, `candidate_status` left at its unpopulated default: every
+            // REFACTOR item — including the one identified as latest, equally unpopulated via
+            // `latest_status` — must fail closed and be excluded entirely.
+            let gated_titles = refactor_titles(&content, true, None).await;
+            assert!(
+                gated_titles.is_empty(),
+                "an unpopulated candidate_status/latest_status must exclude every REFACTOR \
+                 item: {gated_titles:?}"
+            );
+
+            // Discover a real, live-registry-reported non-latest version to mark clean without
+            // hardcoding one that will go stale as crates.io publishes new serde releases:
+            // vulnerabilities off entirely means every item passes through unconditionally
+            // (pre-#1517/#1524 behavior), so pick any one that isn't the "(latest)" item.
+            let unfiltered_titles = refactor_titles(&content, false, None).await;
+            let some_non_latest_version = unfiltered_titles
+                .iter()
+                .find(|title| !title.ends_with(" (latest)"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected at least one non-latest REFACTOR item from a live registry \
+                         fetch to test against: {unfiltered_titles:?}"
+                    )
+                })
+                .clone();
+
+            // (b) That exact version marked `CandidateClean`: it must now be offered again,
+            // proving the populated map path (not just the fail-closed default) is reached
+            // through this same handler-level wiring.
+            let cleared_titles =
+                refactor_titles(&content, true, Some(&some_non_latest_version)).await;
+            assert!(
+                cleared_titles.contains(&some_non_latest_version),
+                "a version marked CandidateClean in candidate_status must be offered again: \
                  expected {some_non_latest_version:?} in {cleared_titles:?}"
-                );
-            });
+            );
         }
     }
 
@@ -1329,39 +1301,37 @@ serde = "0.9.0"
         use super::*;
         use crate::document::DocumentState;
 
-        #[test]
-        fn test_handle_code_actions() {
-            deps_core::test_util::block_on_guarded(async {
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/package.json");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        #[tokio::test]
+        async fn test_handle_code_actions() {
+            let state = Arc::new(ServerState::new());
+            let url = deps_core::test_util::test_uri("/test/package.json");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Npm)
-                    .unwrap();
-                let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Npm)
+                .unwrap();
+            let content = r#"{"dependencies": {"express": "4.0.0"}}"#.to_string();
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
-                state.update_document(uri.clone(), doc_state);
+            let doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result);
+            state.update_document(uri.clone(), doc_state);
 
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(Position::new(0, 25), Position::new(0, 32)),
-                    context: Default::default(),
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(Position::new(0, 25), Position::new(0, 32)),
+                context: Default::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
 
-                let (client, config) = create_test_client_and_config();
-                let _result = handle_code_actions(state, params, client, config).await;
-            });
+            let (client, config) = create_test_client_and_config();
+            let _result = handle_code_actions(state, params, client, config).await;
         }
     }
 
@@ -1370,102 +1340,97 @@ serde = "0.9.0"
         use super::*;
         use crate::document::DocumentState;
 
-        #[test]
-        fn test_handle_code_actions_exact_form_produces_vulnerability_fix() {
-            deps_core::test_util::block_on_guarded(async {
-                // Regression for #367: real end-to-end through SwiftEcosystem, not the synthetic
-                // fixture deps-core's own tests use. Uses OSV data instead of a live registry
-                // fetch to keep the assertion deterministic and network-free.
-                use deps_core::osv::{
-                    Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
-                    UpgradeStatus, VulnSeverity, VulnerabilityMap,
-                };
-                use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
+        #[tokio::test]
+        async fn test_handle_code_actions_exact_form_produces_vulnerability_fix() {
+            // Regression for #367: real end-to-end through SwiftEcosystem, not the synthetic
+            // fixture deps-core's own tests use. Uses OSV data instead of a live registry
+            // fetch to keep the assertion deterministic and network-free.
+            use deps_core::osv::{
+                Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome,
+                UpgradeStatus, VulnSeverity, VulnerabilityMap,
+            };
+            use tower_lsp_server::ls_types::{CodeActionContext, Diagnostic};
 
-                let state = Arc::new(ServerState::new());
-                state.cache.set_offline(deps_core::NetworkMode::Offline);
-                let url = deps_core::test_util::test_uri("/test/Package.swift");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let state = Arc::new(ServerState::new());
+            state.cache.set_offline(deps_core::NetworkMode::Offline);
+            let url = deps_core::test_util::test_uri("/test/Package.swift");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                let ecosystem = state
-                    .ecosystem_registry
-                    .get(deps_core::EcosystemId::Swift)
-                    .unwrap();
-                let content =
-                    r#".package(url: "https://github.com/vapor/vapor", .exact("4.50.0"))"#
-                        .to_string();
-                let version_col = content.find("4.50.0").unwrap() as u32;
+            let ecosystem = state
+                .ecosystem_registry
+                .get(deps_core::EcosystemId::Swift)
+                .unwrap();
+            let content =
+                r#".package(url: "https://github.com/vapor/vapor", .exact("4.50.0"))"#.to_string();
+            let version_col = content.find("4.50.0").unwrap() as u32;
 
-                let parse_result = Arc::clone(&ecosystem)
-                    .parse_manifest(&content, &url)
-                    .await
-                    .expect("Failed to parse manifest");
+            let parse_result = Arc::clone(&ecosystem)
+                .parse_manifest(&content, &url)
+                .await
+                .expect("Failed to parse manifest");
 
-                let mut doc_state =
-                    DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse_result);
+            let mut doc_state =
+                DocumentState::new_from_parse_result(EcosystemId::Swift, content, parse_result);
 
-                // Keyed by `SwiftFormatter::normalize_package_name` (`owner/repo`) — the lookup
-                // `build_vulnerability_fix_action` uses, not `osv_package_name`'s wire-request format.
-                let mut vulnerabilities = VulnerabilityMap::new();
-                vulnerabilities.insert(
-                    deps_core::test_util::vuln_key("vapor/vapor"),
-                    ScanOutcome::Vulnerable(
-                        DependencyVulnerabilities::new(Capped::new(
-                            vec![Arc::new(
-                                Advisory::new(
-                                    "GHSA-test-0001".to_string(),
-                                    "2023-01-01T00:00:00Z".to_string(),
-                                    VulnSeverity::High,
-                                )
-                                .expect("valid osv id")
-                                .with_fixed_versions(vec![OsvVersion::new("4.50.1")]),
-                            )],
-                            1,
-                        ))
-                        .with_fix_target_status(
-                            UpgradeStatus::CandidateClean {
-                                version: ConcreteVersion::new("4.50.1"),
-                            },
-                        ),
-                    ),
-                );
-                doc_state.signals.vulnerabilities = vulnerabilities;
-                state.update_document(uri.clone(), doc_state);
+            // Keyed by `SwiftFormatter::normalize_package_name` (`owner/repo`) — the lookup
+            // `build_vulnerability_fix_action` uses, not `osv_package_name`'s wire-request format.
+            let mut vulnerabilities = VulnerabilityMap::new();
+            vulnerabilities.insert(
+                deps_core::test_util::vuln_key("vapor/vapor"),
+                ScanOutcome::Vulnerable(
+                    DependencyVulnerabilities::new(Capped::new(
+                        vec![Arc::new(
+                            Advisory::new(
+                                "GHSA-test-0001".to_string(),
+                                "2023-01-01T00:00:00Z".to_string(),
+                                VulnSeverity::High,
+                            )
+                            .expect("valid osv id")
+                            .with_fixed_versions(vec![OsvVersion::new("4.50.1")]),
+                        )],
+                        1,
+                    ))
+                    .with_fix_target_status(UpgradeStatus::CandidateClean {
+                        version: ConcreteVersion::new("4.50.1"),
+                    }),
+                ),
+            );
+            doc_state.signals.vulnerabilities = vulnerabilities;
+            state.update_document(uri.clone(), doc_state);
 
-                let params = CodeActionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    range: Range::new(
-                        Position::new(0, version_col),
-                        Position::new(0, version_col + "4.50.0".len() as u32),
-                    ),
-                    context: CodeActionContext {
-                        diagnostics: vec![Diagnostic {
-                            source: Some("deps-lsp".to_string()),
-                            code: Some(NumberOrString::String("GHSA-test-0001".to_string())),
-                            ..Default::default()
-                        }],
-                        only: Some(vec![CodeActionKind::QUICKFIX]),
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri },
+                range: Range::new(
+                    Position::new(0, version_col),
+                    Position::new(0, version_col + "4.50.0".len() as u32),
+                ),
+                context: CodeActionContext {
+                    diagnostics: vec![Diagnostic {
+                        source: Some("deps-lsp".to_string()),
+                        code: Some(NumberOrString::String("GHSA-test-0001".to_string())),
                         ..Default::default()
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+                    }],
+                    only: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
 
-                let (client, config) = create_test_client_and_config();
-                let result = handle_code_actions(state, params, client, config).await;
+            let (client, config) = create_test_client_and_config();
+            let result = handle_code_actions(state, params, client, config).await;
 
-                assert_eq!(
-                    result.len(),
-                    1,
-                    "the literal-span guard must accept the .exact(...) form and produce the \
+            assert_eq!(
+                result.len(),
+                1,
+                "the literal-span guard must accept the .exact(...) form and produce the \
                  vulnerability-fix quickfix, the exact bug #367 reported: {result:?}"
-                );
-                let CodeActionOrCommand::CodeAction(action) = &result[0] else {
-                    panic!("expected a CodeAction, got {:?}", result[0]);
-                };
-                assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
-                assert!(action.title.starts_with("Update to 4.50.1"));
-            });
+            );
+            let CodeActionOrCommand::CodeAction(action) = &result[0] else {
+                panic!("expected a CodeAction, got {:?}", result[0]);
+            };
+            assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
+            assert!(action.title.starts_with("Update to 4.50.1"));
         }
     }
 }

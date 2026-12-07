@@ -391,6 +391,17 @@ jobs:
             exit 1
           fi
 
+      - name: Guard against allow attributes
+        # `clippy::allow_attributes` does not see inner `#![allow(.., reason = "..")]`;
+        # the -z PCRE also catches attributes rustfmt split over several lines.
+        run: |
+          hits=$(grep -rPzl --include='*.rs' --exclude-dir=deps-zed --exclude-dir=target '(?m)^\s*#!?\[\s*(cfg_attr\([^\]]*?,\s*)?allow\s*\(' crates fuzz | tr '\0' '\n')
+          if [ -n "$hits" ]; then
+            echo "::error::use #[expect(lint, reason = \"..\")] on the narrowest item instead of #[allow]:"
+            echo "$hits"
+            exit 1
+          fi
+
       - name: Check documentation
         run: cargo doc --workspace --no-deps --all-features
         env:
@@ -1234,8 +1245,6 @@ jobs:
         run: cargo build --workspace --target i686-unknown-linux-gnu
 
       - name: Run tests (exercises pointer-width guards)
-        # nextest's per-test-process isolation avoids the shared-counter races that
-        # `deps_core::fs_probe`'s global stat/read counters would hit under `cargo test`.
         run: cargo nextest run --workspace --all-features --no-fail-fast --target i686-unknown-linux-gnu
 
       - name: Run redacting_debug_compile_fail for i686 (ignored above, explicit here)

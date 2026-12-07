@@ -36,7 +36,10 @@ impl Interrupts {
     ///
     /// Never fails on Windows.
     #[cfg(not(unix))]
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature must match the unix implementation"
+    )]
     pub(in crate::update) fn install() -> io::Result<Self> {
         Ok(Self {})
     }
@@ -53,7 +56,10 @@ impl Interrupts {
     /// Resolves on the first Ctrl-C; never resolves if the handler cannot be registered.
     #[cfg(not(unix))]
     // Keeps the `&mut self` signature of the unix version, which polls its signal streams.
-    #[allow(clippy::needless_pass_by_ref_mut)]
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the signature must match the unix implementation"
+    )]
     pub(in crate::update) async fn recv(&mut self) {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;

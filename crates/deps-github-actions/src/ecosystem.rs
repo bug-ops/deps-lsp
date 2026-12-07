@@ -13,7 +13,8 @@ use deps_core::{
     EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, TypedParseResult,
     diagnostic::{Diagnostic, Severity},
     lsp_helpers::{
-        FixAvailability, GitTagsPinning, MutablePinPolicy, MutableRefPin, git_tags_diagnostics,
+        FixAvailability, GitTagsPinning, MutablePinPolicy, MutableRefPin, PinSubject,
+        git_tags_diagnostics,
     },
 };
 use std::sync::Arc;
@@ -558,7 +559,8 @@ pub(crate) fn is_sha_pinnable_tag(gha_dep: &GithubActionsDependency) -> bool {
 /// `tag_index` confirms is actually a real tag (issue #551, e.g.
 /// `taiki-e/install-action@cargo-deny`: see [`is_registry_confirmed_tag`]).
 /// `PinStyle::Sha` and a `PinStyle::Branch` `tag_index` cannot (yet) confirm produce no
-/// diagnostic (FR-003).
+/// diagnostic (FR-003). A reusable-workflow call is reported for any
+/// [`crate::MutableWorkflowRef`], tag or branch, with no registry confirmation (#2382).
 ///
 /// `flavor` picks which refs count as mutable: every tag for Actions, only a dotless non-hex
 /// rev for pre-commit (which flags a branch without needing the registry to confirm it).
@@ -578,6 +580,18 @@ fn mutable_ref_pin_diagnostics(
                     matches!(gha_dep.pin, Some(PinStyle::Tag | PinStyle::Branch))
                 }
             };
+            if let Some(workflow_ref) = &gha_dep.mutable_workflow_ref {
+                return Some(
+                    MutableRefPin::Ref {
+                        subject: PinSubject::GithubReusableWorkflow,
+                        name: &gha_dep.name,
+                        anchor: workflow_ref.range(),
+                        ref_text: workflow_ref.text(),
+                        fix: FixAvailability::ManualOnly,
+                    }
+                    .into_diagnostic(severity),
+                );
+            }
             if !is_pin_candidate {
                 return None;
             }
@@ -891,6 +905,7 @@ mod tests {
                 source: DependencySource::Registry,
                 is_plain_scalar: true,
                 is_last_on_line: true,
+                mutable_workflow_ref: None,
             }],
             uri: deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml"),
             dependency_truncation: None,
@@ -1264,6 +1279,93 @@ mod tests {
                 .any(|d| d.code() == Some(mutable_ref_pin_code().as_str())),
             "mutable_ref_pin_enabled: false must suppress the diagnostic entirely: {diagnostics:?}"
         );
+    }
+
+    // --- #2382: mutable refs of reusable-workflow calls ---
+
+    fn reusable_call(ref_text: &str) -> String {
+        format!("jobs:\n  call:\n    uses: org/repo/.github/workflows/ci.yml@{ref_text}\n")
+    }
+
+    #[tokio::test]
+    async fn test_reusable_workflow_mutable_ref_is_reported_on_the_ref() {
+        for ref_text in ["main", "v1", "v1.2.3", "abc1234"] {
+            let diagnostics = diagnostics_for(&reusable_call(ref_text)).await;
+            let [found] = diagnostics.as_slice() else {
+                panic!("expected one diagnostic for `{ref_text}`: {diagnostics:?}");
+            };
+            assert_eq!(found.code(), Some(mutable_ref_pin_code().as_str()));
+            assert_eq!(
+                found.message(),
+                format!(
+                    "org/repo reusable workflow is pinned to the mutable ref `{ref_text}`; pin \
+                     to a full commit SHA to guard against ref mutation (manual edit — no \
+                     automated fix available for this ref)"
+                )
+            );
+            assert_eq!(found.range.start.line, 2);
+            assert_eq!(
+                found.range.end.character - found.range.start.character,
+                u32::try_from(ref_text.len()).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reusable_workflow_quoted_ref_is_anchored_inside_the_quotes() {
+        let content = "jobs:\n  call:\n    uses: \"o/r/.github/workflows/w.yml@main\"\n";
+        let diagnostics = diagnostics_for(content).await;
+        let [found] = diagnostics.as_slice() else {
+            panic!("expected one diagnostic: {diagnostics:?}");
+        };
+        let line = content.lines().nth(2).unwrap();
+        let start = u32::try_from(line.find("main").unwrap()).unwrap();
+        assert_eq!(found.range.start.character, start);
+        assert_eq!(found.range.end.character, start + 4);
+    }
+
+    #[tokio::test]
+    async fn test_reusable_workflow_sha_or_local_call_is_not_reported() {
+        let sha = "a".repeat(40);
+        for content in [
+            reusable_call(&sha),
+            reusable_call(&format!("{sha} # v1.0.0")),
+            "jobs:\n  call:\n    uses: ./.github/workflows/ci.yml\n".to_string(),
+        ] {
+            let diagnostics = diagnostics_for(&content).await;
+            assert!(diagnostics.is_empty(), "{content:?}: {diagnostics:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reusable_workflow_mutable_ref_follows_the_toggle_and_severity() {
+        let cache = Arc::new(deps_core::HttpCache::new());
+        let eco = GithubActionsEcosystem::new(cache);
+        let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
+        let parse_result = eco.parse(&reusable_call("main"), &uri).await.unwrap();
+        let cached = HashMap::new();
+        let resolved = HashMap::new();
+        let severities = deps_core::lsp_helpers::DiagnosticSeverities::new;
+
+        for (severities, expected) in [
+            (
+                severities().with_mutable_ref_pin(Severity::Error),
+                vec![Some(Severity::Error)],
+            ),
+            (severities().with_mutable_ref_pin_enabled(false), vec![]),
+        ] {
+            let diagnostics = deps_core::ecosystem::diagnostics(
+                &eco,
+                ParsedView::new(&parse_result),
+                deps_core::VersionData::new(&cached, &resolved),
+                &uri,
+                deps_core::FreshnessSettings::default(),
+                severities,
+            )
+            .await;
+            let found: Vec<_> = diagnostics.iter().map(|d| d.severity).collect();
+            assert_eq!(found, expected);
+        }
     }
 
     // #758: exact-value `Ecosystem` conformance, replacing two hand-written tests.

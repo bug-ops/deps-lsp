@@ -523,7 +523,12 @@ impl PackageRegistryClient {
 
     fn remember_pagination_failure(&self, package: &CanonicalIdentity, reason: PaginationStop) {
         if self.pagination_failures.len() >= MAX_PAGINATION_FAILURES {
-            self.pagination_failures.clear();
+            deps_core::cache_policy::evict_expired_then_clear_all(
+                &self.pagination_failures,
+                MAX_PAGINATION_FAILURES,
+                |(_, until)| until.checked_sub(PAGINATION_FAILURE_TTL).unwrap_or(*until),
+                PAGINATION_FAILURE_TTL,
+            );
         }
         self.pagination_failures.insert(
             package.clone(),

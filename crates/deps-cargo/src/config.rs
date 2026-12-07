@@ -1957,8 +1957,6 @@ token = "secret-token"
 
     #[test]
     fn test_resolve_workspace_wins_over_cargo_home() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2002,8 +2000,6 @@ token = "secret-token"
     /// unauthenticated, which looks like success.
     #[test]
     fn test_resolve_home_nested_project_does_not_lose_cargo_home_token() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".cargo")).unwrap();
         let cargo_home_config = home.path().join(".cargo/config.toml");
@@ -2041,8 +2037,6 @@ token = "secret-token"
 
     #[test]
     fn test_resolve_falls_back_to_cargo_home_when_no_workspace_entry() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -2077,8 +2071,6 @@ token = "secret-token"
     /// `validate_index_url` still applies.
     #[test]
     fn test_resolve_cargo_home_file_entry_rejected_populates_rejected() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -2110,8 +2102,6 @@ token = "secret-token"
     /// should surface as a diagnostic for this case.
     #[test]
     fn test_resolve_env_var_index_override_rejected_falls_back_silently_to_valid_file_entry() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -2143,8 +2133,6 @@ token = "secret-token"
     /// silently dropped the alias with only a `tracing::warn!`.
     #[test]
     fn test_resolve_env_var_index_override_rejected_with_no_file_entry_populates_rejected() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let env = MapEnv::new().with_var(
             "CARGO_REGISTRIES_MY_CORP_INDEX",
             "sparse+https://user:pass@index.mycorp.dev",
@@ -2168,8 +2156,6 @@ token = "secret-token"
     /// unrelated file-tier failure.
     #[test]
     fn test_resolve_env_and_file_both_rejected_prefers_env_reason() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -2204,8 +2190,6 @@ token = "secret-token"
 
     #[test]
     fn test_resolve_unconfigured_alias_stays_unresolved() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let aliases: HashSet<String> = std::iter::once("unknown".to_string()).collect();
         let cache = ConfigFileCache::new();
         let policy = all_policy();
@@ -2215,8 +2199,6 @@ token = "secret-token"
 
     #[test]
     fn test_resolve_env_var_index_override() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let aliases: HashSet<String> = std::iter::once("env-only-corp".to_string()).collect();
         let env = MapEnv::new()
             .with_var(
@@ -2241,8 +2223,6 @@ token = "secret-token"
     /// skipped for env resolution, not have one arbitrarily win.
     #[test]
     fn test_resolve_env_var_name_collision_disables_both() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let aliases: HashSet<String> = ["my-corp".to_string(), "my_corp".to_string()]
             .into_iter()
             .collect();
@@ -2263,8 +2243,6 @@ token = "secret-token"
     /// `resolve` end-to-end rather than only at the raw-parse unit level.
     #[test]
     fn test_resolve_env_token_never_attaches_to_workspace_shadowed_alias() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2299,8 +2277,6 @@ token = "secret-token"
     /// Trusted and carries its token.
     #[test]
     fn test_resolve_sparse_prefixed_cargo_home_registry_is_trusted_with_credential() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -2330,8 +2306,6 @@ token = "secret-token"
     /// `$CARGO_HOME` unset, is still operator-declared: Trusted, policy skipped, token attached.
     #[test]
     fn test_resolve_env_only_operator_registry_is_trusted_without_cargo_home() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let env = MapEnv::new()
             .with_var(
                 "CARGO_REGISTRIES_ENVREG_INDEX",
@@ -2361,8 +2335,6 @@ token = "secret-token"
     /// (the policy is skipped, even under `off`) and the credential bound to that URL.
     #[test]
     fn test_resolve_workspace_alias_naming_an_operator_url_gets_the_urls_trust_and_credential() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2400,8 +2372,6 @@ token = "secret-token"
     /// workspace-declared and is refused under `off`.
     #[test]
     fn test_resolve_workspace_alias_for_an_undeclared_url_is_policy_gated() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2428,8 +2398,6 @@ token = "secret-token"
     /// too: loopback and link-local hosts are rejected and reported as blocked.
     #[test]
     fn test_resolve_cargo_home_registry_on_loopback_or_link_local_is_blocked() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -2460,8 +2428,6 @@ token = "secret-token"
     /// the text; a doubled prefix is left as `sparse+https://…` and refused as not https.
     #[test]
     fn test_resolve_strips_the_sparse_prefix_once() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let env = MapEnv::new().with_var(
             "CARGO_REGISTRIES_DOUBLE_INDEX",
             "sparse+sparse+https://double.example",
@@ -2529,8 +2495,6 @@ token = "secret-token"
 
     #[test]
     fn test_config_file_cache_hit_reuses_parsed_arc_without_reparsing() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -2564,24 +2528,20 @@ token = "secret-token"
         .unwrap();
 
         let cache = ConfigFileCache::new();
-        // Acquired before the priming call too: that warm-up still does one real stat/read
-        // through fs_probe, which must not race a sibling test's own measured window either.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // Prime the cache — the first call is necessarily a miss (one stat, one read).
-        cache.get_or_parse_workspace(&path).unwrap();
+        let (_, miss) =
+            deps_core::fs_probe::measure(|| cache.get_or_parse_workspace(&path).unwrap());
+        assert_eq!(miss.reads, 1);
 
-        let (stats_before, reads_before) = deps_core::fs_probe::snapshot();
-        let hit = cache.get_or_parse_workspace(&path).unwrap();
-        let (stats_after, reads_after) = deps_core::fs_probe::snapshot();
+        let (hit, probes) =
+            deps_core::fs_probe::measure(|| cache.get_or_parse_workspace(&path).unwrap());
 
         assert_eq!(
-            reads_after - reads_before,
-            0,
+            probes.reads, 0,
             "a cache hit must perform zero content reads"
         );
         assert_eq!(
-            stats_after - stats_before,
-            1,
+            probes.stats, 1,
             "a cache hit still pays exactly one mtime stat"
         );
         match &hit.tier {
@@ -2595,8 +2555,6 @@ token = "secret-token"
     /// parse.
     #[test]
     fn test_resolve_new_alias_resolves_without_config_file_change() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2630,8 +2588,6 @@ token = "secret-token"
     /// no cache invalidation of its own — the policy is not part of the cache at all.
     #[test]
     fn test_resolve_policy_change_takes_effect_with_no_cache_invalidation() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
         std::fs::write(
@@ -2667,8 +2623,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_single_hop_to_sparse() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2691,8 +2645,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_two_hops() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2710,8 +2662,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_directory_falls_back_to_none() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2728,8 +2678,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_local_registry_falls_back_to_none() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2746,8 +2694,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_bare_https_git_index_falls_back_to_none() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2764,8 +2710,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_self_referential_stops() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2781,8 +2725,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_three_cycle_stops() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2800,8 +2742,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_seventeen_hops_exceeds_bound() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let mut toml = String::from("[source.crates-io]\nreplace-with = \"hop0\"\n");
         for i in 0..16 {
@@ -2827,8 +2767,6 @@ token = "secret-token"
     /// `?`-Debug field.
     #[test]
     fn test_source_chain_cyclic_id_logs_sanitized() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let malicious_id = "bad\r\n\x1b[31mERROR deps_lsp: FORGED";
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
@@ -2859,8 +2797,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_terminal_blocked_by_policy() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2879,8 +2815,6 @@ token = "secret-token"
     /// a `[source]` entry, must still resolve.
     #[test]
     fn test_source_chain_stage_one_registries_crossover() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2907,8 +2841,6 @@ token = "secret-token"
     /// regardless of the explicit definition; this must resolve the mirror, not `None`.
     #[test]
     fn test_source_chain_replace_with_wins_over_explicit_kind_on_same_table() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2938,8 +2870,6 @@ token = "secret-token"
     /// target, not the table's own (differently-hosted) sparse registry.
     #[test]
     fn test_source_chain_replace_with_wins_over_own_sparse_registry() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),
@@ -2971,8 +2901,6 @@ token = "secret-token"
     /// to the operator's server and nowhere else).
     #[test]
     fn test_source_chain_workspace_crossover_into_an_operator_url_uses_its_bound_credential() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let workspace_path = write_config(
             root.path(),
@@ -3012,8 +2940,6 @@ token = "secret-token"
     /// terminal `[registries]` entry's token is legitimately attached.
     #[test]
     fn test_source_chain_fully_trusted_chain_attaches_cargo_home_token() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cargo_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cargo_home.path().join("config.toml"),
@@ -3045,8 +2971,6 @@ token = "secret-token"
 
     #[test]
     fn test_source_chain_no_source_section_resolves_none() {
-        // Per `fs_probe::snapshot_guard`'s doc: every fs_probe-touching test here must hold it.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let path = write_config(
             root.path(),

@@ -715,7 +715,6 @@ fn finalize_dep(
 /// practice.
 // All indices come from `find("${")`/`find('}')`, both ASCII tokens, so every slice bound
 // is always a char boundary.
-#[allow(clippy::string_slice)]
 fn resolve_properties(input: &str, properties: &HashMap<String, PropertyValue>) -> String {
     let mut result = input.to_string();
     // Capped at 5 to bound rare nested property references.
@@ -723,9 +722,17 @@ fn resolve_properties(input: &str, properties: &HashMap<String, PropertyValue>) 
         let Some(start) = result.find("${") else {
             break;
         };
+        #[expect(
+            clippy::string_slice,
+            reason = "`start` and `end` locate the ASCII `${` and `}`"
+        )]
         let Some(end) = result[start..].find('}') else {
             break;
         };
+        #[expect(
+            clippy::string_slice,
+            reason = "`start` and `end` locate the ASCII `${` and `}`"
+        )]
         let key = &result[start + 2..start + end];
         let Some(value) = properties.get(key) else {
             break;
@@ -741,12 +748,12 @@ fn resolve_properties(input: &str, properties: &HashMap<String, PropertyValue>) 
         if predicted_len > MAX_INTERPOLATED_VALUE_BYTES {
             break;
         }
-        result = format!(
-            "{}{}{}",
-            &result[..start],
-            value.as_str(),
-            &result[start + end + 1..]
-        );
+        #[expect(
+            clippy::string_slice,
+            reason = "`start` and `end` locate the ASCII `${` and `}`"
+        )]
+        let (head, tail) = (&result[..start], &result[start + end + 1..]);
+        result = format!("{}{}{}", head, value.as_str(), tail);
     }
     result
 }
@@ -906,7 +913,6 @@ mod tests {
     /// under a declared `file://` repository classifies as `Path`.
     #[test]
     fn test_file_repository_probe_classifies_present_jar_as_path() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(tmp.path(), "com.acme", "internal-lib", "1.0.0");
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
@@ -943,7 +949,6 @@ mod tests {
     /// have wrongly silenced OSV/outdated diagnostics for it.
     #[test]
     fn test_file_repository_probe_leaves_unresolved_jar_as_registry() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
@@ -978,7 +983,6 @@ mod tests {
     /// the separate `<pluginRepositories>` config, not `<repositories>`.
     #[test]
     fn test_file_repository_probe_never_reclassifies_plugin_entries() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(
             tmp.path(),
@@ -1021,7 +1025,6 @@ mod tests {
     /// must be rejected (left `Registry`) before it ever reaches `Path::join`, never panic.
     #[test]
     fn test_file_repository_probe_rejects_path_traversal_group_id() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
@@ -1054,7 +1057,6 @@ mod tests {
     /// #1503 security regression (same as the `groupId` variant, exercised via `artifactId`).
     #[test]
     fn test_file_repository_probe_rejects_path_traversal_artifact_id() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
@@ -1088,7 +1090,6 @@ mod tests {
     /// text).
     #[test]
     fn test_file_repository_probe_rejects_path_traversal_version() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
@@ -1127,11 +1128,9 @@ mod tests {
     /// individual disallowed character is present.
     #[test]
     fn test_file_repository_probe_rejects_dot_prefixed_group_id_segment() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         // If the bypass were still present, this would resolve to `/etc/passwd/1.0.0/...`
         // on the real filesystem — assert it does NOT touch the filesystem at all.
-        let before = deps_core::fs_probe::snapshot();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
         let xml = format!(
@@ -1151,9 +1150,8 @@ mod tests {
   </dependencies>
 </project>"
         );
-
-        let result = parse_pom_xml(&xml, &test_uri()).unwrap();
-        let after = deps_core::fs_probe::snapshot();
+        let (result, probes) =
+            deps_core::fs_probe::measure(|| parse_pom_xml(&xml, &test_uri()).unwrap());
 
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
@@ -1161,7 +1159,8 @@ mod tests {
             deps_core::parser::DependencySource::Registry
         );
         assert_eq!(
-            before, after,
+            probes,
+            deps_core::fs_probe::ProbeCounts::default(),
             "a dot-prefixed group_id segment must never reach fs_probe::metadata"
         );
     }
@@ -1171,7 +1170,6 @@ mod tests {
     /// panics.
     #[test]
     fn test_file_repository_probe_caps_at_max_repositories_probed() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // The dependency's jar only exists under the 9th repository directory — if the cap is
         // enforced correctly, this repository is never added to the probe list, so the
         // dependency stays `Registry`.
@@ -1219,7 +1217,6 @@ mod tests {
     /// budget does not guarantee declaration order doesn't matter), not a bug.
     #[test]
     fn test_file_repository_probe_stops_after_total_budget_exhausted() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(tmp.path(), "com.acme", "internal-lib", "1.0.0");
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
@@ -1273,9 +1270,6 @@ mod tests {
     /// via a zero stat-count diff, and every dependency keeps its non-probed classification.
     #[test]
     fn test_file_repository_probe_skips_entirely_for_non_local_doc_uri() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let before = deps_core::fs_probe::snapshot();
-
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(tmp.path(), "com.acme", "internal-lib", "1.0.0");
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
@@ -1299,8 +1293,8 @@ mod tests {
         );
 
         let non_local_uri: Url = "untitled:/test/pom.xml".parse().unwrap();
-        let result = parse_pom_xml(&xml, &non_local_uri).unwrap();
-        let after = deps_core::fs_probe::snapshot();
+        let (result, probes) =
+            deps_core::fs_probe::measure(|| parse_pom_xml(&xml, &non_local_uri).unwrap());
 
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
@@ -1308,7 +1302,8 @@ mod tests {
             deps_core::parser::DependencySource::Registry
         );
         assert_eq!(
-            before, after,
+            probes,
+            deps_core::fs_probe::ProbeCounts::default(),
             "a non-local doc_uri must skip the whole file:// probing block, never touching \
              fs_probe"
         );
@@ -1319,7 +1314,6 @@ mod tests {
     /// bracket-containing path segment.
     #[test]
     fn test_file_repository_probe_skips_version_range_syntax() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
@@ -1353,7 +1347,6 @@ mod tests {
     /// match in a later repository still classifies the dependency as `Path`.
     #[test]
     fn test_file_repository_probe_checks_all_repositories_in_order() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp_empty = tempfile::TempDir::new().unwrap();
         let tmp_hit = tempfile::TempDir::new().unwrap();
         write_fake_jar(tmp_hit.path(), "com.acme", "internal-lib", "1.0.0");
@@ -1396,7 +1389,6 @@ mod tests {
     /// `pom.xml` — the probe only ever overrides a dependency still classified `Registry`.
     #[test]
     fn test_file_repository_probe_does_not_clobber_system_path_classification() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
 
@@ -1434,7 +1426,6 @@ mod tests {
     /// still probes correctly once resolved.
     #[test]
     fn test_file_repository_probe_resolves_property_in_url() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(tmp.path(), "com.acme", "internal-lib", "1.0.0");
         let repo_url = Url::from_file_path(tmp.path()).unwrap();
@@ -1479,9 +1470,6 @@ mod tests {
     /// must never reach `fs_probe::metadata` at all, verified via a stat-count snapshot diff.
     #[test]
     fn test_file_repository_probe_rejects_unc_host_and_never_touches_filesystem() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
-        let before = deps_core::fs_probe::snapshot();
-
         let xml = r"<project>
   <repositories>
     <repository>
@@ -1497,9 +1485,8 @@ mod tests {
     </dependency>
   </dependencies>
 </project>";
-
-        let result = parse_pom_xml(xml, &test_uri()).unwrap();
-        let after = deps_core::fs_probe::snapshot();
+        let (result, probes) =
+            deps_core::fs_probe::measure(|| parse_pom_xml(xml, &test_uri()).unwrap());
 
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
@@ -1507,7 +1494,8 @@ mod tests {
             deps_core::parser::DependencySource::Registry
         );
         assert_eq!(
-            before, after,
+            probes,
+            deps_core::fs_probe::ProbeCounts::default(),
             "a host-bearing file:// repository URL must never reach fs_probe::metadata"
         );
     }
@@ -1517,7 +1505,6 @@ mod tests {
     /// the probe still finds a jar declared relative to it.
     #[test]
     fn test_file_repository_probe_resolves_project_basedir_property() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(
             &tmp.path().join("local-maven-repo"),
@@ -1585,7 +1572,6 @@ mod tests {
     /// with no matching jar stays `Registry` (the per-package probe, not a blanket rule).
     #[test]
     fn test_mixed_repositories_probes_only_file_scheme_entries() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let tmp = tempfile::TempDir::new().unwrap();
         write_fake_jar(tmp.path(), "com.acme", "internal-lib", "1.0.0");
         let repo_url = Url::from_file_path(tmp.path()).unwrap();

@@ -76,7 +76,12 @@ fn eligible_dependencies(parsed: &SwiftParseResult) -> Vec<(&SwiftDependency, Sc
         .dependencies
         .iter()
         .filter(|dependency| dependency.requirement_form == SwiftRequirementForm::Version)
-        .filter_map(|dependency| Some((dependency, ScmLookupUrl::parse(&dependency.url)?)))
+        .filter_map(|dependency| {
+            Some((
+                dependency,
+                ScmLookupUrl::parse(dependency.url.as_ref()?.expose_secret())?,
+            ))
+        })
         .collect()
 }
 
@@ -365,7 +370,11 @@ impl SwiftEcosystem {
             return rejected;
         }
 
-        let results = match self.registry.search(query, 20).await {
+        let results = match self
+            .registry
+            .search(query, deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
@@ -486,7 +495,7 @@ impl TypedEcosystem for SwiftEcosystem {
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<SwiftParseResult>> {
         Box::pin(async move {
             let mut result =
-                crate::parser::parse_package_swift_with_context(content, uri, &self.context)?;
+                crate::parser::parse_package_swift_with_context(content, uri, &self.context);
             let refused: Vec<String> = result
                 .resolved_registries
                 .iter()
@@ -664,7 +673,6 @@ mod tests {
 
     #[test]
     fn test_project_registries_json_is_watched_and_routing_affecting() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let ecosystem = SwiftEcosystem::new(Arc::new(deps_core::HttpCache::new()));
         let [config] = ecosystem.watched_configs() else {
             panic!("swift watches exactly the project registries.json");
@@ -704,7 +712,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_refused_at_the_client_cap_leaves_the_dependency_unresolved() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         use deps_core::net_policy::{RegistryAccessPolicy, WorkspaceRegistryAccess};
 
         let dir = tempfile::tempdir().unwrap();
@@ -750,7 +757,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_registers_the_registry_and_resolves_the_id_dependency() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         use deps_core::net_policy::{RegistryAccessPolicy, WorkspaceRegistryAccess};
 
         let mut server = mockito::Server::new_async().await;
@@ -838,7 +844,6 @@ mod tests {
 
     #[test]
     fn test_lockfile_provider_some() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         assert!(eco.lockfile_provider().is_some());
@@ -846,7 +851,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_valid() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/Package.swift");
@@ -858,7 +862,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_depends_on_matches_canonical_repository_of_swappable_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let eco = SwiftEcosystem::new(Arc::new(deps_core::HttpCache::new()));
         let uri = deps_core::test_util::test_uri("/test/Package.swift");
         let content = r#"
@@ -895,7 +898,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_empty() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/Package.swift");
@@ -909,7 +911,6 @@ mod tests {
     /// boundary, so no override.
     #[test]
     fn test_fallback_completion_prefix_default_none() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         assert!(
@@ -946,7 +947,6 @@ mod tests {
 
     #[test]
     fn test_completion_insert_text_with_repository() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         let meta = MockMetadata {
@@ -965,7 +965,6 @@ mod tests {
 
     #[test]
     fn test_completion_insert_text_empty_latest_omits_from_clause() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         let meta = MockMetadata {
@@ -981,7 +980,6 @@ mod tests {
 
     #[test]
     fn test_completion_insert_text_no_repository_falls_back_to_name() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         let meta = MockMetadata {
@@ -1000,7 +998,6 @@ mod tests {
 
     #[test]
     fn test_completion_insert_text_rejects_string_literal_breakout_repository() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = SwiftEcosystem::new(cache);
         let meta = MockMetadata {
@@ -1179,7 +1176,6 @@ mod tests {
         /// fast and offline.
         #[tokio::test]
         async fn test_complete_package_urls_rejects_credential_bearing_query() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let eco = SwiftEcosystem::new(cache);
             let query = "deploy:AUDITSENTINEL0000@git.internal.corp/team/x.git";
@@ -1244,7 +1240,6 @@ mod tests {
         #[tokio::test]
         async fn test_generate_completions_package_name_context_strips_github_prefix_before_dispatch()
          {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             // `let x = "https://github.com/a"` — name_range spans the quoted content
             // (excluding quotes), byte-for-byte (ASCII, so UTF-16 offsets equal byte offsets).
             let content = "let x = \"https://github.com/a\"";
@@ -1258,7 +1253,7 @@ mod tests {
                 version_req: None,
                 version_range: None,
                 version_literal: None,
-                url: "https://github.com/a".to_string(),
+                url: Some("https://github.com/a".into()),
                 source: deps_core::parser::DependencySource::Registry,
                 requirement_form: SwiftRequirementForm::Version,
                 origin: SwiftOrigin::Declared,
@@ -1297,8 +1292,7 @@ mod tests {
             let parse_result = crate::parser::parse_package_swift(
                 content,
                 &deps_core::test_util::test_uri("/test/Package.swift"),
-            )
-            .unwrap();
+            );
             let offset = content.find(needle).unwrap() + 1;
             let eco = SwiftEcosystem::new(Arc::new(deps_core::HttpCache::new()));
             eco.completions(
@@ -1333,8 +1327,7 @@ mod tests {
             let parsed = crate::parser::parse_package_swift(
                 content,
                 &deps_core::test_util::test_uri("/test/Package.swift"),
-            )
-            .unwrap();
+            );
             let at = |line: u32, character: u32| {
                 name_completion_targets_url(&parsed, Position::new(line, character))
             };
@@ -1372,7 +1365,6 @@ mod tests {
         /// still fall through to an untouched empty result.
         #[tokio::test]
         async fn test_generate_completions_none_context_returns_empty() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let uri = deps_core::test_util::test_uri("/test/Package.swift");
             let parse_result = crate::parser::SwiftParseResult {
                 dependencies: vec![],
@@ -1408,7 +1400,6 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires network access"]
         async fn test_generate_completions_version_context_dispatches_to_registry() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let name_range = deps_core::position::Range::new(
                 deps_core::position::Position::new(0, 9),
                 deps_core::position::Position::new(0, 40),
@@ -1426,7 +1417,7 @@ mod tests {
                     deps_core::position::Position::new(1, 5),
                 )),
                 version_literal: None,
-                url: "https://github.com/apple/swift-nio".to_string(),
+                url: Some("https://github.com/apple/swift-nio".into()),
                 source: deps_core::parser::DependencySource::Registry,
                 requirement_form: SwiftRequirementForm::Version,
                 origin: SwiftOrigin::Declared,
@@ -1505,10 +1496,9 @@ mod tests {
         /// range is unambiguously safe to complete into.
         #[tokio::test]
         async fn test_generate_completions_version_context_withheld_for_range_form() {
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let content = r#".package(url: "https://github.com/foo/bar", "1.0.0"..<"2.0.0")"#;
             let uri = deps_core::test_util::test_uri("/test/Package.swift");
-            let parse_result = crate::parser::parse_package_swift(content, &uri).unwrap();
+            let parse_result = crate::parser::parse_package_swift(content, &uri);
             let dep = &parse_result.dependencies[0];
             assert_eq!(
                 dep.version_literal, None,

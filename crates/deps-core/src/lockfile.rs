@@ -176,6 +176,30 @@ where
         .map_err(|e| DepsError::parse_error(format!("{file_type} at {}", path.display()), &e))?
 }
 
+/// [`read_and_parse_lockfile`] for a parser yielding [`ResolvedPackages`], logging the one
+/// "parsed lock file" event every provider shares.
+///
+/// # Errors
+///
+/// Same as [`read_and_parse_lockfile`].
+pub async fn read_and_parse_packages<F>(
+    path: &Path,
+    file_type: &str,
+    parse: F,
+) -> Result<ResolvedPackages>
+where
+    F: FnOnce(String) -> Result<ResolvedPackages> + Send + 'static,
+{
+    let packages = read_and_parse_lockfile(path, file_type, parse).await?;
+    tracing::info!(
+        file_type,
+        packages = packages.len(),
+        path = %path.display(),
+        "parsed lock file"
+    );
+    Ok(packages)
+}
+
 /// Resolves a manifest URI to an absolute local filesystem path, rejecting a non-`file:`
 /// scheme, a relative path, or a non-local host.
 ///
@@ -665,7 +689,6 @@ impl ResolvedPackage {
     ///     "1.0.195".to_string(),
     ///     ResolvedSource::Registry {
     ///         url: "https://github.com/rust-lang/crates.io-index".into(),
-    ///         checksum: "abc123".into(),
     ///     },
     /// );
     /// assert!(package.dependencies.is_empty());
@@ -716,32 +739,58 @@ impl ResolvedPackage {
     }
 }
 
+/// The commit or tag a lock file pins a git dependency to.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lockfile::GitRev;
+///
+/// assert_eq!(GitRev::new("abc123").unwrap().as_str(), "abc123");
+/// assert!(GitRev::new("").is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRev(String);
+
+impl GitRev {
+    /// Returns `None` for an empty string, so "no revision" has one representation.
+    #[must_use]
+    pub fn new(rev: impl Into<String>) -> Option<Self> {
+        let rev = rev.into();
+        (!rev.is_empty()).then_some(Self(rev))
+    }
+
+    /// The revision text as the lock file records it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Source of a resolved dependency.
 ///
 /// Indicates where the package was downloaded from or how it was resolved.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub enum ResolvedSource {
-    /// From a registry with optional checksum
+    /// From a registry
     Registry {
         /// Registry URL
         url: String,
-        /// Checksum/integrity hash
-        checksum: String,
     },
     /// From git with commit hash
     Git {
         /// Git repository URL
         url: String,
-        /// Commit SHA or tag
-        rev: String,
+        /// Commit SHA or tag; `None` when the lock file records none.
+        rev: Option<GitRev>,
     },
     /// From local file system
     Path {
         /// Relative or absolute path
         path: String,
     },
-    /// From a registry whose lock format records neither the registry URL nor a checksum
+    /// From a registry whose lock format records no registry URL
     /// (SwiftPM writes `location: ""` for an SE-0292 registry pin).
     RegistryPin,
 }
@@ -767,10 +816,9 @@ impl std::fmt::Debug for ResolvedSource {
     /// filesystem path (CWE-532, #1237).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Registry { url, checksum } => f
+            Self::Registry { url } => f
                 .debug_struct("Registry")
                 .field("url", &crate::net_policy::RedactedUrl::new(url))
-                .field("checksum", checksum)
                 .finish(),
             Self::Git { url, rev } => f
                 .debug_struct("Git")
@@ -803,7 +851,6 @@ impl std::fmt::Debug for ResolvedSource {
 ///         "1.0.195".into(),
 ///         ResolvedSource::Registry {
 ///             url: "https://github.com/rust-lang/crates.io-index".into(),
-///             checksum: "abc123".into(),
 ///         },
 ///     )
 ///     .with_dependencies(vec!["serde_derive".into()]),
@@ -1171,7 +1218,7 @@ impl ResolvedPackages {
     ///     resolved.insert(ResolvedPackage::new(
     ///         name.into(),
     ///         version.into(),
-    ///         ResolvedSource::Registry { url: String::new(), checksum: String::new() },
+    ///         ResolvedSource::Registry { url: String::new() },
     ///     ));
     /// }
     ///
@@ -1212,7 +1259,7 @@ impl ResolvedPackages {
     /// struct Identity;
     /// impl PackageNaming for Identity {}
     ///
-    /// let registry = || ResolvedSource::Registry { url: String::new(), checksum: String::new() };
+    /// let registry = || ResolvedSource::Registry { url: String::new() };
     /// let owned_by = |version: &str, importer: &str| {
     ///     ResolvedPackage::new("left-pad".into(), version.into(), registry()).with_placement(
     ///         EntryPlacement::Hoisted {
@@ -1708,10 +1755,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_lockfile_content_success() {
-        // Held per `fs_probe::snapshot_guard`'s doc: `read_lockfile_content` transitively
-        // touches fs_probe, and this test runs in the same binary as other modules' (e.g.
-        // `mtime_cache`'s) diffing tests.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::write(&lock_path, "version = 4").unwrap();
@@ -1731,9 +1774,6 @@ mod tests {
     /// content is otherwise perfectly valid `String` content for the success path to return.
     #[tokio::test]
     async fn test_read_lockfile_content_rejects_oversized_file() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         let file = std::fs::File::create(&lock_path).unwrap();
@@ -1757,9 +1797,6 @@ mod tests {
     /// own doc warns about (a FIFO would block the read indefinitely).
     #[tokio::test]
     async fn test_read_lockfile_content_rejects_non_regular_file() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::create_dir(&lock_path).unwrap();
@@ -1778,9 +1815,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_lockfile_content_missing_file_wraps_error() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
 
@@ -1804,9 +1838,6 @@ mod tests {
     /// with the panic message preserved in `source` (tokio's `JoinError: Display` carries it).
     #[tokio::test]
     async fn test_read_and_parse_lockfile_panic_in_parse_becomes_parse_error() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::write(&lock_path, "version = 4").unwrap();
@@ -1836,9 +1867,6 @@ mod tests {
     /// CPU-bound parsing no longer executes on the tokio worker driving the LSP request.
     #[tokio::test]
     async fn test_read_and_parse_lockfile_runs_parse_off_calling_thread() {
-        // See the comment in `test_read_lockfile_content_success` on why this guard is
-        // needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("Cargo.lock");
         std::fs::write(&lock_path, "version = 4").unwrap();
@@ -1875,7 +1903,6 @@ mod tests {
             version: "1.0.195".into(),
             source: ResolvedSource::Registry {
                 url: "https://github.com/rust-lang/crates.io-index".into(),
-                checksum: "abc123".into(),
             },
             dependencies: vec!["serde_derive".into()],
             placement: EntryPlacement::default(),
@@ -1908,10 +1935,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "old".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1920,10 +1944,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.195".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "new".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1943,10 +1964,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.195".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "a".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1955,10 +1973,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "0.9.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "b".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -1967,10 +1982,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "2.0.0-beta.1".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "c".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2040,10 +2052,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "a".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2052,10 +2061,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "tokio".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "b".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2076,10 +2082,7 @@ mod tests {
         packages.insert(ResolvedPackage {
             name: "serde".into(),
             version: "1.0.0".into(),
-            source: ResolvedSource::Registry {
-                url: "test".into(),
-                checksum: "a".into(),
-            },
+            source: ResolvedSource::Registry { url: "test".into() },
             dependencies: vec![],
             placement: EntryPlacement::default(),
             lock_scope: LockScope::default(),
@@ -2136,9 +2139,6 @@ mod tests {
     /// entry before inserting a new key, never grow past its configured bound.
     #[tokio::test]
     async fn test_get_or_parse_evicts_oldest_entry_at_capacity() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_a = temp_dir.path().join("a.lock");
         let lock_b = temp_dir.path().join("b.lock");
@@ -2193,9 +2193,6 @@ mod tests {
     /// eviction — the cache-hit path returns before `entries.insert` is ever reached.
     #[tokio::test]
     async fn test_get_or_parse_cache_hit_at_capacity_does_not_evict() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_a = temp_dir.path().join("a.lock");
         let lock_b = temp_dir.path().join("b.lock");
@@ -2217,10 +2214,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_same_directory() {
-        // Held per `fs_probe::snapshot_guard`'s doc: `locate_lockfile_for_manifest`
-        // transitively touches fs_probe (via `fs_probe::is_file`), and this test runs in the
-        // same binary as other modules' (e.g. `mtime_cache`'s) diffing tests.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2237,9 +2230,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_workspace_root() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let workspace_lock = temp_dir.path().join("Cargo.lock");
         let member_dir = temp_dir.path().join("crates").join("member");
@@ -2262,9 +2252,6 @@ mod tests {
     /// on it (Cargo, npm, Bundler, etc.).
     #[test]
     fn test_locate_lockfile_for_manifest_with_max_depth_zero_ignores_ancestors() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let workspace_lock = temp_dir.path().join("Cargo.lock");
         let member_dir = temp_dir.path().join("crates").join("member");
@@ -2302,9 +2289,6 @@ mod tests {
     /// regular file, unlike the plain `Path::exists()` this locator used before the fix.
     #[test]
     fn test_locate_lockfile_for_manifest_skips_non_regular_file() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2327,9 +2311,6 @@ mod tests {
     /// resolved against the real filesystem.
     #[test]
     fn test_locate_lockfile_for_manifest_rejects_non_file_uri() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         // A real manifest + lockfile pair on disk: without the scheme guard, the unguarded
         // `to_file_path` would still find this lockfile since the path component is real —
         // unlike a nonexistent-directory URI, which would return `None` for an unrelated
@@ -2377,9 +2358,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_locate_lockfile_for_manifest_rejects_remote_host_file_uri() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2408,9 +2386,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_locate_lockfile_for_manifest_accepts_localhost_file_uri() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         let lock_path = temp_dir.path().join("Cargo.lock");
@@ -2426,9 +2401,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_not_found() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("Cargo.toml");
         std::fs::write(&manifest_path, "[package]\nname = \"test\"").unwrap();
@@ -2441,9 +2413,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_multiple_names() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("pyproject.toml");
         let uv_lock = temp_dir.path().join("uv.lock");
@@ -2510,9 +2479,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_or_parse_cache_hit_does_not_reparse() {
-        // Held per `fs_probe::snapshot_guard`'s doc: the stub provider's `parse_lockfile`
-        // calls `read_lockfile_content`, which transitively touches fs_probe.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2538,9 +2504,6 @@ mod tests {
     /// propagates the failure via `?`.
     #[tokio::test]
     async fn test_get_or_parse_missing_file_returns_error() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("does-not-exist.lock");
 
@@ -2567,9 +2530,6 @@ mod tests {
     /// resurrecting the old cached packages.
     #[tokio::test]
     async fn test_get_or_parse_cached_entry_with_deleted_file_returns_error() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2593,9 +2553,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_or_parse_reparses_when_mtime_advances() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2631,7 +2588,6 @@ mod tests {
     /// older tree) has changed: the stamp is compared for equality, not ordering (#2296).
     #[tokio::test]
     async fn test_get_or_parse_reparses_when_mtime_moves_backward() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2658,7 +2614,6 @@ mod tests {
     /// length is still a change.
     #[tokio::test]
     async fn test_get_or_parse_reparses_when_length_changes_under_a_pinned_mtime() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2785,9 +2740,6 @@ mod tests {
     /// describes. This test would have failed on that code.
     #[tokio::test]
     async fn test_get_or_parse_detects_rewrite_during_parse() {
-        // See the comment in `test_get_or_parse_cache_hit_does_not_reparse` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard_async().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let lock_path = temp_dir.path().join("test.lock");
         std::fs::write(&lock_path, "1.0.0").unwrap();
@@ -2810,9 +2762,6 @@ mod tests {
 
     #[test]
     fn test_locate_lockfile_for_manifest_first_match_wins() {
-        // See the comment in `test_locate_lockfile_for_manifest_same_directory` on why this
-        // guard is needed here.
-        let _guard = fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let manifest_path = temp_dir.path().join("pyproject.toml");
         let poetry_lock = temp_dir.path().join("poetry.lock");
@@ -2838,7 +2787,7 @@ mod tests {
             version: "1.0.0".to_string(),
             source: ResolvedSource::Git {
                 url: crate::conformance::CREDENTIAL_PROBE_URL.to_string(),
-                rev: "deadbeef".to_string(),
+                rev: GitRev::new("deadbeef"),
             },
             dependencies: vec![crate::conformance::CREDENTIAL_PROBE_KEY.to_string()],
             placement: EntryPlacement::default(),
@@ -2851,7 +2800,6 @@ mod tests {
         1,
         ResolvedSource::Registry {
             url: crate::conformance::CREDENTIAL_PROBE_URL.to_string(),
-            checksum: "abc123".to_string(),
         },
     );
 
@@ -2949,10 +2897,7 @@ mod tests {
         ResolvedPackage::new(
             name.to_string(),
             version.to_string(),
-            ResolvedSource::Registry {
-                url: String::new(),
-                checksum: String::new(),
-            },
+            ResolvedSource::Registry { url: String::new() },
         )
     }
 
@@ -2976,7 +2921,7 @@ mod tests {
             "1.0.0".into(),
             ResolvedSource::Git {
                 url: "https://example.invalid/forked".into(),
-                rev: "abc".into(),
+                rev: GitRev::new("abc"),
             },
         ));
         packages.insert(registry_pkg("mixed", "1.0.0"));
@@ -3395,7 +3340,6 @@ mod tests {
 
     #[tokio::test]
     async fn companion_appearing_invalidates_the_cached_entry() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let (_dir, located, companion, provider) = companion_fixture().await;
         let cache = LockFileCache::new();
 
@@ -3412,7 +3356,6 @@ mod tests {
 
     #[tokio::test]
     async fn companion_rewrite_and_removal_invalidate_the_cached_entry() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let (_dir, located, companion, provider) = companion_fixture().await;
         std::fs::write(&companion, "x").unwrap();
         let cache = LockFileCache::new();
@@ -3430,7 +3373,6 @@ mod tests {
 
     #[tokio::test]
     async fn invalidating_a_companion_drops_the_entry_it_belongs_to() {
-        let _guard = fs_probe::snapshot_guard_async().await;
         let (_dir, located, companion, provider) = companion_fixture().await;
         let cache = LockFileCache::new();
 

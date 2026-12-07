@@ -11,7 +11,6 @@ use crate::scm::{
     decide_from_memo,
 };
 use crate::types::SwiftDependency;
-use deps_core::Result;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::parser::DependencySource;
 use deps_core::position::Range;
@@ -260,15 +259,17 @@ impl SwiftDependency {
         if self.origin == SwiftOrigin::Declared {
             return;
         }
-        match url_to_identity(&self.url) {
+        // Only a `url:` declaration can have been swizzled.
+        let Some(url) = &self.url else { return };
+        match url_to_identity(url.expose_secret()) {
             Some(identity) => {
                 self.name = identity.into();
                 self.source = DependencySource::Registry;
             }
             None => {
-                self.name = self.url.clone().into();
+                self.name = url.expose_secret().into();
                 self.source = DependencySource::Git {
-                    url: self.url.clone(),
+                    url: url.expose_secret().to_string(),
                     rev: None,
                 };
             }
@@ -446,11 +447,6 @@ fn bounded_req(lower: &str, upper: Option<String>) -> String {
 /// `id:` dependency stays an unresolved `CustomRegistry`; see
 /// [`parse_package_swift_with_context`].
 ///
-/// # Errors
-///
-/// Infallible by construction: unrecognized lines are skipped rather than erroring.
-/// Returns [`Result`] only to match the shared parser signature every ecosystem implements.
-///
 /// # Examples
 ///
 /// ```
@@ -458,18 +454,15 @@ fn bounded_req(lower: &str, upper: Option<String>) -> String {
 ///
 /// let uri = url::Url::parse("file:///proj/Package.swift").unwrap();
 /// let manifest = r#".package(url: "https://github.com/apple/swift-nio", from: "2.0.0")"#;
-/// assert_eq!(parse_package_swift(manifest, &uri).unwrap().dependencies.len(), 1);
+/// assert_eq!(parse_package_swift(manifest, &uri).dependencies.len(), 1);
 /// ```
-pub fn parse_package_swift(content: &str, uri: &Url) -> Result<SwiftParseResult> {
+#[must_use]
+pub fn parse_package_swift(content: &str, uri: &Url) -> SwiftParseResult {
     parse_with_resolver(content, uri, IdResolver::unconfigured())
 }
 
 /// Like [`parse_package_swift`], but resolves `id:` dependencies against the project and user
 /// `registries.json` tiers described by `context`.
-///
-/// # Errors
-///
-/// Same as [`parse_package_swift`].
 ///
 /// # Examples
 ///
@@ -479,16 +472,16 @@ pub fn parse_package_swift(content: &str, uri: &Url) -> Result<SwiftParseResult>
 /// // No `registries.json` applies to a URI without a file path, so the `id:` stays unresolved.
 /// let uri = url::Url::parse("untitled:Package.swift").unwrap();
 /// let manifest = r#".package(id: "Acme.Net", from: "1.0.0")"#;
-/// let parsed = parse_package_swift_with_context(manifest, &uri, &SwiftParseContext::default())
-///     .unwrap();
+/// let parsed = parse_package_swift_with_context(manifest, &uri, &SwiftParseContext::default());
 /// assert_eq!(parsed.dependencies.len(), 1);
 /// assert!(parsed.resolved_registries.is_empty());
 /// ```
+#[must_use]
 pub fn parse_package_swift_with_context(
     content: &str,
     uri: &Url,
     context: &SwiftParseContext,
-) -> Result<SwiftParseResult> {
+) -> SwiftParseResult {
     parse_with_resolver(content, uri, IdResolver::configured(context, uri))
 }
 
@@ -508,10 +501,13 @@ struct RequiredGroup<'a> {
     clippy::unwrap_used,
     reason = "the regex groups read here are mandatory, so always `Some`"
 )]
-#[allow(clippy::string_slice)]
 fn required<'a>(group: Option<regex::Match<'_>>, content: &'a str) -> RequiredGroup<'a> {
     let range = group.unwrap().range();
     RequiredGroup {
+        #[expect(
+            clippy::string_slice,
+            reason = "regex match offsets are char boundaries"
+        )]
         text: &content[range.clone()],
         span: range,
     }
@@ -679,7 +675,7 @@ impl ScanState<'_> {
                 version_req: Some(pin.version_req.into()),
                 version_range: Some(self.range(&pin.span)),
                 version_literal: pin.literal,
-                url: location.url().to_string(),
+                url: location.url().map(Into::into),
                 source,
                 requirement_form: SwiftRequirementForm::Version,
                 origin,
@@ -712,7 +708,7 @@ impl ScanState<'_> {
                 version_req: None,
                 version_range: None,
                 version_literal: None,
-                url: url.text.to_string(),
+                url: Some(url.text.into()),
                 source: DependencySource::Git {
                     url: url.text.to_string(),
                     rev: Some(git_ref.text.to_string()),
@@ -747,7 +743,7 @@ impl ScanState<'_> {
                 version_req: None,
                 version_range: None,
                 version_literal: None,
-                url: String::new(),
+                url: None,
                 source: DependencySource::Path {
                     path: path.text.to_string(),
                 },
@@ -759,11 +755,7 @@ impl ScanState<'_> {
     }
 }
 
-fn parse_with_resolver(
-    content: &str,
-    uri: &Url,
-    resolver: IdResolver<'_>,
-) -> Result<SwiftParseResult> {
+fn parse_with_resolver(content: &str, uri: &Url, resolver: IdResolver<'_>) -> SwiftParseResult {
     // Offsets taken on `stripped` map straight back to `content`: stripping only replaces with
     // spaces (same byte length).
     let stripped = strip_comments(content);
@@ -823,7 +815,7 @@ fn parse_with_resolver(
     // 9. .package(path: "...")
     state.scan_path(RE_PATH.captures_iter(&stripped));
 
-    Ok(SwiftParseResult {
+    SwiftParseResult {
         dependencies: state.dependencies,
         uri: uri.clone(),
         dependency_truncation: state.budget.truncation(),
@@ -831,7 +823,7 @@ fn parse_with_resolver(
         blocked_registries: state.resolver.blocked,
         rejected_registries: state.resolver.rejected,
         invalid_declarations: state.invalid_declarations,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -887,7 +879,7 @@ let package = Package(
     ]
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name(), "apple/swift-nio");
@@ -903,7 +895,7 @@ let package = Package(
         let content = r#"
 .package(url: "https://github.com/apple/swift-log", .upToNextMajor(from: "1.5.0"))
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name(), "apple/swift-log");
@@ -918,7 +910,7 @@ let package = Package(
         let content = r#"
 .package(url: "https://github.com/apple/swift-metrics", .upToNextMinor(from: "2.3.0"))
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(
@@ -935,7 +927,7 @@ let package = Package(
 .package(url: "https://github.com/apple/swift-metrics", .upToNextMajor(from: "18446744073709551615.0.0")),
 .package(url: "https://github.com/apple/swift-crypto", from: "3.0.0")
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         let reqs: Vec<_> = result
             .dependencies
             .iter()
@@ -950,7 +942,7 @@ let package = Package(
     #[test]
     fn test_parse_exact() {
         let content = r#".package(url: "https://github.com/apple/swift-crypto", .exact("3.0.0"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0]
@@ -963,7 +955,7 @@ let package = Package(
     #[test]
     fn test_parse_exact_labelled() {
         let content = r#".package(url: "https://github.com/apple/swift-crypto", exact: "3.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(
@@ -979,7 +971,7 @@ let package = Package(
     #[test]
     fn test_parse_range_half_open() {
         let content = r#".package(url: "https://github.com/foo/bar", "1.0.0"..<"2.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0]
@@ -992,7 +984,7 @@ let package = Package(
     #[test]
     fn test_parse_range_closed() {
         let content = r#".package(url: "https://github.com/baz/qux", "1.0.0"..."1.9.9")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0]
@@ -1005,7 +997,7 @@ let package = Package(
     #[test]
     fn test_parse_branch() {
         let content = r#".package(url: "https://github.com/dev/tool", .branch("main"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.version_requirement(), None);
@@ -1015,7 +1007,7 @@ let package = Package(
     #[test]
     fn test_parse_revision() {
         let content = r#".package(url: "https://github.com/dev/debug", .revision("abc123"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_matches!(
             result.dependencies[0].source(),
@@ -1026,7 +1018,7 @@ let package = Package(
     #[test]
     fn test_parse_path() {
         let content = r#".package(path: "../LocalPackage")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_matches!(
             result.dependencies[0].source(),
@@ -1041,7 +1033,7 @@ let package = Package(
 // .package(url: "https://github.com/old/dep", from: "1.0.0")
 .package(url: "https://github.com/real/dep", from: "3.0.0")
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "real/dep");
     }
@@ -1052,7 +1044,7 @@ let package = Package(
 /* .package(url: "https://github.com/removed/dep", from: "2.0.0") */
 .package(url: "https://github.com/real/dep", from: "3.0.0")
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "real/dep");
     }
@@ -1065,7 +1057,7 @@ let package = Package(
     from: "2.40.0"
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "apple/swift-nio");
     }
@@ -1076,13 +1068,13 @@ let package = Package(
 .package(url: "https://github.com/apple/swift-nio.git", from: "2.40.0"),
 .package(url: "https://github.com/vapor/vapor", from: "4.89.0"),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
     }
 
     #[test]
     fn test_empty_content() {
-        let result = parse_package_swift("", &test_uri()).unwrap();
+        let result = parse_package_swift("", &test_uri());
         assert!(result.dependencies.is_empty());
     }
 
@@ -1129,10 +1121,9 @@ let package = Package(
 
         #[test]
         fn test_id_dependency_resolves_to_the_configured_registry() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(&registries("https://swift.acme.dev/api"));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx).unwrap();
+            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
 
             assert_eq!(result.dependencies.len(), 1);
             assert_eq!(
@@ -1142,7 +1133,7 @@ let package = Package(
                     mirrors_public_registry: false,
                 }
             );
-            assert_eq!(result.dependencies[0].url, "");
+            assert!(result.dependencies[0].url.is_none());
             assert_eq!(result.resolved_registries.len(), 1);
             assert!(result.blocked_registries.is_empty());
             assert!(result.rejected_registries.is_empty());
@@ -1150,12 +1141,11 @@ let package = Package(
 
         #[test]
         fn test_id_dependency_without_a_matching_entry_keeps_the_canonical_scope() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(
                 r#"{"registries": {"other": {"url": "https://other.dev"}}, "version": 1}"#,
             );
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx).unwrap();
+            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
             assert_eq!(
                 result.dependencies[0].source,
                 DependencySource::CustomRegistry { url: "acme".into() }
@@ -1165,10 +1155,9 @@ let package = Package(
 
         #[test]
         fn test_blocked_registry_is_reported_at_the_id_literal() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(&registries("https://10.0.0.5"));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx).unwrap();
+            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
 
             assert_eq!(result.blocked_registries.len(), 1);
             assert_eq!(result.blocked_registries[0].declaration_key, "[default]");
@@ -1189,12 +1178,11 @@ let package = Package(
 
         #[test]
         fn test_rejected_registry_is_reported_and_its_userinfo_redacted() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries(&registries(
                 "https://user:hunter2@swift.acme.dev",
             ));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx).unwrap();
+            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
 
             assert_eq!(result.rejected_registries.len(), 1);
             assert!(result.blocked_registries.is_empty());
@@ -1207,10 +1195,9 @@ let package = Package(
 
         #[test]
         fn test_unusable_tier_leaves_every_id_unresolved() {
-            let _guard = deps_core::fs_probe::snapshot_guard();
             let ws = Workspace::with_project_registries("not json");
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx).unwrap();
+            let result = parse_package_swift_with_context(MANIFEST, &ws.uri(), &ctx);
             assert_matches!(
                 result.dependencies[0].source,
                 DependencySource::CustomRegistry { .. }
@@ -1222,20 +1209,17 @@ let package = Package(
         fn test_manifest_without_id_dependencies_does_no_registry_file_io() {
             let ws = Workspace::with_project_registries(&registries("https://swift.acme.dev"));
             let ctx = ws.context(WorkspaceRegistryAccess::PublicOnly);
-            let _guard = deps_core::fs_probe::snapshot_guard();
-            let (stats_before, reads_before) = deps_core::fs_probe::snapshot();
             let manifest = r#".package(url: "https://github.com/apple/swift-nio", from: "2.0.0")"#;
-            let result = parse_package_swift_with_context(manifest, &ws.uri(), &ctx).unwrap();
+            let (result, probes) = deps_core::fs_probe::measure(|| {
+                parse_package_swift_with_context(manifest, &ws.uri(), &ctx)
+            });
             assert_eq!(result.dependencies.len(), 1);
-            assert_eq!(
-                deps_core::fs_probe::snapshot(),
-                (stats_before, reads_before)
-            );
+            assert_eq!(probes, deps_core::fs_probe::ProbeCounts::default());
         }
 
         #[test]
         fn test_unconfigured_parse_never_resolves_an_id() {
-            let result = parse_package_swift(MANIFEST, &test_uri()).unwrap();
+            let result = parse_package_swift(MANIFEST, &test_uri());
             assert_eq!(
                 result.dependencies[0].source,
                 DependencySource::CustomRegistry { url: "acme".into() }
@@ -1342,7 +1326,7 @@ let package = Package(
     #[test]
     fn test_comment_inside_string_not_stripped() {
         let content = r#".package(url: "https://github.com/foo/bar", from: "1.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         // The URL's "://" should not confuse the comment stripper.
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "foo/bar");
@@ -1353,7 +1337,7 @@ let package = Package(
         // Package.swift doesn't typically use escapes in URLs, but the stripper must
         // handle them without panicking.
         let content = "let s = \"hello \\\"world\\\"\"\n.package(url: \"https://github.com/a/b\", from: \"1.0.0\")";
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "a/b");
     }
@@ -1361,7 +1345,7 @@ let package = Package(
     #[test]
     fn test_block_comment_multiline_stripped() {
         let content = "/*\n.package(url: \"https://github.com/removed/pkg\", from: \"1.0.0\")\n*/\n.package(url: \"https://github.com/real/pkg\", from: \"2.0.0\")";
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "real/pkg");
     }
@@ -1381,7 +1365,7 @@ let package = Package(
     #[test]
     fn test_parse_from_non_identity_url_falls_back_to_git_source() {
         let content = r#".package(url: "https://example.com/onlyone", from: "1.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://example.com/onlyone");
         assert_eq!(
@@ -1395,7 +1379,7 @@ let package = Package(
     #[test]
     fn test_parse_exact_non_identity_url_falls_back_to_git_source() {
         let content = r#".package(url: "https://example.com/onlyone", .exact("2.0.0"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://example.com/onlyone");
     }
@@ -1403,7 +1387,7 @@ let package = Package(
     #[test]
     fn test_parse_range_half_open_non_identity_falls_back_to_git_source() {
         let content = r#".package(url: "https://example.com/onlyone", "1.0.0"..<"2.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://example.com/onlyone");
     }
@@ -1411,7 +1395,7 @@ let package = Package(
     #[test]
     fn test_parse_range_closed_non_identity_falls_back_to_git_source() {
         let content = r#".package(url: "https://example.com/onlyone", "1.0.0"..."2.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://example.com/onlyone");
     }
@@ -1420,7 +1404,7 @@ let package = Package(
     fn test_parse_up_to_next_major_non_identity_falls_back_to_git_source() {
         let content =
             r#".package(url: "https://example.com/onlyone", .upToNextMajor(from: "1.0.0"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://example.com/onlyone");
     }
@@ -1429,7 +1413,7 @@ let package = Package(
     fn test_parse_up_to_next_minor_non_identity_falls_back_to_git_source() {
         let content =
             r#".package(url: "https://example.com/onlyone", .upToNextMinor(from: "1.0.0"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://example.com/onlyone");
     }
@@ -1441,7 +1425,7 @@ let package = Package(
     #[test]
     fn test_parse_from_non_github_host_falls_back_to_git_source() {
         let content = r#".package(url: "https://gitlab.com/myorg/myrepo", from: "1.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_git_fallback(&result.dependencies[0], "https://gitlab.com/myorg/myrepo");
         assert_eq!(
@@ -1457,7 +1441,7 @@ let package = Package(
     #[test]
     fn test_parse_branch_non_identity_url_uses_raw() {
         let content = r#".package(url: "https://example.com/onlyone", .branch("main"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "https://example.com/onlyone");
     }
@@ -1465,7 +1449,7 @@ let package = Package(
     #[test]
     fn test_parse_revision_non_identity_url_uses_raw() {
         let content = r#".package(url: "https://example.com/onlyone", .revision("abc123"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "https://example.com/onlyone");
     }
@@ -1477,7 +1461,7 @@ let package = Package(
     #[test]
     fn test_parse_branch_non_github_host_uses_raw_url() {
         let content = r#".package(url: "https://gitlab.com/myorg/myrepo", .branch("main"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name(),
@@ -1490,7 +1474,7 @@ let package = Package(
     #[test]
     fn test_parse_path_nested() {
         let content = r#".package(path: "../Packages/MyLib")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "MyLib");
     }
@@ -1498,7 +1482,7 @@ let package = Package(
     #[test]
     fn test_parse_path_absolute() {
         let content = r#".package(path: "/Users/dev/my-package")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "my-package");
     }
@@ -1513,7 +1497,7 @@ let package = Package(
     .upToNextMajor(from: "1.5.0")
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0]
@@ -1531,7 +1515,7 @@ let package = Package(
     .exact("3.0.0")
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0]
@@ -1544,7 +1528,7 @@ let package = Package(
     #[test]
     fn test_multiline_exact_labelled() {
         let content = "\n.package(\n    url: \"https://github.com/apple/swift-crypto\",\n    exact : \"3.0.0\"\n)\n";
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(
@@ -1564,7 +1548,7 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-nio", exact: "2.1.0"),
     .package(url: "https://github.com/apple/swift-log", exact: "1.5.4"),
 ]"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 3);
         for (dep, (line, ver)) in
             result
@@ -1591,21 +1575,21 @@ let package = Package(
     #[test]
     fn test_version_range_present_for_registry_deps() {
         let content = r#".package(url: "https://github.com/foo/bar", from: "1.0.0")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert!(result.dependencies[0].version_range().is_some());
     }
 
     #[test]
     fn test_version_range_absent_for_branch_deps() {
         let content = r#".package(url: "https://github.com/foo/bar", .branch("main"))"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert!(result.dependencies[0].version_range().is_none());
     }
 
     #[test]
     fn test_version_range_absent_for_path_deps() {
         let content = r#".package(path: "../MyLib")"#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert!(result.dependencies[0].version_range().is_none());
     }
 
@@ -1615,7 +1599,7 @@ let package = Package(
     /// `deps_core::lsp_helpers`'s private `slice_for_range`, reimplemented here since
     /// that helper isn't public. Every fixture below is single-line ASCII, so character
     /// offsets equal byte offsets.
-    #[allow(clippy::string_slice)] // single-line ASCII fixture
+    #[expect(clippy::string_slice, reason = "single-line ASCII fixture")]
     fn slice(content: &str, range: Range) -> &str {
         assert_eq!(
             range.start.line, range.end.line,
@@ -1656,7 +1640,7 @@ let package = Package(
         ];
 
         for (content, expected_literal) in cases {
-            let result = parse_package_swift(content, &test_uri()).unwrap();
+            let result = parse_package_swift(content, &test_uri());
             assert_eq!(result.dependencies.len(), 1, "fixture: {content}");
             let dep = &result.dependencies[0];
 
@@ -1697,7 +1681,7 @@ let package = Package(
             r#".package(url: "https://github.com/foo/bar", "1.0.0"..<"2.0.0")"#,
             r#".package(url: "https://github.com/baz/qux", "1.0.0"..."1.9.9")"#,
         ] {
-            let result = parse_package_swift(content, &test_uri()).unwrap();
+            let result = parse_package_swift(content, &test_uri());
             let dep = &result.dependencies[0];
             assert_eq!(dep.version_literal(), None, "{content}");
             // Still a registry dep with a version_range to (safely) decline to edit.
@@ -1713,7 +1697,7 @@ let package = Package(
             r#".package(url: "https://github.com/dev/debug", .revision("abc123"))"#,
             r#".package(path: "../MyLib")"#,
         ] {
-            let result = parse_package_swift(content, &test_uri()).unwrap();
+            let result = parse_package_swift(content, &test_uri());
             assert_eq!(result.dependencies[0].version_literal(), None, "{content}");
         }
     }
@@ -1722,9 +1706,7 @@ let package = Package(
 
     fn parse_one(requirement: &str) -> SwiftDependency {
         let content = format!(".package(url: \"{GH}\", {requirement})");
-        let mut deps = parse_package_swift(&content, &test_uri())
-            .unwrap()
-            .dependencies;
+        let mut deps = parse_package_swift(&content, &test_uri()).dependencies;
         assert_eq!(deps.len(), 1, "no dependency parsed from: {content}");
         deps.remove(0)
     }
@@ -1766,7 +1748,7 @@ let package = Package(
 
     #[test]
     fn test_trailing_comma_path() {
-        let result = parse_package_swift(r#".package(path: "../Local",)"#, &test_uri()).unwrap();
+        let result = parse_package_swift(r#".package(path: "../Local",)"#, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "Local");
     }
@@ -1774,7 +1756,7 @@ let package = Package(
     #[test]
     fn test_trailing_comma_multiline_positions() {
         let content = "let p = [\n    .package(\n        url: \"https://github.com/apple/swift-nio.git\",\n        exact: \"2.40.0\",\n    ),\n]";
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         let vr = dep.version_range.unwrap();
@@ -1819,11 +1801,11 @@ let package = Package(
     #[test]
     fn test_legacy_name_label_before_url() {
         let content = format!(r#".package(name: "NIO", url: "{GH}", from: "2.40.0")"#);
-        let result = parse_package_swift(&content, &test_uri()).unwrap();
+        let result = parse_package_swift(&content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name(), "apple/swift-nio");
-        assert_eq!(dep.url, GH);
+        assert_eq!(dep.url, Some(GH.into()));
         assert_eq!(
             dep.name_range.start.character as usize,
             content.find(GH).unwrap()
@@ -1833,7 +1815,7 @@ let package = Package(
     #[test]
     fn test_legacy_name_label_before_url_with_trailing_comma() {
         let content = format!(r#".package(name: "x", url: "{GH}", branch: "dev",)"#);
-        let result = parse_package_swift(&content, &test_uri()).unwrap();
+        let result = parse_package_swift(&content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_matches!(
             result.dependencies[0].source(),
@@ -1843,8 +1825,7 @@ let package = Package(
 
     #[test]
     fn test_legacy_name_label_path() {
-        let result =
-            parse_package_swift(r#".package(name: "L", path: "../Local")"#, &test_uri()).unwrap();
+        let result = parse_package_swift(r#".package(name: "L", path: "../Local")"#, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name(), "Local");
     }
@@ -1857,7 +1838,7 @@ let package = Package(
 .package(url: "https://github.com/c/three", revision: "deadbeef"),
 .package(url: "https://github.com/d/four", from: "1.2.3",),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         let deps = &result.dependencies;
         assert_eq!(deps.len(), 4);
         let names: Vec<&str> = deps.iter().map(|d| Dependency::name(d).as_str()).collect();
@@ -1892,7 +1873,7 @@ let package = Package(
             ".package(url: \"https://github.com/a/b\", from: \"1.0.0\", // c\n)",
             ".package(url: \"https://github.com/a/b\",\r\n    from: \"1.0.0\", // c\r\n)",
         ] {
-            let result = parse_package_swift(content, &test_uri()).unwrap();
+            let result = parse_package_swift(content, &test_uri());
             assert_eq!(result.dependencies.len(), 1, "{content:?}");
             assert_eq!(
                 result.dependencies[0].version_literal.as_deref(),
@@ -1918,7 +1899,7 @@ let package = Package(
     ]
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         let names: Vec<&str> = result
             .dependencies
             .iter()
@@ -1957,7 +1938,7 @@ let package = Package(
     ]
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
         let nio = &result.dependencies[0];
         assert_eq!(nio.name.as_str(), "apple/swift-nio");
@@ -1985,7 +1966,7 @@ let package = Package(
     ]
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
         assert_matches!(&dep(&result, "Local").source, DependencySource::Path { path } if path == "../Local");
         assert_matches!(&dep(&result, "Other").source, DependencySource::Path { path } if path == "../Other");
@@ -1999,7 +1980,7 @@ let package = Package(
         .package(url: "https://github.com/a/exact", exact: "4.0.0", traits: ["X"]),
         .package(url: "https://github.com/a/half", "1.0.0"..<"2.0.0", traits: ["X"]),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 4);
         let lines: Vec<&str> = content.lines().collect();
         for (name, literal) in [
@@ -2029,7 +2010,7 @@ let package = Package(
         ),
         .package(url: "https://github.com/a/two", from: "2.0.0"),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
         assert_eq!(
             dep(&result, "a/one").version_literal.as_deref(),
@@ -2046,7 +2027,7 @@ let package = Package(
         .package(url: "https://github.com/a/set", from: "4.0.0", traits: Set(["A"])),
         .package(path: "../Local", traits: myTraits),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 5);
         for (name, ver) in [
             ("a/deep", "1.0.0"),
@@ -2073,7 +2054,7 @@ let package = Package(
     ]
 )
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 3);
         let lines: Vec<&str> = content.lines().collect();
         for (name, literal) in [("a/one", "1.0.0"), ("a/two", "2.0.0"), ("a/three", "3.0.0")] {
@@ -2090,21 +2071,9 @@ let package = Package(
     #[test]
     fn test_unclosed_traits_as_last_entry_and_at_eof() {
         let last = "        .package(url: \"https://github.com/a/one\", from: \"1.0.0\", traits: [\n    ]\n)\n";
-        assert_eq!(
-            parse_package_swift(last, &test_uri())
-                .unwrap()
-                .dependencies
-                .len(),
-            1
-        );
+        assert_eq!(parse_package_swift(last, &test_uri()).dependencies.len(), 1);
         let eof = ".package(url: \"https://github.com/a/one\", from: \"1.0.0\", traits:";
-        assert_eq!(
-            parse_package_swift(eof, &test_uri())
-                .unwrap()
-                .dependencies
-                .len(),
-            1
-        );
+        assert_eq!(parse_package_swift(eof, &test_uri()).dependencies.len(), 1);
     }
 
     #[test]
@@ -2119,7 +2088,7 @@ let package = Package(
         ),
         .package(url: "https://github.com/a/two", from: "2.0.0"),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
         assert_eq!(
             dep(&result, "a/one").version_literal.as_deref(),
@@ -2145,7 +2114,7 @@ let package = Package(
             traits: [.defaults]
         ),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 6);
         let lines: Vec<&str> = content.lines().collect();
         for d in &result.dependencies {
@@ -2153,7 +2122,7 @@ let package = Package(
                 d.source,
                 DependencySource::CustomRegistry { url: "mona".into() }
             );
-            assert!(d.url.is_empty());
+            assert!(d.url.is_none());
         }
         assert_eq!(
             dep(&result, "mona.minor")
@@ -2199,7 +2168,7 @@ let package = Package(
             r#".package(name: "N", id: "mona.x", from: "1.0.0")"#,
             r#".package(name: "N", id: "mona.x", from: "1.0.0", traits: ["X"])"#,
         ] {
-            let result = parse_package_swift(id_call, &test_uri()).unwrap();
+            let result = parse_package_swift(id_call, &test_uri());
             assert!(result.dependencies.is_empty(), "{id_call}");
         }
     }
@@ -2211,7 +2180,7 @@ let package = Package(
         .package(id: "mona.x", from: "1.0.0"),
         .package(id: "Mona.X", from: "1.0.0"),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 2);
     }
 
@@ -2221,7 +2190,7 @@ let package = Package(
         .package(id: "bad", from: "1.0.0"),
         .package(url: "https://github.com/a/ok", from: "2.0.0"),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name.as_str(), "a/ok");
     }
@@ -2234,7 +2203,7 @@ let package = Package(
         .package(url: "https://github.com/a/three", .upToNextMajor(from: "3.0.0"), traits: ["X"],),
         .package(name: "Legacy", path: "../Legacy", traits: ["X"],),
 "#;
-        let result = parse_package_swift(content, &test_uri()).unwrap();
+        let result = parse_package_swift(content, &test_uri());
         assert_eq!(result.dependencies.len(), 4);
         assert_eq!(
             dep(&result, "a/one").version_literal.as_deref(),
@@ -2253,7 +2222,7 @@ let package = Package(
             deps_core::test_util::scaling::ExpectedGrowth::Linear,
             200_000,
             |count| ".package(path: \"p\"),\n".repeat(count),
-            |content| parse_package_swift(content, &test_uri()).unwrap(),
+            |content| parse_package_swift(content, &test_uri()),
         );
         assert_eq!(
             result.dependencies.len(),
@@ -2270,7 +2239,7 @@ let package = Package(
             deps_core::test_util::scaling::ExpectedGrowth::Linear,
             50_000,
             |repeats| unit.repeat(repeats),
-            |content| parse_package_swift(content, &test_uri()).unwrap(),
+            |content| parse_package_swift(content, &test_uri()),
         );
         assert_eq!(
             result.dependencies.len(),
@@ -2281,7 +2250,7 @@ let package = Package(
     #[test]
     fn test_multibyte_prefix_keeps_utf16_columns() {
         let line = r#"let s = "é😀"; .package(url: "https://github.com/a/b.git", from: "1.0.0")"#;
-        let result = parse_package_swift(line, &test_uri()).unwrap();
+        let result = parse_package_swift(line, &test_uri());
         assert_eq!(result.dependencies.len(), 1);
         let byte = line.find("1.0.0").unwrap();
         let expected = u32::try_from(line.get(..byte).unwrap().encode_utf16().count()).unwrap();
@@ -2300,8 +2269,7 @@ let package = Package(
         let result = parse_package_swift(
             r#".package(id: "noscope", from: "1.0.0")"#,
             &deps_core::test_util::test_uri("/p/Package.swift"),
-        )
-        .unwrap();
+        );
 
         assert!(result.dependencies.is_empty());
         let invalid = deps_core::ParseResult::invalid_declarations(&result);
@@ -2314,8 +2282,7 @@ let package = Package(
         let result = parse_package_swift(
             r#".package(id: "\(scope).net", from: "1.0.0")"#,
             &deps_core::test_util::test_uri("/p/Package.swift"),
-        )
-        .unwrap();
+        );
 
         assert!(deps_core::ParseResult::invalid_declarations(&result).is_empty());
     }

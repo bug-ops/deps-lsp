@@ -438,13 +438,13 @@ mod tests {
     /// placeholder gate, which checks `current`/`version_literal()` only.
     fn placeholder_probe_dependency() -> crate::types::GradleDependency {
         crate::types::GradleDependency {
-            group_id: "com.example".into(),
-            artifact_id: "probe".into(),
             name: PackageName::new("com.example:probe"),
             name_range: deps_core::position::Range::default(),
             version_req: None,
             version_range: None,
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: deps_core::parser::DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,
@@ -1147,13 +1147,13 @@ mod tests {
 
         let version_range = Range::new(Position::new(0, 20), Position::new(0, 26));
         let dep = GradleDependency {
-            group_id: "com.example".into(),
-            artifact_id: "some-lib".into(),
             name: PackageName::new("com.example:some-lib"),
             name_range: Range::default(),
             version_req: Some(VersionReq::new("1.0.0")),
             version_range: Some(version_range),
-            configuration: "implementation".into(),
+            configuration: crate::types::GradleConfiguration::Declared(
+                crate::types::ConfigurationName::parse("implementation").unwrap(),
+            ),
             source: DependencySource::Registry,
             lock_scope: deps_core::LockScope::Project,
             indirect_version: None,

@@ -5,7 +5,6 @@
 //! releases are observable through `ResolvedPin::siblings()`.
 
 #![expect(clippy::expect_used, reason = "test code")]
-#![allow(clippy::panic)]
 
 use std::sync::Arc;
 

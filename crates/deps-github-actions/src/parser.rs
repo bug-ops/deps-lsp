@@ -14,12 +14,16 @@
 //! versioned by the *host repository's* tags, which for a reusable-workflow host are
 //! routinely its unrelated package releases rather than that specific workflow's — "outdated
 //! → update to vX" would then rewrite the pin to a tag that may not even contain the
-//! workflow. A wrong diagnostic on a supply-chain feature is worse than none. Subdirectory
+//! workflow. A wrong diagnostic on a supply-chain feature is worse than none. A ref that is
+//! not a full commit SHA is still kept ([`crate::MutableWorkflowRef`]), since reporting it as
+//! mutable needs no version lookup. Subdirectory
 //! actions (`github/codeql-action/init@v3`) are unaffected: their repo's tags genuinely are
 //! the correct versioning, so they stay fully resolvable. The discriminator is whether the
 //! path segments after `owner/repo` start with `.github/workflows/`.
 
-use crate::types::{GithubActionsDependency, GithubActionsParseResult, PinStyle, ShaComment};
+use crate::types::{
+    GithubActionsDependency, GithubActionsParseResult, MutableWorkflowRef, PinStyle, ShaComment,
+};
 use deps_core::lsp_helpers::{
     CommentStyle, CommitSha, LineOffsetTable, MarkedScalar, ShaPinTail, byte_span_to_range,
     is_plain_null, read_sha_pin_tail, ref_is_last_on_line, warn_rejected_value,
@@ -348,7 +352,6 @@ pub(crate) struct RefSite<'a> {
 /// Classifies `site`'s ref as a SHA (with or without comment), tag or branch pin.
 // Offsets build on `ref_start`, a char-boundary-aligned start, plus whole-substring byte
 // counts; `range_end` comes from `read_sha_pin_tail`, which clamps it to a char boundary.
-#[allow(clippy::string_slice)]
 pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependency {
     let RefSite {
         content,
@@ -374,6 +377,7 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
             source: DependencySource::Registry,
             is_plain_scalar: site.is_plain_scalar,
             is_last_on_line,
+            mutable_workflow_ref: None,
         };
 
     if let Some(sha) = CommitSha::parse(&site.ref_text) {
@@ -390,6 +394,10 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
             ShaPinTail::Commented(pin_comment) => {
                 let tag = pin_comment.tag.as_str().to_string();
                 let comment_end = read.range_end;
+                #[expect(
+                    clippy::string_slice,
+                    reason = "both offsets are token boundaries produced by the ref scanner"
+                )]
                 let comment =
                     ShaComment::new(pin_comment, content[ref_start..comment_end].to_string());
                 dependency(
@@ -423,7 +431,6 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
 // `ref_start`/`ref_end` build on `span_start`, which is char-boundary-aligned (see the trim
 // re-anchoring comment below), plus whole-substring byte counts, so arithmetic never lands
 // mid-character; `range_end` comes from `read_sha_pin_tail`, which clamps it to a char boundary.
-#[allow(clippy::string_slice)]
 fn build_dependency(
     content: &str,
     line_table: &LineOffsetTable,
@@ -482,6 +489,7 @@ fn build_dependency(
             },
             is_plain_scalar,
             is_last_on_line: true,
+            mutable_workflow_ref: None,
         })),
         ParsedUses::Docker => Some(Ok(GithubActionsDependency {
             name: trimmed_value.clone().into(),
@@ -492,6 +500,7 @@ fn build_dependency(
             source: DependencySource::Url { url: trimmed_value },
             is_plain_scalar,
             is_last_on_line: true,
+            mutable_workflow_ref: None,
         })),
         ParsedUses::NoAt { name } => {
             let name_end = span_start + name.len();
@@ -504,6 +513,7 @@ fn build_dependency(
                 source: DependencySource::Registry,
                 is_plain_scalar,
                 is_last_on_line: true,
+                mutable_workflow_ref: None,
             }))
         }
         ParsedUses::Ref {
@@ -519,6 +529,10 @@ fn build_dependency(
             let name_range = make_range(span_start, name_end);
 
             if is_reusable_workflow {
+                let mutable_workflow_ref = CommitSha::parse(&ref_text).is_none().then(|| {
+                    let range = make_range(ref_start, ref_start + ref_text.len());
+                    MutableWorkflowRef::new(ref_text, range)
+                });
                 return Some(Ok(GithubActionsDependency {
                     name: name.clone().into(),
                     name_range,
@@ -530,6 +544,7 @@ fn build_dependency(
                     },
                     is_plain_scalar,
                     is_last_on_line: true,
+                    mutable_workflow_ref,
                 }));
             }
 
@@ -733,7 +748,10 @@ mod tests {
 
     /// Slices `content` over a single-line LSP `Range` (every fixture below is
     /// single-line ASCII, so character offsets equal byte offsets).
-    #[allow(clippy::string_slice)] // fixtures are single-line ASCII literals
+    #[expect(
+        clippy::string_slice,
+        reason = "fixtures are single-line ASCII literals"
+    )]
     fn slice(content: &str, range: Range) -> &str {
         assert_eq!(
             range.start.line, range.end.line,

@@ -10,7 +10,7 @@ use deps_core::{EcosystemBase, Registry, Result, TypedEcosystem};
 use std::future::Future;
 use std::sync::Arc;
 #[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{CompletionItem, Range};
+use tower_lsp_server::ls_types::CompletionItem;
 use url::Url;
 
 use crate::config::GoParseContext;
@@ -58,21 +58,6 @@ impl GoEcosystem {
             formatter: GoFormatter,
             context: ctx,
         }
-    }
-
-    /// Completes package names.
-    ///
-    /// Go doesn't have a centralized search API like crates.io or npm.
-    /// Users typically know the full module path (e.g., github.com/gin-gonic/gin).
-    /// This implementation returns empty results for now.
-    ///
-    /// Future enhancements could include:
-    /// - Popular packages database
-    /// - Local workspace module paths
-    /// - Integration with go.sum for recently used modules
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_names(&self, _prefix: &str) -> impl Future<Output = Vec<CompletionItem>> {
-        std::future::ready(vec![])
     }
 
     /// Completes feature flags for a specific package.
@@ -149,7 +134,7 @@ impl TypedEcosystem for GoEcosystem {
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<crate::parser::GoParseResult>> {
         Box::pin(async move {
-            let result = crate::parser::parse_go_mod_with_context(content, uri, &self.context)?;
+            let result = crate::parser::parse_go_mod_with_context(content, uri, &self.context);
             // Registers every `GOPROXY`/`GOPRIVATE`-bypass chain this parse resolved from the
             // process environment and `$GOENV` (spec 034) into the shared router — the only
             // point where a per-document resolution and the long-lived `GoRegistry` this
@@ -160,16 +145,6 @@ impl TypedEcosystem for GoEcosystem {
             }
             Ok(result)
         })
-    }
-
-    #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, Self::Parsed>,
-        prefix: String,
-        _range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix).await.into() })
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -704,7 +679,13 @@ require github.com/gin-gonic/gin v1.9.1
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = GoEcosystem::new(cache);
 
-            let results = ecosystem.complete_package_names("github").await;
+            let results = deps_core::completion::complete_package_names_generic(
+                ecosystem.registry.as_ref(),
+                "github",
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                tower_lsp_server::ls_types::Range::default(),
+            )
+            .await;
             assert!(results.is_empty());
         }
 

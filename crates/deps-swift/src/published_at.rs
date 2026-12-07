@@ -144,9 +144,7 @@ impl PublishedAtCache {
     }
 
     fn record(&self, package: &CanonicalIdentity, version: &ReleaseVersion, memo: PublishedAtMemo) {
-        if self.memo.len() >= MAX_MEMO_ENTRIES {
-            self.memo.clear();
-        }
+        deps_core::cache_policy::evict_arbitrary_if_full(&self.memo, MAX_MEMO_ENTRIES);
         self.memo.insert(Self::key(package, version), memo);
     }
 

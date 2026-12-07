@@ -75,7 +75,7 @@ pub use lockfile::fuzz_parse_gradle_lock;
 #[doc(hidden)]
 pub use license::fuzz_parse_pom_licenses;
 pub use parser::{GradleParseResult, parse_gradle};
-pub use types::{GradleDependency, GradleVersion};
+pub use types::{ConfigurationName, GradleConfiguration, GradleDependency, GradleVersion};
 
 /// Display name for the registry backing Gradle dependency resolution.
 ///

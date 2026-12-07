@@ -7,6 +7,7 @@
 //! `data-requires-python` is tolerated but not surfaced, since the JSON path does not
 //! surface it either.
 
+use deps_core::xml_text::decode_reference;
 use std::borrow::Cow;
 
 /// The representation of a Simple API response body.
@@ -311,10 +312,10 @@ fn decode_entities(text: &str) -> Cow<'_, str> {
         let decoded = tail
             .find(';')
             .filter(|&semi| semi <= 10)
-            .and_then(|semi| Some((entity_char(tail.get(1..semi)?)?, semi)));
+            .and_then(|semi| Some((entity_text(tail.get(1..semi)?)?, semi)));
         match decoded {
-            Some((ch, semi)) => {
-                out.push(ch);
+            Some((decoded, semi)) => {
+                out.push_str(&decoded);
                 rest = tail.get(semi + 1..).unwrap_or_default();
             }
             None => {
@@ -327,21 +328,11 @@ fn decode_entities(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn entity_char(name: &str) -> Option<char> {
-    match name {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => {
-            let digits = name.strip_prefix('#')?;
-            let code = match digits.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => digits.parse().ok()?,
-            };
-            char::from_u32(code)
-        }
+/// [`decode_reference`], also accepting HTML's `&#X..;` spelling.
+fn entity_text(name: &str) -> Option<String> {
+    match name.strip_prefix("#X") {
+        Some(hex) => decode_reference(&format!("#x{hex}")),
+        None => decode_reference(name),
     }
 }
 
@@ -349,6 +340,11 @@ fn entity_char(name: &str) -> Option<char> {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[test]
+    fn signed_numeric_reference_is_kept_literally() {
+        assert_eq!(decode_entities("1&#+46;0 a&b &#X2E;"), "1&#+46;0 a&b .");
+    }
 
     #[test]
     fn project_status_reads_status_and_reason_case_insensitively() {

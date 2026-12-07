@@ -115,14 +115,13 @@ enum MarkerToken {
 // Every `bytes[i]` below is preceded by an `i < bytes.len()` bounds check (loop condition
 // or `if` guard); single-pass byte scanner. `start`/`i` slice bounds are ASCII-byte offsets
 // from that same scan, so they are always char boundaries.
-#[allow(clippy::indexing_slicing, clippy::string_slice)]
 fn tokenize_marker(text: &str) -> Option<Vec<MarkerToken>> {
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut tokens: Vec<MarkerToken> = Vec::new();
 
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             b' ' | b'\t' => i += 1,
             b'(' => {
                 tokens.push(MarkerToken::LParen);
@@ -134,7 +133,7 @@ fn tokenize_marker(text: &str) -> Option<Vec<MarkerToken>> {
             }
             quote @ (b'\'' | b'"') => {
                 i += 1;
-                while i < bytes.len() && bytes[i] != quote {
+                while bytes.get(i).is_some_and(|&b| b != quote) {
                     i += 1;
                 }
                 if i >= bytes.len() {
@@ -145,22 +144,31 @@ fn tokenize_marker(text: &str) -> Option<Vec<MarkerToken>> {
             }
             b'=' | b'!' | b'<' | b'>' | b'~' => {
                 let start = i;
-                while i < bytes.len() && matches!(bytes[i], b'=' | b'!' | b'<' | b'>' | b'~') {
+                while matches!(bytes.get(i), Some(b'=' | b'!' | b'<' | b'>' | b'~')) {
                     i += 1;
                 }
-                if !matches!(
-                    &text[start..i],
-                    "==" | "!=" | "<=" | ">=" | "~=" | "<" | ">"
-                ) {
+                #[expect(
+                    clippy::string_slice,
+                    reason = "the run between `start` and `i` is ASCII"
+                )]
+                let operator = &text[start..i];
+                if !matches!(operator, "==" | "!=" | "<=" | ">=" | "~=" | "<" | ">") {
                     return None;
                 }
                 tokens.push(MarkerToken::CmpOp);
             }
             b if b.is_ascii_alphanumeric() || b == b'_' => {
                 let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while bytes
+                    .get(i)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     i += 1;
                 }
+                #[expect(
+                    clippy::string_slice,
+                    reason = "`i` is below `len` and the sliced runs are ASCII"
+                )]
                 let word = &text[start..i];
                 tokens.push(if MARKER_VARIABLE_NAMES.contains(&word) {
                     MarkerToken::Var
@@ -357,8 +365,9 @@ fn pep508_leading_name(s: &str) -> &str {
     let is_name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     let end = s.find(|c: char| !is_name_char(c)).unwrap_or(s.len());
     // `find` returns either a valid char-boundary byte index into `s` or `s.len()`.
-    #[allow(clippy::indexing_slicing, clippy::string_slice)]
-    &s[..end]
+    #[expect(clippy::string_slice, reason = "`end` is a `find` result or `len`")]
+    let name = &s[..end];
+    name
 }
 
 /// Whether `name` matches PEP 508's package-name grammar
@@ -519,7 +528,6 @@ impl PypiParser {
     // Every slice of `requirement_str` below is bounded by `semicolon_idx`/`idx`/`version_end`
     // (from `.find(';')`, an ASCII byte) or `requirement_str.len()`, so all bounds are always
     // char boundaries.
-    #[allow(clippy::string_slice)]
     #[expect(
         clippy::too_many_lines,
         reason = "one marker, extras, url and version decision chain sharing spans"
@@ -570,6 +578,7 @@ impl PypiParser {
         // instead of handing the oversized/deeply-nested marker text to the
         // parser.
         let marker_too_complex = semicolon_idx.is_some_and(|idx| {
+            #[expect(clippy::string_slice, reason = "`idx` and `version_end` are ASCII delimiter offsets into `requirement_str`")]
             let marker_text = &requirement_str[idx..];
             marker_text.len() > MAX_MARKER_LEN || marker_too_deep(marker_text)
         });
@@ -577,8 +586,11 @@ impl PypiParser {
         // `marker_too_complex` (a separately-computed bool) to imply `semicolon_idx.is_some()`
         // — see #673: avoids an `.unwrap()` whose safety depended on reading two lines apart.
         // `idx` is a valid byte index into `requirement_str` (from `.find(';')` above).
-        #[allow(clippy::indexing_slicing)]
         let parse_str = match (marker_too_complex, semicolon_idx) {
+            #[expect(
+                clippy::string_slice,
+                reason = "`idx` and `version_end` are ASCII delimiter offsets into `requirement_str`"
+            )]
             (true, Some(idx)) => &requirement_str[..idx],
             _ => requirement_str,
         };
@@ -643,6 +655,10 @@ impl PypiParser {
                 // like `my-pkg` for source `my__pkg`), which would otherwise
                 // point `version_range` at the wrong bytes.
                 let mut depth = 0usize;
+                #[expect(
+                    clippy::string_slice,
+                    reason = "`idx` and `version_end` are ASCII delimiter offsets into `requirement_str`"
+                )]
                 let derived = requirement_str[..version_end]
                     .char_indices()
                     .find_map(|(i, c)| match c {
@@ -730,7 +746,10 @@ impl PypiParser {
             // relying on `marker_too_complex` to imply `semicolon_idx.is_some()`. `idx` is a
             // valid byte index into `requirement_str` (from `.find(';')`), so `idx + 1 <=
             // requirement_str.len()`.
-            #[allow(clippy::indexing_slicing)]
+            #[expect(
+                clippy::string_slice,
+                reason = "`idx` and `version_end` are ASCII delimiter offsets into `requirement_str`"
+            )]
             let raw_marker = requirement_str[idx + 1..].trim();
             if raw_marker.is_empty() {
                 None

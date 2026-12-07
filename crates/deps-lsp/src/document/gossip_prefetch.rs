@@ -301,64 +301,59 @@ mod tests {
     /// inserted for `uri` at all, so if the enabled-gate didn't short-circuit first,
     /// `state.get_document(&uri)` would return `None` and the function would still just
     /// return early; this also doubles as a "never panics on a missing document" check.
-    #[test]
-    fn run_gossip_prefetch_no_op_when_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Npm)
-                .expect("npm ecosystem not found");
+    #[tokio::test]
+    async fn run_gossip_prefetch_no_op_when_disabled() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .expect("npm ecosystem not found");
 
-            let changed = run_gossip_prefetch(
-                uri,
-                Arc::clone(&state),
-                ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+        let changed = run_gossip_prefetch(
+            uri,
+            Arc::clone(&state),
+            ecosystem,
+            FetchTimeout::constant::<5>(),
+        )
+        .await;
 
-            assert!(!changed);
-            assert_eq!(state.document_count(), 0);
-        });
+        assert!(!changed);
+        assert_eq!(state.document_count(), 0);
     }
 
     /// Same shape as the disabled case, for the offline gate.
-    #[test]
-    fn run_gossip_prefetch_no_op_when_offline() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            state.set_gossip_enabled(true);
-            state.cache.set_offline(deps_core::NetworkMode::Offline);
-            let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Npm)
-                .expect("npm ecosystem not found");
+    #[tokio::test]
+    async fn run_gossip_prefetch_no_op_when_offline() {
+        let state = Arc::new(ServerState::new());
+        state.set_gossip_enabled(true);
+        state.cache.set_offline(deps_core::NetworkMode::Offline);
+        let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .expect("npm ecosystem not found");
 
-            let changed = run_gossip_prefetch(
-                uri,
-                Arc::clone(&state),
-                ecosystem,
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
+        let changed = run_gossip_prefetch(
+            uri,
+            Arc::clone(&state),
+            ecosystem,
+            FetchTimeout::constant::<5>(),
+        )
+        .await;
 
-            assert!(!changed);
-            assert_eq!(state.document_count(), 0);
-        });
+        assert!(!changed);
+        assert_eq!(state.document_count(), 0);
     }
 
     /// Issue #1456, spec 072 FR-011/M21c regression: a force-refetch triggered by one
     /// document's mismatch must merge into and be visible from **every** open document
     /// declaring the same package, not only the one whose `run_gossip_mismatch_refetch`
     /// call happened to detect the staleness.
-    #[test]
-    fn run_gossip_mismatch_refetch_updates_every_document_declaring_the_package() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
+    #[tokio::test]
+    async fn run_gossip_mismatch_refetch_updates_every_document_declaring_the_package() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
             .mock("POST", "/v3alpha/findingsbatch")
             .with_status(200)
             .with_body(
@@ -375,52 +370,50 @@ mod tests {
             .create_async()
             .await;
 
-            let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let mut state = ServerState::new();
-            state.deps_dev = mocked_deps_dev;
-            state.set_gossip_enabled(true);
-            let state = Arc::new(state);
+        let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let mut state = ServerState::new();
+        state.deps_dev = mocked_deps_dev;
+        state.set_gossip_enabled(true);
+        let state = Arc::new(state);
 
-            let uri_a = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/a/package.json"));
-            let uri_b = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/b/package.json"));
-            for uri in [&uri_a, &uri_b] {
-                let mut doc =
-                    DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-                doc.update_cached_versions(HashMap::from([(
-                    NormalizedName::for_test("vite"),
-                    deps_core::PackageVersions::latest_only("8.4.0"),
-                )]));
-                state.documents.insert(uri.clone(), doc);
-            }
+        let uri_a = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/a/package.json"));
+        let uri_b = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/b/package.json"));
+        for uri in [&uri_a, &uri_b] {
+            let mut doc = DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
+            doc.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("vite"),
+                deps_core::PackageVersions::latest_only("8.4.0"),
+            )]));
+            state.documents.insert(uri.clone(), doc);
+        }
 
-            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-            run_gossip_mismatch_refetch(
-                Arc::clone(&state),
-                client,
-                EcosystemId::Npm,
-                config,
-                vec![package_key("vite")],
-            )
-            .await;
+        run_gossip_mismatch_refetch(
+            Arc::clone(&state),
+            client,
+            EcosystemId::Npm,
+            config,
+            vec![package_key("vite")],
+        )
+        .await;
 
-            for uri in [&uri_a, &uri_b] {
-                let has_entry = state
-                    .with_document(uri, |doc| {
-                        doc.signals
-                            .gossip_findings
-                            .contains_key(&NormalizedName::for_test("vite"))
-                    })
-                    .unwrap_or(false);
-                assert!(
-                    has_entry,
-                    "document {uri:?} must have the refreshed gossip finding"
-                );
-            }
-        });
+        for uri in [&uri_a, &uri_b] {
+            let has_entry = state
+                .with_document(uri, |doc| {
+                    doc.signals
+                        .gossip_findings
+                        .contains_key(&NormalizedName::for_test("vite"))
+                })
+                .unwrap_or(false);
+            assert!(
+                has_entry,
+                "document {uri:?} must have the refreshed gossip finding"
+            );
+        }
     }
 
     /// Code-review finding #1 regression: the fan-out loop must merge only into documents
@@ -429,11 +422,10 @@ mod tests {
     /// Cargo document that happens to cache a same-named "vite" package must not receive
     /// npm's GOSSIP data, and an npm document that never declared "vite" at all must not
     /// either.
-    #[test]
-    fn run_gossip_mismatch_refetch_filters_per_document_and_skips_other_ecosystems() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
+    #[tokio::test]
+    async fn run_gossip_mismatch_refetch_filters_per_document_and_skips_other_ecosystems() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
             .mock("POST", "/v3alpha/findingsbatch")
             .with_status(200)
             .with_body(
@@ -450,106 +442,104 @@ mod tests {
             .create_async()
             .await;
 
-            let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let mut state = ServerState::new();
-            state.deps_dev = mocked_deps_dev;
-            state.set_gossip_enabled(true);
-            let state = Arc::new(state);
+        let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let mut state = ServerState::new();
+        state.deps_dev = mocked_deps_dev;
+        state.set_gossip_enabled(true);
+        let state = Arc::new(state);
 
-            let uri_declares_vite =
-                crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/a/package.json"));
-            let mut doc_declares_vite =
-                DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-            doc_declares_vite.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("vite"),
-                deps_core::PackageVersions::latest_only("8.4.0"),
-            )]));
-            state
-                .documents
-                .insert(uri_declares_vite.clone(), doc_declares_vite);
+        let uri_declares_vite =
+            crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/a/package.json"));
+        let mut doc_declares_vite =
+            DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
+        doc_declares_vite.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("vite"),
+            deps_core::PackageVersions::latest_only("8.4.0"),
+        )]));
+        state
+            .documents
+            .insert(uri_declares_vite.clone(), doc_declares_vite);
 
-            let uri_other_npm_package =
-                crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/b/package.json"));
-            let mut doc_other_npm_package =
-                DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-            doc_other_npm_package.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("left-pad"),
-                deps_core::PackageVersions::latest_only("1.3.0"),
-            )]));
-            state
-                .documents
-                .insert(uri_other_npm_package.clone(), doc_other_npm_package);
+        let uri_other_npm_package =
+            crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/b/package.json"));
+        let mut doc_other_npm_package =
+            DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
+        doc_other_npm_package.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("left-pad"),
+            deps_core::PackageVersions::latest_only("1.3.0"),
+        )]));
+        state
+            .documents
+            .insert(uri_other_npm_package.clone(), doc_other_npm_package);
 
-            let uri_cargo_same_name =
-                crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/c/Cargo.toml"));
-            let mut doc_cargo_same_name =
-                DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-            doc_cargo_same_name.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("vite"),
-                deps_core::PackageVersions::latest_only("1.0.0"),
-            )]));
-            state
-                .documents
-                .insert(uri_cargo_same_name.clone(), doc_cargo_same_name);
+        let uri_cargo_same_name =
+            crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/c/Cargo.toml"));
+        let mut doc_cargo_same_name =
+            DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
+        doc_cargo_same_name.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("vite"),
+            deps_core::PackageVersions::latest_only("1.0.0"),
+        )]));
+        state
+            .documents
+            .insert(uri_cargo_same_name.clone(), doc_cargo_same_name);
 
-            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-            run_gossip_mismatch_refetch(
-                Arc::clone(&state),
-                client,
-                EcosystemId::Npm,
-                config,
-                vec![package_key("vite")],
-            )
-            .await;
+        run_gossip_mismatch_refetch(
+            Arc::clone(&state),
+            client,
+            EcosystemId::Npm,
+            config,
+            vec![package_key("vite")],
+        )
+        .await;
 
-            let declares_vite_has_entry = state
-                .with_document(&uri_declares_vite, |doc| {
-                    doc.signals
-                        .gossip_findings
-                        .contains_key(&NormalizedName::for_test("vite"))
-                })
-                .unwrap_or(false);
-            assert!(
-                declares_vite_has_entry,
-                "the document that actually declares \"vite\" must receive the refreshed finding"
-            );
+        let declares_vite_has_entry = state
+            .with_document(&uri_declares_vite, |doc| {
+                doc.signals
+                    .gossip_findings
+                    .contains_key(&NormalizedName::for_test("vite"))
+            })
+            .unwrap_or(false);
+        assert!(
+            declares_vite_has_entry,
+            "the document that actually declares \"vite\" must receive the refreshed finding"
+        );
 
-            let other_npm_untouched = state
-                .with_document(&uri_other_npm_package, |doc| {
-                    doc.signals.gossip_findings.is_empty()
-                })
-                .unwrap_or(false);
-            assert!(
-                other_npm_untouched,
-                "an npm document that never declared \"vite\" must not receive its finding"
-            );
+        let other_npm_untouched = state
+            .with_document(&uri_other_npm_package, |doc| {
+                doc.signals.gossip_findings.is_empty()
+            })
+            .unwrap_or(false);
+        assert!(
+            other_npm_untouched,
+            "an npm document that never declared \"vite\" must not receive its finding"
+        );
 
-            let cargo_untouched = state
-                .with_document(&uri_cargo_same_name, |doc| {
-                    doc.signals.gossip_findings.is_empty()
-                })
-                .unwrap_or(false);
-            assert!(
-                cargo_untouched,
-                "a Cargo document caching a same-named \"vite\" package must not receive npm's \
+        let cargo_untouched = state
+            .with_document(&uri_cargo_same_name, |doc| {
+                doc.signals.gossip_findings.is_empty()
+            })
+            .unwrap_or(false);
+        assert!(
+            cargo_untouched,
+            "a Cargo document caching a same-named \"vite\" package must not receive npm's \
              GOSSIP finding"
-            );
-        });
+        );
     }
 
     /// Code-review finding #5 regression: the spawned body must re-check
     /// `gossip_checks` for itself — a config reload disabling GOSSIP while this task is
     /// still in flight (or, as tested here, simply called with the gate already off) must
     /// not perform the refetch at all.
-    #[test]
-    fn run_gossip_mismatch_refetch_no_op_when_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let batch = server
+    #[tokio::test]
+    async fn run_gossip_mismatch_refetch_no_op_when_disabled() {
+        let mut server = mockito::Server::new_async().await;
+        let batch = server
             .mock("POST", "/v3alpha/findingsbatch")
             .expect(0)
             .with_status(200)
@@ -567,43 +557,42 @@ mod tests {
             .create_async()
             .await;
 
-            let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let mut state = ServerState::new();
-            state.deps_dev = mocked_deps_dev;
-            // Deliberately left disabled (default).
-            let state = Arc::new(state);
+        let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let mut state = ServerState::new();
+        state.deps_dev = mocked_deps_dev;
+        // Deliberately left disabled (default).
+        let state = Arc::new(state);
 
-            let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
-            let mut doc = DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("vite"),
-                deps_core::PackageVersions::latest_only("8.4.0"),
-            )]));
-            state.documents.insert(uri.clone(), doc);
+        let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
+        let mut doc = DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
+        doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("vite"),
+            deps_core::PackageVersions::latest_only("8.4.0"),
+        )]));
+        state.documents.insert(uri.clone(), doc);
 
-            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
 
-            run_gossip_mismatch_refetch(
-                Arc::clone(&state),
-                client,
-                EcosystemId::Npm,
-                config,
-                vec![package_key("vite")],
-            )
-            .await;
+        run_gossip_mismatch_refetch(
+            Arc::clone(&state),
+            client,
+            EcosystemId::Npm,
+            config,
+            vec![package_key("vite")],
+        )
+        .await;
 
-            batch.assert_async().await;
-            let untouched = state
-                .with_document(&uri, |doc| doc.signals.gossip_findings.is_empty())
-                .unwrap_or(false);
-            assert!(
-                untouched,
-                "the disabled gate must short-circuit before any network call or merge"
-            );
-        });
+        batch.assert_async().await;
+        let untouched = state
+            .with_document(&uri, |doc| doc.signals.gossip_findings.is_empty())
+            .unwrap_or(false);
+        assert!(
+            untouched,
+            "the disabled gate must short-circuit before any network call or merge"
+        );
     }
 
     /// Security/impl-critic review S1 regression: a document edited mid-fetch (removing
@@ -611,11 +600,10 @@ mod tests {
     /// the whole result — the still-declared "vite" finding must survive, filtered against
     /// the document's current (already re-parsed) content, and the removed "left-pad"
     /// finding must not.
-    #[test]
-    fn run_gossip_prefetch_content_changed_mid_fetch_filters_to_still_declared_names() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
+    #[tokio::test]
+    async fn run_gossip_prefetch_content_changed_mid_fetch_filters_to_still_declared_names() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
             .mock("POST", "/v3alpha/findingsbatch")
             .with_status(200)
             .with_body_from_request(|_req| {
@@ -644,76 +632,71 @@ mod tests {
             .create_async()
             .await;
 
-            let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let mut state = ServerState::new();
-            state.deps_dev = mocked_deps_dev;
-            state.set_gossip_enabled(true);
-            let state = Arc::new(state);
+        let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let mut state = ServerState::new();
+        state.deps_dev = mocked_deps_dev;
+        state.set_gossip_enabled(true);
+        let state = Arc::new(state);
 
-            let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
-            let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).expect("valid uri");
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Npm)
-                .expect("npm ecosystem not found");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
+        let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).expect("valid uri");
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .expect("npm ecosystem not found");
 
-            let content_v1 =
-                r#"{"dependencies":{"vite":"^8.0.0","left-pad":"^1.0.0"}}"#.to_string();
-            let parse_result_v1 = Arc::clone(&ecosystem)
-                .parse_manifest(&content_v1, &domain_uri)
-                .await
-                .expect("v1 manifest must parse");
-            state.documents.insert(
-                uri.clone(),
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content_v1, parse_result_v1),
-            );
+        let content_v1 = r#"{"dependencies":{"vite":"^8.0.0","left-pad":"^1.0.0"}}"#.to_string();
+        let parse_result_v1 = Arc::clone(&ecosystem)
+            .parse_manifest(&content_v1, &domain_uri)
+            .await
+            .expect("v1 manifest must parse");
+        state.documents.insert(
+            uri.clone(),
+            DocumentState::new_from_parse_result(EcosystemId::Npm, content_v1, parse_result_v1),
+        );
 
-            let prefetch = tokio::spawn(run_gossip_prefetch(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            ));
+        let prefetch = tokio::spawn(run_gossip_prefetch(
+            uri.clone(),
+            Arc::clone(&state),
+            Arc::clone(&ecosystem),
+            FetchTimeout::constant::<5>(),
+        ));
 
-            // Let the fetch start (and enter its 80ms sleep) before simulating an edit that
-            // drops "left-pad" — mirrors a real edit rebuilding `DocumentState` wholesale.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let content_v2 = r#"{"dependencies":{"vite":"^8.0.0"}}"#.to_string();
-            let parse_result_v2 = Arc::clone(&ecosystem)
-                .parse_manifest(&content_v2, &domain_uri)
-                .await
-                .expect("v2 manifest must parse");
-            if let Some(mut doc) = state.documents.get_mut(&uri) {
-                *doc = DocumentState::new_from_parse_result(
-                    EcosystemId::Npm,
-                    content_v2,
-                    parse_result_v2,
-                );
-            }
+        // Let the fetch start (and enter its 80ms sleep) before simulating an edit that
+        // drops "left-pad" — mirrors a real edit rebuilding `DocumentState` wholesale.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let content_v2 = r#"{"dependencies":{"vite":"^8.0.0"}}"#.to_string();
+        let parse_result_v2 = Arc::clone(&ecosystem)
+            .parse_manifest(&content_v2, &domain_uri)
+            .await
+            .expect("v2 manifest must parse");
+        if let Some(mut doc) = state.documents.get_mut(&uri) {
+            *doc =
+                DocumentState::new_from_parse_result(EcosystemId::Npm, content_v2, parse_result_v2);
+        }
 
-            let changed = prefetch.await.expect("prefetch task must not panic");
-            assert!(
-                changed,
-                "the surviving \"vite\" finding must count as a change"
-            );
+        let changed = prefetch.await.expect("prefetch task must not panic");
+        assert!(
+            changed,
+            "the surviving \"vite\" finding must count as a change"
+        );
 
-            let doc = state.get_document(&uri).expect("document must still exist");
-            assert!(
-                doc.signals
-                    .gossip_findings
-                    .contains_key(&NormalizedName::for_test("vite")),
-                "still-declared \"vite\" must survive the content-change filter"
-            );
-            assert!(
-                !doc.signals
-                    .gossip_findings
-                    .contains_key(&NormalizedName::for_test("left-pad")),
-                "removed \"left-pad\" must not be merged in despite being in the fetch result"
-            );
-        });
+        let doc = state.get_document(&uri).expect("document must still exist");
+        assert!(
+            doc.signals
+                .gossip_findings
+                .contains_key(&NormalizedName::for_test("vite")),
+            "still-declared \"vite\" must survive the content-change filter"
+        );
+        assert!(
+            !doc.signals
+                .gossip_findings
+                .contains_key(&NormalizedName::for_test("left-pad")),
+            "removed \"left-pad\" must not be merged in despite being in the fetch result"
+        );
     }
 
     /// Code-review finding #2 regression: a dependency's stale, previously-fetched
@@ -723,11 +706,10 @@ mod tests {
     /// between the fetch that populated `gossip_findings` and the version-mismatch check
     /// must exclude it from the mismatched list, so only one `findingsbatch` call (the
     /// original, legitimate registry-sourced prefetch) ever happens.
-    #[test]
-    fn spawn_gossip_mismatch_refetch_skips_dependency_resourced_off_registry() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let batch = server
+    #[tokio::test]
+    async fn spawn_gossip_mismatch_refetch_skips_dependency_resourced_off_registry() {
+        let mut server = mockito::Server::new_async().await;
+        let batch = server
             .mock("POST", "/v3alpha/findingsbatch")
             .expect(1)
             .with_status(200)
@@ -745,94 +727,89 @@ mod tests {
             .create_async()
             .await;
 
-            let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let mut state = ServerState::new();
-            state.deps_dev = mocked_deps_dev;
-            state.set_gossip_enabled(true);
-            let state = Arc::new(state);
+        let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let mut state = ServerState::new();
+        state.deps_dev = mocked_deps_dev;
+        state.set_gossip_enabled(true);
+        let state = Arc::new(state);
 
-            let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
-            let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).expect("valid uri");
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Npm)
-                .expect("npm ecosystem not found");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
+        let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).expect("valid uri");
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .expect("npm ecosystem not found");
 
-            let content_registry = r#"{"dependencies":{"vite":"^8.0.0"}}"#.to_string();
-            let parse_result_registry = Arc::clone(&ecosystem)
-                .parse_manifest(&content_registry, &domain_uri)
-                .await
-                .expect("registry-sourced manifest must parse");
-            let mut doc = DocumentState::new_from_parse_result(
-                EcosystemId::Npm,
-                content_registry,
-                parse_result_registry,
-            );
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("vite"),
-                deps_core::PackageVersions::latest_only("8.4.0"),
-            )]));
-            state.documents.insert(uri.clone(), doc);
+        let content_registry = r#"{"dependencies":{"vite":"^8.0.0"}}"#.to_string();
+        let parse_result_registry = Arc::clone(&ecosystem)
+            .parse_manifest(&content_registry, &domain_uri)
+            .await
+            .expect("registry-sourced manifest must parse");
+        let mut doc = DocumentState::new_from_parse_result(
+            EcosystemId::Npm,
+            content_registry,
+            parse_result_registry,
+        );
+        doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("vite"),
+            deps_core::PackageVersions::latest_only("8.4.0"),
+        )]));
+        state.documents.insert(uri.clone(), doc);
 
-            // Legitimate prefetch while "vite" is still registry-sourced: populates
-            // `gossip_findings` with version "8.4.0", matching `cached_versions.latest` — no
-            // mismatch yet.
-            run_gossip_prefetch(
-                uri.clone(),
-                Arc::clone(&state),
-                Arc::clone(&ecosystem),
-                FetchTimeout::constant::<5>(),
-            )
-            .await;
-            let seeded = state
-                .with_document(&uri, |doc| {
-                    doc.signals
-                        .gossip_findings
-                        .contains_key(&NormalizedName::for_test("vite"))
-                })
-                .unwrap_or(false);
-            assert!(
-                seeded,
-                "the registry-sourced prefetch must have seeded \"vite\""
-            );
-
-            // Re-source "vite" to a git URL (content edit), carrying `gossip_findings` forward
-            // exactly as `diff::preserve_cache` does across a real edit, then land a new
-            // registry-version fetch that makes the carried-forward entry mismatched.
-            let content_git =
-                r#"{"dependencies":{"vite":"git+https://github.com/example/vite.git"}}"#
-                    .to_string();
-            let parse_result_git = Arc::clone(&ecosystem)
-                .parse_manifest(&content_git, &domain_uri)
-                .await
-                .expect("git-sourced manifest must parse");
-            let mut new_doc = DocumentState::new_from_parse_result(
-                EcosystemId::Npm,
-                content_git,
-                parse_result_git,
-            );
-            if let Some(old_doc) = state.get_document(&uri) {
-                new_doc
-                    .signals
+        // Legitimate prefetch while "vite" is still registry-sourced: populates
+        // `gossip_findings` with version "8.4.0", matching `cached_versions.latest` — no
+        // mismatch yet.
+        run_gossip_prefetch(
+            uri.clone(),
+            Arc::clone(&state),
+            Arc::clone(&ecosystem),
+            FetchTimeout::constant::<5>(),
+        )
+        .await;
+        let seeded = state
+            .with_document(&uri, |doc| {
+                doc.signals
                     .gossip_findings
-                    .clone_from(&old_doc.signals.gossip_findings);
-            }
-            new_doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("vite"),
-                deps_core::PackageVersions::latest_only("9.0.0"),
-            )]));
-            state.documents.insert(uri.clone(), new_doc);
+                    .contains_key(&NormalizedName::for_test("vite"))
+            })
+            .unwrap_or(false);
+        assert!(
+            seeded,
+            "the registry-sourced prefetch must have seeded \"vite\""
+        );
 
-            let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
-            spawn_gossip_mismatch_refetch_if_needed(&uri, &state, &client, &ecosystem, &config);
+        // Re-source "vite" to a git URL (content edit), carrying `gossip_findings` forward
+        // exactly as `diff::preserve_cache` does across a real edit, then land a new
+        // registry-version fetch that makes the carried-forward entry mismatched.
+        let content_git =
+            r#"{"dependencies":{"vite":"git+https://github.com/example/vite.git"}}"#.to_string();
+        let parse_result_git = Arc::clone(&ecosystem)
+            .parse_manifest(&content_git, &domain_uri)
+            .await
+            .expect("git-sourced manifest must parse");
+        let mut new_doc =
+            DocumentState::new_from_parse_result(EcosystemId::Npm, content_git, parse_result_git);
+        if let Some(old_doc) = state.get_document(&uri) {
+            new_doc
+                .signals
+                .gossip_findings
+                .clone_from(&old_doc.signals.gossip_findings);
+        }
+        new_doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test("vite"),
+            deps_core::PackageVersions::latest_only("9.0.0"),
+        )]));
+        state.documents.insert(uri.clone(), new_doc);
 
-            // Give a wrongly-spawned refetch a chance to run before asserting the call count.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            batch.assert_async().await;
-        });
+        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+        spawn_gossip_mismatch_refetch_if_needed(&uri, &state, &client, &ecosystem, &config);
+
+        // Give a wrongly-spawned refetch a chance to run before asserting the call count.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        batch.assert_async().await;
     }
 
     /// Issue #1476 critic S1 (blocking) regression: a superseding GOSSIP prefetch (P2) racing
@@ -843,11 +820,10 @@ mod tests {
     /// before ever writing the memo, and the document lost its GOSSIP data until an unrelated
     /// later edit. P1 must instead run to its own completion and merge its findings regardless
     /// of P2 superseding it.
-    #[test]
-    fn run_gossip_prefetch_survives_a_superseding_registration_mid_fetch() {
-        deps_core::test_util::block_on_guarded(async {
-            let mut server = mockito::Server::new_async().await;
-            let _batch = server
+    #[tokio::test]
+    async fn run_gossip_prefetch_survives_a_superseding_registration_mid_fetch() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
             .mock("POST", "/v3alpha/findingsbatch")
             .with_status(200)
             .with_body_from_request(|_req| {
@@ -869,75 +845,74 @@ mod tests {
             .create_async()
             .await;
 
-            let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
-                Arc::new(deps_core::HttpCache::new()),
-                server.url(),
-            ));
-            let mut state = ServerState::new();
-            state.deps_dev = mocked_deps_dev;
-            state.set_gossip_enabled(true);
-            let state = Arc::new(state);
+        let mocked_deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        let mut state = ServerState::new();
+        state.deps_dev = mocked_deps_dev;
+        state.set_gossip_enabled(true);
+        let state = Arc::new(state);
 
-            let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
-            let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).expect("valid uri");
-            let ecosystem = state
-                .ecosystem_registry
-                .get(EcosystemId::Npm)
-                .expect("npm ecosystem not found");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/package.json"));
+        let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).expect("valid uri");
+        let ecosystem = state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .expect("npm ecosystem not found");
 
-            let content = r#"{"dependencies":{"vite":"^8.0.0"}}"#.to_string();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &domain_uri)
-                .await
-                .expect("manifest must parse");
-            state.documents.insert(
-                uri.clone(),
-                DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result),
-            );
+        let content = r#"{"dependencies":{"vite":"^8.0.0"}}"#.to_string();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &domain_uri)
+            .await
+            .expect("manifest must parse");
+        state.documents.insert(
+            uri.clone(),
+            DocumentState::new_from_parse_result(EcosystemId::Npm, content, parse_result),
+        );
 
-            // P1: the in-flight prefetch, tracked at the older generation.
-            let p1_generation = state.next_gossip_task_generation();
-            let p1_state = Arc::clone(&state);
-            let p1_ecosystem = Arc::clone(&ecosystem);
-            let p1_uri = uri.clone();
-            let p1 = tokio::spawn(async move {
-                run_gossip_prefetch(
-                    p1_uri,
-                    p1_state,
-                    p1_ecosystem,
-                    FetchTimeout::constant::<5>(),
-                )
-                .await
-            });
-            state
-                .track_gossip_task(uri.clone(), p1_generation, p1.abort_handle())
-                .await;
-
-            // Let P1 start (and claim its in-flight names) before P2 supersedes it.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
-            // P2: a superseding registration racing P1's still-in-flight fetch.
-            let p2_generation = state.next_gossip_task_generation();
-            let p2 = tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            });
-            state
-                .track_gossip_task(uri.clone(), p2_generation, p2.abort_handle())
-                .await;
-
-            let changed = p1.await.expect("P1 must not panic or be aborted");
-            assert!(
-                changed,
-                "P1 must still complete and report a merged change despite P2 superseding it"
-            );
-
-            let doc = state.get_document(&uri).expect("document must still exist");
-            assert!(
-                doc.signals
-                    .gossip_findings
-                    .contains_key(&NormalizedName::for_test("vite")),
-                "P1's findings must be merged despite P2 superseding it mid-fetch"
-            );
+        // P1: the in-flight prefetch, tracked at the older generation.
+        let p1_generation = state.next_gossip_task_generation();
+        let p1_state = Arc::clone(&state);
+        let p1_ecosystem = Arc::clone(&ecosystem);
+        let p1_uri = uri.clone();
+        let p1 = tokio::spawn(async move {
+            run_gossip_prefetch(
+                p1_uri,
+                p1_state,
+                p1_ecosystem,
+                FetchTimeout::constant::<5>(),
+            )
+            .await
         });
+        state
+            .track_gossip_task(uri.clone(), p1_generation, p1.abort_handle())
+            .await;
+
+        // Let P1 start (and claim its in-flight names) before P2 supersedes it.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // P2: a superseding registration racing P1's still-in-flight fetch.
+        let p2_generation = state.next_gossip_task_generation();
+        let p2 = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        state
+            .track_gossip_task(uri.clone(), p2_generation, p2.abort_handle())
+            .await;
+
+        let changed = p1.await.expect("P1 must not panic or be aborted");
+        assert!(
+            changed,
+            "P1 must still complete and report a merged change despite P2 superseding it"
+        );
+
+        let doc = state.get_document(&uri).expect("document must still exist");
+        assert!(
+            doc.signals
+                .gossip_findings
+                .contains_key(&NormalizedName::for_test("vite")),
+            "P1's findings must be merged despite P2 superseding it mid-fetch"
+        );
     }
 }

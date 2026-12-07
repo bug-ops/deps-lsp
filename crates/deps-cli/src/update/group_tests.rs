@@ -5,8 +5,6 @@
 //! `Outcome`/`SkipReason`/`UnfixableReason` variant after it becomes an exhaustive `match`.
 //! Declared in `update/mod.rs` as `#[cfg(test)] mod group_tests;`.
 
-#![allow(clippy::panic)]
-
 use std::assert_matches;
 use std::str::FromStr;
 

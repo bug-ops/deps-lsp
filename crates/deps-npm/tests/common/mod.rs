@@ -4,7 +4,6 @@
 //! `deps_cargo::parser::CargoParseContext::with_native_cooldown`.
 
 #![expect(clippy::unwrap_used, reason = "test code")]
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
@@ -92,3 +91,11 @@ pub(crate) fn hold_at_age(
         PublishTime::from_unix_secs(NOW),
     )
 }
+
+// Test binaries each use a subset of these helpers; naming them all here keeps `dead_code` quiet without suppressing it.
+const _: () = {
+    let _ = DAY;
+    let _ = NOW;
+    let _ = parse_workspace_buffer;
+    let _ = hold_at_age;
+};

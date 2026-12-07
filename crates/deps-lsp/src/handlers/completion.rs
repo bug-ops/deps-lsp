@@ -833,101 +833,89 @@ mod tests {
     });
 
     /// #2238: a change that stays uncommitted withholds the response before generation.
-    #[test]
-    fn completion_is_not_generated_when_a_change_stays_pending() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                let state = Arc::new(ServerState::new());
-                state
-                    .ecosystem_registry
-                    .register(Arc::new(UncallableEcosystem));
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let manifest = crate::test_utils::manifest_of(&Arc::new(UncallableEcosystem), &url);
-                let mut doc = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    String::new(),
-                    manifest,
-                );
-                doc.set_version(Some(1));
-                state.update_document(uri.clone(), doc);
-                state.record_received_version(&uri, ReceivedVersion::new(2));
+    #[tokio::test(start_paused = true)]
+    async fn completion_is_not_generated_when_a_change_stays_pending() {
+        let state = Arc::new(ServerState::new());
+        state
+            .ecosystem_registry
+            .register(Arc::new(UncallableEcosystem));
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let manifest = crate::test_utils::manifest_of(&Arc::new(UncallableEcosystem), &url);
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, String::new(), manifest);
+        doc.set_version(Some(1));
+        state.update_document(uri.clone(), doc);
+        state.record_received_version(&uri, ReceivedVersion::new(2));
 
-                let params = CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        position: Position::new(0, 0),
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
-                };
-                let (client, config) = create_test_client_and_config();
-
-                let result = handle_completion(state, params, client, config).await;
-
-                assert_eq!(result, Some(withheld_response()));
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 0),
             },
-        );
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+        let (client, config) = create_test_client_and_config();
+
+        let result = handle_completion(state, params, client, config).await;
+
+        assert_eq!(result, Some(withheld_response()));
     }
 
-    #[test]
-    fn completion_withholds_items_while_an_open_or_cold_start_is_in_flight() {
-        deps_core::test_util::block_on_guarded(async {
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
-            let params = || CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri: uri.clone() },
-                    position: Position::new(0, 0),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-                context: None,
-            };
+    #[tokio::test]
+    async fn completion_withholds_items_while_an_open_or_cold_start_is_in_flight() {
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
+        let params = || CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
 
-            let state = Arc::new(ServerState::new());
-            let _open = state.reserve_open(&uri);
-            let (client, config) = create_test_client_and_config();
-            let during_open = handle_completion(Arc::clone(&state), params(), client, config).await;
+        let state = Arc::new(ServerState::new());
+        let _open = state.reserve_open(&uri);
+        let (client, config) = create_test_client_and_config();
+        let during_open = handle_completion(Arc::clone(&state), params(), client, config).await;
 
-            let state = Arc::new(ServerState::new());
-            let _cold_start = state.try_reserve_cold_start(&uri).unwrap();
-            let (client, config) = create_test_client_and_config();
-            let during_cold_start =
-                handle_completion(Arc::clone(&state), params(), client, config).await;
+        let state = Arc::new(ServerState::new());
+        let _cold_start = state.try_reserve_cold_start(&uri).unwrap();
+        let (client, config) = create_test_client_and_config();
+        let during_cold_start =
+            handle_completion(Arc::clone(&state), params(), client, config).await;
 
-            assert_eq!(during_open, Some(withheld_response()));
-            assert_eq!(during_cold_start, Some(withheld_response()));
-        });
+        assert_eq!(during_open, Some(withheld_response()));
+        assert_eq!(during_cold_start, Some(withheld_response()));
     }
 
-    #[test]
-    fn test_completion_returns_empty_for_missing_document() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+    #[tokio::test]
+    async fn test_completion_returns_empty_for_missing_document() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
 
-            let params = CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(0, 0),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-                context: None,
-            };
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_completion(state, params, client, config).await;
-            // With cold start support, missing documents trigger background load and
-            // return empty completions for the first request, collapsing to `None`.
-            assert!(result.is_none());
-        });
+        let (client, config) = create_test_client_and_config();
+        let result = handle_completion(state, params, client, config).await;
+        // With cold start support, missing documents trigger background load and
+        // return empty completions for the first request, collapsing to `None`.
+        assert!(result.is_none());
     }
 
     /// #419 S1 regression, still required after #427: the document-not-loaded/
@@ -939,77 +927,72 @@ mod tests {
     /// via [`Ecosystem::package_search_is_incomplete`]. `None` serializes as LSP
     /// `null`, which carries no `isIncomplete` and would leave the client with
     /// nothing to invalidate on the next keystroke.
-    #[test]
-    fn test_completion_missing_document_reports_incomplete_for_flagged_ecosystem() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            state
-                .ecosystem_registry
-                .register(Arc::new(UncallableEcosystem));
-            // Deliberately never inserted into `state.documents`: the document-load below
-            // must time out/fail against a nonexistent file.
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+    #[tokio::test]
+    async fn test_completion_missing_document_reports_incomplete_for_flagged_ecosystem() {
+        let state = Arc::new(ServerState::new());
+        state
+            .ecosystem_registry
+            .register(Arc::new(UncallableEcosystem));
+        // Deliberately never inserted into `state.documents`: the document-load below
+        // must time out/fail against a nonexistent file.
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
 
-            let params = CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(0, 0),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-                context: None,
-            };
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_completion(state, params, client, config).await;
-            match result {
-                Some(CompletionResponse::List(list)) => {
-                    assert!(list.is_incomplete);
-                    assert!(list.items.is_empty());
-                }
-                other => panic!("expected List{{is_incomplete:true, items:[]}}, got {other:?}"),
+        let (client, config) = create_test_client_and_config();
+        let result = handle_completion(state, params, client, config).await;
+        match result {
+            Some(CompletionResponse::List(list)) => {
+                assert!(list.is_incomplete);
+                assert!(list.items.is_empty());
             }
-        });
+            other => panic!("expected List{{is_incomplete:true, items:[]}}, got {other:?}"),
+        }
     }
 
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_completion_delegates_to_ecosystem() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_completion_delegates_to_ecosystem() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0\"".to_string();
+        let content = "[dependencies]\nserde = \"1.0\"".to_string();
 
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
 
-            let doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        state.update_document(uri.clone(), doc);
 
-            let params = CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(1, 9),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-                context: None,
-            };
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(1, 9),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
 
-            let (client, config) = create_test_client_and_config();
-            let _result = handle_completion(state, params, client, config).await;
-        });
+        let (client, config) = create_test_client_and_config();
+        let _result = handle_completion(state, params, client, config).await;
     }
 
     /// Issue #1517 (the P0 this fix addresses, live-verified against a real npm/OSV.dev
@@ -1021,127 +1004,122 @@ mod tests {
     /// (`latest_verdict` for the latest item, `candidate_verdict` for every other one) are
     /// each consulted correctly, not that non-latest items are skipped entirely.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_item() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{
-                CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
-                VulnSeverity,
-            };
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_item() {
+        use deps_core::osv::{
+            CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
+            VulnSeverity,
+        };
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-            let mut latest_status = LatestStatusMap::new();
-            latest_status.insert(
-                deps_core::test_util::vuln_key("serde"),
-                UpgradeStatus::CandidateVulnerable {
-                    version: ConcreteVersion::new("1.2.0"),
-                    advisory_ids: Capped::new(
-                        vec![deps_core::test_util::osv_id("MAL-2026-00001")],
-                        1,
-                    ),
-                    worst_severity: Some(VulnSeverity::Malicious),
-                    via_sibling_tags: None,
-                },
-            );
-            doc.update_latest_status(latest_status);
+        let mut latest_status = LatestStatusMap::new();
+        latest_status.insert(
+            deps_core::test_util::vuln_key("serde"),
+            UpgradeStatus::CandidateVulnerable {
+                version: ConcreteVersion::new("1.2.0"),
+                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-00001")], 1),
+                worst_severity: Some(VulnSeverity::Malicious),
+                via_sibling_tags: None,
+            },
+        );
+        doc.update_latest_status(latest_status);
 
-            // #1524: the non-latest "1.0.0" item is independently verified clean, so it must stay
-            // untouched — distinct from `test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b`
-            // below, which deliberately leaves this map empty to prove the fail-closed default.
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("serde"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("1.0.0"),
-                        UpgradeStatus::CandidateClean {
-                            version: ConcreteVersion::new("1.0.0"),
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        // #1524: the non-latest "1.0.0" item is independently verified clean, so it must stay
+        // untouched — distinct from `test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b`
+        // below, which deliberately leaves this map empty to prove the fail-closed default.
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("serde"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("1.0.0"),
+                    UpgradeStatus::CandidateClean {
+                        version: ConcreteVersion::new("1.0.0"),
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![
-                CompletionItem {
-                    label: "1.2.0 (latest)".to_string(),
-                    insert_text: Some("1.2.0".to_string()),
-                    sort_text: Some("00000".to_string()),
-                    preselect: Some(true),
-                    ..Default::default()
-                },
-                CompletionItem {
-                    label: "1.0.0".to_string(),
-                    insert_text: Some("1.0.0".to_string()),
-                    sort_text: Some("00001".to_string()),
-                    preselect: Some(false),
-                    ..Default::default()
-                },
-            ];
+        let mut items = vec![
+            CompletionItem {
+                label: "1.2.0 (latest)".to_string(),
+                insert_text: Some("1.2.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            },
+            CompletionItem {
+                label: "1.0.0".to_string(),
+                insert_text: Some("1.0.0".to_string()),
+                sort_text: Some("00001".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            },
+        ];
 
-            // Column 9 sits inside the `"1.0.0"` version range, matching
-            // `test_completion_delegates_to_ecosystem`'s identical position for this same fixture.
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 9),
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        // Column 9 sits inside the `"1.0.0"` version range, matching
+        // `test_completion_delegates_to_ecosystem`'s identical position for this same fixture.
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 9),
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(false),
-                "the flagged latest item must never stay preselected"
-            );
-            assert_eq!(
-                items[0].tags,
-                Some(vec![CompletionItemTag::DEPRECATED]),
-                "got: {:?}",
-                items[0].tags
-            );
-            assert!(
-                items[0]
-                    .sort_text
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with('~')),
-                "must sort after every non-flagged item: {:?}",
-                items[0].sort_text
-            );
-            assert!(
-                items[0]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|d| d.contains("MAL-2026-00001")),
-                "got: {:?}",
-                items[0].detail
-            );
+        assert_eq!(
+            items[0].preselect,
+            Some(false),
+            "the flagged latest item must never stay preselected"
+        );
+        assert_eq!(
+            items[0].tags,
+            Some(vec![CompletionItemTag::DEPRECATED]),
+            "got: {:?}",
+            items[0].tags
+        );
+        assert!(
+            items[0]
+                .sort_text
+                .as_deref()
+                .is_some_and(|s| s.starts_with('~')),
+            "must sort after every non-flagged item: {:?}",
+            items[0].sort_text
+        );
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("MAL-2026-00001")),
+            "got: {:?}",
+            items[0].detail
+        );
 
-            assert_eq!(
-                items[1].preselect,
-                Some(false),
-                "the non-flagged item's own fields must be untouched"
-            );
-            assert!(items[1].tags.is_none(), "got: {:?}", items[1].tags);
-            assert_eq!(items[1].sort_text.as_deref(), Some("00001"));
-        });
+        assert_eq!(
+            items[1].preselect,
+            Some(false),
+            "the non-flagged item's own fields must be untouched"
+        );
+        assert!(items[1].tags.is_none(), "got: {:?}", items[1].tags);
+        assert_eq!(items[1].sort_text.as_deref(), Some("00001"));
     }
 
     /// Issue #1517 critique S1 (fail-open #1): before this fix, an absent `latest_status`
@@ -1152,185 +1130,177 @@ mod tests {
     /// (fail closed, per its own doc), so the fix must demote the item exactly the same way a
     /// confirmed-flagged one would be, before phase B has ever run.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_fails_closed_before_phase_b() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            // Deliberately never calls `update_latest_status`: `doc.signals.latest_status`
-            // stays at its default, empty `LatestStatusMap` — the exact pre-phase-B state.
-            let doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc);
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        // Deliberately never calls `update_latest_status`: `doc.signals.latest_status`
+        // stays at its default, empty `LatestStatusMap` — the exact pre-phase-B state.
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![CompletionItem {
-                label: "1.2.0 (latest)".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            }];
+        let mut items = vec![CompletionItem {
+            label: "1.2.0 (latest)".to_string(),
+            insert_text: Some("1.2.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(true),
+            ..Default::default()
+        }];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 9),
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 9),
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(false),
-                "an unverified latest (no phase-B entry yet) must never stay preselected"
-            );
-            assert!(
-                items[0]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|d| d.contains("not yet verified")),
-                "got: {:?}",
-                items[0].detail
-            );
-        });
+        assert_eq!(
+            items[0].preselect,
+            Some(false),
+            "an unverified latest (no phase-B entry yet) must never stay preselected"
+        );
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("not yet verified")),
+            "got: {:?}",
+            items[0].detail
+        );
     }
 
     /// The OSV gate must find the cursor's dependency in the formatted view by declaration, not
     /// by storage: here `dependencies()` and `own_dependencies()` are separate allocations.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_matches_dependency_across_storage() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{Capped, LatestStatusMap, UpgradeStatus, VulnSeverity};
-            use deps_core::position::{Position as DepPosition, Range};
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_matches_dependency_across_storage() {
+        use deps_core::osv::{Capped, LatestStatusMap, UpgradeStatus, VulnSeverity};
+        use deps_core::position::{Position as DepPosition, Range};
 
-            #[derive(Clone)]
-            struct Dep {
-                name: deps_core::PackageName,
-                req: deps_core::VersionReq,
+        #[derive(Clone)]
+        struct Dep {
+            name: deps_core::PackageName,
+            req: deps_core::VersionReq,
+        }
+        fn name_range() -> Range {
+            Range::new(DepPosition::new(1, 0), DepPosition::new(1, 5))
+        }
+        fn version_range() -> Range {
+            Range::new(DepPosition::new(1, 8), DepPosition::new(1, 15))
+        }
+        deps_core::impl_unprobed_dependency!(Dep);
+        impl deps_core::Dependency for Dep {
+            fn name(&self) -> &deps_core::PackageName {
+                &self.name
             }
-            fn name_range() -> Range {
-                Range::new(DepPosition::new(1, 0), DepPosition::new(1, 5))
+            fn name_range(&self) -> Range {
+                name_range()
             }
-            fn version_range() -> Range {
-                Range::new(DepPosition::new(1, 8), DepPosition::new(1, 15))
+            fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
+                Some(&self.req)
             }
-            deps_core::impl_unprobed_dependency!(Dep);
-            impl deps_core::Dependency for Dep {
-                fn name(&self) -> &deps_core::PackageName {
-                    &self.name
-                }
-                fn name_range(&self) -> Range {
-                    name_range()
-                }
-                fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
-                    Some(&self.req)
-                }
-                fn version_range(&self) -> Option<Range> {
-                    Some(version_range())
-                }
-                fn source(&self) -> deps_core::parser::DependencySource {
-                    deps_core::parser::DependencySource::Registry
-                }
+            fn version_range(&self) -> Option<Range> {
+                Some(version_range())
             }
-            struct TwoStorages {
-                uri: url::Url,
-                own: Vec<Dep>,
-                shadow: Vec<Dep>,
+            fn source(&self) -> deps_core::parser::DependencySource {
+                deps_core::parser::DependencySource::Registry
             }
-            impl deps_core::ParseResult for TwoStorages {
-                fn dependencies(&self) -> Vec<&dyn deps_core::Dependency> {
-                    self.shadow
-                        .iter()
-                        .map(|dep| dep as &dyn deps_core::Dependency)
-                        .collect()
-                }
-                fn workspace_root(&self) -> Option<&std::path::Path> {
-                    None
-                }
-                fn uri(&self) -> &url::Url {
-                    &self.uri
-                }
+        }
+        struct TwoStorages {
+            uri: url::Url,
+            own: Vec<Dep>,
+            shadow: Vec<Dep>,
+        }
+        impl deps_core::ParseResult for TwoStorages {
+            fn dependencies(&self) -> Vec<&dyn deps_core::Dependency> {
+                self.shadow
+                    .iter()
+                    .map(|dep| dep as &dyn deps_core::Dependency)
+                    .collect()
             }
-            impl deps_core::TypedParseResult for TwoStorages {
-                type Dep = Dep;
-                fn own_dependencies(&self) -> &[Dep] {
-                    &self.own
-                }
+            fn workspace_root(&self) -> Option<&std::path::Path> {
+                None
             }
+            fn uri(&self) -> &url::Url {
+                &self.uri
+            }
+        }
+        impl deps_core::TypedParseResult for TwoStorages {
+            type Dep = Dep;
+            fn own_dependencies(&self) -> &[Dep] {
+                &self.own
+            }
+        }
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-            let dep = Dep {
-                name: deps_core::PackageName::new("serde"),
-                req: deps_core::VersionReq::new("=1.0.0"),
-            };
-            let manifest = deps_core::test_util::stub_document_with(
-                TwoStorages {
-                    uri: url,
-                    own: vec![dep.clone()],
-                    shadow: vec![dep],
-                },
-                deps_core::test_util::StubFormatter::new().for_dependency::<Dep>(),
-                EcosystemId::Cargo,
-            );
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, String::new(), manifest);
-            let mut latest_status = LatestStatusMap::new();
-            latest_status.insert(
-                deps_core::test_util::vuln_key("serde"),
-                UpgradeStatus::CandidateVulnerable {
-                    version: ConcreteVersion::new("1.2.0"),
-                    advisory_ids: Capped::new(
-                        vec![deps_core::test_util::osv_id("MAL-2026-00001")],
-                        1,
-                    ),
-                    worst_severity: Some(VulnSeverity::Malicious),
-                    via_sibling_tags: None,
-                },
-            );
-            doc.update_latest_status(latest_status);
-            state.update_document(uri.clone(), doc);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let dep = Dep {
+            name: deps_core::PackageName::new("serde"),
+            req: deps_core::VersionReq::new("=1.0.0"),
+        };
+        let manifest = deps_core::test_util::stub_document_with(
+            TwoStorages {
+                uri: url,
+                own: vec![dep.clone()],
+                shadow: vec![dep],
+            },
+            deps_core::test_util::StubFormatter::new().for_dependency::<Dep>(),
+            EcosystemId::Cargo,
+        );
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, String::new(), manifest);
+        let mut latest_status = LatestStatusMap::new();
+        latest_status.insert(
+            deps_core::test_util::vuln_key("serde"),
+            UpgradeStatus::CandidateVulnerable {
+                version: ConcreteVersion::new("1.2.0"),
+                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-00001")], 1),
+                worst_severity: Some(VulnSeverity::Malicious),
+                via_sibling_tags: None,
+            },
+        );
+        doc.update_latest_status(latest_status);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![CompletionItem {
-                label: "1.2.0 (latest)".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            }];
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 10),
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        let mut items = vec![CompletionItem {
+            label: "1.2.0 (latest)".to_string(),
+            insert_text: Some("1.2.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(true),
+            ..Default::default()
+        }];
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 10),
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert!(
-                items[0]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|d| d.contains("flagged by OSV")),
-                "the dependency must be matched, giving a flagged verdict rather than the \
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("flagged by OSV")),
+            "the dependency must be matched, giving a flagged verdict rather than the \
              fail-closed unverified one: {:?}",
-                items[0].detail
-            );
-        });
+            items[0].detail
+        );
     }
 
     /// Issue #1517 critique S1 (fail-open #2): before this fix, an item was only demoted when
@@ -1340,62 +1310,60 @@ mod tests {
     /// directly treats this version mismatch as `Unverified` (fail closed) regardless of which
     /// direction the mismatch runs.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_fails_closed_on_stale_clean_entry() {
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_fails_closed_on_stale_clean_entry() {
         use deps_core::osv::{LatestStatusMap, UpgradeStatus};
 
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-            // Stale: phase B last checked "1.1.0" and found it clean, but the registry has since
-            // published "1.2.0" — the item completion is about to offer as "latest" now.
-            let mut latest_status = LatestStatusMap::new();
-            latest_status.insert(
-                deps_core::test_util::vuln_key("serde"),
-                UpgradeStatus::CandidateClean {
-                    version: ConcreteVersion::new("1.1.0"),
-                },
-            );
-            doc.update_latest_status(latest_status);
-            state.update_document(uri.clone(), doc);
+        // Stale: phase B last checked "1.1.0" and found it clean, but the registry has since
+        // published "1.2.0" — the item completion is about to offer as "latest" now.
+        let mut latest_status = LatestStatusMap::new();
+        latest_status.insert(
+            deps_core::test_util::vuln_key("serde"),
+            UpgradeStatus::CandidateClean {
+                version: ConcreteVersion::new("1.1.0"),
+            },
+        );
+        doc.update_latest_status(latest_status);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![CompletionItem {
-                label: "1.2.0 (latest)".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            }];
+        let mut items = vec![CompletionItem {
+            label: "1.2.0 (latest)".to_string(),
+            insert_text: Some("1.2.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(true),
+            ..Default::default()
+        }];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 9),
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 9),
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(false),
-                "a live latest diverged from a stale clean entry must never stay preselected"
-            );
-        });
+        assert_eq!(
+            items[0].preselect,
+            Some(false),
+            "a live latest diverged from a stale clean entry must never stay preselected"
+        );
     }
 
     /// Impl-critic M1 (#1524): no item in `items` looks like "the latest" (no `preselect: true`,
@@ -1406,101 +1374,100 @@ mod tests {
     /// left every item ungated in exactly this case, the same fail-open bug class #1524 itself
     /// fixes for code actions.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_gates_every_item_when_none_looks_like_latest() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{
-                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-            };
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_gates_every_item_when_none_looks_like_latest()
+     {
+        use deps_core::osv::{
+            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+        };
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("serde"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("1.2.0"),
-                        UpgradeStatus::CandidateVulnerable {
-                            version: ConcreteVersion::new("1.2.0"),
-                            advisory_ids: Capped::new(
-                                vec![deps_core::test_util::osv_id("MAL-2026-00002")],
-                                1,
-                            ),
-                            worst_severity: Some(VulnSeverity::Malicious),
-                            via_sibling_tags: None,
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("serde"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("1.2.0"),
+                    UpgradeStatus::CandidateVulnerable {
+                        version: ConcreteVersion::new("1.2.0"),
+                        advisory_ids: Capped::new(
+                            vec![deps_core::test_util::osv_id("MAL-2026-00002")],
+                            1,
+                        ),
+                        worst_severity: Some(VulnSeverity::Malicious),
+                        via_sibling_tags: None,
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            // Neither item is preselected or "(latest)"-suffixed — the exact shape the pre-fix
-            // code's own gate required to run at all.
-            let mut items = vec![
-                CompletionItem {
-                    label: "1.2.0".to_string(),
-                    insert_text: Some("1.2.0".to_string()),
-                    sort_text: Some("00000".to_string()),
-                    preselect: Some(false),
-                    ..Default::default()
-                },
-                CompletionItem {
-                    label: "1.1.0".to_string(),
-                    insert_text: Some("1.1.0".to_string()),
-                    sort_text: Some("00001".to_string()),
-                    preselect: Some(false),
-                    ..Default::default()
-                },
-            ];
+        // Neither item is preselected or "(latest)"-suffixed — the exact shape the pre-fix
+        // code's own gate required to run at all.
+        let mut items = vec![
+            CompletionItem {
+                label: "1.2.0".to_string(),
+                insert_text: Some("1.2.0".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            },
+            CompletionItem {
+                label: "1.1.0".to_string(),
+                insert_text: Some("1.1.0".to_string()),
+                sort_text: Some("00001".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            },
+        ];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 9),
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 9),
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].tags,
-                Some(vec![CompletionItemTag::DEPRECATED]),
-                "the flagged item must be demoted even though no item in `items` looks like \
+        assert_eq!(
+            items[0].tags,
+            Some(vec![CompletionItemTag::DEPRECATED]),
+            "the flagged item must be demoted even though no item in `items` looks like \
              \"the latest\": {:?}",
-                items[0].tags
-            );
-            assert!(
-                items[1].tags.is_none(),
-                "an independently unverified item (no candidate_status entry for it) is demoted \
+            items[0].tags
+        );
+        assert!(
+            items[1].tags.is_none(),
+            "an independently unverified item (no candidate_status entry for it) is demoted \
              via sort/detail, but not tagged DEPRECATED (impl-critic S2): {:?}",
-                items[1].tags
-            );
-            assert!(
-                items[1]
-                    .sort_text
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with('~')),
-                "must still be demoted in sort order: {:?}",
-                items[1].sort_text
-            );
-        });
+            items[1].tags
+        );
+        assert!(
+            items[1]
+                .sort_text
+                .as_deref()
+                .is_some_and(|s| s.starts_with('~')),
+            "must still be demoted in sort order: {:?}",
+            items[1].sort_text
+        );
     }
 
     /// When OSV checking does not apply to this scan at all (`vulnerabilities_enabled` false,
@@ -1509,50 +1476,47 @@ mod tests {
     /// the verdict must be `NotApplicable`, not `Unverified` — the preselected item is left
     /// exactly as the ecosystem produced it, matching every other renderer's identical gate.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_not_applicable_when_disabled() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_not_applicable_when_disabled() {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc);
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![CompletionItem {
-                label: "1.2.0 (latest)".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            }];
+        let mut items = vec![CompletionItem {
+            label: "1.2.0 (latest)".to_string(),
+            insert_text: Some("1.2.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(true),
+            ..Default::default()
+        }];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 9),
-                test_osv_checks(false),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 9),
+            test_osv_checks(false),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(true),
-                "OSV disabled/offline must resolve to NotApplicable, leaving the item untouched"
-            );
-            assert!(items[0].tags.is_none());
-        });
+        assert_eq!(
+            items[0].preselect,
+            Some(true),
+            "OSV disabled/offline must resolve to NotApplicable, leaving the item untouched"
+        );
+        assert!(items[0].tags.is_none());
     }
 
     /// Impl-critic N3 (#1524): the S5 fail-closed fallback (a dependency-lookup miss marks
@@ -1563,59 +1527,56 @@ mod tests {
     /// (empty content) to force the lookup miss that would otherwise trigger the fail-closed
     /// path.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_lookup_miss_stays_not_applicable_when_disabled()
-    {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_lookup_miss_stays_not_applicable_when_disabled()
+     {
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            assert!(
-                parse_result.dependencies().is_empty(),
-                "fixture must have no dependency to guarantee a lookup miss"
-            );
-            let doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
-            state.update_document(uri.clone(), doc);
+        let content = "[dependencies]\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        assert!(
+            parse_result.dependencies().is_empty(),
+            "fixture must have no dependency to guarantee a lookup miss"
+        );
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![CompletionItem {
-                label: "1.2.0 (latest)".to_string(),
-                insert_text: Some("1.2.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(true),
-                ..Default::default()
-            }];
+        let mut items = vec![CompletionItem {
+            label: "1.2.0 (latest)".to_string(),
+            insert_text: Some("1.2.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(true),
+            ..Default::default()
+        }];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(0, 0),
-                test_osv_checks(false),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(0, 0),
+            test_osv_checks(false),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(true),
-                "disabled + lookup miss must still resolve to NotApplicable, not fail closed to \
+        assert_eq!(
+            items[0].preselect,
+            Some(true),
+            "disabled + lookup miss must still resolve to NotApplicable, not fail closed to \
              Unverified: {:?}",
-                items[0]
-            );
-            assert!(items[0].tags.is_none());
-            assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
-            assert!(items[0].detail.is_none());
-        });
+            items[0]
+        );
+        assert!(items[0].tags.is_none());
+        assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
+        assert!(items[0].detail.is_none());
     }
 
     /// Issue #1524's original repro: `feed-widget-helper` pinned at "1.0.4", with both an
@@ -1625,123 +1586,118 @@ mod tests {
     /// *flagged* non-latest item is itself demoted via `candidate_verdict` — not only the
     /// item identified as "latest" via `latest_verdict`.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_non_latest_item() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{
-                CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
-                VulnSeverity,
-            };
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_demotes_flagged_non_latest_item() {
+        use deps_core::osv::{
+            CandidateStatusMap, CandidateStatuses, Capped, LatestStatusMap, UpgradeStatus,
+            VulnSeverity,
+        };
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nfeed-widget-helper = \"1.0.4\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        let content = "[dependencies]\nfeed-widget-helper = \"1.0.4\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-            let mut latest_status = LatestStatusMap::new();
-            latest_status.insert(
-                deps_core::test_util::vuln_key("feed-widget-helper"),
-                UpgradeStatus::CandidateVulnerable {
-                    version: ConcreteVersion::new("1.0.8"),
-                    advisory_ids: Capped::new(
-                        vec![deps_core::test_util::osv_id("MAL-2026-16332")],
-                        1,
-                    ),
-                    worst_severity: Some(VulnSeverity::Malicious),
-                    via_sibling_tags: None,
-                },
-            );
-            doc.update_latest_status(latest_status);
+        let mut latest_status = LatestStatusMap::new();
+        latest_status.insert(
+            deps_core::test_util::vuln_key("feed-widget-helper"),
+            UpgradeStatus::CandidateVulnerable {
+                version: ConcreteVersion::new("1.0.8"),
+                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-16332")], 1),
+                worst_severity: Some(VulnSeverity::Malicious),
+                via_sibling_tags: None,
+            },
+        );
+        doc.update_latest_status(latest_status);
 
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("feed-widget-helper"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("1.0.6"),
-                        UpgradeStatus::CandidateVulnerable {
-                            version: ConcreteVersion::new("1.0.6"),
-                            advisory_ids: Capped::new(
-                                vec![deps_core::test_util::osv_id("MAL-2026-16331")],
-                                1,
-                            ),
-                            worst_severity: Some(VulnSeverity::Malicious),
-                            via_sibling_tags: None,
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("feed-widget-helper"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("1.0.6"),
+                    UpgradeStatus::CandidateVulnerable {
+                        version: ConcreteVersion::new("1.0.6"),
+                        advisory_ids: Capped::new(
+                            vec![deps_core::test_util::osv_id("MAL-2026-16331")],
+                            1,
+                        ),
+                        worst_severity: Some(VulnSeverity::Malicious),
+                        via_sibling_tags: None,
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![
-                CompletionItem {
-                    label: "1.0.8 (latest)".to_string(),
-                    insert_text: Some("1.0.8".to_string()),
-                    sort_text: Some("00000".to_string()),
-                    preselect: Some(true),
-                    ..Default::default()
-                },
-                CompletionItem {
-                    label: "1.0.6".to_string(),
-                    insert_text: Some("1.0.6".to_string()),
-                    sort_text: Some("00001".to_string()),
-                    preselect: Some(false),
-                    ..Default::default()
-                },
-            ];
+        let mut items = vec![
+            CompletionItem {
+                label: "1.0.8 (latest)".to_string(),
+                insert_text: Some("1.0.8".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            },
+            CompletionItem {
+                label: "1.0.6".to_string(),
+                insert_text: Some("1.0.6".to_string()),
+                sort_text: Some("00001".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            },
+        ];
 
-            // Column 24 sits inside the `"1.0.4"` version range.
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(1, 24),
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        // Column 24 sits inside the `"1.0.4"` version range.
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(1, 24),
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(false),
-                "the flagged latest item must never stay preselected"
-            );
-            assert_eq!(
-                items[1].tags,
-                Some(vec![CompletionItemTag::DEPRECATED]),
-                "the flagged non-latest candidate must be demoted via candidate_verdict, not just \
+        assert_eq!(
+            items[0].preselect,
+            Some(false),
+            "the flagged latest item must never stay preselected"
+        );
+        assert_eq!(
+            items[1].tags,
+            Some(vec![CompletionItemTag::DEPRECATED]),
+            "the flagged non-latest candidate must be demoted via candidate_verdict, not just \
              the one identified as latest: {:?}",
-                items[1].tags
-            );
-            assert!(
-                items[1]
-                    .sort_text
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with('~')),
-                "must sort after any non-flagged item: {:?}",
-                items[1].sort_text
-            );
-            assert!(
-                items[1]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|d| d.contains("MAL-2026-16331")),
-                "got: {:?}",
-                items[1].detail
-            );
-        });
+            items[1].tags
+        );
+        assert!(
+            items[1]
+                .sort_text
+                .as_deref()
+                .is_some_and(|s| s.starts_with('~')),
+            "must sort after any non-flagged item: {:?}",
+            items[1].sort_text
+        );
+        assert!(
+            items[1]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("MAL-2026-16331")),
+            "got: {:?}",
+            items[1].detail
+        );
     }
 
     /// Impl-critic S4 (#1524): PyPI's `is_position_on_dependency` override
@@ -1757,82 +1713,81 @@ mod tests {
     /// have matched and even though `candidate_status` holds a malicious verdict for this
     /// exact dependency name.
     #[cfg(feature = "pypi")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_untouched_for_pypi_package_name_completion() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{
-                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-            };
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_untouched_for_pypi_package_name_completion()
+     {
+        use deps_core::osv::{
+            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+        };
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/requirements.txt");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/requirements.txt");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "requests==2.28.0\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Pypi)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
+        let content = "requests==2.28.0\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Pypi)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Pypi, content, parse_result);
 
-            // A malicious verdict for "requests" itself, so this test would fail loudly (a
-            // demoted/flagged item) if the `origin` gate were ever removed or bypassed, rather
-            // than passing vacuously because there was nothing to demote.
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("requests"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("2.31.0"),
-                        UpgradeStatus::CandidateVulnerable {
-                            version: ConcreteVersion::new("2.31.0"),
-                            advisory_ids: Capped::new(
-                                vec![deps_core::test_util::osv_id("MAL-2026-00003")],
-                                1,
-                            ),
-                            worst_severity: Some(VulnSeverity::Malicious),
-                            via_sibling_tags: None,
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        // A malicious verdict for "requests" itself, so this test would fail loudly (a
+        // demoted/flagged item) if the `origin` gate were ever removed or bypassed, rather
+        // than passing vacuously because there was nothing to demote.
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("requests"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("2.31.0"),
+                    UpgradeStatus::CandidateVulnerable {
+                        version: ConcreteVersion::new("2.31.0"),
+                        advisory_ids: Capped::new(
+                            vec![deps_core::test_util::osv_id("MAL-2026-00003")],
+                            1,
+                        ),
+                        worst_severity: Some(VulnSeverity::Malicious),
+                        via_sibling_tags: None,
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            let mut items = vec![CompletionItem {
-                label: "requests".to_string(),
-                insert_text: Some("requests".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            }];
+        let mut items = vec![CompletionItem {
+            label: "requests".to_string(),
+            insert_text: Some("requests".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(false),
+            ..Default::default()
+        }];
 
-            // Character 3 ("req|uests") sits squarely inside the package-name span PyPI's
-            // `is_position_on_dependency` widens to also cover, not inside a version range.
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                Position::new(0, 3),
-                test_osv_checks(true),
-                CompletionOrigin::PackageName,
-                &mut items,
-            );
+        // Character 3 ("req|uests") sits squarely inside the package-name span PyPI's
+        // `is_position_on_dependency` widens to also cover, not inside a version range.
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            Position::new(0, 3),
+            test_osv_checks(true),
+            CompletionOrigin::PackageName,
+            &mut items,
+        );
 
-            assert_eq!(items[0].preselect, Some(false));
-            assert!(
-                items[0].tags.is_none(),
-                "a package-name completion item must never be gated: {:?}",
-                items[0].tags
-            );
-            assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
-            assert!(items[0].detail.is_none());
-        });
+        assert_eq!(items[0].preselect, Some(false));
+        assert!(
+            items[0].tags.is_none(),
+            "a package-name completion item must never be gated: {:?}",
+            items[0].tags
+        );
+        assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
+        assert!(items[0].detail.is_none());
     }
 
     /// Impl-critic S5 (#1524), live-verified against real Maven Central + OSV.dev: a
@@ -1848,133 +1803,125 @@ mod tests {
     /// `is_position_on_dependency` directly, missed here, and returned early — every
     /// completion item, including the malicious one, passed through completely untouched.
     #[cfg(feature = "maven")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_gates_self_closing_maven_version_tag() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{
-                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-            };
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_gates_self_closing_maven_version_tag() {
+        use deps_core::osv::{
+            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+        };
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/pom.xml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/pom.xml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "<project>\n  <dependencies>\n    <dependency>\n      \
+        let content = "<project>\n  <dependencies>\n    <dependency>\n      \
                        <groupId>org.example</groupId>\n      \
                        <artifactId>evil-lib</artifactId>\n      \
                        <version/>\n    </dependency>\n  </dependencies>\n</project>"
-                .to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Maven)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let dep = &parse_result.dependencies()[0];
-            assert_eq!(dep.name().as_str(), "org.example:evil-lib");
-            let version_range = dep
-                .version_range()
-                .expect("self-closing <version/> must still yield a zero-width range");
-            assert_eq!(version_range.start, version_range.end);
-            let mut doc = DocumentState::new_from_parse_result(
-                EcosystemId::Maven,
-                content.clone(),
-                parse_result,
-            );
+            .to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Maven)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let dep = &parse_result.dependencies()[0];
+        assert_eq!(dep.name().as_str(), "org.example:evil-lib");
+        let version_range = dep
+            .version_range()
+            .expect("self-closing <version/> must still yield a zero-width range");
+        assert_eq!(version_range.start, version_range.end);
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Maven, content.clone(), parse_result);
 
-            let mut latest_status = deps_core::osv::LatestStatusMap::new();
-            latest_status.insert(
-                deps_core::test_util::vuln_key("org.example:evil-lib"),
-                UpgradeStatus::CandidateVulnerable {
-                    version: ConcreteVersion::new("9.9.9"),
-                    advisory_ids: Capped::new(
-                        vec![deps_core::test_util::osv_id("MAL-2026-00004")],
-                        1,
-                    ),
-                    worst_severity: Some(VulnSeverity::Malicious),
-                    via_sibling_tags: None,
-                },
-            );
-            doc.update_latest_status(latest_status);
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("org.example:evil-lib"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("9.8.0"),
-                        UpgradeStatus::CandidateVulnerable {
-                            version: ConcreteVersion::new("9.8.0"),
-                            advisory_ids: Capped::new(
-                                vec![deps_core::test_util::osv_id("MAL-2026-00005")],
-                                1,
-                            ),
-                            worst_severity: Some(VulnSeverity::Malicious),
-                            via_sibling_tags: None,
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        let mut latest_status = deps_core::osv::LatestStatusMap::new();
+        latest_status.insert(
+            deps_core::test_util::vuln_key("org.example:evil-lib"),
+            UpgradeStatus::CandidateVulnerable {
+                version: ConcreteVersion::new("9.9.9"),
+                advisory_ids: Capped::new(vec![deps_core::test_util::osv_id("MAL-2026-00004")], 1),
+                worst_severity: Some(VulnSeverity::Malicious),
+                via_sibling_tags: None,
+            },
+        );
+        doc.update_latest_status(latest_status);
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("org.example:evil-lib"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("9.8.0"),
+                    UpgradeStatus::CandidateVulnerable {
+                        version: ConcreteVersion::new("9.8.0"),
+                        advisory_ids: Capped::new(
+                            vec![deps_core::test_util::osv_id("MAL-2026-00005")],
+                            1,
+                        ),
+                        worst_severity: Some(VulnSeverity::Malicious),
+                        via_sibling_tags: None,
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            // One character before the zero-width point `version_range()` sits at (right after
-            // `<version`, before `/>`) — still visually inside the self-closing tag, but landing
-            // in `n` of `versio[n]` rather than exactly on the point pass 1 requires, so pass 1
-            // misses and this must fall through to pass 2.
-            let position = Position::new(
-                version_range.start.line,
-                version_range.start.character.saturating_sub(1),
-            );
+        // One character before the zero-width point `version_range()` sits at (right after
+        // `<version`, before `/>`) — still visually inside the self-closing tag, but landing
+        // in `n` of `versio[n]` rather than exactly on the point pass 1 requires, so pass 1
+        // misses and this must fall through to pass 2.
+        let position = Position::new(
+            version_range.start.line,
+            version_range.start.character.saturating_sub(1),
+        );
 
-            let mut items = vec![
-                CompletionItem {
-                    label: "9.9.9 (latest)".to_string(),
-                    insert_text: Some("9.9.9".to_string()),
-                    sort_text: Some("00000".to_string()),
-                    preselect: Some(true),
-                    ..Default::default()
-                },
-                CompletionItem {
-                    label: "9.8.0".to_string(),
-                    insert_text: Some("9.8.0".to_string()),
-                    sort_text: Some("00001".to_string()),
-                    preselect: Some(false),
-                    ..Default::default()
-                },
-            ];
+        let mut items = vec![
+            CompletionItem {
+                label: "9.9.9 (latest)".to_string(),
+                insert_text: Some("9.9.9".to_string()),
+                sort_text: Some("00000".to_string()),
+                preselect: Some(true),
+                ..Default::default()
+            },
+            CompletionItem {
+                label: "9.8.0".to_string(),
+                insert_text: Some("9.8.0".to_string()),
+                sort_text: Some("00001".to_string()),
+                preselect: Some(false),
+                ..Default::default()
+            },
+        ];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                position,
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            position,
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].preselect,
-                Some(false),
-                "the flagged latest item must never stay preselected, even behind a self-closing \
+        assert_eq!(
+            items[0].preselect,
+            Some(false),
+            "the flagged latest item must never stay preselected, even behind a self-closing \
              <version/> tag: {:?}",
-                items[0]
-            );
-            assert_eq!(
-                items[0].tags,
-                Some(vec![CompletionItemTag::DEPRECATED]),
-                "got: {:?}",
-                items[0].tags
-            );
-            assert_eq!(
-                items[1].tags,
-                Some(vec![CompletionItemTag::DEPRECATED]),
-                "the non-latest candidate must be demoted via candidate_verdict too: {:?}",
-                items[1].tags
-            );
-        });
+            items[0]
+        );
+        assert_eq!(
+            items[0].tags,
+            Some(vec![CompletionItemTag::DEPRECATED]),
+            "got: {:?}",
+            items[0].tags
+        );
+        assert_eq!(
+            items[1].tags,
+            Some(vec![CompletionItemTag::DEPRECATED]),
+            "the non-latest candidate must be demoted via candidate_verdict too: {:?}",
+            items[1].tags
+        );
     }
 
     /// Issue #1534: Composer's `PackageRendering::format_version_for_completion` (#1435 S3)
@@ -1987,78 +1934,77 @@ mod tests {
     /// registry version unconditionally), so keying on it instead must let this item match
     /// and stay untouched.
     #[cfg(feature = "composer")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_matches_composer_v_prefixed_insert_text() {
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_matches_composer_v_prefixed_insert_text()
+    {
         use deps_core::osv::{CandidateStatusMap, CandidateStatuses, UpgradeStatus};
 
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/composer.json");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/composer.json");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = r#"{"require": {"vendor/package": "^1.0.0"}}"#.to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Composer)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let dep = &parse_result.dependencies()[0];
-            let position: Position = dep.version_range().unwrap().end.into();
-            let mut doc = DocumentState::new_from_parse_result(
-                EcosystemId::Composer,
-                content.clone(),
-                parse_result,
-            );
+        let content = r#"{"require": {"vendor/package": "^1.0.0"}}"#.to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Composer)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let dep = &parse_result.dependencies()[0];
+        let position: Position = dep.version_range().unwrap().end.into();
+        let mut doc = DocumentState::new_from_parse_result(
+            EcosystemId::Composer,
+            content.clone(),
+            parse_result,
+        );
 
-            // Phase B verified the bare "1.0.0" as clean — the actual key its check ran against,
-            // independent of whatever `insert_text` styling later does with it.
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("vendor/package"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("1.0.0"),
-                        UpgradeStatus::CandidateClean {
-                            version: ConcreteVersion::new("1.0.0"),
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        // Phase B verified the bare "1.0.0" as clean — the actual key its check ran against,
+        // independent of whatever `insert_text` styling later does with it.
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("vendor/package"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("1.0.0"),
+                    UpgradeStatus::CandidateClean {
+                        version: ConcreteVersion::new("1.0.0"),
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            // `insert_text` styled with Composer's `v`-prefix — never equal to the bare "1.0.0"
-            // the `candidate_status` map above (and OSV itself) was keyed against.
-            let mut items = vec![CompletionItem {
-                label: "1.0.0".to_string(),
-                insert_text: Some("v1.0.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            }];
+        // `insert_text` styled with Composer's `v`-prefix — never equal to the bare "1.0.0"
+        // the `candidate_status` map above (and OSV itself) was keyed against.
+        let mut items = vec![CompletionItem {
+            label: "1.0.0".to_string(),
+            insert_text: Some("v1.0.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(false),
+            ..Default::default()
+        }];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                position,
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            position,
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert!(
-                items[0].tags.is_none(),
-                "a v-prefixed insert_text must not prevent the label's bare version from matching \
+        assert!(
+            items[0].tags.is_none(),
+            "a v-prefixed insert_text must not prevent the label's bare version from matching \
              a verified-clean candidate_status entry: {:?}",
-                items[0].tags
-            );
-            assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
-            assert!(items[0].detail.is_none(), "got: {:?}", items[0].detail);
-        });
+            items[0].tags
+        );
+        assert_eq!(items[0].sort_text.as_deref(), Some("00000"));
+        assert!(items[0].detail.is_none(), "got: {:?}", items[0].detail);
     }
 
     /// Impl-critic S5's second regression case: a default-dispatch ecosystem (Cargo, which
@@ -2070,98 +2016,97 @@ mod tests {
     /// benefits from that fallback too, not only ecosystems with their own
     /// `is_position_on_dependency` override.
     #[cfg(feature = "cargo")]
-    #[test]
-    fn test_apply_osv_latest_verdict_to_completions_gates_position_just_before_version_range() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::osv::{
-                CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
-            };
-            use tower_lsp_server::ls_types::Range;
+    #[tokio::test]
+    async fn test_apply_osv_latest_verdict_to_completions_gates_position_just_before_version_range()
+    {
+        use deps_core::osv::{
+            CandidateStatusMap, CandidateStatuses, Capped, UpgradeStatus, VulnSeverity,
+        };
+        use tower_lsp_server::ls_types::Range;
 
-            let state = Arc::new(ServerState::new());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
-            let ecosystem = state
-                .ecosystem_registry
-                .get(deps_core::EcosystemId::Cargo)
-                .unwrap();
-            let parse_result = Arc::clone(&ecosystem)
-                .parse_manifest(&content, &url)
-                .await
-                .unwrap();
-            let dep = &parse_result.dependencies()[0];
-            let version_range: Range = dep
-                .version_range()
-                .expect("declared version has a range")
-                .into();
-            let mut doc =
-                DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
+        let content = "[dependencies]\nserde = \"1.0.0\"\n".to_string();
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Cargo)
+            .unwrap();
+        let parse_result = Arc::clone(&ecosystem)
+            .parse_manifest(&content, &url)
+            .await
+            .unwrap();
+        let dep = &parse_result.dependencies()[0];
+        let version_range: Range = dep
+            .version_range()
+            .expect("declared version has a range")
+            .into();
+        let mut doc =
+            DocumentState::new_from_parse_result(EcosystemId::Cargo, content, parse_result);
 
-            let mut candidate_status = CandidateStatusMap::new();
-            candidate_status.insert(
-                deps_core::test_util::vuln_key("serde"),
-                CandidateStatuses::PerVersion(
-                    std::iter::once((
-                        ConcreteVersion::new("0.5.0"),
-                        UpgradeStatus::CandidateVulnerable {
-                            version: ConcreteVersion::new("0.5.0"),
-                            advisory_ids: Capped::new(
-                                vec![deps_core::test_util::osv_id("MAL-2026-00006")],
-                                1,
-                            ),
-                            worst_severity: Some(VulnSeverity::Malicious),
-                            via_sibling_tags: None,
-                        },
-                    ))
-                    .collect(),
-                ),
-            );
-            doc.update_candidate_status(candidate_status);
-            state.update_document(uri.clone(), doc);
+        let mut candidate_status = CandidateStatusMap::new();
+        candidate_status.insert(
+            deps_core::test_util::vuln_key("serde"),
+            CandidateStatuses::PerVersion(
+                std::iter::once((
+                    ConcreteVersion::new("0.5.0"),
+                    UpgradeStatus::CandidateVulnerable {
+                        version: ConcreteVersion::new("0.5.0"),
+                        advisory_ids: Capped::new(
+                            vec![deps_core::test_util::osv_id("MAL-2026-00006")],
+                            1,
+                        ),
+                        worst_severity: Some(VulnSeverity::Malicious),
+                        via_sibling_tags: None,
+                    },
+                ))
+                .collect(),
+            ),
+        );
+        doc.update_candidate_status(candidate_status);
+        state.update_document(uri.clone(), doc);
 
-            // One character before `version_range.start` — `position_in_range` (pass 1) requires
-            // `position.character >= range.start.character` on the start line, so this deliberately
-            // misses pass 1 and must fall through to the same-line pass 2.
-            let position = Position::new(
-                version_range.start.line,
-                version_range.start.character.saturating_sub(1),
-            );
+        // One character before `version_range.start` — `position_in_range` (pass 1) requires
+        // `position.character >= range.start.character` on the start line, so this deliberately
+        // misses pass 1 and must fall through to the same-line pass 2.
+        let position = Position::new(
+            version_range.start.line,
+            version_range.start.character.saturating_sub(1),
+        );
 
-            let mut items = vec![CompletionItem {
-                label: "0.5.0".to_string(),
-                insert_text: Some("0.5.0".to_string()),
-                sort_text: Some("00000".to_string()),
-                preselect: Some(false),
-                ..Default::default()
-            }];
+        let mut items = vec![CompletionItem {
+            label: "0.5.0".to_string(),
+            insert_text: Some("0.5.0".to_string()),
+            sort_text: Some("00000".to_string()),
+            preselect: Some(false),
+            ..Default::default()
+        }];
 
-            apply_osv_latest_verdict_to_completions(
-                &state,
-                &uri,
-                position,
-                test_osv_checks(true),
-                CompletionOrigin::Version,
-                &mut items,
-            );
+        apply_osv_latest_verdict_to_completions(
+            &state,
+            &uri,
+            position,
+            test_osv_checks(true),
+            CompletionOrigin::Version,
+            &mut items,
+        );
 
-            assert_eq!(
-                items[0].tags,
-                Some(vec![CompletionItemTag::DEPRECATED]),
-                "a position just outside version_range must still resolve via the same-line \
+        assert_eq!(
+            items[0].tags,
+            Some(vec![CompletionItemTag::DEPRECATED]),
+            "a position just outside version_range must still resolve via the same-line \
              pass-2 fallback, not fail closed to a blanket Unverified/untouched result: {:?}",
-                items[0].tags
-            );
-            assert!(
-                items[0]
-                    .detail
-                    .as_deref()
-                    .is_some_and(|d| d.contains("MAL-2026-00006")),
-                "got: {:?}",
-                items[0].detail
-            );
-        });
+            items[0].tags
+        );
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("MAL-2026-00006")),
+            "got: {:?}",
+            items[0].detail
+        );
     }
 
     /// #319 liveness regression: `handle_completion` must release the DashMap shard
@@ -2180,78 +2125,72 @@ mod tests {
     /// shard guard for the life of the (never-resolving) search; post-fix it must
     /// complete almost immediately, since the `Ref` was already dropped before the
     /// search was ever awaited.
-    #[test]
-    fn test_concurrent_document_write_not_blocked_by_in_flight_completion_search() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_multi_thread().worker_threads(4),
-            async {
-                use crate::test_utils::blocking_ecosystem::{BlockingEcosystem, BlockingHook};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_document_write_not_blocked_by_in_flight_completion_search() {
+        use crate::test_utils::blocking_ecosystem::{BlockingEcosystem, BlockingHook};
 
-                use tokio::sync::Barrier;
+        use tokio::sync::Barrier;
 
-                let state = Arc::new(ServerState::new());
-                let started = Arc::new(Barrier::new(2));
-                let blocking = Arc::new(BlockingEcosystem {
-                    started: Arc::clone(&started),
-                    hook: BlockingHook::Completions,
-                });
-                state.ecosystem_registry.register(blocking.clone());
+        let state = Arc::new(ServerState::new());
+        let started = Arc::new(Barrier::new(2));
+        let blocking = Arc::new(BlockingEcosystem {
+            started: Arc::clone(&started),
+            hook: BlockingHook::Completions,
+        });
+        state.ecosystem_registry.register(blocking.clone());
 
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-                let manifest = blocking.manifest(&url);
-                let doc =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-                state.update_document(uri.clone(), doc);
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+        let manifest = blocking.manifest(&url);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
+        state.update_document(uri.clone(), doc);
 
-                let (client, config) = create_test_client_and_config();
+        let (client, config) = create_test_client_and_config();
 
-                let completion_task = tokio::spawn({
-                    let state = Arc::clone(&state);
-                    let uri = uri.clone();
-                    async move {
-                        let params = CompletionParams {
-                            text_document_position: TextDocumentPositionParams {
-                                text_document: TextDocumentIdentifier { uri },
-                                position: Position::new(1, 9),
-                            },
-                            work_done_progress_params: Default::default(),
-                            partial_result_params: Default::default(),
-                            context: None,
-                        };
-                        handle_completion(state, params, client, config).await
-                    }
-                });
+        let completion_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let uri = uri.clone();
+            async move {
+                let params = CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(1, 9),
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                };
+                handle_completion(state, params, client, config).await
+            }
+        });
 
-                // Block until `handle_completion` has actually reached the search-bound await
-                // before racing the writer below.
-                started.wait().await;
+        // Block until `handle_completion` has actually reached the search-bound await
+        // before racing the writer below.
+        started.wait().await;
 
-                // Spawned as its own task deliberately: `DashMap::get_mut` blocks the OS thread
-                // synchronously on a `parking_lot` lock with no `.await` point of its own, so
-                // wrapping it directly in `tokio::time::timeout` wouldn't work — a `Future::poll`
-                // that never returns can't be preempted between polls. Spawning gives the *join*
-                // a real async yield point for the timeout below to race against.
-                let write_task = tokio::spawn({
-                    let state = Arc::clone(&state);
-                    let uri = uri.clone();
-                    async move {
-                        state.documents.get_mut(&uri).unwrap().set_loading();
-                    }
-                });
-                let write_result =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), write_task).await;
+        // Spawned as its own task deliberately: `DashMap::get_mut` blocks the OS thread
+        // synchronously on a `parking_lot` lock with no `.await` point of its own, so
+        // wrapping it directly in `tokio::time::timeout` wouldn't work — a `Future::poll`
+        // that never returns can't be preempted between polls. Spawning gives the *join*
+        // a real async yield point for the timeout below to race against.
+        let write_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let uri = uri.clone();
+            async move {
+                state.documents.get_mut(&uri).unwrap().set_loading();
+            }
+        });
+        let write_result =
+            tokio::time::timeout(std::time::Duration::from_millis(500), write_task).await;
 
-                completion_task.abort();
+        completion_task.abort();
 
-                assert!(
-                    write_result.is_ok(),
-                    "#319 regression: a concurrent documents.get_mut on the same URI must not \
+        assert!(
+            write_result.is_ok(),
+            "#319 regression: a concurrent documents.get_mut on the same URI must not \
              block on an in-flight completion search — the DashMap shard Ref must be \
              dropped before the COMPLETION_SEARCH_TIMEOUT-bounded await, not after it"
-                );
-            },
         );
     }
 
@@ -2263,180 +2202,171 @@ mod tests {
     /// by writing directly to the shared `Arc<RwLock<DepsConfig>>`, exactly what
     /// `Backend::did_change_configuration` does) changes completion's age-suffix presence
     /// on the very next request, with no server restart and no re-opening the document.
-    #[test]
-    fn test_completion_freshness_enabled_live_reload_changes_label_details_on_next_request() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::Registry;
-            use deps_core::ecosystem::private::Sealed;
+    #[tokio::test]
+    async fn test_completion_freshness_enabled_live_reload_changes_label_details_on_next_request() {
+        use deps_core::Registry;
+        use deps_core::ecosystem::private::Sealed;
 
-            use tower_lsp_server::ls_types::CompletionItemLabelDetails;
+        use tower_lsp_server::ls_types::CompletionItemLabelDetails;
 
-            /// Stands in for a real ecosystem's `generate_completions`, echoing whatever
-            /// `freshness.is_enabled()` it was called with into `label_details` — exactly the
-            /// signal real ecosystems derive from `build_version_completion`, without
-            /// needing a real registry fetch or parsed manifest.
-            struct FreshnessEchoEcosystem;
-            impl Sealed for FreshnessEchoEcosystem {}
-            impl deps_core::EcosystemBase for FreshnessEchoEcosystem {
-                fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                    deps_core::EcosystemId::Cargo
-                }
-                fn display_name(&self) -> &'static str {
-                    "cargo"
-                }
-                fn manifest_filenames(&self) -> &[&'static str] {
-                    &["Cargo.toml"]
-                }
-                fn registry(&self) -> Arc<dyn Registry> {
-                    Arc::new(deps_core::test_util::MockRegistry::new())
-                }
-                fn completion_insert_text(
-                    &self,
-                    _metadata: &dyn deps_core::Metadata,
-                ) -> Option<String> {
-                    unimplemented!()
-                }
+        /// Stands in for a real ecosystem's `generate_completions`, echoing whatever
+        /// `freshness.is_enabled()` it was called with into `label_details` — exactly the
+        /// signal real ecosystems derive from `build_version_completion`, without
+        /// needing a real registry fetch or parsed manifest.
+        struct FreshnessEchoEcosystem;
+        impl Sealed for FreshnessEchoEcosystem {}
+        impl deps_core::EcosystemBase for FreshnessEchoEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
             }
+            fn display_name(&self) -> &'static str {
+                "cargo"
+            }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn Registry> {
+                Arc::new(deps_core::test_util::MockRegistry::new())
+            }
+            fn completion_insert_text(
+                &self,
+                _metadata: &dyn deps_core::Metadata,
+            ) -> Option<String> {
+                unimplemented!()
+            }
+        }
 
-            deps_core::impl_stub_typed_ecosystem!(FreshnessEchoEcosystem, {
-                fn completions<'a>(
-                    &'a self,
-                    _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                    _position: tower_lsp_server::ls_types::Position,
-                    _content: &'a str,
-                    freshness: deps_core::FreshnessSettings,
-                ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
-                {
-                    Box::pin(async move {
-                        vec![CompletionItem {
-                            label: "1.0.0".to_string(),
-                            kind: Some(CompletionItemKind::VALUE),
-                            label_details: freshness.is_enabled().then(|| {
-                                CompletionItemLabelDetails {
-                                    detail: Some("  1 hour ago".to_string()),
-                                    description: None,
-                                }
-                            }),
-                            ..Default::default()
-                        }]
-                        .into()
-                    })
-                }
-            });
+        deps_core::impl_stub_typed_ecosystem!(FreshnessEchoEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
+            {
+                Box::pin(async move {
+                    vec![CompletionItem {
+                        label: "1.0.0".to_string(),
+                        kind: Some(CompletionItemKind::VALUE),
+                        label_details: freshness.is_enabled().then(|| CompletionItemLabelDetails {
+                            detail: Some("  1 hour ago".to_string()),
+                            description: None,
+                        }),
+                        ..Default::default()
+                    }]
+                    .into()
+                })
+            }
+        });
 
-            let state = Arc::new(ServerState::new());
-            // Overwrites the real Cargo ecosystem for this state instance only.
-            let ecosystem = Arc::new(FreshnessEchoEcosystem);
-            state.ecosystem_registry.register(ecosystem.clone());
-            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        // Overwrites the real Cargo ecosystem for this state instance only.
+        let ecosystem = Arc::new(FreshnessEchoEcosystem);
+        state.ecosystem_registry.register(ecosystem.clone());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-            let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-            let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
-            let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-            state.update_document(uri.clone(), doc);
+        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+        let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
+        state.update_document(uri.clone(), doc);
 
-            let params = || CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri: uri.clone() },
-                    position: Position::new(0, 0),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-                context: None,
-            };
+        let params = || CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
 
-            let (client, config) = create_test_client_and_config();
-            assert!(
-                config.read().await.policy.freshness.enabled,
-                "default config ships freshness enabled"
-            );
+        let (client, config) = create_test_client_and_config();
+        assert!(
+            config.read().await.policy.freshness.enabled,
+            "default config ships freshness enabled"
+        );
 
-            let before = handle_completion(
-                Arc::clone(&state),
-                params(),
-                client.clone(),
-                Arc::clone(&config),
-            )
+        let before = handle_completion(
+            Arc::clone(&state),
+            params(),
+            client.clone(),
+            Arc::clone(&config),
+        )
+        .await
+        .expect("completion response");
+        let CompletionResponse::Array(items) = before else {
+            panic!("expected an array response");
+        };
+        assert!(
+            items[0].label_details.is_some(),
+            "freshness enabled by default: label_details must be present"
+        );
+
+        // Exactly what `Backend::did_change_configuration` does to the stored config —
+        // no document reload, no server restart.
+        config.write().await.policy.freshness.enabled = false;
+
+        let after = handle_completion(state, params(), client, config)
             .await
             .expect("completion response");
-            let CompletionResponse::Array(items) = before else {
-                panic!("expected an array response");
-            };
-            assert!(
-                items[0].label_details.is_some(),
-                "freshness enabled by default: label_details must be present"
-            );
-
-            // Exactly what `Backend::did_change_configuration` does to the stored config —
-            // no document reload, no server restart.
-            config.write().await.policy.freshness.enabled = false;
-
-            let after = handle_completion(state, params(), client, config)
-                .await
-                .expect("completion response");
-            let CompletionResponse::Array(items) = after else {
-                panic!("expected an array response");
-            };
-            assert!(
-                items[0].label_details.is_none(),
-                "freshness disabled via live-reload: label_details must disappear on the very \
+        let CompletionResponse::Array(items) = after else {
+            panic!("expected an array response");
+        };
+        assert!(
+            items[0].label_details.is_none(),
+            "freshness disabled via live-reload: label_details must disappear on the very \
              next completion request"
-            );
-        });
+        );
     }
 
-    #[test]
-    fn test_fallback_triggered_when_parse_fails() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = Arc::new(ServerState::new());
-            let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-                "/test/Cargo.toml",
-            ));
+    #[tokio::test]
+    async fn test_fallback_triggered_when_parse_fails() {
+        let state = Arc::new(ServerState::new());
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
 
-            let content = r"[dependencies]
+        let content = r"[dependencies]
 ser"
-            .to_string();
+        .to_string();
 
-            let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, content.clone());
-            state.update_document(uri.clone(), doc);
+        let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, content.clone());
+        state.update_document(uri.clone(), doc);
 
-            let params = CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier { uri },
-                    position: Position::new(1, 3), // After "ser"
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-                context: None,
-            };
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(1, 3), // After "ser"
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
 
-            let (client, config) = create_test_client_and_config();
-            let result = handle_completion(state, params, client, config).await;
-            drop(result);
-        });
+        let (client, config) = create_test_client_and_config();
+        let result = handle_completion(state, params, client, config).await;
+        drop(result);
     }
 
     /// A single CJK character is 3 bytes, so a byte-length guard `prefix.len() < 2`
     /// would wrongly let it reach the registry; `search` panics here so the test fails
     /// loudly if the char-count guard regresses instead of silently returning empty
     /// either way.
-    #[test]
-    fn test_fallback_completion_rejects_single_cjk_char_prefix() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = mock_cargo_state(
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Panic(
-                        "guard must short-circuit before reaching registry search",
-                    ),
-                )),
-                Some("日"),
-            );
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(1, 1), "unused")
-                    .await;
-            assert!(items.is_empty());
-        });
+    #[tokio::test]
+    async fn test_fallback_completion_rejects_single_cjk_char_prefix() {
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Panic(
+                    "guard must short-circuit before reaching registry search",
+                ),
+            )),
+            Some("日"),
+        );
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(1, 1), "unused").await;
+        assert!(items.is_empty());
     }
 
     /// #739 regression: the fallback path used to hand-roll only the lower half of
@@ -2445,104 +2375,93 @@ ser"
     /// manifest line) would then flow into logging and into `registry.search`'s
     /// outbound request/cache key. `search` panics here so the test fails loudly if
     /// the upper bound regresses.
-    #[test]
-    fn test_fallback_completion_rejects_prefix_over_200_chars() {
-        deps_core::test_util::block_on_guarded(async {
-            let long_prefix: &'static str = Box::leak("a".repeat(201).into_boxed_str());
-            let state = mock_cargo_state(
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Panic(
-                        "guard must short-circuit before reaching registry search",
-                    ),
-                )),
-                Some(long_prefix),
-            );
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused")
-                    .await;
-            assert!(items.is_empty());
-        });
+    #[tokio::test]
+    async fn test_fallback_completion_rejects_prefix_over_200_chars() {
+        let long_prefix: &'static str = Box::leak("a".repeat(201).into_boxed_str());
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Panic(
+                    "guard must short-circuit before reaching registry search",
+                ),
+            )),
+            Some(long_prefix),
+        );
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        assert!(items.is_empty());
     }
 
     /// M2 (critic, #739 follow-up): the 201-char rejection test above alone would still
     /// pass if the guard regressed from the inclusive `(2..=200)` to an exclusive
     /// `(2..200)` range — this pins the boundary from the other side, asserting a prefix
     /// of exactly 200 chars is still accepted and reaches the registry.
-    #[test]
-    fn test_fallback_completion_accepts_prefix_at_200_char_boundary() {
-        deps_core::test_util::block_on_guarded(async {
-            let boundary_prefix: &'static str = Box::leak("a".repeat(200).into_boxed_str());
-            let state = mock_cargo_state(
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Results(vec![
-                        deps_core::test_util::MockMetadata::new("serde", "1.0.0"),
-                    ]),
-                )),
-                Some(boundary_prefix),
-            );
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused")
-                    .await;
-            assert_eq!(items.len(), 1);
-        });
+    #[tokio::test]
+    async fn test_fallback_completion_accepts_prefix_at_200_char_boundary() {
+        let boundary_prefix: &'static str = Box::leak("a".repeat(200).into_boxed_str());
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Results(vec![
+                    deps_core::test_util::MockMetadata::new("serde", "1.0.0"),
+                ]),
+            )),
+            Some(boundary_prefix),
+        );
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        assert_eq!(items.len(), 1);
     }
 
-    #[test]
-    fn test_fallback_completion_passes_two_char_prefixes_to_search() {
-        deps_core::test_util::block_on_guarded(async {
-            fn stub_registry() -> Arc<dyn deps_core::Registry> {
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Results(vec![
-                        deps_core::test_util::MockMetadata::new("serde", "1.0.0"),
-                    ]),
-                ))
-            }
+    #[tokio::test]
+    async fn test_fallback_completion_passes_two_char_prefixes_to_search() {
+        fn stub_registry() -> Arc<dyn deps_core::Registry> {
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Results(vec![
+                    deps_core::test_util::MockMetadata::new("serde", "1.0.0"),
+                ]),
+            ))
+        }
 
-            // Two CJK characters: byte count (6) and char count (2) agree, so this was
-            // never affected by the byte-length bug, but it must keep passing through to
-            // search.
-            let cjk_state = mock_cargo_state(stub_registry(), Some("日本"));
-            let cjk_items = fallback_completion(
-                &cjk_state,
-                EcosystemId::Cargo,
-                Position::new(1, 2),
-                "unused",
-            )
-            .await;
-            assert_eq!(cjk_items.len(), 1);
-            assert_eq!(cjk_items[0].label, "serde");
+        // Two CJK characters: byte count (6) and char count (2) agree, so this was
+        // never affected by the byte-length bug, but it must keep passing through to
+        // search.
+        let cjk_state = mock_cargo_state(stub_registry(), Some("日本"));
+        let cjk_items = fallback_completion(
+            &cjk_state,
+            EcosystemId::Cargo,
+            Position::new(1, 2),
+            "unused",
+        )
+        .await;
+        assert_eq!(cjk_items.len(), 1);
+        assert_eq!(cjk_items[0].label, "serde");
 
-            // Two ASCII chars: regression check that the char-count guard didn't change
-            // behavior for the common case.
-            let ascii_state = mock_cargo_state(stub_registry(), Some("se"));
-            let ascii_items = fallback_completion(
-                &ascii_state,
-                EcosystemId::Cargo,
-                Position::new(1, 2),
-                "unused",
-            )
-            .await;
-            assert_eq!(ascii_items.len(), 1);
-            assert_eq!(ascii_items[0].label, "serde");
-        });
+        // Two ASCII chars: regression check that the char-count guard didn't change
+        // behavior for the common case.
+        let ascii_state = mock_cargo_state(stub_registry(), Some("se"));
+        let ascii_items = fallback_completion(
+            &ascii_state,
+            EcosystemId::Cargo,
+            Position::new(1, 2),
+            "unused",
+        )
+        .await;
+        assert_eq!(ascii_items.len(), 1);
+        assert_eq!(ascii_items[0].label, "serde");
     }
 
-    #[test]
-    fn test_fallback_completion_rejects_prefix_with_equals() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = mock_cargo_state(
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Panic(
-                        "guard must short-circuit before reaching registry search",
-                    ),
-                )),
-                Some("se = \"1.0"),
-            );
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(1, 9), "unused")
-                    .await;
-            assert!(items.is_empty());
-        });
+    #[tokio::test]
+    async fn test_fallback_completion_rejects_prefix_with_equals() {
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Panic(
+                    "guard must short-circuit before reaching registry search",
+                ),
+            )),
+            Some("se = \"1.0"),
+        );
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(1, 9), "unused").await;
+        assert!(items.is_empty());
     }
 
     /// #1206 S3: a credential-shaped raw-text prefix must be rejected inside
@@ -2551,22 +2470,19 @@ ser"
     /// `test_search_packages_rejects_credential_bearing_query` below). `search` panics here,
     /// so this fails loudly if the earlier gate regresses and the credential-shaped prefix
     /// reaches the registry after all.
-    #[test]
-    fn test_fallback_completion_rejects_credential_bearing_prefix() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = mock_cargo_state(
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Panic(
-                        "guard must short-circuit before reaching registry search",
-                    ),
-                )),
-                Some("deploy:AUDITSENTINEL0000@git.internal.corp/team/x"),
-            );
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused")
-                    .await;
-            assert!(items.is_empty());
-        });
+    #[tokio::test]
+    async fn test_fallback_completion_rejects_credential_bearing_prefix() {
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Panic(
+                    "guard must short-circuit before reaching registry search",
+                ),
+            )),
+            Some("deploy:AUDITSENTINEL0000@git.internal.corp/team/x"),
+        );
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        assert!(items.is_empty());
     }
 
     /// #724/#728 end-to-end wiring guard: `fallback_completion` must actually reach
@@ -2578,30 +2494,27 @@ ser"
     /// silently regresses to `false` on the wiring path (critic S1 on the #721/#722
     /// rebase: nothing in `deps-lsp` previously reached `fallback_completion` with
     /// `bare = true` at all, since `mock_cargo_state` always builds `is_bare: false`).
-    #[test]
-    fn test_fallback_completion_bare_routes_through_to_fallback_bare_insert_text() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = ServerState::new();
-            state.ecosystem_registry.register(Arc::new(MockEcosystem {
-                ecosystem_id: deps_core::EcosystemId::Cargo,
-                registry: Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Results(vec![
-                        deps_core::test_util::MockMetadata::new("guava", "33.0.0"),
-                    ]),
-                )),
-                fallback_prefix: Some("gua"),
-                insert_text: |_| panic!("bare=true must not call completion_insert_text"),
-                is_bare: true,
-                bare_insert_text: |metadata| Some(format!("bare:{}", metadata.name().as_str())),
-            }));
+    #[tokio::test]
+    async fn test_fallback_completion_bare_routes_through_to_fallback_bare_insert_text() {
+        let state = ServerState::new();
+        state.ecosystem_registry.register(Arc::new(MockEcosystem {
+            ecosystem_id: deps_core::EcosystemId::Cargo,
+            registry: Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Results(vec![
+                    deps_core::test_util::MockMetadata::new("guava", "33.0.0"),
+                ]),
+            )),
+            fallback_prefix: Some("gua"),
+            insert_text: |_| panic!("bare=true must not call completion_insert_text"),
+            is_bare: true,
+            bare_insert_text: |metadata| Some(format!("bare:{}", metadata.name().as_str())),
+        }));
 
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused")
-                    .await;
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
 
-            assert_eq!(items.len(), 1);
-            assert_eq!(items[0].insert_text, Some("bare:guava".to_string()));
-        });
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insert_text, Some("bare:guava".to_string()));
     }
 
     /// #724/#728 end-to-end wiring guard, the suppression half: when an ecosystem's
@@ -2610,22 +2523,19 @@ ser"
     /// registry — `search` panics here so this fails loudly if that short-circuit
     /// regresses (mirrors #728's own
     /// `test_fallback_completion_maven_in_open_group_id_tag_suppresses_item`).
-    #[test]
-    fn test_fallback_completion_none_prefix_never_reaches_registry() {
-        deps_core::test_util::block_on_guarded(async {
-            let state = mock_cargo_state(
-                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                    deps_core::test_util::SearchBehavior::Panic(
-                        "None prefix must short-circuit before reaching registry search",
-                    ),
-                )),
-                None,
-            );
-            let items =
-                fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused")
-                    .await;
-            assert!(items.is_empty());
-        });
+    #[tokio::test]
+    async fn test_fallback_completion_none_prefix_never_reaches_registry() {
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Panic(
+                    "None prefix must short-circuit before reaching registry search",
+                ),
+            )),
+            None,
+        );
+        let items =
+            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        assert!(items.is_empty());
     }
 
     /// #118: a value this function interpolates into `insert_text` must fail its
@@ -3004,190 +2914,179 @@ ser"
         );
     }
 
-    #[test]
-    fn test_handle_completion_primary_path_times_out_and_skips_fallback() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                use std::time::Duration;
+    #[tokio::test(start_paused = true)]
+    async fn test_handle_completion_primary_path_times_out_and_skips_fallback() {
+        use std::time::Duration;
 
-                // Deliberately `unimplemented!()`: if a primary-path timeout ever falls through
-                // to `fallback_completion` again (the N1 double-timeout bug), that path calls
-                // `registry()` and this test panics instead of just running slow.
-                struct SlowEcosystem;
-                impl deps_core::ecosystem::private::Sealed for SlowEcosystem {}
-                impl deps_core::EcosystemBase for SlowEcosystem {
-                    fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                        deps_core::EcosystemId::Cargo
-                    }
-                    fn display_name(&self) -> &'static str {
-                        "Cargo (slow mock)"
-                    }
-                    fn manifest_filenames(&self) -> &[&'static str] {
-                        &["Cargo.toml"]
-                    }
-                    fn registry(&self) -> Arc<dyn deps_core::Registry> {
-                        unimplemented!()
-                    }
-                    fn completion_insert_text(
-                        &self,
-                        _metadata: &dyn deps_core::Metadata,
-                    ) -> Option<String> {
-                        unimplemented!()
-                    }
-                }
+        // Deliberately `unimplemented!()`: if a primary-path timeout ever falls through
+        // to `fallback_completion` again (the N1 double-timeout bug), that path calls
+        // `registry()` and this test panics instead of just running slow.
+        struct SlowEcosystem;
+        impl deps_core::ecosystem::private::Sealed for SlowEcosystem {}
+        impl deps_core::EcosystemBase for SlowEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
+            }
+            fn display_name(&self) -> &'static str {
+                "Cargo (slow mock)"
+            }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn deps_core::Registry> {
+                unimplemented!()
+            }
+            fn completion_insert_text(
+                &self,
+                _metadata: &dyn deps_core::Metadata,
+            ) -> Option<String> {
+                unimplemented!()
+            }
+        }
 
-                deps_core::impl_stub_typed_ecosystem!(SlowEcosystem, {
-                    fn completions<'a>(
-                        &'a self,
-                        _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                        _position: tower_lsp_server::ls_types::Position,
-                        _content: &'a str,
-                        _freshness: deps_core::FreshnessSettings,
-                    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
-                    {
-                        Box::pin(async move {
-                            // Well beyond COMPLETION_SEARCH_TIMEOUT; paused time resolves
-                            // this instantly instead of actually waiting.
-                            tokio::time::sleep(Duration::from_mins(1)).await;
-                            deps_core::completion::Completions::default()
-                        })
-                    }
-                });
+        deps_core::impl_stub_typed_ecosystem!(SlowEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                _freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
+            {
+                Box::pin(async move {
+                    // Well beyond COMPLETION_SEARCH_TIMEOUT; paused time resolves
+                    // this instantly instead of actually waiting.
+                    tokio::time::sleep(Duration::from_mins(1)).await;
+                    deps_core::completion::Completions::default()
+                })
+            }
+        });
 
-                let state = Arc::new(ServerState::new());
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let state = Arc::new(ServerState::new());
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
 
-                // Overwrites the real Cargo ecosystem for this state instance only.
-                let ecosystem = Arc::new(SlowEcosystem);
-                state.ecosystem_registry.register(ecosystem.clone());
+        // Overwrites the real Cargo ecosystem for this state instance only.
+        let ecosystem = Arc::new(SlowEcosystem);
+        state.ecosystem_registry.register(ecosystem.clone());
 
-                let content = "[dependencies]\nserde = \"1\"\n".to_string();
-                let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
-                let doc =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-                state.update_document(uri.clone(), doc);
+        let content = "[dependencies]\nserde = \"1\"\n".to_string();
+        let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
+        state.update_document(uri.clone(), doc);
 
-                let params = CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        position: Position::new(1, 5), // after "serde"
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
-                };
-
-                let (client, config) = create_test_client_and_config();
-                let result = handle_completion(state, params, client, config).await;
-
-                // Empty items collapse to `None` (see `handle_completion`'s tail); reaching
-                // this at all (rather than hanging or panicking) is what this test checks.
-                assert!(result.is_none());
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(1, 5), // after "serde"
             },
-        );
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+
+        let (client, config) = create_test_client_and_config();
+        let result = handle_completion(state, params, client, config).await;
+
+        // Empty items collapse to `None` (see `handle_completion`'s tail); reaching
+        // this at all (rather than hanging or panicking) is what this test checks.
+        assert!(result.is_none());
     }
 
     /// #1863: a version completion must feed the endpoint breaker's evidence, so hovers that
     /// only wait on its request count it. Drives the real `handle_completion`, which scopes the
     /// ecosystem, and the shared version-completion helper, which scopes the endpoint.
-    #[test]
-    fn test_handle_completion_feeds_the_endpoint_breaker() {
-        deps_core::test_util::block_on_guarded_with(
-            tokio::runtime::Builder::new_current_thread().start_paused(true),
-            async {
-                struct StalledCompletionEcosystem {
-                    registry: Arc<deps_core::test_util::StalledCoalescingRegistry>,
-                }
-                impl deps_core::ecosystem::private::Sealed for StalledCompletionEcosystem {}
-                impl deps_core::EcosystemBase for StalledCompletionEcosystem {
-                    fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                        deps_core::EcosystemId::Cargo
-                    }
-                    fn display_name(&self) -> &'static str {
-                        "Cargo (stalled mock)"
-                    }
-                    fn manifest_filenames(&self) -> &[&'static str] {
-                        &["Cargo.toml"]
-                    }
-                    fn registry(&self) -> Arc<dyn deps_core::Registry> {
-                        Arc::clone(&self.registry) as Arc<dyn deps_core::Registry>
-                    }
-                    fn completion_insert_text(
-                        &self,
-                        _metadata: &dyn deps_core::Metadata,
-                    ) -> Option<String> {
-                        unimplemented!()
-                    }
-                }
+    #[tokio::test(start_paused = true)]
+    async fn test_handle_completion_feeds_the_endpoint_breaker() {
+        struct StalledCompletionEcosystem {
+            registry: Arc<deps_core::test_util::StalledCoalescingRegistry>,
+        }
+        impl deps_core::ecosystem::private::Sealed for StalledCompletionEcosystem {}
+        impl deps_core::EcosystemBase for StalledCompletionEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
+            }
+            fn display_name(&self) -> &'static str {
+                "Cargo (stalled mock)"
+            }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn deps_core::Registry> {
+                Arc::clone(&self.registry) as Arc<dyn deps_core::Registry>
+            }
+            fn completion_insert_text(
+                &self,
+                _metadata: &dyn deps_core::Metadata,
+            ) -> Option<String> {
+                unimplemented!()
+            }
+        }
 
-                deps_core::impl_stub_typed_ecosystem!(StalledCompletionEcosystem, {
-                    fn completions<'a>(
-                        &'a self,
-                        _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                        _position: tower_lsp_server::ls_types::Position,
-                        _content: &'a str,
-                        freshness: deps_core::FreshnessSettings,
-                    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
-                    {
-                        Box::pin(async move {
-                            let items = deps_core::completion::complete_versions_generic_replacing(
-                                deps_core::EcosystemId::Cargo,
-                                self.registry.as_ref(),
-                                &deps_core::test_util::StubFormatter::DEFAULT,
-                                &deps_core::PackageName::new("serde"),
-                                &deps_core::DependencySource::Registry,
-                                "",
-                                &[],
-                                freshness,
-                                None,
-                                &deps_core::SelectionContext::none(),
-                            )
-                            .await;
-                            let mut completions = deps_core::completion::Completions::default();
-                            completions.items = items;
-                            completions
-                        })
-                    }
-                });
+        deps_core::impl_stub_typed_ecosystem!(StalledCompletionEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
+            {
+                Box::pin(async move {
+                    let items = deps_core::completion::complete_versions_generic_replacing(
+                        deps_core::EcosystemId::Cargo,
+                        self.registry.as_ref(),
+                        &deps_core::test_util::StubFormatter::DEFAULT,
+                        &deps_core::PackageName::new("serde"),
+                        &deps_core::DependencySource::Registry,
+                        "",
+                        &[],
+                        freshness,
+                        None,
+                        &deps_core::SelectionContext::none(),
+                    )
+                    .await;
+                    let mut completions = deps_core::completion::Completions::default();
+                    completions.items = items;
+                    completions
+                })
+            }
+        });
 
-                let state = Arc::new(ServerState::new());
-                let stalled = Arc::new(deps_core::test_util::StalledCoalescingRegistry::new());
-                let ecosystem = Arc::new(StalledCompletionEcosystem {
-                    registry: Arc::clone(&stalled),
-                });
-                state.ecosystem_registry.register(ecosystem.clone());
-                let url = deps_core::test_util::test_uri("/test/stalled-completion/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
-                let doc = DocumentState::new_from_parse_result(
-                    EcosystemId::Cargo,
-                    "[dependencies]\nserde = \"1\"\n".to_string(),
-                    manifest,
-                );
-                state.update_document(uri.clone(), doc);
-                let params = CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        position: Position::new(1, 5),
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
-                };
-                let (client, config) = create_test_client_and_config();
-
-                let background = async {
-                    let _ = handle_completion(state, params, client, config).await;
-                };
-
-                assert!(
-                    stalled
-                        .waiters_open_the_breaker_while(deps_core::EcosystemId::Cargo, background)
-                        .await
-                );
+        let state = Arc::new(ServerState::new());
+        let stalled = Arc::new(deps_core::test_util::StalledCoalescingRegistry::new());
+        let ecosystem = Arc::new(StalledCompletionEcosystem {
+            registry: Arc::clone(&stalled),
+        });
+        state.ecosystem_registry.register(ecosystem.clone());
+        let url = deps_core::test_util::test_uri("/test/stalled-completion/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
+        let doc = DocumentState::new_from_parse_result(
+            EcosystemId::Cargo,
+            "[dependencies]\nserde = \"1\"\n".to_string(),
+            manifest,
+        );
+        state.update_document(uri.clone(), doc);
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(1, 5),
             },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+        let (client, config) = create_test_client_and_config();
+
+        let background = async {
+            let _ = handle_completion(state, params, client, config).await;
+        };
+
+        assert!(
+            stalled
+                .waiters_open_the_breaker_while(deps_core::EcosystemId::Cargo, background)
+                .await
         );
     }
 
@@ -3202,173 +3101,62 @@ ser"
     /// `test_concurrent_document_write_not_blocked_by_in_flight_completion_search`
     /// test just above proves the empty case) keeps returning `None`/`Array`
     /// unchanged.
-    #[test]
-    fn test_generate_completions_is_incomplete_flows_into_response_both_branches() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::Registry;
-            use deps_core::completion::Completions;
-            use deps_core::ecosystem::private::Sealed;
+    #[tokio::test]
+    async fn test_generate_completions_is_incomplete_flows_into_response_both_branches() {
+        use deps_core::Registry;
+        use deps_core::completion::Completions;
+        use deps_core::ecosystem::private::Sealed;
 
-            /// Stands in for `PypiEcosystem`: always reports incomplete results, and
-            /// returns either zero or one completion item depending on `has_item`.
-            struct IncompleteEcosystem {
-                has_item: bool,
+        /// Stands in for `PypiEcosystem`: always reports incomplete results, and
+        /// returns either zero or one completion item depending on `has_item`.
+        struct IncompleteEcosystem {
+            has_item: bool,
+        }
+        impl Sealed for IncompleteEcosystem {}
+        impl deps_core::EcosystemBase for IncompleteEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
             }
-            impl Sealed for IncompleteEcosystem {}
-            impl deps_core::EcosystemBase for IncompleteEcosystem {
-                fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                    deps_core::EcosystemId::Cargo
-                }
-                fn display_name(&self) -> &'static str {
-                    "cargo"
-                }
-                fn manifest_filenames(&self) -> &[&'static str] {
-                    &["Cargo.toml"]
-                }
-                fn registry(&self) -> Arc<dyn Registry> {
-                    Arc::new(deps_core::test_util::MockRegistry::new())
-                }
-                fn completion_insert_text(
-                    &self,
-                    _metadata: &dyn deps_core::Metadata,
-                ) -> Option<String> {
-                    unimplemented!()
-                }
+            fn display_name(&self) -> &'static str {
+                "cargo"
             }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn Registry> {
+                Arc::new(deps_core::test_util::MockRegistry::new())
+            }
+            fn completion_insert_text(
+                &self,
+                _metadata: &dyn deps_core::Metadata,
+            ) -> Option<String> {
+                unimplemented!()
+            }
+        }
 
-            deps_core::impl_stub_typed_ecosystem!(IncompleteEcosystem, {
-                fn completions<'a>(
-                    &'a self,
-                    _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                    _position: tower_lsp_server::ls_types::Position,
-                    _content: &'a str,
-                    _freshness: deps_core::FreshnessSettings,
-                ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-                    let items = if self.has_item {
-                        vec![CompletionItem {
-                            label: "requests".to_string(),
-                            ..Default::default()
-                        }]
-                    } else {
-                        vec![]
-                    };
-                    Box::pin(async move { Completions::new(items).with_incomplete(true) })
-                }
-            });
-
-            async fn run(has_item: bool) -> Option<CompletionResponse> {
-                let state = Arc::new(ServerState::new());
-                let ecosystem = Arc::new(IncompleteEcosystem { has_item });
-                state.ecosystem_registry.register(ecosystem.clone());
-
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
-                let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
-                let doc =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-                state.update_document(uri.clone(), doc);
-
-                let params = CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        position: Position::new(0, 0),
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
+        deps_core::impl_stub_typed_ecosystem!(IncompleteEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                _freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
+                let items = if self.has_item {
+                    vec![CompletionItem {
+                        label: "requests".to_string(),
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
                 };
-
-                let (client, config) = create_test_client_and_config();
-                handle_completion(state, params, client, config).await
-            }
-
-            match run(false).await {
-                Some(CompletionResponse::List(list)) => {
-                    assert!(
-                        list.is_incomplete,
-                        "empty branch must still carry is_incomplete"
-                    );
-                    assert!(list.items.is_empty());
-                }
-                other => panic!("expected List{{is_incomplete:true, items:[]}}, got {other:?}"),
-            }
-
-            match run(true).await {
-                Some(CompletionResponse::List(list)) => {
-                    assert!(list.is_incomplete);
-                    assert_eq!(list.items.len(), 1);
-                    assert_eq!(list.items[0].label, "requests");
-                }
-                other => {
-                    panic!("expected List{{is_incomplete:true, items:[requests]}}, got {other:?}")
-                }
+                Box::pin(async move { Completions::new(items).with_incomplete(true) })
             }
         });
-    }
 
-    /// #1184 Gap 2 / #1195 regression: an ecosystem that positively identified this cursor
-    /// as a non-package-name context (and withheld the item, e.g. GitHub Actions'
-    /// `position_past_sha_pin_own_ref`) stamps `Completions::origin` as
-    /// `CompletionOrigin::Version`, which must stop `handle_completion` from re-entering
-    /// `fallback_completion` on empty items. `fallback_completion_prefix` panics and
-    /// `registry()` is `unimplemented!()` — either firing means `fallback_completion` ran
-    /// despite the blocking origin.
-    #[test]
-    fn test_origin_version_skips_fallback_search() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::completion::Completions;
-            use deps_core::ecosystem::private::Sealed;
-
-            struct SuppressFallbackEcosystem;
-            impl Sealed for SuppressFallbackEcosystem {}
-            impl deps_core::EcosystemBase for SuppressFallbackEcosystem {
-                fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                    deps_core::EcosystemId::Cargo
-                }
-                fn display_name(&self) -> &'static str {
-                    "cargo"
-                }
-                fn manifest_filenames(&self) -> &[&'static str] {
-                    &["Cargo.toml"]
-                }
-                fn registry(&self) -> Arc<dyn deps_core::Registry> {
-                    unimplemented!(
-                        "fallback_completion must not resolve a registry when origin blocks fallback"
-                    )
-                }
-                fn fallback_completion_prefix<'a>(
-                    &self,
-                    _content: &'a str,
-                    _position: deps_core::position::Position,
-                ) -> Option<&'a str> {
-                    panic!("fallback_completion must not run when origin blocks fallback")
-                }
-                fn completion_insert_text(
-                    &self,
-                    _metadata: &dyn deps_core::Metadata,
-                ) -> Option<String> {
-                    unimplemented!()
-                }
-            }
-
-            deps_core::impl_stub_typed_ecosystem!(SuppressFallbackEcosystem, {
-                fn completions<'a>(
-                    &'a self,
-                    _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                    _position: tower_lsp_server::ls_types::Position,
-                    _content: &'a str,
-                    _freshness: deps_core::FreshnessSettings,
-                ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-                    Box::pin(async move {
-                        Completions::default()
-                            .with_origin(deps_core::completion::CompletionOrigin::Version)
-                    })
-                }
-            });
-
+        async fn run(has_item: bool) -> Option<CompletionResponse> {
             let state = Arc::new(ServerState::new());
-            let ecosystem = Arc::new(SuppressFallbackEcosystem);
+            let ecosystem = Arc::new(IncompleteEcosystem { has_item });
             state.ecosystem_registry.register(ecosystem.clone());
 
             let url = deps_core::test_util::test_uri("/test/Cargo.toml");
@@ -3389,13 +3177,119 @@ ser"
             };
 
             let (client, config) = create_test_client_and_config();
-            let result = handle_completion(state, params, client, config).await;
+            handle_completion(state, params, client, config).await
+        }
 
-            assert!(
-                result.is_none(),
-                "expected no completion response, got {result:?}"
-            );
+        match run(false).await {
+            Some(CompletionResponse::List(list)) => {
+                assert!(
+                    list.is_incomplete,
+                    "empty branch must still carry is_incomplete"
+                );
+                assert!(list.items.is_empty());
+            }
+            other => panic!("expected List{{is_incomplete:true, items:[]}}, got {other:?}"),
+        }
+
+        match run(true).await {
+            Some(CompletionResponse::List(list)) => {
+                assert!(list.is_incomplete);
+                assert_eq!(list.items.len(), 1);
+                assert_eq!(list.items[0].label, "requests");
+            }
+            other => {
+                panic!("expected List{{is_incomplete:true, items:[requests]}}, got {other:?}")
+            }
+        }
+    }
+
+    /// #1184 Gap 2 / #1195 regression: an ecosystem that positively identified this cursor
+    /// as a non-package-name context (and withheld the item, e.g. GitHub Actions'
+    /// `position_past_sha_pin_own_ref`) stamps `Completions::origin` as
+    /// `CompletionOrigin::Version`, which must stop `handle_completion` from re-entering
+    /// `fallback_completion` on empty items. `fallback_completion_prefix` panics and
+    /// `registry()` is `unimplemented!()` — either firing means `fallback_completion` ran
+    /// despite the blocking origin.
+    #[tokio::test]
+    async fn test_origin_version_skips_fallback_search() {
+        use deps_core::completion::Completions;
+        use deps_core::ecosystem::private::Sealed;
+
+        struct SuppressFallbackEcosystem;
+        impl Sealed for SuppressFallbackEcosystem {}
+        impl deps_core::EcosystemBase for SuppressFallbackEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
+            }
+            fn display_name(&self) -> &'static str {
+                "cargo"
+            }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn deps_core::Registry> {
+                unimplemented!(
+                    "fallback_completion must not resolve a registry when origin blocks fallback"
+                )
+            }
+            fn fallback_completion_prefix<'a>(
+                &self,
+                _content: &'a str,
+                _position: deps_core::position::Position,
+            ) -> Option<&'a str> {
+                panic!("fallback_completion must not run when origin blocks fallback")
+            }
+            fn completion_insert_text(
+                &self,
+                _metadata: &dyn deps_core::Metadata,
+            ) -> Option<String> {
+                unimplemented!()
+            }
+        }
+
+        deps_core::impl_stub_typed_ecosystem!(SuppressFallbackEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                _freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
+                Box::pin(async move {
+                    Completions::default()
+                        .with_origin(deps_core::completion::CompletionOrigin::Version)
+                })
+            }
         });
+
+        let state = Arc::new(ServerState::new());
+        let ecosystem = Arc::new(SuppressFallbackEcosystem);
+        state.ecosystem_registry.register(ecosystem.clone());
+
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let content = "[dependencies]\nserde = \"1.0\"\n".to_string();
+        let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
+        state.update_document(uri.clone(), doc);
+
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+
+        let (client, config) = create_test_client_and_config();
+        let result = handle_completion(state, params, client, config).await;
+
+        assert!(
+            result.is_none(),
+            "expected no completion response, got {result:?}"
+        );
     }
 
     /// Tester-recommended counterpart to
@@ -3407,63 +3301,161 @@ ser"
     /// directly — proves the `origin.allows_package_name_fallback()` guard added for #1184
     /// Gap 2 / #1195 is a no-op for the common case, as an executed behavioral check rather
     /// than by type/grep reasoning alone.
-    #[test]
-    fn test_handle_completion_falls_back_when_origin_unresolved() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::Registry;
-            use deps_core::completion::Completions;
-            use deps_core::ecosystem::private::Sealed;
+    #[tokio::test]
+    async fn test_handle_completion_falls_back_when_origin_unresolved() {
+        use deps_core::Registry;
+        use deps_core::completion::Completions;
+        use deps_core::ecosystem::private::Sealed;
 
-            struct NotSuppressingEcosystem;
-            impl Sealed for NotSuppressingEcosystem {}
-            impl deps_core::EcosystemBase for NotSuppressingEcosystem {
-                fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                    deps_core::EcosystemId::Cargo
-                }
-                fn display_name(&self) -> &'static str {
-                    "cargo"
-                }
-                fn manifest_filenames(&self) -> &[&'static str] {
-                    &["Cargo.toml"]
-                }
-                fn registry(&self) -> Arc<dyn Registry> {
-                    Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                        deps_core::test_util::SearchBehavior::Results(vec![
-                            deps_core::test_util::MockMetadata::new("requests", "2.31.0"),
-                        ]),
-                    ))
-                }
-                fn fallback_completion_prefix<'a>(
-                    &self,
-                    _content: &'a str,
-                    _position: deps_core::position::Position,
-                ) -> Option<&'a str> {
-                    Some("req")
-                }
-                fn completion_insert_text(
-                    &self,
-                    metadata: &dyn deps_core::Metadata,
-                ) -> Option<String> {
-                    Some(metadata.name().as_str().to_string())
-                }
+        struct NotSuppressingEcosystem;
+        impl Sealed for NotSuppressingEcosystem {}
+        impl deps_core::EcosystemBase for NotSuppressingEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
             }
+            fn display_name(&self) -> &'static str {
+                "cargo"
+            }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn Registry> {
+                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                    deps_core::test_util::SearchBehavior::Results(vec![
+                        deps_core::test_util::MockMetadata::new("requests", "2.31.0"),
+                    ]),
+                ))
+            }
+            fn fallback_completion_prefix<'a>(
+                &self,
+                _content: &'a str,
+                _position: deps_core::position::Position,
+            ) -> Option<&'a str> {
+                Some("req")
+            }
+            fn completion_insert_text(&self, metadata: &dyn deps_core::Metadata) -> Option<String> {
+                Some(metadata.name().as_str().to_string())
+            }
+        }
 
-            deps_core::impl_stub_typed_ecosystem!(NotSuppressingEcosystem, {
-                fn completions<'a>(
-                    &'a self,
-                    _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                    _position: tower_lsp_server::ls_types::Position,
-                    _content: &'a str,
-                    _freshness: deps_core::FreshnessSettings,
-                ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-                    // `origin` defaults to `Unresolved` — this is the common case every
-                    // ecosystem except a positively-resolved `Version`/`Feature` context takes.
-                    Box::pin(async move { Completions::default() })
-                }
-            });
+        deps_core::impl_stub_typed_ecosystem!(NotSuppressingEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                _freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
+                // `origin` defaults to `Unresolved` — this is the common case every
+                // ecosystem except a positively-resolved `Version`/`Feature` context takes.
+                Box::pin(async move { Completions::default() })
+            }
+        });
 
+        let state = Arc::new(ServerState::new());
+        let ecosystem = Arc::new(NotSuppressingEcosystem);
+        state.ecosystem_registry.register(ecosystem.clone());
+
+        let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+        let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+        let content = "[dependencies]\nreq = \"1.0\"\n".to_string();
+        let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
+        let doc = DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
+        state.update_document(uri.clone(), doc);
+
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(0, 0),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+
+        let (client, config) = create_test_client_and_config();
+        let result = handle_completion(state, params, client, config).await;
+
+        match result {
+            Some(CompletionResponse::Array(items)) => {
+                assert_eq!(items.len(), 1, "expected the fallback search's one item");
+                assert_eq!(items[0].label, "requests");
+            }
+            other => panic!("expected Array([requests]) from the fallback path, got {other:?}"),
+        }
+    }
+
+    /// Table-driven #1195 regression over every [`deps_core::completion::CompletionOrigin`]:
+    /// `Version`/`Feature` must block `fallback_completion` on empty items (the mock's
+    /// `fallback_completion_prefix` asserts it is never reached for those), while
+    /// `Unresolved`/`PackageName` must still reach it — including the `PackageName` +
+    /// empty-items row, the mid-typing path (prefix shorter than the 2-char minimum) a
+    /// user actually hits, and the one row that fails if the gate is ever written inverted.
+    #[tokio::test]
+    async fn test_fallback_gate_across_all_origins() {
+        use deps_core::Registry;
+        use deps_core::completion::{CompletionOrigin, Completions};
+        use deps_core::ecosystem::private::Sealed;
+
+        struct OriginProbeEcosystem {
+            origin: CompletionOrigin,
+        }
+        impl Sealed for OriginProbeEcosystem {}
+        impl deps_core::EcosystemBase for OriginProbeEcosystem {
+            fn ecosystem_id(&self) -> deps_core::EcosystemId {
+                deps_core::EcosystemId::Cargo
+            }
+            fn display_name(&self) -> &'static str {
+                "cargo"
+            }
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &["Cargo.toml"]
+            }
+            fn registry(&self) -> Arc<dyn Registry> {
+                Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                    deps_core::test_util::SearchBehavior::Results(vec![
+                        deps_core::test_util::MockMetadata::new("requests", "2.31.0"),
+                    ]),
+                ))
+            }
+            fn fallback_completion_prefix<'a>(
+                &self,
+                _content: &'a str,
+                _position: deps_core::position::Position,
+            ) -> Option<&'a str> {
+                assert!(
+                    self.origin.allows_package_name_fallback(),
+                    "fallback_completion must not run when origin={:?} blocks it",
+                    self.origin
+                );
+                Some("req")
+            }
+            fn completion_insert_text(&self, metadata: &dyn deps_core::Metadata) -> Option<String> {
+                Some(metadata.name().as_str().to_string())
+            }
+        }
+
+        deps_core::impl_stub_typed_ecosystem!(OriginProbeEcosystem, {
+            fn completions<'a>(
+                &'a self,
+                _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
+                _position: tower_lsp_server::ls_types::Position,
+                _content: &'a str,
+                _freshness: deps_core::FreshnessSettings,
+            ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
+                let origin = self.origin;
+                Box::pin(async move { Completions::default().with_origin(origin) })
+            }
+        });
+
+        for (origin, should_fall_back) in [
+            (CompletionOrigin::Unresolved, true),
+            (CompletionOrigin::PackageName, true),
+            (CompletionOrigin::Version, false),
+            (CompletionOrigin::Feature, false),
+        ] {
             let state = Arc::new(ServerState::new());
-            let ecosystem = Arc::new(NotSuppressingEcosystem);
+            let ecosystem = Arc::new(OriginProbeEcosystem { origin });
             state.ecosystem_registry.register(ecosystem.clone());
 
             let url = deps_core::test_util::test_uri("/test/Cargo.toml");
@@ -3486,136 +3478,27 @@ ser"
             let (client, config) = create_test_client_and_config();
             let result = handle_completion(state, params, client, config).await;
 
-            match result {
-                Some(CompletionResponse::Array(items)) => {
-                    assert_eq!(items.len(), 1, "expected the fallback search's one item");
-                    assert_eq!(items[0].label, "requests");
-                }
-                other => panic!("expected Array([requests]) from the fallback path, got {other:?}"),
-            }
-        });
-    }
-
-    /// Table-driven #1195 regression over every [`deps_core::completion::CompletionOrigin`]:
-    /// `Version`/`Feature` must block `fallback_completion` on empty items (the mock's
-    /// `fallback_completion_prefix` asserts it is never reached for those), while
-    /// `Unresolved`/`PackageName` must still reach it — including the `PackageName` +
-    /// empty-items row, the mid-typing path (prefix shorter than the 2-char minimum) a
-    /// user actually hits, and the one row that fails if the gate is ever written inverted.
-    #[test]
-    fn test_fallback_gate_across_all_origins() {
-        deps_core::test_util::block_on_guarded(async {
-            use deps_core::Registry;
-            use deps_core::completion::{CompletionOrigin, Completions};
-            use deps_core::ecosystem::private::Sealed;
-
-            struct OriginProbeEcosystem {
-                origin: CompletionOrigin,
-            }
-            impl Sealed for OriginProbeEcosystem {}
-            impl deps_core::EcosystemBase for OriginProbeEcosystem {
-                fn ecosystem_id(&self) -> deps_core::EcosystemId {
-                    deps_core::EcosystemId::Cargo
-                }
-                fn display_name(&self) -> &'static str {
-                    "cargo"
-                }
-                fn manifest_filenames(&self) -> &[&'static str] {
-                    &["Cargo.toml"]
-                }
-                fn registry(&self) -> Arc<dyn Registry> {
-                    Arc::new(deps_core::test_util::MockRegistry::new().with_search(
-                        deps_core::test_util::SearchBehavior::Results(vec![
-                            deps_core::test_util::MockMetadata::new("requests", "2.31.0"),
-                        ]),
-                    ))
-                }
-                fn fallback_completion_prefix<'a>(
-                    &self,
-                    _content: &'a str,
-                    _position: deps_core::position::Position,
-                ) -> Option<&'a str> {
-                    assert!(
-                        self.origin.allows_package_name_fallback(),
-                        "fallback_completion must not run when origin={:?} blocks it",
-                        self.origin
-                    );
-                    Some("req")
-                }
-                fn completion_insert_text(
-                    &self,
-                    metadata: &dyn deps_core::Metadata,
-                ) -> Option<String> {
-                    Some(metadata.name().as_str().to_string())
-                }
-            }
-
-            deps_core::impl_stub_typed_ecosystem!(OriginProbeEcosystem, {
-                fn completions<'a>(
-                    &'a self,
-                    _parsed: deps_core::ParsedView<'a, deps_core::test_util::StubParseResult>,
-                    _position: tower_lsp_server::ls_types::Position,
-                    _content: &'a str,
-                    _freshness: deps_core::FreshnessSettings,
-                ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-                    let origin = self.origin;
-                    Box::pin(async move { Completions::default().with_origin(origin) })
-                }
-            });
-
-            for (origin, should_fall_back) in [
-                (CompletionOrigin::Unresolved, true),
-                (CompletionOrigin::PackageName, true),
-                (CompletionOrigin::Version, false),
-                (CompletionOrigin::Feature, false),
-            ] {
-                let state = Arc::new(ServerState::new());
-                let ecosystem = Arc::new(OriginProbeEcosystem { origin });
-                state.ecosystem_registry.register(ecosystem.clone());
-
-                let url = deps_core::test_util::test_uri("/test/Cargo.toml");
-                let uri = crate::lsp_types_interop::to_lsp_uri(&url);
-                let content = "[dependencies]\nreq = \"1.0\"\n".to_string();
-                let manifest = crate::test_utils::manifest_of(&ecosystem, &url);
-                let doc =
-                    DocumentState::new_from_parse_result(EcosystemId::Cargo, content, manifest);
-                state.update_document(uri.clone(), doc);
-
-                let params = CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri },
-                        position: Position::new(0, 0),
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
-                };
-
-                let (client, config) = create_test_client_and_config();
-                let result = handle_completion(state, params, client, config).await;
-
-                if should_fall_back {
-                    match result {
-                        Some(CompletionResponse::Array(items)) => {
-                            assert_eq!(
-                                items.len(),
-                                1,
-                                "origin={origin:?}: expected the fallback search's one item"
-                            );
-                            assert_eq!(items[0].label, "requests");
-                        }
-                        other => panic!(
-                            "origin={origin:?}: expected Array([requests]) from the fallback \
-                         path, got {other:?}"
-                        ),
+            if should_fall_back {
+                match result {
+                    Some(CompletionResponse::Array(items)) => {
+                        assert_eq!(
+                            items.len(),
+                            1,
+                            "origin={origin:?}: expected the fallback search's one item"
+                        );
+                        assert_eq!(items[0].label, "requests");
                     }
-                } else {
-                    assert!(
-                        result.is_none(),
-                        "origin={origin:?}: expected no completion response, got {result:?}"
-                    );
+                    other => panic!(
+                        "origin={origin:?}: expected Array([requests]) from the fallback \
+                         path, got {other:?}"
+                    ),
                 }
+            } else {
+                assert!(
+                    result.is_none(),
+                    "origin={origin:?}: expected no completion response, got {result:?}"
+                );
             }
-        });
+        }
     }
 }

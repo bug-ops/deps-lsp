@@ -750,7 +750,6 @@ fn apply_lockfile_classification(
 /// so none is supported here either.
 // `idx` and `idx + segment.len()` both come from `str::find`'s match bounds, always char
 // boundaries.
-#[allow(clippy::string_slice)]
 fn composer_pattern_matches(pattern: &str, name: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == name;
@@ -771,7 +770,12 @@ fn composer_pattern_matches(pattern: &str, name: &str) -> bool {
         let Some(idx) = rest.find(segment) else {
             return false;
         };
-        rest = &rest[idx + segment.len()..];
+        #[expect(
+            clippy::string_slice,
+            reason = "`idx + segment.len()` ends a match found in `rest`"
+        )]
+        let tail = &rest[idx + segment.len()..];
+        rest = tail;
     }
     last.is_none_or(|last_segment| rest.ends_with(last_segment))
 }

@@ -65,7 +65,6 @@ fn claims(settings_name: &str, settings: &str, candidate_rel: &str) -> bool {
 
 #[test]
 fn registry_for_uri_blocking_routes_a_declared_kotlin_catalog_to_gradle() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     project.write("settings.gradle.kts", KTS_DECLARING);
     let candidate = project.write("gradle/deps.toml", "[libraries]\n");
@@ -84,7 +83,6 @@ fn registry_for_uri_blocking_routes_a_declared_kotlin_catalog_to_gradle() {
 
 #[test]
 fn registry_routes_nothing_without_a_declaring_settings_file() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     let candidate = project.write("gradle/deps.toml", "[libraries]\n");
     let uri = Url::from_file_path(&candidate).unwrap();
@@ -96,7 +94,6 @@ fn registry_routes_nothing_without_a_declaring_settings_file() {
 
 #[test]
 fn claim_accepts_groovy_settings_in_every_from_form() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     for settings in [
         "dependencyResolutionManagement { versionCatalogs { deps { from(files('gradle/deps.toml')) } } }",
         "versionCatalogs {\n  deps {\n    from files('gradle/deps.toml')\n  }\n}",
@@ -112,7 +109,6 @@ fn claim_accepts_groovy_settings_in_every_from_form() {
 
 #[test]
 fn claim_accepts_the_kotlin_form() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     assert!(claims(
         "settings.gradle.kts",
         KTS_DECLARING,
@@ -122,7 +118,6 @@ fn claim_accepts_the_kotlin_form() {
 
 #[test]
 fn claim_rejects_undeclared_or_unsafe_declarations() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let cases = [
         (
             "a different path",
@@ -163,7 +158,6 @@ fn claim_rejects_undeclared_or_unsafe_declarations() {
 
 #[test]
 fn claim_ignores_an_unclosed_or_misnamed_block() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let unclosed = "versionCatalogs {\n  create(\"d\") {\n    from(files(\"gradle/deps.toml\"))\n";
     assert!(!claims("settings.gradle.kts", unclosed, "gradle/deps.toml"));
     let misnamed = "myversionCatalogs { from(files(\"gradle/deps.toml\")) }";
@@ -172,7 +166,6 @@ fn claim_ignores_an_unclosed_or_misnamed_block() {
 
 #[test]
 fn claim_reads_every_versioncatalogs_block() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let settings = "versionCatalogs { create(\"a\") { from(files(\"gradle/a.toml\")) } }\n\
                     versionCatalogs { create(\"b\") { from(files(\"gradle/b.toml\")) } }\n";
     assert!(claims("settings.gradle.kts", settings, "gradle/a.toml"));
@@ -193,26 +186,24 @@ fn parse_gradle_dispatches_any_toml_uri_to_the_catalog_parser() {
 
 #[test]
 fn claim_on_a_non_toml_path_makes_no_filesystem_probe() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     project.write("settings.gradle.kts", KTS_DECLARING);
     let candidate = project.write("gradle/deps.txt", "x");
     let ecosystem = ecosystem();
 
-    let before = deps_core::fs_probe::snapshot();
-    let claimed = ecosystem.claims_unrouted_manifest(&candidate, None);
-    let after = deps_core::fs_probe::snapshot();
+    let (claimed, probes) =
+        deps_core::fs_probe::measure(|| ecosystem.claims_unrouted_manifest(&candidate, None));
 
     assert!(!claimed);
     assert_eq!(
-        after, before,
+        probes,
+        deps_core::fs_probe::ProbeCounts::default(),
         "a non-toml name must be rejected without fs calls"
     );
 }
 
 #[test]
 fn locate_lockfile_for_a_declared_catalog_finds_the_root_lockfile() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     project.write("settings.gradle.kts", KTS_DECLARING);
     let lockfile = project.write("gradle.lockfile", "");
@@ -227,7 +218,6 @@ fn locate_lockfile_for_a_declared_catalog_finds_the_root_lockfile() {
 
 #[test]
 fn claim_never_panics_on_a_relative_or_missing_path() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let ecosystem = ecosystem();
     assert!(!ecosystem.claims_unrouted_manifest(Path::new("deps.toml"), None));
     assert!(
@@ -239,7 +229,6 @@ fn claim_never_panics_on_a_relative_or_missing_path() {
 /// child directory is seen once `invalidate_claims` drops the memo.
 #[test]
 fn invalidate_claims_lets_a_new_sibling_settings_file_claim_the_catalog() {
-    let _guard = deps_core::fs_probe::snapshot_guard();
     let project = Project::new();
     let catalog = project.write("shared/deps.toml", "[libraries]\n");
     std::fs::create_dir(project.root().join("project")).unwrap();

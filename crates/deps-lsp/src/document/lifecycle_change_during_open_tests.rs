@@ -78,20 +78,16 @@ async fn change_during_open_is_applied_after_the_open_lands(uri: &Uri) {
     assert_eq!(state.get_document(uri).unwrap().content, CHANGED_CATALOG);
 }
 
-#[test]
-fn change_during_a_claimed_open_is_applied_after_the_open_lands() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        change_during_open_is_applied_after_the_open_lands(&fx.claimed).await;
-    });
+#[tokio::test]
+async fn change_during_a_claimed_open_is_applied_after_the_open_lands() {
+    let fx = fixture();
+    change_during_open_is_applied_after_the_open_lands(&fx.claimed).await;
 }
 
-#[test]
-fn change_during_a_static_open_is_applied_after_the_open_lands() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
-        change_during_open_is_applied_after_the_open_lands(&fx.static_catalog).await;
-    });
+#[tokio::test]
+async fn change_during_a_static_open_is_applied_after_the_open_lands() {
+    let fx = fixture();
+    change_during_open_is_applied_after_the_open_lands(&fx.static_catalog).await;
 }
 
 /// Starts a change that waits on a reserved open of `uri`, abandons the open, and returns the
@@ -118,27 +114,23 @@ async fn change_outcome_when_the_open_is_abandoned(uri: &Uri) -> Result<ChangeOu
     outcome
 }
 
-#[test]
-fn change_waiting_for_an_abandoned_claimed_open_is_unsupported() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
+#[tokio::test]
+async fn change_waiting_for_an_abandoned_claimed_open_is_unsupported() {
+    let fx = fixture();
 
-        let outcome = change_outcome_when_the_open_is_abandoned(&fx.claimed).await;
+    let outcome = change_outcome_when_the_open_is_abandoned(&fx.claimed).await;
 
-        assert_matches!(outcome, Err(deps_core::DepsError::UnsupportedEcosystem(_)));
-    });
+    assert_matches!(outcome, Err(deps_core::DepsError::UnsupportedEcosystem(_)));
 }
 
-#[test]
-fn change_waiting_for_an_abandoned_static_open_is_dropped() {
-    deps_core::test_util::block_on_guarded(async {
-        let fx = fixture();
+#[tokio::test]
+async fn change_waiting_for_an_abandoned_static_open_is_dropped() {
+    let fx = fixture();
 
-        let outcome = change_outcome_when_the_open_is_abandoned(&fx.static_catalog).await;
+    let outcome = change_outcome_when_the_open_is_abandoned(&fx.static_catalog).await;
 
-        assert_matches!(
-            outcome,
-            Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked))
-        );
-    });
+    assert_matches!(
+        outcome,
+        Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked))
+    );
 }

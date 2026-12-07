@@ -50,10 +50,10 @@ fn short_notation_with_version_is_a_dependency_with_exact_ranges() {
     assert_eq!(deps.len(), 1);
     let dep = &deps[0];
     assert_eq!(dep.name, "org.apache.logging.log4j:log4j-core");
-    assert_eq!(dep.group_id, "org.apache.logging.log4j");
-    assert_eq!(dep.artifact_id, "log4j-core");
+    assert_eq!(dep.group_id(), "org.apache.logging.log4j");
+    assert_eq!(dep.artifact_id(), "log4j-core");
     assert_eq!(dep.version_req.as_ref().unwrap().as_str(), "2.14.1");
-    assert_eq!(dep.configuration, "");
+    assert_eq!(dep.configuration.as_str(), "");
     assert_eq!(
         slice(&content, dep.name_range),
         "org.apache.logging.log4j:log4j-core"

@@ -10,7 +10,10 @@
 // lib.rs attribute) now reach this bench's separate crate root; benches slice/unwrap
 // known-good fixture data, which is idiomatic outside production parsing code.
 #![expect(clippy::unwrap_used, reason = "test code")]
-#![allow(clippy::string_slice)]
+#![expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 
 use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};

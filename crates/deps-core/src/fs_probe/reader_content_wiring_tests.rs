@@ -3,7 +3,7 @@
 
 use super::{
     FORCE_EXACT_COMPLETENESS, read_capped_no_follow, read_capped_no_follow_with_metadata,
-    read_to_string_capped_no_follow, snapshot_guard,
+    read_to_string_capped_no_follow,
 };
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -24,7 +24,6 @@ fn with_exact_completeness(read: impl FnOnce()) {
 
 #[test]
 fn text_readers_refuse_a_zero_tailed_reparse_read() {
-    let _guard = snapshot_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = zero_tailed(&dir);
 
@@ -38,7 +37,6 @@ fn text_readers_refuse_a_zero_tailed_reparse_read() {
 
 #[test]
 fn the_metadata_reader_accepts_a_zero_tailed_binary_read() {
-    let _guard = snapshot_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = zero_tailed(&dir);
 

@@ -736,7 +736,6 @@ where
         // `paginate_pages`'s `P` bound is `FnMut(&Bytes) -> _` — passing the bare function
         // item fails to unify (deref coercion applies inside a closure body, not across a
         // bare function-item's own argument type).
-        #[allow(clippy::redundant_closure)]
         |data| parse_tags_page(data),
     )
     .await

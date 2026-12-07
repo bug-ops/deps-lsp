@@ -25,7 +25,7 @@
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest, read_and_parse_lockfile,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -77,16 +77,8 @@ impl LockFileProvider for CargoLockParser {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
     {
         Box::pin(async move {
-            tracing::debug!("Parsing Cargo.lock: {}", lockfile_path.display());
-
             let packages =
-                read_and_parse_lockfile(lockfile_path, "Cargo.lock", parse_cargo_lock).await?;
-
-            tracing::info!(
-                "Parsed Cargo.lock: {} packages from {}",
-                packages.len(),
-                lockfile_path.display()
-            );
+                read_and_parse_packages(lockfile_path, "Cargo.lock", parse_cargo_lock).await?;
 
             Ok(packages)
         })
@@ -96,7 +88,7 @@ impl LockFileProvider for CargoLockParser {
 /// Parses `Cargo.lock` content (already read and size-capped) into resolved packages.
 ///
 /// The CPU-bound half of [`CargoLockParser::parse_lockfile`], run inside
-/// [`deps_core::lockfile::read_and_parse_lockfile`]'s `spawn_blocking`.
+/// [`deps_core::lockfile::read_and_parse_packages`]'s `spawn_blocking`.
 fn parse_cargo_lock(content: String) -> Result<ResolvedPackages> {
     let doc = deps_core::parse_toml_checked(&content)
         .map_err(|e| DepsError::parse_error("Cargo.lock", &e))?;
@@ -176,7 +168,6 @@ fn parse_cargo_source(source_str: Option<&str>) -> ResolvedSource {
     {
         ResolvedSource::Registry {
             url: registry_url.to_string(),
-            checksum: String::new(),
         }
     } else if let Some(git_part) = source.strip_prefix("git+") {
         let (url, rev) = if let Some((u, r)) = git_part.split_once('#') {
@@ -185,7 +176,10 @@ fn parse_cargo_source(source_str: Option<&str>) -> ResolvedSource {
             (git_part.to_string(), String::new())
         };
 
-        ResolvedSource::Git { url, rev }
+        ResolvedSource::Git {
+            url,
+            rev: deps_core::lockfile::GitRev::new(rev),
+        }
     } else {
         // Other unrecognized `SourceId` kinds also land here; log so misclassification is visible.
         tracing::debug!(
@@ -348,7 +342,10 @@ b = 2
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -361,7 +358,7 @@ b = 2
         match source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert!(rev.is_empty());
+                assert!(rev.is_none());
             }
             _ => panic!("Expected Git source"),
         }
@@ -381,9 +378,6 @@ b = 2
 
     #[tokio::test]
     async fn test_parse_cargo_lock_rejects_excessive_nesting() {
-        // `parse_lockfile` transitively touches fs_probe (via `read_and_parse_lockfile`);
-        // shares a binary with config.rs's diffing test (snapshot_guard).
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         // Well past MAX_TOML_NESTING_DEPTH (64) and toml-span's native limit (128);
         // the pre-scan rejects it first, so it is what's exercised here.
         let lockfile_content = format!("a = {}1{}", "[".repeat(300), "]".repeat(300));
@@ -402,9 +396,6 @@ b = 2
 
     #[tokio::test]
     async fn test_parse_cargo_lock_rejects_excessive_inline_table_nesting() {
-        // See the comment in `test_parse_cargo_lock_rejects_excessive_nesting` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         // Regression test for impl-critic C3: this is the exact shape
         // (deeply nested inline tables inside a `[[package]]` field, on the
         // lock file path that runs inside `tokio::spawn` on a 2 MiB worker
@@ -433,9 +424,6 @@ b = 2
 
     #[tokio::test]
     async fn test_parse_cargo_lock_rejects_dotted_header_nesting() {
-        // See the comment in `test_parse_cargo_lock_rejects_excessive_nesting` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         // Regression test for impl-critic C4: this is the critic's exact
         // ~875-byte minimal repro — a dotted table header (`[package.a.a...]`)
         // nests one table level per `.` segment with zero bracket
@@ -462,9 +450,6 @@ b = 2
 
     #[tokio::test]
     async fn test_parse_simple_cargo_lock() {
-        // See the comment in `test_parse_cargo_lock_rejects_excessive_nesting` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"
 # This file is automatically @generated by Cargo.
 version = 4
@@ -503,9 +488,6 @@ checksum = "def456"
 
     #[tokio::test]
     async fn test_parse_cargo_lock_with_git() {
-        // See the comment in `test_parse_cargo_lock_rejects_excessive_nesting` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"
 version = 4
 
@@ -529,7 +511,10 @@ source = "git+https://github.com/user/repo#abc123"
         match &pkg.source {
             ResolvedSource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo");
-                assert_eq!(rev, "abc123");
+                assert_eq!(
+                    rev.as_ref().map(deps_core::lockfile::GitRev::as_str),
+                    Some("abc123")
+                );
             }
             _ => panic!("Expected Git source"),
         }
@@ -537,9 +522,6 @@ source = "git+https://github.com/user/repo#abc123"
 
     #[tokio::test]
     async fn test_parse_cargo_lock_with_sparse_registry() {
-        // See the comment in `test_parse_cargo_lock_rejects_excessive_nesting` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r#"
 version = 4
 
@@ -569,9 +551,6 @@ source = "sparse+https://index.crates.io/"
 
     #[tokio::test]
     async fn test_parse_empty_cargo_lock() {
-        // See the comment in `test_parse_cargo_lock_rejects_excessive_nesting` on why this
-        // guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let lockfile_content = r"
 version = 4
 ";
@@ -589,9 +568,6 @@ version = 4
 
     #[test]
     fn test_locate_lockfile_workspace_root() {
-        // `locate_lockfile` transitively touches fs_probe (via `is_file`); shares a binary
-        // with config.rs's diffing test (snapshot_guard).
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let temp_dir = tempfile::tempdir().unwrap();
         let workspace_lock = temp_dir.path().join("Cargo.lock");
         let member_dir = temp_dir.path().join("crates").join("member");

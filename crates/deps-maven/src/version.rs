@@ -325,17 +325,28 @@ enum QualToken<'a> {
 // `start`/`end` are byte offsets from a single-pass ASCII digit/non-digit scan, so run
 // boundaries are always char boundaries. `bytes[start]` is guarded by the `start <
 // bytes.len()` loop condition.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
 fn tokenize_qualifier(s: &str) -> Vec<QualToken<'_>> {
     let mut tokens = Vec::new();
     let bytes = s.as_bytes();
     let mut start = 0;
     while start < bytes.len() {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`start < len`, and runs split only between ASCII digits and other bytes"
+        )]
         let is_digit = bytes[start].is_ascii_digit();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`start < len`, and runs split only between ASCII digits and other bytes"
+        )]
         let end = bytes[start..]
             .iter()
             .position(|b| b.is_ascii_digit() != is_digit)
             .map_or(bytes.len(), |i| start + i);
+        #[expect(
+            clippy::string_slice,
+            reason = "`start < len`, and runs split only between ASCII digits and other bytes"
+        )]
         let run = &s[start..end];
         tokens.push(if is_digit {
             QualToken::Digits(run)

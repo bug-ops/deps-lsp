@@ -26,7 +26,7 @@ const GO_MOD: &str =
 #[tokio::test]
 async fn hover_spells_fixed_versions_of_an_incompatible_module_with_the_suffix() {
     let uri = Url::parse("file:///project/go.mod").unwrap();
-    let parse = parse_go_mod(GO_MOD, &uri).unwrap();
+    let parse = parse_go_mod(GO_MOD, &uri);
     let now = PublishTime::now();
     let cached = HashMap::from([(
         NormalizedName::for_test(DOCKER),

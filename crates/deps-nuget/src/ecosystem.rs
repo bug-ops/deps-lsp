@@ -18,9 +18,6 @@
 //! package from `cached_versions`), so no special-casing is needed here.
 
 #[cfg(feature = "lsp-responses")]
-#[cfg(feature = "lsp-responses")]
-use deps_core::completion::Completions;
-#[cfg(feature = "lsp-responses")]
 use deps_core::ecosystem::HoverDecorator;
 #[cfg(feature = "lsp-responses")]
 use deps_core::lsp_helpers::{
@@ -35,8 +32,6 @@ use deps_core::{EcosystemBase, Registry, Result, TypedEcosystem};
 use std::sync::Arc;
 #[cfg(all(test, feature = "lsp-responses"))]
 use tower_lsp_server::ls_types::Position;
-#[cfg(feature = "lsp-responses")]
-use tower_lsp_server::ls_types::{CompletionItem, Range};
 use url::Url;
 
 use crate::config::NuGetParseContext;
@@ -98,25 +93,6 @@ impl NuGetEcosystem {
                 "nuget cpm",
             ),
         }
-    }
-
-    /// Completes package names by searching the NuGet registry.
-    ///
-    /// Deliberately source-blind (mirrors `deps-npm::ecosystem::NpmEcosystem::
-    /// complete_package_names`'s identical rationale): the string here is a prefix the user
-    /// typed into the name field, not a resolved private dependency name, so it is safe to
-    /// send to api.nuget.org unconditionally — unlike version completion, which gates on
-    /// `can_resolve_source` before ever reaching the registry (see
-    /// [`TypedEcosystem::complete_version`]'s default implementation).
-    #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
-        deps_core::completion::complete_package_names_generic(
-            self.registry.as_ref(),
-            prefix,
-            20,
-            range,
-        )
-        .await
     }
 
     /// Test-only hook to inject a [`NuGetRegistry`] pointed at a mock service index
@@ -365,16 +341,6 @@ impl TypedEcosystem for NuGetEcosystem {
     }
 
     #[cfg(feature = "lsp-responses")]
-    fn complete_package_name<'a>(
-        &'a self,
-        _request: deps_core::completion::CompletionRequest<'a, NuGetParseResult>,
-        prefix: String,
-        range: Range,
-    ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
-        Box::pin(async move { self.complete_package_names(&prefix, range).await.into() })
-    }
-
-    #[cfg(feature = "lsp-responses")]
     fn version_operator_chars(&self) -> &'static [char] {
         VERSION_OPERATOR_CHARS
     }
@@ -559,7 +525,6 @@ mod tests {
         fallback: &str,
         available: &[&str],
     ) -> deps_core::lsp_helpers::FallbackEditVerdict {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem: Arc<dyn deps_core::Ecosystem> = Arc::new(NuGetEcosystem::new(cache));
         let content = format!(
@@ -611,7 +576,6 @@ mod tests {
     /// `name_range` that comes AFTER the edited `Version` attribute.
     #[tokio::test]
     async fn test_fallback_edit_excludes_newer_pins_sc017_version_before_include_lookup() {
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem: Arc<dyn deps_core::Ecosystem> = Arc::new(NuGetEcosystem::new(cache));
         let content = r#"<Project><ItemGroup><PackageReference Version="1.0.0" Include="pkg" /></ItemGroup></Project>"#;
@@ -634,9 +598,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_csproj() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = NuGetEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/App.csproj");
@@ -648,9 +609,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_fsproj_routes_as_project_file() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = NuGetEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/App.fsproj");
@@ -662,9 +620,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_directory_packages_props() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = NuGetEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/Directory.Packages.props");
@@ -676,9 +631,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_packages_config() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = NuGetEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/packages.config");
@@ -690,9 +642,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_manifest_invalid_xml_errors() {
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let cache = Arc::new(deps_core::HttpCache::new());
         let eco = NuGetEcosystem::new(cache);
         let uri = deps_core::test_util::test_uri("/test/App.csproj");
@@ -716,10 +665,6 @@ mod tests {
         use deps_core::PackageVersions;
         use deps_core::lsp_helpers::VersionData;
 
-        // See the comment in `test_package_name_completion_context_has_real_range` on why
-        // this guard is needed here — held for this shared helper's `parse_manifest` call so
-        // every one of its callers is covered without repeating the guard per-caller.
-        let _guard = deps_core::fs_probe::snapshot_guard_async().await;
         let parse_result = eco.parse(content, uri).await.unwrap();
         let mut cached = std::collections::HashMap::new();
         cached.insert(
@@ -956,6 +901,7 @@ mod tests {
         use super::*;
         use deps_core::NormalizedName;
         use std::assert_matches;
+        use tower_lsp_server::ls_types::Range;
 
         use crate::types::NuGetDependency;
 
@@ -995,11 +941,6 @@ mod tests {
         async fn test_package_name_completion_context_has_real_range() {
             // Regression test for #232: the textEdit range for a package-name completion
             // must be the real name token span, not the (0,0)-(0,0) placeholder.
-            //
-            // Held per `fs_probe::snapshot_guard`'s doc: `parse_manifest` calls
-            // `config::resolve_with_context` directly, and every such test in this file must
-            // hold it.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let cache = Arc::new(deps_core::HttpCache::new());
             let eco = NuGetEcosystem::new(cache);
             let content = "<Project>\n  <ItemGroup>\n    <PackageReference Include=\"Foo\" Version=\"1.0.0\" />\n  </ItemGroup>\n</Project>";
@@ -1462,10 +1403,6 @@ mod tests {
             use deps_core::{EcosystemConfig, LoadingState, PackageVersions};
             use tower_lsp_server::ls_types::InlayHintLabel;
 
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here — held for this shared helper's `parse_manifest` call so
-            // every one of its five callers is covered without repeating the guard per-caller.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let parse_result = eco.parse(content, uri).await.unwrap();
             let mut cached = std::collections::HashMap::new();
             cached.insert(
@@ -1600,9 +1537,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_hover_marks_unlisted_recent_version() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
 
@@ -1672,9 +1606,6 @@ mod tests {
 
         #[tokio::test]
         async fn test_generate_hover_degrades_gracefully_when_registration_fetch_fails() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
 
@@ -1744,9 +1675,6 @@ mod tests {
         /// remembered by the shared gate, so the next hover makes no request at all.
         #[tokio::test]
         async fn test_generate_hover_after_a_dead_feed_makes_no_request() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
             let dead = server
@@ -1802,9 +1730,6 @@ mod tests {
         /// list without the decoration, and the third only the basic card (spec 082, M3).
         #[tokio::test]
         async fn test_three_concurrent_hovers_share_the_dispatch_permits() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
             let _index = server
@@ -1886,7 +1811,6 @@ mod tests {
 
             const HOLD: Duration = Duration::from_secs(3);
 
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let registration_seen = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1976,9 +1900,6 @@ mod tests {
         /// mocks fail the test if either endpoint is hit.
         #[tokio::test]
         async fn test_generate_hover_skips_unlisted_fetch_when_no_dependency_at_position() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
 
@@ -2026,9 +1947,6 @@ mod tests {
         /// call path, not just at `NuGetConfig`'s own unit-test level.
         #[tokio::test]
         async fn test_private_feed_clear_resolves_zero_requests_to_public_registry() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
 
@@ -2122,9 +2040,6 @@ mod tests {
         /// not just leave the dependency unresolved with no trace.
         #[tokio::test]
         async fn test_parse_manifest_blocked_source_populates_blocked_registries() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("NuGet.Config"),
@@ -2190,9 +2105,6 @@ mod tests {
         /// checked.
         #[tokio::test]
         async fn test_parse_manifest_rejected_source_populates_rejected_registries() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("NuGet.Config"),
@@ -2251,9 +2163,6 @@ mod tests {
         /// to the default (empty) config instead of walking the real directory.
         #[tokio::test]
         async fn test_parse_manifest_skips_nuget_config_discovery_for_malicious_uri() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("NuGet.Config"),
@@ -2342,9 +2251,6 @@ mod tests {
         /// to. The `.expect(0)` mock fails the test if that endpoint is ever hit.
         #[tokio::test]
         async fn test_generate_hover_skips_unlisted_fetch_for_private_feed_dependency() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
 
@@ -2426,9 +2332,6 @@ mod tests {
         /// alternate feeds.
         #[tokio::test]
         async fn test_generate_hover_marks_unlisted_for_alternate_registry_dependency() {
-            // See the comment in `test_package_name_completion_context_has_real_range` on why
-            // this guard is needed here.
-            let _guard = deps_core::fs_probe::snapshot_guard_async().await;
             let mut server = mockito::Server::new_async().await;
             let base = server.url();
 
@@ -2640,7 +2543,13 @@ mod tests {
             else {
                 panic!("expected PackageName context, got {context:?}");
             };
-            let direct = eco.complete_package_names(&prefix, range).await;
+            let direct = deps_core::completion::complete_package_names_generic(
+                eco.registry.as_ref(),
+                &prefix,
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                range,
+            )
+            .await;
             let via_dispatch = eco
                 .completions(ParsedView::new(&parse_result), position, content, freshness)
                 .await;

@@ -105,10 +105,10 @@ against the tag with zero SHA-to-tag network resolution.
 - A SHA pin is classified only once the repository's tag index is loaded; while it is cold, or
   when the index was truncated by the 30-page fetch cap, a SHA missing from it stays unverified
   rather than being called outdated
-- Reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) are parsed and
-  recognized but deliberately non-resolvable: the referenced workflow's version and the
-  host repository's release tags are not reliably the same thing, and a wrong diagnostic
-  on a supply-chain feature is worse than none
+- Reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) are deliberately
+  non-resolvable: the referenced workflow's version and the host repository's release tags
+  are not reliably the same thing. A ref other than a full commit SHA gets the mutable-ref
+  diagnostic only, with a manual fix
 - The publish-date/freshness signal requires `GITHUB_TOKEN`: without it, the second
   `/releases` fetch is skipped and hover/completion omit publish ages (the tags fetch
   itself still works unauthenticated)

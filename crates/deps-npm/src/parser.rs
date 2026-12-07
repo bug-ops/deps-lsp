@@ -604,7 +604,6 @@ pub(crate) struct NpmAlias {
 /// wrong key — see `catalog.rs`'s "Known limitations" doc, which this leaves unchanged.
 // `name_len` comes from `npm_style_name_boundary` (ASCII-find derived), so it is always a
 // char boundary.
-#[allow(clippy::string_slice)]
 pub(crate) fn parse_npm_alias(value: &str) -> Option<NpmAlias> {
     let rest = value.trim().strip_prefix("npm:")?;
 
@@ -615,6 +614,10 @@ pub(crate) fn parse_npm_alias(value: &str) -> Option<NpmAlias> {
         );
         return None;
     };
+    #[expect(
+        clippy::string_slice,
+        reason = "`name_len` is an ASCII delimiter offset or `len`"
+    )]
     let package = rest[..name_len].trim();
     if package.is_empty() {
         tracing::debug!(
@@ -624,6 +627,10 @@ pub(crate) fn parse_npm_alias(value: &str) -> Option<NpmAlias> {
         return None;
     }
 
+    #[expect(
+        clippy::string_slice,
+        reason = "`name_len` is an ASCII delimiter offset or `len`"
+    )]
     let after_name = &rest[name_len..];
     let version_req = match after_name.strip_prefix('@') {
         Some(v) => v.trim(),
@@ -699,7 +706,6 @@ mod tests {
 
     #[test]
     fn test_parse_simple_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "express": "^4.18.2",
@@ -722,7 +728,6 @@ mod tests {
 
     #[test]
     fn test_parse_dev_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "devDependencies": {
     "typescript": "^5.0.0",
@@ -743,7 +748,6 @@ mod tests {
 
     #[test]
     fn test_parse_peer_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "peerDependencies": {
     "react": "^18.0.0"
@@ -760,7 +764,6 @@ mod tests {
 
     #[test]
     fn test_parse_optional_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "optionalDependencies": {
     "fsevents": "^2.3.2"
@@ -777,7 +780,6 @@ mod tests {
 
     #[test]
     fn test_parse_multiple_sections() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "express": "^4.18.2"
@@ -807,7 +809,6 @@ mod tests {
 
     #[test]
     fn test_non_string_dependency_value_is_skipped() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // #619: an object-valued entry is not a valid dependency declaration. Full coverage
         // of every non-string kind lives in `string_valued_entries`'s own tests (#624).
         let json = r#"{
@@ -825,7 +826,6 @@ mod tests {
 
     #[test]
     fn test_non_string_dependency_value_of_another_kind_is_skipped_end_to_end() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // #619: confirms a non-object non-string kind (number) is skipped too, guarding only
         // the parser/helper wiring — full value-kind coverage lives in #624's own tests.
         let json = r#"{
@@ -842,7 +842,6 @@ mod tests {
 
     #[test]
     fn test_parse_empty_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {}
 }"#;
@@ -853,7 +852,6 @@ mod tests {
 
     #[test]
     fn test_parse_no_dependencies() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "name": "my-package",
   "version": "1.0.0"
@@ -885,7 +883,6 @@ mod tests {
 
     #[test]
     fn test_parse_nesting_at_max_depth_accepted() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let depth = deps_core::MAX_JSON_NESTING_DEPTH;
         let json = format!(
             r#"{{"dependencies": {{}}, "extra": {}1{}}}"#,
@@ -898,7 +895,6 @@ mod tests {
 
     #[test]
     fn test_position_calculation() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "express": "^4.18.2"
@@ -917,7 +913,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_git_url() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-lib": "git+https://github.com/user/repo.git"
@@ -943,7 +938,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_git_url_committish() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-lib": "git+https://github.com/user/repo.git#v1.2.3"
@@ -962,7 +956,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_github_shorthand() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "acme-internal-secret": "github:acme/internal-secret#main"
@@ -982,7 +975,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_file_path() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "local-pkg": "file:../local-package"
@@ -1006,7 +998,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_link_and_portal_protocols() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "linked-pkg": "link:../linked-package",
@@ -1041,7 +1032,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_workspace_protocol() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "sibling-pkg": "workspace:*"
@@ -1057,7 +1047,6 @@ mod tests {
 
     #[test]
     fn test_dependency_with_patch_and_exec_protocols() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "patched": "patch:lodash@npm%3A4.17.21#./my.patch",
@@ -1103,7 +1092,6 @@ mod tests {
     /// S1 (critic, #1202): bare GitHub shorthand, with and without a committish.
     #[test]
     fn test_dependency_with_bare_github_shorthand() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "acme-internal-secret": "acme/internal-secret",
@@ -1141,7 +1129,6 @@ mod tests {
     /// S1 (critic, #1202): `gitlab:`/`bitbucket:`/`gist:` protocols.
     #[test]
     fn test_dependency_with_gitlab_bitbucket_and_gist_protocols() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "gl-pkg": "gitlab:acme/secret",
@@ -1195,7 +1182,6 @@ mod tests {
     /// resolution.
     #[test]
     fn test_empty_remainder_after_git_shorthand_prefix_falls_back_to_registry() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "gh-empty": "github:",
@@ -1222,7 +1208,6 @@ mod tests {
     /// into the stored URL.
     #[test]
     fn test_bare_https_git_host_url_classifies_as_git_with_split_committish() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "secretpkg": "https://github.com/acme/secretpkg.git#v1.0.0"
@@ -1243,7 +1228,6 @@ mod tests {
     /// classifies as a plain tarball `Url` reference, unaffected by the new git-host check.
     #[test]
     fn test_bare_https_non_git_host_url_still_classifies_as_url() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "not-git-host": "https://example.com/acme-secretpkg-1.0.0.tgz",
@@ -1262,7 +1246,6 @@ mod tests {
     /// `file:` prefix at all.
     #[test]
     fn test_dependency_with_tarball_url_and_bare_local_path() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "tarball-pkg": "https://example.com/acme-secretpkg-1.0.0.tgz",
@@ -1299,7 +1282,6 @@ mod tests {
     /// with no `file:` prefix.
     #[test]
     fn test_dependency_with_home_relative_and_windows_drive_paths() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "home-relative": "~/local/sibling",
@@ -1336,7 +1318,6 @@ mod tests {
     /// must never misfire on it.
     #[test]
     fn test_ordinary_semver_specifiers_are_not_misclassified() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "express": "^4.18.2",
@@ -1353,7 +1334,6 @@ mod tests {
 
     #[test]
     fn test_scoped_package() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "devDependencies": {
     "@vitest/coverage-v8": "^3.1.4"
@@ -1371,7 +1351,6 @@ mod tests {
     /// JSON key stays the position anchor.
     #[test]
     fn test_parse_npm_alias_resolves_real_package_name() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-react": "npm:react@^18.0.0"
@@ -1396,7 +1375,6 @@ mod tests {
     /// leading `@` when locating the name/version boundary.
     #[test]
     fn test_parse_npm_alias_resolves_scoped_real_package_name() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-pkg": "npm:@scope/pkg@^1.0.0"
@@ -1414,7 +1392,6 @@ mod tests {
     /// existence-wildcard `"*"` rather than an invalid semver range.
     #[test]
     fn test_parse_npm_alias_without_version_falls_back_to_wildcard() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-react": "npm:react"
@@ -1432,7 +1409,6 @@ mod tests {
     /// name-keyed lookup the wrong key (see `catalog.rs`'s `apply` doc).
     #[test]
     fn test_parse_npm_alias_catalog_combination_form_left_unresolved() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-pkg": "npm:lodash@catalog:utils"
@@ -1449,7 +1425,6 @@ mod tests {
     /// is, not parsed as a real package literally named `"@"`.
     #[test]
     fn test_parse_npm_alias_lone_at_sign_is_rejected() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{"dependencies": {"my-pkg": "npm:@"}}"#;
         let result = parse_package_json(json, &test_uri()).unwrap();
         let dep = &result.dependencies[0];
@@ -1462,7 +1437,6 @@ mod tests {
     /// the same `@scope/pkg` shape.
     #[test]
     fn test_parse_npm_alias_malformed_scope_is_rejected() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         for value in ["npm:@/pkg@^1", "npm:@scope/@1.0"] {
             let json = format!(r#"{{"dependencies": {{"my-pkg": "{value}"}}}}"#);
             let result = parse_package_json(&json, &test_uri()).unwrap();
@@ -1476,7 +1450,6 @@ mod tests {
     /// version must not silently produce a garbage package/version.
     #[test]
     fn test_parse_npm_alias_trims_whitespace() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "leading-space-before-prefix": " npm:react@^18.0.0",
@@ -1511,7 +1484,6 @@ mod tests {
 
     #[test]
     fn test_parse_dist_tag_specifier_is_existence_wildcard() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "typescript": "next",
@@ -1548,7 +1520,6 @@ mod tests {
     /// silently matching no version.
     #[test]
     fn test_parse_npm_alias_dist_tag_falls_back_to_wildcard() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-react": "npm:react@beta"
@@ -1568,7 +1539,6 @@ mod tests {
     /// automatically since it routes through the shared wrapper; this test pins that it did.
     #[test]
     fn test_parse_npm_alias_wildcard_tilde_kept_verbatim() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "my-react": "npm:react@~*"
@@ -1588,7 +1558,6 @@ mod tests {
     /// the real aliased package as up to date.
     #[test]
     fn test_parse_npm_alias_oversized_version_kept_verbatim() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let oversized = "1".repeat(deps_core::lsp_helpers::MAX_REQUIREMENT_LEN + 1);
         let json = format!(r#"{{"dependencies": {{"my-react": "npm:react@{oversized}"}}}}"#);
 
@@ -1609,7 +1578,6 @@ mod tests {
     /// itself didn't fire early (impl-critic S1).
     #[test]
     fn test_parse_npm_alias_version_at_length_cap_reaches_parser() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let at_cap = "1".repeat(deps_core::lsp_helpers::MAX_REQUIREMENT_LEN);
         assert_eq!(at_cap.len(), deps_core::lsp_helpers::MAX_REQUIREMENT_LEN);
         assert!(
@@ -1626,7 +1594,6 @@ mod tests {
 
     #[test]
     fn test_package_name_in_scripts_not_confused() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // "vitest" appears in scripts as a value, but must only be found as a dependency key.
         let json = r#"{
   "scripts": {
@@ -1656,7 +1623,6 @@ mod tests {
 
     #[test]
     fn test_multiple_packages_same_version() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // Both packages have the same version - each should have distinct positions
         let json = r#"{
   "devDependencies": {
@@ -1705,7 +1671,7 @@ mod tests {
                 deps_core::net_policy::WorkspaceRegistryAccess::All,
             )),
             config_cache: std::sync::Arc::new(crate::config::NpmConfigCache::new()),
-            workspace_cache: std::sync::Arc::new(crate::catalog::PnpmWorkspaceCache::new()),
+            workspace_cache: std::sync::Arc::new(crate::catalog::CatalogDefinitionCache::new()),
             ..crate::config::NpmParseContext::default()
         }
     }
@@ -1714,9 +1680,6 @@ mod tests {
     /// dependency, and leaves a scoped dependency with its own `@scope:registry` entry alone.
     #[test]
     fn test_parse_with_context_top_level_override_and_scope_override_coexist() {
-        // `parse_package_json_with_context` transitively touches fs_probe (via
-        // `config::resolve`); shares a binary with config.rs's diffing test (snapshot_guard).
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1764,9 +1727,6 @@ mod tests {
     /// disclosing the private name.
     #[test]
     fn test_parse_with_context_npm_alias_routes_by_real_package_name() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1797,9 +1757,6 @@ mod tests {
     /// registry).
     #[test]
     fn test_parse_with_context_invalid_scope_registry_fails_closed() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1829,7 +1786,6 @@ mod tests {
     fn test_parse_with_context_records_producing_registry_entry() {
         use crate::types::NpmRegistryEntry;
 
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1868,9 +1824,6 @@ mod tests {
     /// dependency resolves to the plain public registry.
     #[test]
     fn test_parse_with_context_no_npmrc_resolves_to_public_registry() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         let manifest_path = root.path().join("package.json");
         let uri = Url::from_file_path(&manifest_path).unwrap();
@@ -1894,9 +1847,6 @@ mod tests {
     /// degrade to only a `tracing::warn!` in the server log.
     #[test]
     fn test_parse_with_context_policy_blocked_registry_fails_closed() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1943,9 +1893,6 @@ mod tests {
     /// non-`BlockedHost` path.
     #[test]
     fn test_parse_with_context_rejected_registry_entry_fails_closed() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -1996,9 +1943,6 @@ mod tests {
     /// since `resolve_entry` checks userinfo before ever reaching `${VAR}` handling.
     #[test]
     fn test_parse_with_context_rejected_registry_entry_userinfo_present() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join(".npmrc"),
@@ -2179,9 +2123,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_parse_with_context_file_scheme_remote_host_is_rejected() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("pnpm-workspace.yaml"),
@@ -2242,9 +2183,6 @@ mod tests {
 
     #[test]
     fn test_parse_with_context_default_catalog_resolves_end_to_end() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("pnpm-workspace.yaml"),
@@ -2270,9 +2208,6 @@ mod tests {
     #[cfg(feature = "lsp-responses")]
     #[test]
     fn test_resolved_catalog_dependency_blocks_update_all_rewrite() {
-        // See the comment in `test_parse_with_context_top_level_override_and_scope_override_coexist`
-        // on why this guard is needed here.
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("pnpm-workspace.yaml"),
@@ -2313,9 +2248,6 @@ mod tests {
 
     #[test]
     fn test_parse_with_context_no_catalog_dependency_skips_workspace_lookup() {
-        // `config::resolve` still runs unconditionally for this absolute `file:` URI even
-        // though the catalog gate is skipped (see the earlier snapshot_guard comment).
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // FR-008/NFR-002: no `catalog:` value anywhere, so the gate never fires — a bogus
         // workspace path must not affect the result.
         let uri = deps_core::test_util::test_uri("/nonexistent/path/package.json");
@@ -2330,7 +2262,6 @@ mod tests {
 
     #[test]
     fn test_duplicate_name_across_two_sections_with_intervening_entries() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // #605: "lodash" in both sections, separated by intervening entries — each occurrence
         // must resolve to its own position, not collapse onto the first match in the file.
         let json = r#"{
@@ -2381,7 +2312,6 @@ mod tests {
 
     #[test]
     fn test_duplicate_name_across_three_sections() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "shared-lib": "^1.0.0"
@@ -2424,7 +2354,6 @@ mod tests {
 
     #[test]
     fn test_section_range_unaffected_by_unbalanced_brace_inside_version_string() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // The AST (#613) parses strings as atomic tokens, so an unbalanced `{` inside one
         // can never be miscounted as real object structure.
         let json = r#"{
@@ -2475,7 +2404,6 @@ mod tests {
 
     #[test]
     fn test_section_key_nested_under_package_extensions_not_mistaken_for_top_level() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // impl-critic C1: pnpm's `packageExtensions` can nest a `dependencies` object before
         // the real top-level one — the AST (#613) only indexes the root's direct properties.
         let json = r#"{
@@ -2504,7 +2432,6 @@ mod tests {
 
     #[test]
     fn test_section_key_nested_under_overrides_not_mistaken_for_top_level() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // impl-critic C1: npm's `overrides` can likewise nest a `dependencies` key (e.g.
         // for a package-specific override) before the real top-level `dependencies`.
         let json = r#"{
@@ -2533,7 +2460,6 @@ mod tests {
 
     #[test]
     fn test_dependencies_section_not_matched_by_run_dependencies_script_key() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         // The AST's `find_last_prop` matches by exact property-name equality; a script
         // literally named "run-dependencies" must not be mistaken for the real section key.
         let json = r#"{
@@ -2566,7 +2492,6 @@ mod tests {
     /// entirely (#619) — only `b-lib` survives.
     #[test]
     fn test_nested_object_value_with_colliding_key_resolves_to_top_level_position() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "a-lib": {
@@ -2598,7 +2523,6 @@ mod tests {
     /// whenever the two sections don't share every name.
     #[test]
     fn test_duplicate_top_level_section_key_resolves_to_last_occurrence() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let json = r#"{
   "dependencies": {
     "only-in-first": "^1.0.0"
@@ -2650,7 +2574,6 @@ mod tests {
 
     #[test]
     fn test_non_string_entries_are_reported_and_not_listed() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = parse_package_json(
             r#"{"dependencies": {"express": {"version": "4.0.0"}, "a": 1, "ok": "1"}}"#,
             &deps_core::test_util::test_uri("/p/package.json"),
@@ -2675,7 +2598,6 @@ mod tests {
 
     #[test]
     fn test_wrong_typed_sections_are_reported_at_their_key() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let result = parse_package_json(
             r#"{"dependencies": ["express"], "devDependencies": "jest", "peerDependencies": null, "optionalDependencies": {"ok": "1"}}"#,
             &deps_core::test_util::test_uri("/p/package.json"),
@@ -2696,7 +2618,6 @@ mod tests {
 
     #[test]
     fn test_invalid_entries_never_displace_dependencies_at_the_cap() {
-        let _guard = deps_core::fs_probe::snapshot_guard();
         let cap = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT;
         let valid: Vec<String> = (0..cap).map(|i| format!(r#""p{i}": "1""#)).collect();
         let json = format!(

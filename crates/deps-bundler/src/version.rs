@@ -78,7 +78,6 @@ fn cmp_digits(a: &str, b: &str) -> Ordering {
 // `start`/`i` are byte offsets from a single-pass ASCII digit/alpha scan, so every run
 // boundary always sits at a char boundary.
 // `bytes[i]` is guarded by the `i < bytes.len()` loop condition.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
 fn tokenize(version: &str) -> Vec<Token> {
     let normalized = version.replace('-', ".pre.");
     let bytes = normalized.as_bytes();
@@ -86,15 +85,23 @@ fn tokenize(version: &str) -> Vec<Token> {
     let mut i = 0;
     while i < bytes.len() {
         let start = i;
-        if bytes[i].is_ascii_digit() {
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
                 i += 1;
             }
+            #[expect(
+                clippy::string_slice,
+                reason = "`i` is below `len` and only advances over ASCII bytes"
+            )]
             tokens.push(Token::Numeric(normalized[start..i].to_string()));
-        } else if bytes[i].is_ascii_alphabetic() {
-            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        } else if bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+            while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
                 i += 1;
             }
+            #[expect(
+                clippy::string_slice,
+                reason = "`i` is below `len` and only advances over ASCII bytes"
+            )]
             tokens.push(Token::Alpha(normalized[start..i].to_string()));
         } else {
             i += 1;
@@ -119,7 +126,6 @@ fn tokenize(version: &str) -> Vec<Token> {
 /// total instead of O(n^2) on adversarial input (#1472).
 // `i` is a byte offset from a single-pass ASCII scan, always a char boundary; `i` ranges
 // `1..bytes.len()` from the loop.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
 fn strip_trailing_padding(version: &str) -> &str {
     let bytes = version.as_bytes();
     let run_start = bytes
@@ -127,9 +133,18 @@ fn strip_trailing_padding(version: &str) -> &str {
         .rposition(|&b| b != b'.' && b != b'0')
         .map_or(0, |p| p + 1);
     for i in run_start.max(1)..bytes.len() {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`1 <= i < len` and `i` follows an ASCII byte, so it is a char boundary"
+        )]
         let prev = bytes[i - 1];
         if prev.is_ascii_alphabetic() || prev == b'.' {
-            return &version[..i];
+            #[expect(
+                clippy::string_slice,
+                reason = "`i` follows an ASCII byte, so it is a char boundary"
+            )]
+            let head = &version[..i];
+            return head;
         }
     }
     version
@@ -137,7 +152,6 @@ fn strip_trailing_padding(version: &str) -> &str {
 
 #[cfg(test)]
 /// Pre-#1472 reference implementation, kept only for the oracle-equivalence test.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
 fn strip_trailing_padding_reference(version: &str) -> &str {
     let bytes = version.as_bytes();
     for i in 1..bytes.len() {
@@ -145,7 +159,12 @@ fn strip_trailing_padding_reference(version: &str) -> &str {
         if (prev.is_ascii_alphabetic() || prev == b'.')
             && bytes[i..].iter().all(|&b| b == b'.' || b == b'0')
         {
-            return &version[..i];
+            #[expect(
+                clippy::string_slice,
+                reason = "`i` follows an ASCII byte, so it is a char boundary"
+            )]
+            let head = &version[..i];
+            return head;
         }
     }
     version
@@ -165,25 +184,36 @@ fn strip_trailing_padding_reference(version: &str) -> &str {
 /// `i`, making each byte scanned once overall instead of O(n^2) on adversarial input (#1472).
 // `i`/`run_end` are byte offsets from a single-pass ASCII scan, always char boundaries; `i`
 // ranges `0..bytes.len()` from the loop.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
 fn strip_padding_before_tag(version: &str) -> String {
     let bytes = version.as_bytes();
     let mut run_end = 0;
     for i in 0..bytes.len() {
-        if i > 0 && bytes[i - 1] != b'.' {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`i - 1` is evaluated only when `i > 0`, and `i < len`"
+        )]
+        let follows_non_dot = i > 0 && bytes[i - 1] != b'.';
+        if follows_non_dot {
             continue;
         }
-        if bytes[i] != b'.' && bytes[i] != b'0' {
+        if !matches!(bytes.get(i), Some(b'.' | b'0')) {
             continue;
         }
         if i >= run_end {
-            run_end = i + bytes[i..]
+            #[expect(clippy::indexing_slicing, reason = "`i < len` by the loop range")]
+            let rest = &bytes[i..];
+            run_end = i + rest
                 .iter()
                 .take_while(|b| **b == b'.' || **b == b'0')
                 .count();
         }
         if bytes.get(run_end).is_some_and(u8::is_ascii_alphabetic) {
-            return format!("{}{}", &version[..i], &version[run_end..]);
+            #[expect(
+                clippy::string_slice,
+                reason = "`i` and the run end border ASCII bytes, so they are char boundaries"
+            )]
+            let (head, tail) = (&version[..i], &version[run_end..]);
+            return format!("{head}{tail}");
         }
     }
     version.to_string()
@@ -191,14 +221,14 @@ fn strip_padding_before_tag(version: &str) -> String {
 
 #[cfg(test)]
 /// Pre-#1472 reference implementation, kept only for the oracle-equivalence test.
-#[allow(clippy::string_slice, clippy::indexing_slicing)]
 fn strip_padding_before_tag_reference(version: &str) -> String {
     let bytes = version.as_bytes();
     for i in 0..bytes.len() {
-        if i > 0 && bytes[i - 1] != b'.' {
+        let follows_non_dot = i > 0 && bytes[i - 1] != b'.';
+        if follows_non_dot {
             continue;
         }
-        if bytes[i] != b'.' && bytes[i] != b'0' {
+        if !matches!(bytes.get(i), Some(b'.' | b'0')) {
             continue;
         }
         let end = i + bytes[i..]
@@ -206,7 +236,12 @@ fn strip_padding_before_tag_reference(version: &str) -> String {
             .take_while(|b| **b == b'.' || **b == b'0')
             .count();
         if bytes.get(end).is_some_and(u8::is_ascii_alphabetic) {
-            return format!("{}{}", &version[..i], &version[end..]);
+            #[expect(
+                clippy::string_slice,
+                reason = "`i` and the run end border ASCII bytes, so they are char boundaries"
+            )]
+            let (head, tail) = (&version[..i], &version[end..]);
+            return format!("{head}{tail}");
         }
     }
     version.to_string()
@@ -266,7 +301,6 @@ fn canonical_segments(version: &str) -> Vec<Token> {
 /// assert_eq!(compare_versions("1.0.0", "1.0.0-1"), Ordering::Greater);
 /// ```
 // `i < limit = lhs.len().min(rhs.len())`, and `limit <= len` on both sides.
-#[allow(clippy::indexing_slicing)]
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     let lhs = canonical_segments(a);
     let rhs = canonical_segments(b);
@@ -277,6 +311,10 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 
     let limit = lhs.len().min(rhs.len());
     for i in 0..limit {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`limit` is the shorter of both lengths"
+        )]
         let ordering = match (&lhs[i], &rhs[i]) {
             (Token::Numeric(x), Token::Numeric(y)) => cmp_digits(x, y),
             (Token::Alpha(x), Token::Alpha(y)) => x.cmp(y),
@@ -289,7 +327,12 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     }
 
     if lhs.len() <= rhs.len() {
-        for token in &rhs[limit..] {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`limit` is the shorter of both lengths"
+        )]
+        let extra = &rhs[limit..];
+        for token in extra {
             match token {
                 Token::Alpha(_) => return Ordering::Greater,
                 Token::Numeric(n) if !is_zero_digits(n) => return Ordering::Less,
@@ -297,7 +340,12 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
             }
         }
     } else {
-        for token in &lhs[limit..] {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`limit` is the shorter of both lengths"
+        )]
+        let extra = &lhs[limit..];
+        for token in extra {
             match token {
                 Token::Alpha(_) => return Ordering::Less,
                 Token::Numeric(n) if !is_zero_digits(n) => return Ordering::Greater,
@@ -490,7 +538,6 @@ fn join_tokens(tokens: &[Token]) -> String {
     clippy::expect_used,
     reason = "digits are ASCII, so the buffer is valid UTF-8"
 )]
-#[allow(clippy::indexing_slicing)]
 fn increment_digits(digits: &str) -> String {
     let mut bytes = digits.as_bytes().to_vec();
     let mut i = bytes.len();
@@ -500,10 +547,15 @@ fn increment_digits(digits: &str) -> String {
             break;
         }
         i -= 1;
-        if bytes[i] == b'9' {
-            bytes[i] = b'0';
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`i` was decremented from at most `len`"
+        )]
+        let digit = &mut bytes[i];
+        if *digit == b'9' {
+            *digit = b'0';
         } else {
-            bytes[i] += 1;
+            *digit += 1;
             break;
         }
     }
@@ -514,13 +566,16 @@ fn increment_digits(digits: &str) -> String {
 /// prerelease tag, as a dot-joined string. A version with no prerelease tag
 /// is returned unchanged (re-joined from its own tokens).
 // `end` comes from `position(..).unwrap_or(tokens.len())`, so `end <= tokens.len()`.
-#[allow(clippy::indexing_slicing)]
 fn release_string(version: &str) -> String {
     let tokens = tokenize(version);
     let end = tokens
         .iter()
         .position(|t| matches!(t, Token::Alpha(_)))
         .unwrap_or(tokens.len());
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`end` is a `position` result or `len`"
+    )]
     join_tokens(&tokens[..end])
 }
 
@@ -533,13 +588,16 @@ fn release_string(version: &str) -> String {
 /// `bump_string("3.7")` is `"4"`. Returns `None` only if the requirement has
 /// no numeric segment to increment at all (a malformed requirement).
 // `end` comes from `position(..).unwrap_or(tokens.len())`, so `end <= tokens.len()`.
-#[allow(clippy::indexing_slicing)]
 fn bump_string(requirement: &str) -> Option<String> {
     let tokens = tokenize(requirement);
     let end = tokens
         .iter()
         .position(|t| matches!(t, Token::Alpha(_)))
         .unwrap_or(tokens.len());
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`end` is a `position` result or `len`"
+    )]
     let mut segments = tokens[..end].to_vec();
     if segments.len() > 1 {
         segments.pop();

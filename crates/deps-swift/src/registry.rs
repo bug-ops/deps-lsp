@@ -125,8 +125,7 @@ impl SwiftRegistry {
     ///     r#".package(id: "acme.net", from: "1.0.0")"#,
     ///     &uri,
     ///     &SwiftParseContext::default(),
-    /// )
-    /// .unwrap();
+    /// );
     ///
     /// let registry = SwiftRegistry::new(Arc::new(HttpCache::new()));
     /// for resolved in parsed.resolved_registries {

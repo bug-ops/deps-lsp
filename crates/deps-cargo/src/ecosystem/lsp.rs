@@ -8,7 +8,7 @@
 //! module (which globs `use super::*;`) keeps referencing them unqualified, unchanged from
 //! before the move.
 
-use tower_lsp_server::ls_types::{CompletionItem, Range};
+use tower_lsp_server::ls_types::CompletionItem;
 
 use deps_core::Version;
 use deps_core::completion::Completions;
@@ -76,23 +76,6 @@ fn resolve_completion_source<P: TypedParseResult<Dep = CargoDependency>>(
 }
 
 impl CargoEcosystem {
-    pub(super) async fn complete_package_names(
-        &self,
-        prefix: &str,
-        range: Range,
-    ) -> Vec<CompletionItem> {
-        // Package-name search is crates.io-only unconditionally (the sparse index protocol
-        // has no search endpoint), so `self.registry`'s source-blind `search` already means
-        // crates.io by construction.
-        deps_core::completion::complete_package_names_generic(
-            self.registry.as_ref(),
-            prefix,
-            20,
-            range,
-        )
-        .await
-    }
-
     /// Completes feature flags for a specific package.
     ///
     /// Fetches features from the latest stable version, routed by the source `package_name`

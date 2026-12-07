@@ -679,7 +679,6 @@ impl PypiParser {
     /// - Table: `flask = { version = "^3.0", extras = ["async"] }`
     // `value_span` offsets come from toml-span (always char boundaries); the `find(';')`
     // index is ASCII, so both slice bounds are always char boundaries.
-    #[allow(clippy::string_slice)]
     fn parse_table_dependency(
         &self,
         name: &str,
@@ -702,9 +701,14 @@ impl PypiParser {
         // mirroring PEP 508 syntax (not standard Poetry, but handled defensively).
         if let Some(raw_value) = value.as_str() {
             let value_span = value.span;
+            #[expect(
+                clippy::string_slice,
+                reason = "a TOML value span lies on char boundaries of `content`"
+            )]
             let source_slice = &content[value_span.start..value_span.end];
 
             let (version_str, raw_marker) = match raw_value.find(';') {
+                #[expect(clippy::string_slice, reason = "`idx` is the offset of the ASCII `;`")]
                 Some(idx) => (&raw_value[..idx], Some(&raw_value[idx + 1..])),
                 None => (raw_value, None),
             };
@@ -1039,7 +1043,10 @@ fn collect_uv_sources(uv: &Table<'_>, uv_named_by_dep: &mut HashMap<String, Stri
 
 #[cfg(test)]
 // Fixtures are single-line ASCII literals with hand-computed byte offsets.
-#[allow(clippy::string_slice)]
+#[expect(
+    clippy::string_slice,
+    reason = "test code slicing ASCII fixtures at known offsets"
+)]
 mod tests {
     use super::super::{MAX_MARKER_LEN, marker_too_deep};
     use super::*;

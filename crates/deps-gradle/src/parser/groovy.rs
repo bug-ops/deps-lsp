@@ -5,19 +5,14 @@
 
 use crate::parser::GradleParseResult;
 use crate::parser::notation::{Dsl, parse_build_script};
-use deps_core::Result;
 use url::Url;
 
 /// Parses a Groovy-DSL `build.gradle` file into a [`GradleParseResult`].
 ///
-/// Always succeeds: unrecognized statements are simply skipped. Returns [`Result`]
-/// only to match the shared parser signature every ecosystem implements.
-///
-/// # Errors
-///
-/// Infallible by construction: this function never returns `Err`.
-pub fn parse_groovy_dsl(content: &str, uri: &Url) -> Result<GradleParseResult> {
-    Ok(parse_build_script(content, uri, Dsl::Groovy))
+/// Unrecognized statements are skipped.
+#[must_use]
+pub fn parse_groovy_dsl(content: &str, uri: &Url) -> GradleParseResult {
+    parse_build_script(content, uri, Dsl::Groovy)
 }
 
 #[cfg(test)]
@@ -31,7 +26,7 @@ mod tests {
     #[test]
     fn test_parse_single_quotes() {
         let content = "dependencies {\n    implementation 'org.springframework.boot:spring-boot-starter:3.2.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -44,7 +39,7 @@ mod tests {
     fn test_parse_double_quotes() {
         let content =
             "dependencies {\n    implementation \"com.google.guava:guava:33.0.0-jre\"\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "com.google.guava:guava");
         assert_eq!(
@@ -56,7 +51,7 @@ mod tests {
     #[test]
     fn test_parse_with_parens() {
         let content = "dependencies {\n    implementation('junit:junit:4.13.2')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "junit:junit");
     }
@@ -64,19 +59,25 @@ mod tests {
     #[test]
     fn test_parse_multiple_configurations() {
         let content = "dependencies {\n    implementation 'org.springframework.boot:spring-boot-starter:3.2.0'\n    testImplementation 'junit:junit:4.13.2'\n    compileOnly 'org.projectlombok:lombok:1.18.30'\n    runtimeOnly 'mysql:mysql-connector-java:8.0.33'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 4);
-        assert_eq!(result.dependencies[1].configuration, "testImplementation");
-        assert_eq!(result.dependencies[2].configuration, "compileOnly");
+        assert_eq!(
+            result.dependencies[1].configuration.as_str(),
+            "testImplementation"
+        );
+        assert_eq!(result.dependencies[2].configuration.as_str(), "compileOnly");
     }
 
     #[test]
     fn test_parse_bare_annotation_processor() {
         // Bare (no variant prefix) form of a CONFIGURATION_SUFFIXES entry.
         let content = "dependencies {\n    annotationProcessor 'com.example:foo:1.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].configuration, "annotationProcessor");
+        assert_eq!(
+            result.dependencies[0].configuration.as_str(),
+            "annotationProcessor"
+        );
     }
 
     #[test]
@@ -85,24 +86,24 @@ mod tests {
         // never covered by a dedicated test; guard the shared CONFIGURATIONS
         // list now that both DSLs read from it.
         let content = "dependencies {\n    compile 'org.springframework.boot:spring-boot-starter:3.2.0'\n    testCompile 'junit:junit:4.13.2'\n    provided 'javax.servlet:javax.servlet-api:4.0.1'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
-        assert_eq!(result.dependencies[0].configuration, "compile");
-        assert_eq!(result.dependencies[1].configuration, "testCompile");
-        assert_eq!(result.dependencies[2].configuration, "provided");
+        assert_eq!(result.dependencies[0].configuration.as_str(), "compile");
+        assert_eq!(result.dependencies[1].configuration.as_str(), "testCompile");
+        assert_eq!(result.dependencies[2].configuration.as_str(), "provided");
     }
 
     #[test]
     fn test_ignore_unknown_configurations() {
         let content = "dependencies {\n    implementation 'a:b:1.0'\n    unknown 'c:d:2.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
     }
 
     #[test]
     fn test_parse_no_version() {
         let content = "dependencies {\n    implementation 'org.springframework.boot:spring-boot-starter'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert!(result.dependencies[0].version_req.is_none());
     }
@@ -110,7 +111,7 @@ mod tests {
     #[test]
     fn test_parse_no_version_with_parens() {
         let content = "dependencies {\n    implementation('com.example:lib')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name, "com.example:lib");
@@ -123,14 +124,14 @@ mod tests {
     #[test]
     fn test_empty_block() {
         let content = "dependencies {\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
     }
 
     #[test]
     fn test_position_tracking() {
         let content = "dependencies {\n    implementation 'com.example:lib:1.0.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         let dep = &result.dependencies[0];
         assert_eq!(dep.name_range.start.line, 1);
@@ -140,14 +141,14 @@ mod tests {
     #[test]
     fn test_no_dependencies_block() {
         let content = "apply plugin: 'java'\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
     }
 
     #[test]
     fn test_parse_with_parens_whitespace_no_version() {
         let content = "dependencies {\n    implementation ('junit:junit')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "junit:junit");
         assert!(result.dependencies[0].version_req.is_none());
@@ -156,7 +157,7 @@ mod tests {
     #[test]
     fn test_parse_with_parens_whitespace_with_version() {
         let content = "dependencies {\n    implementation ('junit:junit:4.13.2')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "junit:junit");
         assert_eq!(result.dependencies[0].version_req, Some("4.13.2".into()));
@@ -165,20 +166,23 @@ mod tests {
     #[test]
     fn test_platform_bare_call_with_version() {
         let content = "dependencies {\n    implementation platform('org.springframework.boot:spring-boot-dependencies:3.2.0')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
             "org.springframework.boot:spring-boot-dependencies"
         );
         assert_eq!(result.dependencies[0].version_req, Some("3.2.0".into()));
-        assert_eq!(result.dependencies[0].configuration, "implementation");
+        assert_eq!(
+            result.dependencies[0].configuration.as_str(),
+            "implementation"
+        );
     }
 
     #[test]
     fn test_platform_with_parens_with_version() {
         let content = "dependencies {\n    implementation(platform('org.springframework.boot:spring-boot-dependencies:3.2.0'))\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -190,7 +194,7 @@ mod tests {
     #[test]
     fn test_enforced_platform_bare_call() {
         let content = "dependencies {\n    implementation enforcedPlatform('org.springframework.boot:spring-boot-dependencies:3.2.0')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -202,7 +206,7 @@ mod tests {
     #[test]
     fn test_platform_no_version_with_parens() {
         let content = "dependencies {\n    implementation(platform('org.springframework.boot:spring-boot-dependencies'))\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -214,7 +218,7 @@ mod tests {
     #[test]
     fn test_platform_no_version_bare_call() {
         let content = "dependencies {\n    implementation platform('org.springframework.boot:spring-boot-dependencies')\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -229,16 +233,22 @@ mod tests {
         // and testFixturesImplementation were missing from the whitelist and
         // parsed to zero results.
         let content = "dependencies {\n    androidTestImplementation 'a:b:1.0'\n    debugImplementation 'c:d:2.0'\n    compileOnlyApi 'e:f:3.0'\n    testFixturesImplementation 'g:h:4.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 4);
         assert_eq!(
-            result.dependencies[0].configuration,
+            result.dependencies[0].configuration.as_str(),
             "androidTestImplementation"
         );
-        assert_eq!(result.dependencies[1].configuration, "debugImplementation");
-        assert_eq!(result.dependencies[2].configuration, "compileOnlyApi");
         assert_eq!(
-            result.dependencies[3].configuration,
+            result.dependencies[1].configuration.as_str(),
+            "debugImplementation"
+        );
+        assert_eq!(
+            result.dependencies[2].configuration.as_str(),
+            "compileOnlyApi"
+        );
+        assert_eq!(
+            result.dependencies[3].configuration.as_str(),
             "testFixturesImplementation"
         );
     }
@@ -249,7 +259,7 @@ mod tests {
         // one line must each resolve to their own position, not collapse to
         // the first dependency's position.
         let content = "dependencies {\n    implementation(\"com.example:foo:1.0.0\"); implementation(\"com.example:bar:1.0.0\"); implementation(\"com.example:baz:1.0.0\")\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
         let ranges: Vec<_> = result
             .dependencies
@@ -270,7 +280,7 @@ mod tests {
         // version) on one line must each get their own name_range, since
         // name_range uniquely keys OSV/diagnostic lookups.
         let content = "dependencies {\n    implementation(\"com.example:lib:1.0.0\"); testImplementation(\"com.example:lib:1.0.0\")\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 2);
         let first = result.dependencies[0].name_range;
         let second = result.dependencies[1].name_range;
@@ -286,7 +296,7 @@ mod tests {
         // a multi-line form doesn't discriminate old vs. new guard code,
         // since the old guard only checked the continuation line's prefix.
         let content = "dependenciesInfo { compile(\"com.example:foo:1.0.0\") }\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
     }
 
@@ -295,11 +305,11 @@ mod tests {
         // S2: the block-open guard must not regress `dependencies` followed
         // by more than one space/tab before `{`.
         let content = "dependencies  {\n    implementation 'a:b:1.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
 
         let content_tab = "dependencies\t{\n    implementation 'a:b:1.0'\n}\n";
-        let result_tab = parse_groovy_dsl(content_tab, &make_uri()).unwrap();
+        let result_tab = parse_groovy_dsl(content_tab, &make_uri());
         assert_eq!(result_tab.dependencies.len(), 1);
     }
 
@@ -308,11 +318,14 @@ mod tests {
         // S3: kapt/ksp follow a prefix convention (word + capitalized
         // variant), not the suffix convention used by Implementation/Api.
         let content = "dependencies {\n    kaptTest 'a:b:1.0'\n    kaptAndroidTest 'c:d:2.0'\n    kspDebug 'e:f:3.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 3);
-        assert_eq!(result.dependencies[0].configuration, "kaptTest");
-        assert_eq!(result.dependencies[1].configuration, "kaptAndroidTest");
-        assert_eq!(result.dependencies[2].configuration, "kspDebug");
+        assert_eq!(result.dependencies[0].configuration.as_str(), "kaptTest");
+        assert_eq!(
+            result.dependencies[1].configuration.as_str(),
+            "kaptAndroidTest"
+        );
+        assert_eq!(result.dependencies[2].configuration.as_str(), "kspDebug");
     }
 
     #[test]
@@ -323,15 +336,18 @@ mod tests {
         // is bounded — a coordinate-shaped string literal is still required,
         // and Gradle itself would reject an actually-unknown configuration.
         let content = "dependencies {\n    someRandomApi 'a:b:1.0'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].configuration, "someRandomApi");
+        assert_eq!(
+            result.dependencies[0].configuration.as_str(),
+            "someRandomApi"
+        );
     }
 
     #[test]
     fn test_platform_double_quotes() {
         let content = "dependencies {\n    implementation platform(\"org.springframework.boot:spring-boot-dependencies:3.2.0\")\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(
             result.dependencies[0].name,
@@ -353,7 +369,7 @@ mod tests {
                 let flood = "api 'g:a:1' api 'g:a' ".repeat(repeats);
                 format!("dependencies {{\n{filler}{flood}\n}}\n")
             },
-            |content| parse_groovy_dsl(content, &make_uri()).unwrap(),
+            |content| parse_groovy_dsl(content, &make_uri()),
         );
         assert_eq!(
             result.dependencies.len(),
@@ -380,7 +396,7 @@ mod tests {
         }
         line.push_str(" }\n");
 
-        let result = parse_groovy_dsl(&line, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(&line, &make_uri());
 
         assert_eq!(result.dependencies.len(), N);
         let got: Vec<_> = result
@@ -393,7 +409,6 @@ mod tests {
 
     fn summary(content: &str) -> Vec<(String, Option<String>)> {
         parse_groovy_dsl(content, &make_uri())
-            .unwrap()
             .dependencies
             .iter()
             .map(|d| {
@@ -461,7 +476,7 @@ mod tests {
     #[test]
     fn test_multi_line_call() {
         let content = "dependencies {\n    implementation(\n        'org.apache.logging.log4j:log4j-core:2.14.1'\n    )\n    implementation group: 'a',\n        name: 'b',\n        version: '1'\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert_eq!(
             summary(content),
             [
@@ -518,7 +533,7 @@ mod tests {
     #[test]
     fn test_unsupported_expression_is_reported() {
         let content = "dependencies {\n    implementation 'a:b:' + version\n    implementation group: 'a', name: 'b', version: v\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
         assert_eq!(result.invalid_declarations.len(), 2);
     }
@@ -537,7 +552,7 @@ mod tests {
     #[test]
     fn test_uninterpretable_calls_are_reported() {
         let content = "dependencies {\n    implementation group: 'a', name: 'b', version: v\n    implementation('only-a-name')\n    implementation project(':lib')\n    implementation libs.foo\n}\n";
-        let result = parse_groovy_dsl(content, &make_uri()).unwrap();
+        let result = parse_groovy_dsl(content, &make_uri());
         assert!(result.dependencies.is_empty());
         assert_eq!(result.invalid_declarations.len(), 2);
     }

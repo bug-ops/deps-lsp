@@ -27,10 +27,19 @@ pub struct BundlerDependency {
     pub source: DependencySource,
     /// Platform constraints from a `platforms:` argument, if any.
     pub platforms: Vec<String>,
-    /// The `require:` argument, if the gem specifies a custom require path.
-    pub require: Option<String>,
+    /// The `require:` argument, if the gem declares one.
+    pub require: Option<GemRequire>,
     /// How [`Self::source`] was declared; tells a private `source ... do` block from a mirror.
     pub source_scope: SourceScope,
+}
+
+/// A gem's `require:` option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GemRequire {
+    /// `require: false`: Bundler does not require the gem.
+    Disabled,
+    /// `require: "path"`: the path Bundler requires instead of the gem's name.
+    Path(String),
 }
 
 /// Where a gem's [`DependencySource`] came from in the `Gemfile`.
@@ -74,22 +83,18 @@ pub struct BundlerVersion {
     pub number: deps_core::ConcreteVersion,
     /// Whether rubygems.org marks this version as a prerelease.
     pub prerelease: bool,
-    /// Whether this version has been yanked from rubygems.org.
-    pub yanked: bool,
     /// Publish timestamp, parsed eagerly from the API's `created_at` field.
     ///
     /// `None` when the response omits it or the value fails to parse as
     /// RFC 3339 — degrades gracefully, per
     /// [US-003](https://github.com/bug-ops/deps-lsp/issues/145).
     pub published_at: Option<deps_core::PublishTime>,
-    /// Target platform string (e.g. `"ruby"`, `"x86_64-linux"`).
-    pub platform: String,
 }
 
 impl BundlerVersion {
     /// Returns true if this is a stable (non-prerelease) version.
     pub fn is_stable(&self) -> bool {
-        !self.prerelease && !self.yanked
+        !self.prerelease
     }
 }
 
@@ -101,20 +106,12 @@ pub struct GemInfo {
     pub name: deps_core::PackageName,
     /// Short gem description.
     pub info: Option<String>,
-    /// Homepage URL.
-    pub homepage_uri: Option<String>,
     /// Source repository URL.
     pub source_code_uri: Option<String>,
     /// Documentation URL.
     pub documentation_uri: Option<String>,
     /// Latest published version.
     pub version: deps_core::ConcreteVersion,
-    /// SPDX license identifiers declared for this gem.
-    pub licenses: Vec<String>,
-    /// Author names, as a single comma-separated string.
-    pub authors: Option<String>,
-    /// Total download count reported by rubygems.org.
-    pub downloads: u64,
 }
 
 impl GemInfo {
@@ -130,24 +127,18 @@ impl GemInfo {
     /// use deps_bundler::types::GemInfo;
     ///
     /// let gem = GemInfo::new(deps_core::PackageName::new("rails"), "7.1.0".into())
-    ///     .with_info("Full-stack web application framework")
-    ///     .with_downloads(500_000_000);
+    ///     .with_info("Full-stack web application framework");
     ///
     /// assert_eq!(gem.name, "rails");
-    /// assert_eq!(gem.downloads, 500_000_000);
     /// ```
     #[must_use]
     pub const fn new(name: deps_core::PackageName, version: deps_core::ConcreteVersion) -> Self {
         Self {
             name,
             info: None,
-            homepage_uri: None,
             source_code_uri: None,
             documentation_uri: None,
             version,
-            licenses: Vec::new(),
-            authors: None,
-            downloads: 0,
         }
     }
 
@@ -155,13 +146,6 @@ impl GemInfo {
     #[must_use]
     pub fn with_info(mut self, info: impl Into<String>) -> Self {
         self.info = Some(info.into());
-        self
-    }
-
-    /// Attaches the homepage URL. See [`Self::homepage_uri`].
-    #[must_use]
-    pub fn with_homepage_uri(mut self, homepage_uri: impl Into<String>) -> Self {
-        self.homepage_uri = Some(homepage_uri.into());
         self
     }
 
@@ -176,27 +160,6 @@ impl GemInfo {
     #[must_use]
     pub fn with_documentation_uri(mut self, documentation_uri: impl Into<String>) -> Self {
         self.documentation_uri = Some(documentation_uri.into());
-        self
-    }
-
-    /// Attaches the SPDX license identifiers declared for this gem. See [`Self::licenses`].
-    #[must_use]
-    pub fn with_licenses(mut self, licenses: Vec<String>) -> Self {
-        self.licenses = licenses;
-        self
-    }
-
-    /// Attaches the author names. See [`Self::authors`].
-    #[must_use]
-    pub fn with_authors(mut self, authors: impl Into<String>) -> Self {
-        self.authors = Some(authors.into());
-        self
-    }
-
-    /// Attaches the total download count. See [`Self::downloads`].
-    #[must_use]
-    pub const fn with_downloads(mut self, downloads: u64) -> Self {
-        self.downloads = downloads;
         self
     }
 }
@@ -313,26 +276,10 @@ mod tests {
         let version = BundlerVersion {
             number: "7.1.0.beta1".into(),
             prerelease: true,
-            yanked: false,
             published_at: None,
-            platform: "ruby".into(),
         };
 
         assert!(version.prerelease);
-        assert!(!version.is_stable());
-    }
-
-    #[test]
-    fn test_bundler_version_yanked() {
-        let version = BundlerVersion {
-            number: "1.0.0".into(),
-            prerelease: false,
-            yanked: true,
-            published_at: None,
-            platform: "ruby".into(),
-        };
-
-        assert!(version.yanked);
         assert!(!version.is_stable());
     }
 
@@ -474,29 +421,12 @@ mod tests {
         let version = BundlerVersion {
             number: "1.2.3".into(),
             prerelease: false,
-            yanked: false,
             published_at: Some(deps_core::PublishTime::from_unix_secs(1_704_067_200)),
-            platform: "ruby".into(),
         };
 
         assert_eq!(version.version_string(), "1.2.3");
         assert!(!version.removal_status().blocks_resolution());
         assert!(version.features().is_empty());
-    }
-
-    #[test]
-    fn test_version_trait_yanked() {
-        use deps_core::Version;
-
-        let version = BundlerVersion {
-            number: "1.0.0".into(),
-            prerelease: false,
-            yanked: true,
-            published_at: None,
-            platform: "ruby".into(),
-        };
-
-        assert!(version.removal_status().blocks_resolution());
     }
 
     #[test]
@@ -506,13 +436,9 @@ mod tests {
         let gem = GemInfo {
             name: "rails".into(),
             info: Some("Full-stack web application framework".into()),
-            homepage_uri: Some("https://rubyonrails.org".into()),
             source_code_uri: Some("https://github.com/rails/rails".into()),
             documentation_uri: Some("https://api.rubyonrails.org".into()),
             version: "7.0.8".into(),
-            licenses: vec!["MIT".into()],
-            authors: Some("DHH".into()),
-            downloads: 500_000_000,
         };
 
         assert_eq!(gem.name(), "rails");
@@ -532,13 +458,9 @@ mod tests {
         let gem = GemInfo {
             name: "minimal".into(),
             info: None,
-            homepage_uri: None,
             source_code_uri: None,
             documentation_uri: None,
             version: "0.1.0".into(),
-            licenses: vec![],
-            authors: None,
-            downloads: 0,
         };
 
         assert_eq!(gem.name(), "minimal");
@@ -546,24 +468,5 @@ mod tests {
         assert!(gem.repository().is_none());
         assert!(gem.documentation().is_none());
         assert_eq!(gem.latest_version(), "0.1.0");
-    }
-
-    #[test]
-    fn test_gem_info_fields() {
-        let gem = GemInfo {
-            name: "test".into(),
-            info: Some("Test gem".into()),
-            homepage_uri: Some("https://example.com".into()),
-            source_code_uri: Some("https://github.com/test/test".into()),
-            documentation_uri: Some("https://docs.example.com".into()),
-            version: "1.0.0".into(),
-            licenses: vec!["MIT".into(), "Apache-2.0".into()],
-            authors: Some("Test Author".into()),
-            downloads: 1000,
-        };
-
-        assert_eq!(gem.licenses.len(), 2);
-        assert_eq!(gem.authors, Some("Test Author".into()));
-        assert_eq!(gem.downloads, 1000);
     }
 }

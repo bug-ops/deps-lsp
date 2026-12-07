@@ -376,7 +376,10 @@ mod tests {
                         .await
                         .expect("follower must join before the leader panics");
                     panic!("leader fetch panics");
-                    #[allow(unreachable_code)]
+                    #[expect(
+                        unreachable_code,
+                        reason = "the value only fixes the closure's return type"
+                    )]
                     0u32
                 },
                 &|| {},

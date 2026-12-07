@@ -23,7 +23,7 @@
 //! a parse budget of [`MAX_RUN_PARSES`] cache-miss parses per cache instance. Cached settings
 //! files are always consulted; only a file that would need parsing after the budget is spent is
 //! skipped (so its declarations do not claim). Listing results are memoized per ancestor (at most
-//! [`MAX_FORWARD_MEMO`], cleared when full);
+//! [`MAX_FORWARD_MEMO`], evicting one entry when full);
 //! [`SettingsCatalogCache::reset_forward`] drops the memo and refills the budget.
 //!
 //! Limitations:
@@ -35,6 +35,7 @@
 //! - a settings file created in an already listed child directory is seen after
 //!   [`SettingsCatalogCache::reset_forward`] or by a new instance.
 
+use deps_core::cache_policy::evict_arbitrary_from_hash_map_if_full;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -344,9 +345,7 @@ impl SettingsCatalogCache {
             .and_then(ClaimBound::new)
             .map(|bound| bound.dir().to_path_buf());
         let mut state = self.state();
-        if state.git_dirs.len() >= MAX_FORWARD_MEMO {
-            state.git_dirs.clear();
-        }
+        evict_arbitrary_from_hash_map_if_full(&mut state.git_dirs, MAX_FORWARD_MEMO);
         state.git_dirs.insert(parent.to_path_buf(), found.clone());
         found
     }
@@ -362,9 +361,7 @@ impl SettingsCatalogCache {
         let listing = Arc::new(listing);
         if complete {
             let mut state = self.state();
-            if state.listings.len() >= MAX_FORWARD_MEMO {
-                state.listings.clear();
-            }
+            evict_arbitrary_from_hash_map_if_full(&mut state.listings, MAX_FORWARD_MEMO);
             state
                 .listings
                 .insert(ancestor.to_path_buf(), Arc::clone(&listing));
@@ -463,7 +460,6 @@ mod tests {
     /// #2296: a rewrite within one timestamp tick keeps the mtime but changes the length.
     #[test]
     fn a_settings_rewrite_under_a_pinned_mtime_invalidates_the_forward_listing() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let ancestor = dir.path().canonicalize().unwrap();
         let child = ancestor.join("child");
@@ -492,7 +488,6 @@ mod tests {
 
     #[test]
     fn only_the_nearest_settings_bearing_ancestors_are_consulted() {
-        let _guard = fs_probe::snapshot_guard();
         let within = tempfile::tempdir().unwrap();
         let beyond = tempfile::tempdir().unwrap();
         let within_catalog = nested_project(
@@ -534,7 +529,6 @@ mod tests {
 
     #[test]
     fn a_settings_file_with_more_declarations_than_the_cap_keeps_only_the_first_ones() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut settings = String::from("versionCatalogs {\n");
@@ -575,7 +569,6 @@ mod tests {
 
     #[test]
     fn a_sibling_declaration_is_found_only_under_a_limit_that_contains_it() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write(
@@ -596,7 +589,6 @@ mod tests {
 
     #[test]
     fn a_new_settings_file_in_a_listed_child_is_seen_after_a_reset() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("shared/deps.toml");
@@ -617,7 +609,6 @@ mod tests {
 
     #[test]
     fn one_probe_finds_the_declaring_sibling_listed_last_among_many() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("shared/deps.toml");
@@ -645,7 +636,6 @@ mod tests {
 
     #[test]
     fn an_exhausted_budget_still_serves_cached_settings_and_skips_only_misses() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("shared/deps.toml");
@@ -682,7 +672,6 @@ mod tests {
 
     #[test]
     fn declared_by_resolves_the_declarations_of_a_settings_file_only() {
-        let _guard = fs_probe::snapshot_guard();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let settings = root.join("project/settings.gradle.kts");

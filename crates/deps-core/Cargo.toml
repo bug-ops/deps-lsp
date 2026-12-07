@@ -43,8 +43,8 @@ lsp-responses = ["dep:tower-lsp-server"]
 # needed for cross-crate `mockito` tests. It also relaxes
 # `net_policy::validate_index_url`'s identical https-only gate the same way —
 # the shared chokepoint `deps-cargo`/`deps-npm`/`deps-pypi` all validate their
-# registry/index URLs through. It also exposes `fs_probe::snapshot()`, the
-# stat/read call counters `MtimeFileCache` consumers assert against in their
+# registry/index URLs through. It also exposes `fs_probe::measure`/`ProbeHandle`, the
+# per-thread stat/read counters `MtimeFileCache` consumers assert against in their
 # own tests. Also exposes `conformance`'s macro-generated fixtures (#758), which
 # need `tempfile` as a non-dev dependency for the same reason `test_util` needs
 # `tracing-subscriber` as one: a downstream crate's own `#[cfg(test)]` build sees

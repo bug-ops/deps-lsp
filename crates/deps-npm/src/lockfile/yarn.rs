@@ -245,13 +245,10 @@ fn v1_source(range: &str, resolved: &str) -> ResolvedSource {
     if is_git {
         return ResolvedSource::Git {
             url: String::new(),
-            rev: String::new(),
+            rev: None,
         };
     }
-    ResolvedSource::Registry {
-        url: String::new(),
-        checksum: String::new(),
-    }
+    ResolvedSource::Registry { url: String::new() }
 }
 
 // ------------------------------------------------------------- Yarn Berry
@@ -390,10 +387,7 @@ fn berry_package(key: &str, entry: &Yaml) -> Option<ResolvedPackage> {
                     .map_or(resolved, |(v, _)| v)
                     .to_string()
             },
-            ResolvedSource::Registry {
-                url: String::new(),
-                checksum: entry["checksum"].as_str().unwrap_or_default().to_string(),
-            },
+            ResolvedSource::Registry { url: String::new() },
         ),
         BerryRef::File(path) => (
             entry_version?,
@@ -408,7 +402,7 @@ fn berry_package(key: &str, entry: &Yaml) -> Option<ResolvedPackage> {
                 entry_version?,
                 ResolvedSource::Git {
                     url: base.to_string(),
-                    rev: rev.to_string(),
+                    rev: deps_core::lockfile::GitRev::new(rev),
                 },
             )
         }
@@ -641,7 +635,7 @@ request@^2.88.2:
         for (_, package) in packages.iter() {
             assert_matches!(
                 &package.source,
-                ResolvedSource::Registry { url, checksum } if url.is_empty() && checksum.is_empty()
+                ResolvedSource::Registry { url } if url.is_empty()
             );
         }
     }
@@ -752,7 +746,7 @@ __metadata:
         assert_matches!(
             &packages.get("gitdep").unwrap().source,
             ResolvedSource::Git { url, rev }
-                if url == "https://github.com/u/gitdep.git" && rev == "deadbeef"
+                if url == "https://github.com/u/gitdep.git" && rev.as_ref().map(deps_core::lockfile::GitRev::as_str) == Some("deadbeef")
         );
     }
 

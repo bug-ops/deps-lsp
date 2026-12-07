@@ -136,9 +136,9 @@ an opaque network error
 GIVEN a process where `HttpCache` already holds a warm entry for package X but
       not for package Y
 WHEN  `deps-cli check --offline` runs
-THEN  X's verdict is reported normally, Y is reported as `unknown (offline,
-      no cached data)`, and the process does not attempt any new outbound
-      request
+THEN  X's verdict is reported normally, Y gets no per-dependency finding,
+      the run-wide offline notice states that results reflect only cached
+      data, and the process does not attempt any new outbound request
 ```
 
 ## 3. Functional Requirements
@@ -157,7 +157,7 @@ THEN  X's verdict is reported normally, Y is reported as `unknown (offline,
 | FR-010 | WHEN `--fail-on` is not given THE SYSTEM SHALL default to failing on `vulnerable,yanked,unsatisfiable` (the categories that represent a broken or unsafe build, as opposed to `outdated`, which is advisory) | must |
 | FR-011 | WHEN every registry a run needed was reachable (or `--offline` was given) and the run completed THE SYSTEM SHALL exit 0 if no finding matched `--fail-on`, or 1 if at least one did | must |
 | FR-012 | WHEN a registry required by a non-offline run is unreachable THE SYSTEM SHALL exit with code 2, distinct from a policy-violation exit of 1 | must |
-| FR-013 | WHEN `--offline` is given THE SYSTEM SHALL serve only data already warm in the process's `HttpCache`, mark any dependency with no cached data as `unknown (offline, no cached data)`, and never attempt a new outbound request | must |
+| FR-013 | WHEN `--offline` is given THE SYSTEM SHALL serve only data already warm in the process's `HttpCache`, report the run-wide offline notice (results reflect only cached data) instead of a per-dependency marker for dependencies with no cached data (#1884), and never attempt a new outbound request | must |
 | FR-014 | WHEN a `deps.toml` file exists at the walked root (or a path given via `--config`) THE SYSTEM SHALL parse it through the same validating, `deny_unknown_fields`-enforcing configuration path the LSP's `initialization_options` go through, applying the CLI's own policy-relevant subset of settings (severities, network/offline, cache, freshness, supply-chain, registries, license-policy) | must |
 | FR-015 | WHEN a CLI flag (e.g. `--fail-on`, `--offline`, `--cooldown`) overlaps with a `deps.toml` setting THE SYSTEM SHALL let the flag override the file's value for that run only | must |
 | FR-016 | WHEN `deps.toml` fails to parse THE SYSTEM SHALL print the parse error to stderr and exit 2, rather than silently falling back to defaults (unlike the LSP's own live-reload behavior, a CLI run has no prior known-good configuration to keep) | must |
@@ -192,7 +192,7 @@ THEN  X's verdict is reported normally, Y is reported as `unknown (offline,
 | Empty workspace (no recognized manifest found) | Exit 0, report "no manifests found", not an error |
 | Very large monorepo (hundreds of manifests) | Discovery and diagnostics generation run concurrently under the existing rate-limit ceiling; no unbounded memory growth (FR-004, NFR-004) |
 | Registry unreachable, `--offline` not given | Exit 2 (FR-012); message names which registry/ecosystem failed |
-| Registry unreachable, `--offline` given | Never attempted; affected dependencies marked unknown (FR-013), exit reflects only `--fail-on` policy over what *was* resolved |
+| Registry unreachable, `--offline` given | Never attempted; run-wide offline notice, no per-dependency marker (FR-013), exit reflects only `--fail-on` policy over what *was* resolved |
 | Malformed `deps.toml` | Exit 2 with the parse error on stderr (FR-016) — never silently falls back to defaults, since there is no live prior configuration to keep |
 | Unknown key in `deps.toml` | Rejected by the same `deny_unknown_fields` top-level struct the LSP config uses (FR-014) — same fail-closed behavior as a bad LSP `initializationOptions` payload |
 | A manifest path given explicitly on the command line that no ecosystem recognizes | Reported as a warning line, not a fatal error; the rest of the run proceeds |

@@ -150,8 +150,7 @@ fn swift(repo_url: &str, level: WorkspaceRegistryAccess) -> Observed {
         r#".package(id: "acme.net", from: "1.0.0")"#,
         &uri,
         &context,
-    )
-    .unwrap();
+    );
     let url = &parsed.resolved_registries.first()?.url;
     observed(url.trust())
 }
