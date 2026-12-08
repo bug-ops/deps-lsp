@@ -60,7 +60,8 @@ org/repo reusable workflow is pinned to the mutable ref `main`; pin to a full co
 ```
 
 The editor and `deps-cli check` (category `mutable-ref`) report it with the same severity and on/off
-settings as step pins, and `--offline` runs report it too, since no lookup is involved. Pin the ref
+settings as step pins, and `--offline` runs report it too, since no lookup is involved. A GitHub Actions step
+ref recorded in [`actions.lock`](../ecosystems/github-actions.md#actionslock) is not reported. Pin the ref
 by hand when it is a branch or an abbreviated SHA, when the `uses:` value is quoted, or when other
 YAML follows it on the same line (flow style, such as `{uses: ..., secrets: inherit}`). The message
 says "manual edit" when no fix exists, including when the repository's tags are not loaded (the

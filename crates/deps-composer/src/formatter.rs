@@ -1,6 +1,7 @@
 use crate::types::{ComposerDependency, PackagistReplacement};
 use deps_core::ConcreteVersion;
 use deps_core::Dependency;
+use deps_core::EcosystemId;
 use deps_core::InvalidPackageName;
 use deps_core::NormalizeName;
 use deps_core::PackageName;
@@ -8,13 +9,14 @@ use deps_core::StabilityFloor;
 use deps_core::interval::{VersionRange, range_from_edges, tighter_lower, tighter_upper};
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OperatorGrammar, OsvNaming, PackageNaming, PackageRendering, RequirementGate,
-    RequirementMatcher, RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar,
-    grammar_candidates, grammar_matcher, match_v_prefix_style,
-    requirement_contains_template_placeholder,
+    OperatorGrammar, OsvNaming, PackageNaming, PackageRendering, PinResolution, RequirementGate,
+    RequirementMatcher, RequirementResolution, RequirementStatus, ResolvedPin, RewriteTarget,
+    SourcePolicy, VersionGrammar, concrete_pin_version, grammar_candidates, grammar_matcher,
+    is_full_semver_shape, match_v_prefix_style, requirement_contains_template_placeholder,
 };
 use deps_core::normalize_operator_spacing;
 use deps_core::osv::{NonPublicRoute, OsvPackageName};
+use deps_core::pagination::ListCoverage;
 use deps_core::parser::DependencySource;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -64,14 +66,129 @@ const COMPOSER_SELF_VERSION: &str = "self.version";
 ///   an ordinary string, so it reaches [`RequirementResolution`]/[`PackageRendering`] just
 ///   like the two Composer-native forms above.
 ///
-/// None of these three forms is ever resolved by `deps-lsp` itself — the first two are
-/// handled entirely by Composer's own installer, the third by whatever external tool
-/// templated the manifest.
+/// - a development branch (`dev-main`, `2.x-dev`, with or without `#<commit>`), a deliberate
+///   pin no tagged release stands for (#2458)
+/// - an operator outside Composer's grammar, which cannot be evaluated (#2459)
+///
+/// None of these forms is ever resolved by `deps-lsp` itself.
 fn requirement_is_composer_unresolved(requirement: &str) -> bool {
     let trimmed = requirement.trim();
     trimmed == COMPOSER_SELF_VERSION
         || trimmed.contains(" as ")
         || requirement_contains_template_placeholder(requirement)
+        || requirement_names_dev_branch(trimmed)
+        || requirement_has_unknown_operator(trimmed)
+}
+
+/// The terms of a constraint, without their `#<reference>` suffixes.
+fn constraint_terms(requirement: &str) -> impl Iterator<Item = &str> {
+    requirement
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '|'))
+        .map(|term| term.split_once('#').map_or(term, |(version, _)| version))
+        .filter(|term| !term.is_empty())
+}
+
+/// Whether any term is a branch (`dev-<name>`, `<n>.x-dev`). An `@dev` stability flag is not one,
+/// and neither is a `-dev` bound behind a range operator (`>= 1.0-dev`) or of a hyphen range.
+fn requirement_names_dev_branch(requirement: &str) -> bool {
+    let normalized = normalize_and_separators(requirement);
+    let terms: Vec<&str> = constraint_terms(&normalized).collect();
+    terms.iter().enumerate().any(|(i, term)| {
+        let (term, _) = strip_stability_flag(term);
+        let term = term.trim_start_matches('=').to_ascii_lowercase();
+        let hyphen_bound = terms.get(i + 1) == Some(&"-")
+            || i.checked_sub(1).and_then(|prev| terms.get(prev)) == Some(&"-");
+        term.starts_with("dev-")
+            || (term.ends_with("-dev")
+                && !hyphen_bound
+                && !term.starts_with(['<', '>', '!', '^', '~']))
+    })
+}
+
+fn requirement_has_unknown_operator(requirement: &str) -> bool {
+    const OPERATORS: [&str; 10] = ["<>", "!=", ">=", "<=", "==", "=", ">", "<", "^", "~"];
+    constraint_terms(&normalize_and_separators(requirement)).any(|term| {
+        let operand = OPERATORS
+            .iter()
+            .find_map(|operator| term.strip_prefix(operator))
+            .unwrap_or(term);
+        term != "-"
+            && !operand.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '*' | '@'))
+    })
+}
+
+/// Removes every `#<reference>` suffix, which takes no part in version matching (#2459).
+fn strip_references(requirement: &str) -> Cow<'_, str> {
+    if !requirement.contains('#') {
+        return Cow::Borrowed(requirement);
+    }
+    let mut in_reference = false;
+    Cow::Owned(
+        requirement
+            .chars()
+            .filter(|&c| {
+                if c == '#' {
+                    in_reference = true;
+                } else if c.is_whitespace() || matches!(c, ',' | '|') {
+                    in_reference = false;
+                }
+                !in_reference
+            })
+            .collect(),
+    )
+}
+
+/// Rewrites the normalized four-part form `X.Y.Z.0` (with any qualifier) to `X.Y.Z` (#2500).
+fn trim_fourth_zero(version: &str) -> Cow<'_, str> {
+    let (core, _) = split_composer_core_and_suffix(version);
+    let core = core.trim_end_matches('.');
+    match core.strip_suffix(".0") {
+        Some(head) if head.split('.').count() == 3 => Cow::Owned(format!(
+            "{head}{}",
+            version.strip_prefix(core).unwrap_or_default()
+        )),
+        _ => Cow::Borrowed(version),
+    }
+}
+
+/// The side of an inline alias Composer actually installs, or `None` without an alias.
+fn inline_alias_installed_side(requirement: &str) -> Option<&str> {
+    requirement
+        .split_once(" as ")
+        .map(|(installed, _)| installed.trim())
+}
+
+/// The installed side of an inline alias, when it is a version or range that can be compared
+/// (not a branch or placeholder).
+pub(crate) fn comparable_alias_side(requirement: &str) -> Option<&str> {
+    inline_alias_installed_side(requirement)
+        .filter(|installed| !requirement_is_composer_unresolved(installed))
+}
+
+/// The single release `requirement` installs, in the spelling registries and OSV know: the
+/// installed side of an inline alias (#2460), without `#<reference>`, `@stability` flag, `=`/`==`
+/// marker, `v` prefix or fourth zero segment (#2500).
+fn composer_exact_version(requirement: &str) -> Option<String> {
+    let requirement = requirement.trim();
+    let installed = inline_alias_installed_side(requirement).unwrap_or(requirement);
+    if requirement_names_dev_branch(installed)
+        || requirement_contains_template_placeholder(installed)
+    {
+        return None;
+    }
+    let installed = strip_references(installed);
+    let (installed, _) = strip_stability_flag(installed.trim());
+    let installed = installed.trim();
+    let installed = installed
+        .strip_prefix("==")
+        .or_else(|| installed.strip_prefix('='))
+        .unwrap_or(installed)
+        .trim_start();
+    if installed.contains(|c: char| c.is_whitespace() || matches!(c, ',' | '|')) {
+        return None;
+    }
+    let version = trim_fourth_zero(strip_bound_v(installed));
+    is_full_semver_shape(&version).then(|| version.into_owned())
 }
 
 /// Composer's version grammar. Shares `version_satisfies_requirement`'s hand-rolled comparator,
@@ -392,7 +509,8 @@ fn hyphen_range_edges(normalized: &str) -> Option<HyphenRangeMatch<'_>> {
 /// [`RequirementLeaf`].
 fn walk_requirement<L: RequirementLeaf>(leaf: &L, version: &str, requirement: &str) -> bool {
     let version = strip_bound_v(version);
-    let Some(requirement) = strip_branch_affixes(requirement) else {
+    let requirement = strip_references(requirement);
+    let Some(requirement) = strip_branch_affixes(&requirement) else {
         return leaf.on_wildcard();
     };
 
@@ -543,6 +661,8 @@ impl RequirementLeaf for AdmitLeaf {
             return matched;
         }
 
+        let requirement = &*trim_fourth_zero(requirement);
+        let version = &*trim_fourth_zero(version);
         let req_parts: Vec<&str> = requirement.split('.').collect();
         let ver_parts: Vec<&str> = version.split('.').collect();
 
@@ -613,9 +733,9 @@ enum CmpOp {
     Gt,
     /// `<`
     Lt,
-    /// `=`
+    /// `=` or `==`
     Eq,
-    /// `!=`
+    /// `!=` or `<>`
     Ne,
 }
 
@@ -641,14 +761,19 @@ fn parse_comparator(clause: &str) -> Option<Comparator<'_>> {
         (CmpOp::Ge, rest)
     } else if let Some(rest) = clause.strip_prefix("<=") {
         (CmpOp::Le, rest)
-    } else if let Some(rest) = clause.strip_prefix("!=") {
+    } else if let Some(rest) = clause
+        .strip_prefix("!=")
+        .or_else(|| clause.strip_prefix("<>"))
+    {
         (CmpOp::Ne, rest)
     } else if let Some(rest) = clause.strip_prefix('>') {
         (CmpOp::Gt, rest)
     } else if let Some(rest) = clause.strip_prefix('<') {
         (CmpOp::Lt, rest)
     } else {
-        let rest = clause.strip_prefix('=')?;
+        let rest = clause
+            .strip_prefix("==")
+            .or_else(|| clause.strip_prefix('='))?;
         (CmpOp::Eq, rest)
     };
     Some(Comparator {
@@ -817,7 +942,8 @@ fn intersect_clause_bounds<'a>(
 /// characterize (caret/tilde/bare-partial — see [`clause_bound`]'s doc) is filtered out of the
 /// list entirely.
 fn or_gap_branches(requirement: &str) -> Option<Vec<VersionRange<String>>> {
-    let stripped_requirement = strip_branch_affixes(requirement)?;
+    let requirement = strip_references(requirement);
+    let stripped_requirement = strip_branch_affixes(&requirement)?;
     if !stripped_requirement.contains('|') {
         return None;
     }
@@ -1046,6 +1172,26 @@ impl DependencyFormatter for ComposerFormatter {
             .is_some_and(|r| deps_core::lsp_helpers::position_in_range(position, r))
     }
 
+    /// Supplies the concrete version of an exact constraint the shared text check cannot read:
+    /// an inline alias, a `#<reference>` or `@stability` suffix, or `X.Y.Z.0`.
+    fn resolved_pin_version(&self, dep: &ComposerDependency) -> PinResolution {
+        let Some(requirement) = dep.version_requirement().map(deps_core::VersionReq::as_str) else {
+            return PinResolution::Unresolved;
+        };
+        match composer_exact_version(requirement) {
+            Some(version)
+                if concrete_pin_version(requirement, EcosystemId::Composer).map(strip_bound_v)
+                    != Some(version.as_str()) =>
+            {
+                PinResolution::Resolved {
+                    pin: ResolvedPin::most_specific(ConcreteVersion::from(version.as_str())),
+                    sibling_coverage: ListCoverage::Complete,
+                }
+            }
+            _ => PinResolution::Unresolved,
+        }
+    }
+
     /// Packagist's canonical form is lowercase, and `composer.json` files
     /// legitimately carry mixed case (Composer resolves case-insensitively).
     /// This is the mirror image of NuGet: there, lowercasing kills the
@@ -1100,6 +1246,27 @@ impl RequirementResolution for ComposerFormatter {
         requirement: BoundedVersionReq<'_>,
     ) -> bool {
         walk_requirement(&AdmitLeaf, version.as_str(), requirement.as_str())
+    }
+
+    /// An inline alias is compared by its installed side (#2460); it stays a placeholder, so it
+    /// is never rewritten.
+    fn classify_requirement_status(
+        &self,
+        requirement: BoundedVersionReq<'_>,
+        latest: &ConcreteVersion,
+    ) -> RequirementStatus {
+        let installed = comparable_alias_side(requirement.as_str()).map(deps_core::VersionReq::new);
+        let compared = installed
+            .as_ref()
+            .and_then(BoundedVersionReq::new)
+            .unwrap_or(requirement);
+        if self.bounded_requirement_is_unresolved(compared) {
+            RequirementStatus::Unresolved
+        } else if self.is_bounded_requirement_up_to_date(compared, latest) {
+            RequirementStatus::UpToDate
+        } else {
+            RequirementStatus::Outdated
+        }
     }
 
     /// Compiles `requirement` into a `ComposerRequirement` using the same
@@ -3644,8 +3811,9 @@ mod tests {
     #[test]
     fn test_requirement_is_composer_unresolved_false_for_ordinary_requirements() {
         assert!(!requirement_is_composer_unresolved("^1.2"));
-        assert!(!requirement_is_composer_unresolved("dev-feature-as-x"));
-        assert!(!requirement_is_composer_unresolved("dev-master"));
+        assert!(!requirement_is_composer_unresolved("1.0.0-feature-as-x"));
+        // #2458: a branch is a pin in itself.
+        assert!(requirement_is_composer_unresolved("dev-master"));
         assert!(!requirement_is_composer_unresolved(""));
     }
 
@@ -4473,6 +4641,159 @@ mod tests {
     fn test_branch_constraints_are_not_range_rewritten_1933() {
         for current in ["dev-main", "1.0.x-dev", "dev-main as 1.0.x-dev"] {
             assert_eq!(composer_update(current, "2.0.0"), "2.0.0", "{current}");
+        }
+    }
+
+    fn bounded(requirement: &str, check: impl FnOnce(BoundedVersionReq<'_>)) {
+        let requirement = deps_core::VersionReq::new(requirement);
+        check(BoundedVersionReq::new(&requirement).unwrap());
+    }
+
+    #[test]
+    fn double_equals_diamond_and_reference_are_matched() {
+        for (requirement, version, expected) in [
+            ("==1.0.0", "1.0.0", true),
+            ("== v3.0.2", "3.0.2", true),
+            ("==1.0.0", "1.0.1", false),
+            ("<>1.0.0", "1.0.0", false),
+            ("<> 1.0.0", "1.0.1", true),
+            ("4.0.0#abcdef", "v4.0.0", true),
+            ("^4.0#abcdef || ^5.0", "5.1.0", true),
+            ("7.4.0.0", "7.4.0", true),
+            ("7.4.0.0", "7.4.1", false),
+        ] {
+            assert_eq!(
+                ComposerFormatter.version_satisfies_requirement(
+                    &ConcreteVersion::new(version),
+                    &deps_core::VersionReq::new(requirement),
+                ),
+                expected,
+                "{requirement} vs {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn dev_branches_and_unknown_operators_are_placeholders() {
+        for requirement in [
+            "dev-main",
+            "2.5.x-dev",
+            "dev-main#abc123",
+            "3.x-dev",
+            "^2.0 || dev-main",
+            "~>1.0",
+            "=>1.0",
+        ] {
+            bounded(requirement, |r| {
+                assert!(
+                    ComposerFormatter.bounded_requirement_is_placeholder(r),
+                    "{requirement}"
+                );
+                assert_eq!(
+                    ComposerFormatter
+                        .classify_requirement_status(r, &ConcreteVersion::new("9.0.0")),
+                    RequirementStatus::Unresolved,
+                    "{requirement}"
+                );
+            });
+        }
+        for requirement in [
+            "7.4.0@dev",
+            ">=1.0-dev",
+            "<>1.0.0",
+            "^1.0 | ~2.0",
+            "1.0 - 2.0",
+        ] {
+            bounded(requirement, |r| {
+                assert!(
+                    !ComposerFormatter.bounded_requirement_is_placeholder(r),
+                    "{requirement}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn outdated_inline_alias_is_reported_but_never_written() {
+        let mut dep = placeholder_probe_dependency();
+        dep.version_req = Some("6.0.0 as 7.0.0".into());
+        assert_eq!(
+            dep.rewrite_restriction(),
+            Some(deps_core::RewriteRestriction::InlineAlias)
+        );
+        assert_eq!(
+            deps_core::edit::plan_verified_fix(
+                &dep,
+                Range::default(),
+                "6.0.0 as 7.0.0",
+                "7.4.5",
+                &ComposerFormatter,
+            )
+            .unwrap_err(),
+            deps_core::edit::VulnFixSkip::InlineAlias
+        );
+    }
+
+    #[test]
+    fn dev_bounds_of_ranges_are_not_branches() {
+        for requirement in [
+            ">= 1.0-dev < 2.0",
+            ">= 1.0-dev, < 2.0",
+            "< 2.0-dev",
+            "1.0 - 2.0-dev",
+            "1.0-dev - 2.0",
+        ] {
+            bounded(requirement, |r| {
+                assert_eq!(
+                    ComposerFormatter
+                        .classify_requirement_status(r, &ConcreteVersion::new("9.0.0")),
+                    RequirementStatus::Outdated,
+                    "{requirement}"
+                );
+            });
+        }
+        for requirement in ["== dev-main", "1.0 - 2.0 || 3.x-dev"] {
+            assert!(requirement_names_dev_branch(requirement), "{requirement}");
+        }
+    }
+
+    #[test]
+    fn inline_alias_is_compared_by_its_installed_side() {
+        bounded("6.0.0 as 7.0.0", |r| {
+            assert!(ComposerFormatter.bounded_requirement_is_placeholder(r));
+            assert_eq!(
+                ComposerFormatter.classify_requirement_status(r, &ConcreteVersion::new("7.0.0")),
+                RequirementStatus::Outdated
+            );
+        });
+        bounded("dev-main as 1.0.0", |r| {
+            assert_eq!(
+                ComposerFormatter.classify_requirement_status(r, &ConcreteVersion::new("2.0.0")),
+                RequirementStatus::Unresolved
+            );
+        });
+    }
+
+    #[test]
+    fn exact_version_strips_composer_decorations() {
+        for (requirement, expected) in [
+            ("6.0.0 as 7.0.0", Some("6.0.0")),
+            ("7.4.0@stable", Some("7.4.0")),
+            ("7.4.0@dev", Some("7.4.0")),
+            ("7.4.0.0", Some("7.4.0")),
+            ("v7.4.0#abc", Some("7.4.0")),
+            ("== 7.4.0", Some("7.4.0")),
+            ("^7.4.0@stable", None),
+            ("7.4@stable", None),
+            ("7.4.0.1", None),
+            ("dev-main as 1.0.0", None),
+            ("^6.0 as 7.0.0", None),
+        ] {
+            assert_eq!(
+                composer_exact_version(requirement).as_deref(),
+                expected,
+                "{requirement}"
+            );
         }
     }
 }

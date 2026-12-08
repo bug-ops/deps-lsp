@@ -47,6 +47,8 @@ use deps_core::net_policy::{
 };
 use deps_core::parser::DependencySource;
 
+use crate::gowork::GoWorkSetting;
+
 /// Why a candidate `GOPROXY` hop URL failed [`GoProxyUrl::new`]'s validation.
 ///
 /// An alias of the shared [`deps_core::net_policy::IndexUrlError`] — see that type's docs for
@@ -1255,9 +1257,15 @@ pub struct GoProcessEnv {
     gonoproxy: Option<PatternList>,
     gosumdb: Option<GoSumDb>,
     gonosumdb: Option<PatternList>,
+    gowork: GoWorkSetting,
 }
 
 impl GoProcessEnv {
+    /// The `GOWORK` setting.
+    pub(crate) const fn gowork(&self) -> &GoWorkSetting {
+        &self.gowork
+    }
+
     /// Reads the Go settings from the real process environment.
     #[must_use]
     pub fn from_process() -> Self {
@@ -1278,6 +1286,9 @@ impl GoProcessEnv {
             gonoproxy: list(GoEnvKey::Gonoproxy),
             gosumdb: read(GoEnvKey::Gosumdb).map(|value| GoSumDb::parse(value.as_str())),
             gonosumdb: list(GoEnvKey::Gonosumdb),
+            gowork: OperatorEnvValue::read(env, &OperatorEnvName::fixed("GOWORK"))
+                .map(|value| GoWorkSetting::from_value(value.as_str()))
+                .unwrap_or_default(),
         }
     }
 }

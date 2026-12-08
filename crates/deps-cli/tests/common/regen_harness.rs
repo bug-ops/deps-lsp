@@ -205,7 +205,9 @@ pub(crate) async fn regen_child_main() {
     use deps_core::{ConcreteVersion, EcosystemId, EcosystemRegistry, HttpCache, NetworkMode};
     use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 
-    let root = PathBuf::from(env("REGEN_DIR"));
+    let Some(root) = regen_dir() else {
+        return;
+    };
     let manifest = root.join(env("REGEN_MANIFEST"));
     let id = EcosystemId::from_str(&env("REGEN_ECO")).expect("ecosystem id");
     let lock_only = env("REGEN_MODE") == "lockonly";
@@ -304,6 +306,12 @@ pub(crate) async fn regen_child_main() {
         "{OUTCOME_OPEN}{:?}{OUTCOME_CLOSE}\n{JSON_OPEN}{lockfile}{OUTCOME_CLOSE}",
         run.lockfile
     );
+}
+
+/// The child's working directory, or `None` when no parent test spawned this process (an
+/// `--run-ignored` sweep), in which case the child has nothing to do.
+pub(crate) fn regen_dir() -> Option<PathBuf> {
+    std::env::var_os("REGEN_DIR").map(PathBuf::from)
 }
 
 pub(crate) fn env(name: &str) -> String {

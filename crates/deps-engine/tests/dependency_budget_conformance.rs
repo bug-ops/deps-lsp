@@ -305,26 +305,24 @@ fn fixture(id: RowId) -> Row {
             path: "build.gradle",
             content: format!(
                 "dependencies {{\n{}    implementation 'org.junit:junit:1.0'\n}}\n",
-                repeated(INVALID, |i| format!(
-                    "    notAConfiguration 'g:a{i:06}:1.0'"
-                ))
+                repeated(INVALID, |i| format!("    implementation 'a{i:06}'"))
             ),
             valid_dependency: "org.junit:junit",
         },
         RowId::GradleKotlin => kotlin_row(
-            |i| format!("notAConfiguration(\"g:a{i:06}:1.0\")"),
+            |i| format!("implementation(\"a{i:06}\")"),
             "implementation(\"org.junit:junit:1.0\")",
         ),
         RowId::GradleKotlinNoVersion => kotlin_row(
-            |i| format!("notAConfiguration(\"g:a{i:06}\")"),
+            |i| format!("implementation(\"a{i:06}\")"),
             "implementation(\"org.junit:junit\")",
         ),
         RowId::GradleKotlinPlatform => kotlin_row(
-            |i| format!("notAConfiguration(platform(\"g:a{i:06}:1.0\"))"),
+            |i| format!("implementation(platform(\"a{i:06}\"))"),
             "implementation(platform(\"org.junit:junit:1.0\"))",
         ),
         RowId::GradleKotlinPlatformNoVersion => kotlin_row(
-            |i| format!("notAConfiguration(platform(\"g:a{i:06}\"))"),
+            |i| format!("implementation(platform(\"a{i:06}\"))"),
             "implementation(platform(\"org.junit:junit\"))",
         ),
         RowId::GradleSettingsPlugins => Row {

@@ -45,6 +45,7 @@ async fn ecosystem(server: &mut mockito::ServerGuard, has_token: bool) -> Github
     let eco = GithubActionsEcosystem {
         registry: Arc::new(registry),
         formatter,
+        locks: Default::default(),
     };
     eco.registry.get_versions("o/r").await.unwrap();
     eco

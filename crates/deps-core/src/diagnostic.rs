@@ -27,6 +27,9 @@ use crate::position::Range;
 /// Wire code of GitHub Actions' mutable-ref-pin diagnostic.
 pub const GITHUB_ACTIONS_MUTABLE_REF_PIN_DIAGNOSTIC_CODE: &str = "mutable-ref-pin";
 
+/// Wire code of the diagnostic for a ref missing from `actions.lock`.
+pub const UNLOCKED_ACTION_DIAGNOSTIC_CODE: &str = "unlocked-action";
+
 /// Wire code of GitLab CI's mutable-ref-pin diagnostic.
 pub const GITLAB_CI_MUTABLE_REF_PIN_DIAGNOSTIC_CODE: &str = "gitlab-ci-mutable-ref-pin";
 
@@ -121,6 +124,8 @@ pub enum DiagnosticKind {
     ShaCommentMismatch,
     /// A git ref that does not exist upstream.
     UnknownRef,
+    /// A ref of a workflow recorded in `actions.lock` that the lock file does not list.
+    UnlockedAction,
     /// GitLab CI's instance host is unset or invalid.
     UnresolvedGitlabHost,
     /// A `pnpm-workspace.yaml` declares both `catalog:` and `catalogs.default:`, which pnpm
@@ -163,6 +168,7 @@ impl DiagnosticKind {
             Self::AdvisoryExempted => Some(ADVISORY_EXEMPTED_DIAGNOSTIC_CODE),
             Self::ShaCommentMismatch => Some(SHA_COMMENT_MISMATCH_DIAGNOSTIC_CODE),
             Self::UnknownRef => Some(UNKNOWN_REF_DIAGNOSTIC_CODE),
+            Self::UnlockedAction => Some(UNLOCKED_ACTION_DIAGNOSTIC_CODE),
             Self::UnresolvedGitlabHost => Some(GITLAB_CI_UNRESOLVED_HOST_DIAGNOSTIC_CODE),
             Self::DuplicateDefaultCatalog => Some(PNPM_DUPLICATE_DEFAULT_CATALOG_DIAGNOSTIC_CODE),
             Self::Outdated

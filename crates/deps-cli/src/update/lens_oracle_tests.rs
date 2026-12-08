@@ -379,7 +379,11 @@ async fn held_poetry_multiple_constraints_are_reported_as_not_safely_editable() 
 
 /// The `--security-only` plan of `content` for an advisory on `foo` fixed in `fixed`.
 async fn poetry_security_plan(content: &str, fixed: &str) -> UpdatePlan {
-    let mut fixture = poetry_with(content).await;
+    security_plan(poetry_with(content).await, fixed).await
+}
+
+/// The `--security-only` plan of `fixture` for an advisory on `foo` fixed in `fixed`.
+async fn security_plan(mut fixture: Fixture, fixed: &str) -> UpdatePlan {
     let advisory = Arc::new(
         Advisory::new(
             "GHSA-aaaa-bbbb-cccc".to_string(),
@@ -830,4 +834,58 @@ async fn unsafe_latest_of_poetry_multiple_constraints_is_reported_as_unsafe() {
     let plan = plan_with(&fixture, &IgnoreRules::empty(), FreshnessSettings::Disabled);
 
     assert_foo_rows_unplannable(&plan, UnplannableReason::UnsafeLatestVersion);
+}
+
+async fn hash_pinned_requirements() -> Fixture {
+    let content = "foo==1.0.0 \\\n    --hash=sha256:aaaa\n";
+    let mut fixture = fixture(EcosystemId::Pypi, "requirements.txt", content, None).await;
+    let package = versions(fixture.analysis.now, &["3.0.0", "2.0.0", "1.0.0"], None);
+    let name = key(&fixture, "foo");
+    fixture.analysis.cached_versions.insert(name, package);
+    fixture.analysis.latest_status = Some(status(&[("foo", "3.0.0", false)]));
+    fixture
+}
+
+fn assert_hash_pin_row(plan: &UpdatePlan, target: &str) {
+    let [item] = plan.items.as_slice() else {
+        panic!("{plan:?}");
+    };
+    assert_eq!(
+        item.outcome,
+        Outcome::Skipped {
+            reason: SkipReason::NotSafelyEditable(UnplannableReason::HashPinned),
+            target: Some(ConcreteVersion::new(target)),
+        }
+    );
+    assert!(item.reason().contains("--hash"), "{}", item.reason());
+    assert!(item.is_unresolved());
+}
+
+/// #2449: a hash pin is reported by the planner and written by neither writer.
+#[tokio::test]
+async fn hash_pinned_requirement_is_a_skipped_row_and_never_written() {
+    let fixture = hash_pinned_requirements().await;
+    assert!(agreed_edits(&fixture, FreshnessSettings::Disabled).is_empty());
+    let reparse = EcosystemReparse {
+        ecosystem: &fixture.ecosystem,
+        uri: &fixture.analysis.uri,
+    };
+    let plan = plan_updates(
+        &fixture.analysis,
+        &fixture.content,
+        &reparse,
+        &[],
+        &IgnoreRules::empty(),
+        FreshnessSettings::Disabled,
+        fixture.analysis.now,
+    );
+    assert_hash_pin_row(&plan, "3.0.0");
+}
+
+/// #2449: `--security-only` names the fix version instead of asking for a lock-file update.
+#[tokio::test]
+async fn hash_pinned_vulnerable_requirement_names_the_fix_version() {
+    let plan = security_plan(hash_pinned_requirements().await, "2.0.0").await;
+    assert_hash_pin_row(&plan, "2.0.0");
+    assert_eq!(plan.items[0].advisory_ids.len(), 1);
 }

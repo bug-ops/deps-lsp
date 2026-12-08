@@ -158,6 +158,52 @@ impl GradleEcosystem {
 
 impl deps_core::ecosystem::private::Sealed for GradleEcosystem {}
 
+/// The version context of a cursor inside a version the parser located. This covers the
+/// notations a line scan cannot read as a version: map, named-argument, positional and
+/// classifier forms (#2491).
+#[cfg(feature = "lsp-responses")]
+fn build_script_version_context<'a>(
+    parse_result: &dyn ParseResultTrait,
+    content: &'a str,
+    position: Position,
+) -> Option<(
+    GradleCompletionContext,
+    &'a str,
+    Range,
+    deps_core::completion::DeclarationScope,
+)> {
+    use crate::parser::GradleManifestKind;
+
+    // A catalog's `version.ref` alias is not a version literal: its own detector handles it.
+    if !matches!(
+        GradleManifestKind::from_uri(parse_result.uri()),
+        GradleManifestKind::KotlinBuild | GradleManifestKind::GroovyBuild
+    ) {
+        return None;
+    }
+    let line = content.lines().nth(position.line as usize)?;
+    let byte_of = |character| deps_core::completion::utf16_to_byte_offset(line, character);
+    parse_result
+        .dependencies()
+        .into_iter()
+        .filter_map(|dep| dep.version_range())
+        .map(Range::from)
+        .find(|range| {
+            range.start.line == position.line
+                && range.end.line == position.line
+                && (range.start.character..=range.end.character).contains(&position.character)
+        })
+        .and_then(|range| {
+            let typed = line.get(byte_of(range.start.character)?..byte_of(position.character)?)?;
+            Some((
+                GradleCompletionContext::Version,
+                typed,
+                range,
+                deps_core::completion::DeclarationScope::Unchecked,
+            ))
+        })
+}
+
 /// Scripts whose repository content filters route the dependencies of other files (#2405).
 const WATCHED_CONFIGS: [WatchedConfig; 4] = [
     WatchedConfig::new(
@@ -313,7 +359,8 @@ impl TypedEcosystem for GradleEcosystem {
             let parse_result: &dyn ParseResultTrait = &parsed;
             let uri = parse_result.uri();
             let (ctx_type, value, range, scope) =
-                Self::detect_completion_context(content, position, uri);
+                build_script_version_context(parse_result, content, position)
+                    .unwrap_or_else(|| Self::detect_completion_context(content, position, uri));
 
             // Exhaustive on purpose (#819/#793); each arm also picks the CompletionOrigin it maps to (#1195).
             let (items, origin) = match ctx_type {
@@ -354,6 +401,42 @@ impl TypedEcosystem for GradleEcosystem {
             };
             Completions::from(items).with_origin(origin)
         })
+    }
+}
+
+#[cfg(all(test, feature = "lsp-responses"))]
+mod version_context_tests {
+    use super::*;
+
+    /// #2491: the version of every notation is a version position, not a package search.
+    #[test]
+    fn every_notation_has_a_version_position() {
+        for (file, line) in [
+            (
+                "build.gradle",
+                "implementation group: 'junit', name: 'junit', version: '4.1'",
+            ),
+            ("build.gradle", "implementation 'junit:junit:4.1:sources'"),
+            (
+                "build.gradle.kts",
+                "implementation(group = \"junit\", name = \"junit\", version = \"4.1\")",
+            ),
+            (
+                "build.gradle.kts",
+                "implementation(\"junit\", \"junit\", \"4.1\")",
+            ),
+        ] {
+            let content = format!("dependencies {{\n{line}\n}}\n");
+            let uri = deps_core::test_util::test_uri(&format!("/project/{file}"));
+            let parsed = crate::parser::parse_gradle(&content, &uri).unwrap();
+            let column = u32::try_from(line.find("4.1").unwrap() + 3).unwrap();
+
+            let (context, typed, _, _) =
+                build_script_version_context(&parsed, &content, Position::new(1, column)).unwrap();
+
+            assert_eq!(context, GradleCompletionContext::Version, "{line}");
+            assert_eq!(typed, "4.1", "{line}");
+        }
     }
 }
 

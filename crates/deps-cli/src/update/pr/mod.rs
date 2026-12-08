@@ -270,6 +270,23 @@ pub struct PullRequestText {
 }
 
 impl PullRequestText {
+    /// Opens the body by saying that `lock` is stale until its own tool regenerates it.
+    ///
+    /// Put first so that no later cut of the body can drop it.
+    #[must_use]
+    pub fn with_relock_note(mut self, lock: deps_core::ExternalLock) -> Self {
+        let note = format!(
+            "**Action required:** this update leaves `{}` stale. Run `{}` on this branch before \
+             merging.\n\n",
+            lock.path(),
+            lock.relock_command()
+        );
+        self.body.insert_str(0, &note);
+        self.body
+            .truncate(self.body.floor_char_boundary(BODY_MAX_BYTES));
+        self
+    }
+
     /// Appends the hidden `marker` to the body, cutting the body so both fit the body limit.
     /// A marker too large to embed is left out.
     #[must_use]
@@ -1479,6 +1496,21 @@ pub async fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relock_note_opens_the_body() {
+        let text = PullRequestText {
+            title: "t".to_owned(),
+            body: "x".repeat(BODY_MAX_BYTES),
+            commit_body: String::new(),
+            scope: PublishScope::default(),
+        }
+        .with_relock_note(deps_core::ExternalLock::GithubActionsLock);
+
+        assert!(text.body.starts_with("**Action required:**"));
+        assert!(text.body.contains("`gh actions-lock`"));
+        assert!(text.body.len() <= BODY_MAX_BYTES);
+    }
 
     #[test]
     fn test_tool_missing_host_cli_names_the_remote_branch_cleanup() {

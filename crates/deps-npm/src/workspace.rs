@@ -1038,8 +1038,12 @@ fn push_dependency(
 ) {
     let (package, version_req, range) = match value {
         EntryValue::Text { text, range } => {
-            let (package, version_req) = crate::parser::split_specifier(&text);
-            (package, Some(version_req), range)
+            let specifier = crate::parser::split_specifier(&text, range);
+            (
+                specifier.package,
+                Some(specifier.version_req),
+                specifier.version_range,
+            )
         }
         EntryValue::Empty { at } => (None, None, Some(at)),
         EntryValue::Unusable => return,

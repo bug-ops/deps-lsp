@@ -2220,6 +2220,31 @@ impl SkipReason {
         }
     }
 
+    /// Whether the gap is reported even for a source the server cannot resolve versions for:
+    /// the skip is caused by that source, and silence would read as "clean".
+    #[cfg(feature = "lsp-responses")]
+    pub(crate) const fn is_reported_for_unresolvable_source(self) -> bool {
+        match self {
+            Self::UnverifiedRegistrySource
+            | Self::UnresolvedRepositorySource
+            | Self::PrivateRegistrySource => true,
+            Self::NonRegistrySource
+            | Self::NoConcreteVersion
+            | Self::ResolvedTagNotFullVersion
+            | Self::UnmappableName
+            | Self::TemplatedName
+            | Self::CanonicalNameUnconfirmed
+            | Self::UnmappableEcosystem
+            | Self::QueryFailed
+            | Self::Truncated
+            | Self::UnmatchableVersion
+            | Self::UnevaluableAdvisoryRange
+            | Self::SiblingTagsUnknown
+            | Self::LockAlternativesUnchecked
+            | Self::VersionSelector => false,
+        }
+    }
+
     /// Short tag used in the `info`-level scan summary log line.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {

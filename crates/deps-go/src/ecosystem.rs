@@ -5,7 +5,10 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
-use deps_core::{EcosystemBase, Registry, Result, TypedEcosystem};
+use deps_core::{
+    ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
+    WatchedConfigEffect,
+};
 #[cfg(feature = "lsp-responses")]
 use std::future::Future;
 use std::sync::Arc;
@@ -74,6 +77,12 @@ impl GoEcosystem {
     }
 }
 
+const WATCHED_CONFIGS: [WatchedConfig; 1] = [WatchedConfig::new(
+    crate::gowork::GO_WORK,
+    WatchedConfigEffect::ChangesRouting,
+    ConfigReach::Subtree,
+)];
+
 impl deps_core::ecosystem::private::Sealed for GoEcosystem {}
 
 impl EcosystemBase for GoEcosystem {
@@ -91,6 +100,10 @@ impl EcosystemBase for GoEcosystem {
 
     fn lockfile_filenames(&self) -> &[&'static str] {
         &["go.sum"]
+    }
+
+    fn watched_configs(&self) -> &[WatchedConfig] {
+        &WATCHED_CONFIGS
     }
 
     fn registry(&self) -> Arc<dyn Registry> {
@@ -315,7 +328,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Requires network access to proxy.golang.org"]
     async fn test_generate_diagnostics_basic() {
         let cache = Arc::new(deps_core::HttpCache::new());
         let ecosystem = GoEcosystem::new(cache);
@@ -343,9 +355,12 @@ mod tests {
         )
         .await;
 
-        assert!(
-            diagnostics.is_empty(),
-            "no cached versions means nothing to report: {diagnostics:?}"
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("expected one diagnostic: {diagnostics:?}");
+        };
+        assert_eq!(
+            diagnostic.message(),
+            "Unknown package 'github.com/gin-gonic/gin'"
         );
     }
 

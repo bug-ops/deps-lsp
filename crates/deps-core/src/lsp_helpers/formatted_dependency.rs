@@ -368,6 +368,8 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
             Some(RewriteRestriction::VersionSelector) => Err(VulnFixSkip::VersionSelector),
             Some(RewriteRestriction::ReplacementPin) => Err(VulnFixSkip::ReplacementPin),
             Some(RewriteRestriction::PeerRange) => Err(VulnFixSkip::PeerRange),
+            Some(RewriteRestriction::HashPinned) => Err(VulnFixSkip::HashPinned),
+            Some(RewriteRestriction::InlineAlias) => Err(VulnFixSkip::InlineAlias),
             None => Ok(planned),
         }
     }

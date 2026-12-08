@@ -55,14 +55,14 @@ deps_core::impl_dependency!(DenoDependency {
 
 /// Section of a `deno.json` manifest a dependency was declared in.
 ///
-/// Single-variant today (D8): only the `imports` map is parsed in the MVP — `scopes` and
-/// `importMap` are out of scope (spec §1). Kept as an enum rather than a unit struct so a
-/// future `Scopes` variant slots in without changing every call site.
+/// `importMap` files are not parsed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenoDependencySection {
     /// The `imports` map.
     Imports,
+    /// One of the per-prefix maps under `scopes`.
+    Scopes,
 }
 
 /// A JSR package version, from `https://jsr.io/@{scope}/{pkg}/meta.json`.

@@ -57,6 +57,7 @@ node-semver.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
+toml-span.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tower-lsp-server = { workspace = true, optional = true }
 tracing.workspace = true

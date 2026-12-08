@@ -11,7 +11,8 @@ use deps_core::hover::Hover;
 #[cfg(feature = "lsp-responses")]
 use deps_core::lsp_helpers::ShaPinning;
 use deps_core::{
-    EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, TypedParseResult,
+    ConfigReach, EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, TypedParseResult,
+    WatchedConfig, WatchedConfigEffect,
     diagnostic::{Diagnostic, DiagnosticKind, GitTagsPlatform, Severity},
     lsp_helpers::{
         FixAvailability, GitTagsPinning, MAX_DIAGNOSTIC_VALUE_CHARS, MutablePinPolicy,
@@ -25,10 +26,11 @@ use tower_lsp_server::ls_types::{CodeAction, Position, TextEdit};
 use url::Url;
 
 use crate::GitTagsFlavor;
+use crate::actions_lock::{ACTIONS_LOCK_PATH, ActionsLocks};
 use crate::formatter::GithubActionsFormatter;
 use crate::path_probe::PathQuestion;
 use crate::registry::GithubActionsRegistry;
-use crate::types::{GithubActionsDependency, GithubActionsParseResult, PinStyle};
+use crate::types::{GithubActionsDependency, GithubActionsParseResult, LockCoverage, PinStyle};
 use deps_core::lsp_helpers::{
     CommentCheck, NormalizeName, ProbePhase, ProbePlan, ProbeReport, ProbeTargets, UnknownRefTarget,
 };
@@ -87,7 +89,16 @@ fn is_registry_confirmed_tag(
 pub struct GithubActionsEcosystem {
     registry: Arc<GithubActionsRegistry>,
     formatter: GithubActionsFormatter,
+    locks: ActionsLocks,
 }
+
+/// A lock change moves in-use commits without touching any declaration, so documents are
+/// re-fetched, not diffed.
+const WATCHED_CONFIGS: [WatchedConfig; 1] = [WatchedConfig::new(
+    ACTIONS_LOCK_PATH,
+    WatchedConfigEffect::ChangesRouting,
+    ConfigReach::Subtree,
+)];
 
 impl GithubActionsEcosystem {
     /// Creates a new GitHub Actions ecosystem with the given HTTP cache.
@@ -126,6 +137,7 @@ impl GithubActionsEcosystem {
         Self {
             registry,
             formatter,
+            locks: ActionsLocks::default(),
         }
     }
 
@@ -257,6 +269,15 @@ impl EcosystemBase for GithubActionsEcosystem {
         &[]
     }
 
+    /// `actions.lock` is read while parsing, per occurrence, rather than through a lock file
+    /// provider keyed by package name.
+    fn watched_configs(&self) -> &[WatchedConfig] {
+        match self.flavor() {
+            GitTagsFlavor::Actions => &WATCHED_CONFIGS,
+            GitTagsFlavor::PreCommit => &[],
+        }
+    }
+
     fn registry(&self) -> Arc<dyn Registry> {
         self.registry.clone() as Arc<dyn Registry>
     }
@@ -339,7 +360,13 @@ impl TypedEcosystem for GithubActionsEcosystem {
         let flavor = self.flavor();
         Box::pin(async move {
             match flavor {
-                GitTagsFlavor::Actions => crate::parser::parse_workflow_yaml(content, uri),
+                GitTagsFlavor::Actions => {
+                    let mut parsed = crate::parser::parse_workflow_yaml(content, uri)?;
+                    if let Some(path) = deps_core::lockfile::resolve_manifest_file_path(uri) {
+                        self.locks.annotate(&path, &mut parsed.dependencies);
+                    }
+                    Ok(parsed)
+                }
                 GitTagsFlavor::PreCommit => crate::precommit::parse_precommit_config(content, uri),
             }
         })
@@ -472,6 +499,7 @@ impl TypedEcosystem for GithubActionsEcosystem {
                 self.flavor(),
             ));
         }
+        out.extend(unlocked_action_diagnostics(parsed.own_dependencies()));
         out.extend(git_tags_diagnostics(
             parsed.own_dependencies(),
             &self.formatter,
@@ -507,6 +535,20 @@ impl TypedEcosystem for GithubActionsEcosystem {
             position,
             uri,
         ));
+        if let Some(lock) = dependencies
+            .iter()
+            .filter(|dep| {
+                let at = (position.line, position.character);
+                let start = (dep.name_range.start.line, dep.name_range.start.character);
+                dep.version_range
+                    .is_some_and(|range| start <= at && at <= (range.end.line, range.end.character))
+            })
+            .find_map(deps_core::Dependency::external_lock)
+        {
+            for action in out.iter_mut().filter(|action| action.edit.is_some()) {
+                action.title = format!("{} (then run `{}`)", action.title, lock.relock_command());
+            }
+        }
         Box::pin(std::future::ready(()))
     }
 
@@ -624,6 +666,27 @@ fn tag_required_diagnostic(
     .with_severity(severity)
 }
 
+/// One finding per ref of a locked workflow that `actions.lock` does not list.
+fn unlocked_action_diagnostics(dependencies: &[GithubActionsDependency]) -> Vec<Diagnostic> {
+    let lock = deps_core::ExternalLock::GithubActionsLock;
+    dependencies
+        .iter()
+        .filter(|dep| dep.lock == LockCoverage::Missing)
+        .filter_map(|dep| {
+            let name = redact_name_for_diagnostic(&dep.name);
+            let message = format!(
+                "{name} ref is not in `{}`, so this workflow fails to run; run `{}`",
+                lock.path(),
+                lock.relock_command()
+            );
+            Some(
+                Diagnostic::new(DiagnosticKind::UnlockedAction, dep.version_range?, message)
+                    .with_severity(Severity::Warning),
+            )
+        })
+        .collect()
+}
+
 /// Builds one mutable-ref-pin [`Diagnostic`] (issue #473) per diagnosable-as-tag step in
 /// `parse_result` — every `PinStyle::Tag` step, plus a `PinStyle::Branch` step
 /// `tag_index` confirms is actually a real tag (issue #551, e.g.
@@ -644,6 +707,11 @@ fn mutable_ref_pin_diagnostics(
     dependencies
         .iter()
         .filter_map(|gha_dep| {
+            // The lock fixes what runs; a missing entry has its own finding.
+            match gha_dep.lock {
+                LockCoverage::Locked { .. } | LockCoverage::Missing => return None,
+                LockCoverage::Unmanaged | LockCoverage::SharedWithLock => {}
+            }
             let is_movable = matches!(gha_dep.pin, Some(PinStyle::Tag | PinStyle::Branch));
             let (subject, is_pin_candidate) = match (gha_dep.target, policy) {
                 (UsesTarget::ReusableWorkflow, _) => {
@@ -779,6 +847,8 @@ fn probe_plan(
 }
 
 #[cfg(test)]
+mod lock_tests;
+#[cfg(test)]
 mod path_tests;
 #[cfg(test)]
 mod probe_tests;
@@ -821,6 +891,7 @@ mod tests {
         let eco = GithubActionsEcosystem {
             registry: Arc::new(registry),
             formatter,
+            locks: Default::default(),
         };
         let mut refreshes = eco.refresh_events().expect("GHA has a tag index");
 
@@ -986,6 +1057,7 @@ mod tests {
                 is_last_on_line: true,
                 target: UsesTarget::Action,
                 called_path: None,
+                lock: LockCoverage::Unmanaged,
             }],
             uri: deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml"),
             dependency_truncation: None,
@@ -2251,6 +2323,7 @@ mod tests {
             let eco = GithubActionsEcosystem {
                 registry: Arc::new(registry),
                 formatter,
+                locks: Default::default(),
             };
 
             let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
@@ -3960,6 +4033,7 @@ mod tests {
             let eco = GithubActionsEcosystem {
                 registry: Arc::new(registry),
                 formatter,
+                locks: Default::default(),
             };
 
             let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
@@ -4041,6 +4115,7 @@ mod tests {
             let eco = GithubActionsEcosystem {
                 registry: Arc::new(registry),
                 formatter,
+                locks: Default::default(),
             };
 
             let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");
@@ -4137,6 +4212,7 @@ mod tests {
             let eco = GithubActionsEcosystem {
                 registry: Arc::new(registry),
                 formatter,
+                locks: Default::default(),
             };
 
             let uri = deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml");

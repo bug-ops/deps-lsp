@@ -788,6 +788,8 @@ fn resolve_fix_target(
             | VulnFixSkip::VersionSelector
             | VulnFixSkip::ReplacementPin
             | VulnFixSkip::PeerRange
+            | VulnFixSkip::HashPinned
+            | VulnFixSkip::InlineAlias
             | VulnFixSkip::CalledPathMissing,
         ) => return FixTargetResolution::Skip,
     };

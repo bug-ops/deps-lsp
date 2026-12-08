@@ -73,7 +73,7 @@ extensions to install and keep in sync.
 | Java | Gradle | `*.versions.toml` and catalogs declared in `settings.gradle(.kts)`, `build.gradle(.kts)`, `settings.gradle(.kts)` |
 | Swift | SPM | `Package.swift` |
 | PHP | Composer | `composer.json` |
-| C# | NuGet | `.csproj`, `.fsproj`, `.vbproj`, `Directory.Packages.props`, `packages.config` |
+| C# | NuGet | `.csproj`, `.fsproj`, `.vbproj`, `Directory.Packages.props`, `Directory.Build.props`/`.targets`, `packages.config` |
 | YAML | GitHub Actions | `.github/workflows/*.yml`, `*.yaml`; `action.yml`, `action.yaml` |
 | YAML | GitLab CI/CD | `.gitlab-ci.yml`, `.gitlab/ci/*.yml`, `*.yaml` |
 | YAML | pre-commit | `.pre-commit-config.yaml`, `.pre-commit-config.yml` |

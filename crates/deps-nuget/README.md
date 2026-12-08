@@ -8,11 +8,12 @@
 
 NuGet/.NET project file support for deps-lsp.
 
-This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) workspace. It provides NuGet/.NET ecosystem support including `.csproj`/`.fsproj`/`.vbproj`, `Directory.Packages.props`, and `packages.config` parsing, `packages.lock.json` lock file support, and NuGet V3 registry integration, and implements `deps_core::Ecosystem`.
+This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) workspace. It provides NuGet/.NET ecosystem support including `.csproj`/`.fsproj`/`.vbproj`, `Directory.Packages.props`, `Directory.Build.props`/`.targets`, and `packages.config` parsing, `packages.lock.json` lock file support, and NuGet V3 registry integration, and implements `deps_core::Ecosystem`.
 
 ## Features
 
-- **XML parsing** — Parse `PackageReference` (attribute and child-element form), `PackageVersion`, and `packages.config` entries with byte-accurate position tracking via the `quick-xml` SAX reader
+- **XML parsing** — Parse `PackageReference` (attribute and child-element form), `PackageVersion`, `GlobalPackageReference`, `PackageDownload` and `packages.config` entries with byte-accurate position tracking via the `quick-xml` SAX reader
+- **Import following** — literal relative `.props`/`.targets` imports are checked; imports that cannot be followed are reported as not checked
 - **Conditional versions** — with a conditional `<Version>` child and several candidates, every candidate is a dependency scanned for vulnerabilities; empty, undecodable or `$(Property)` candidates collapse into one "not checked" entry; without a conditional child the last `<Version>` decides; items with several candidates are flagged per candidate but never rewritten by bulk updates (use the per-position quick fix)
 - **Package deprecation** — a deprecated latest version (registration `deprecation`) raises the package deprecation diagnostic, with a `Replace with` quick fix for nuget.org packages that name an alternate package
 - **NuGet V3 registry** — Service index resolution, flat-container version listing, and `SearchQueryService` search (`semVerLevel=2.0.0`)

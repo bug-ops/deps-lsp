@@ -117,6 +117,7 @@ impl deps_core::lsp_helpers::ProbeDependency for GithubActionsDependency {
             is_last_on_line: true,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         }
     }
 
@@ -157,6 +158,25 @@ pub enum UsesTarget {
     Action,
     /// A job-level `owner/repo/.github/workflows/x.yml@ref` call.
     ReusableWorkflow,
+}
+
+/// How `.github/workflows/actions.lock` covers one `uses:` occurrence.
+///
+/// Set while parsing from the repository's lock file; a document parsed without one, and
+/// every form a lock file does not cover, is [`Self::Unmanaged`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockCoverage {
+    /// No lock entry governs this occurrence.
+    Unmanaged,
+    /// The workflow's lock entry lists this ref, so the run uses the locked commit.
+    Locked {
+        /// The locked commit; `None` when the lock records no readable SHA-1.
+        commit: Option<CommitSha>,
+    },
+    /// The workflow is recorded in the lock file but this ref is not, so its run fails.
+    Missing,
+    /// An action manifest whose ref the lock file records under some workflow.
+    SharedWithLock,
 }
 
 /// Parsed `uses:` dependency from a GitHub Actions workflow file, with position tracking.
@@ -219,6 +239,8 @@ pub struct GithubActionsDependency {
     /// The path inside the repository that a reusable-workflow call or subdirectory action
     /// names; `None` for a repository-root action and for a path unsafe to ask the API about.
     pub called_path: Option<RepoPath>,
+    /// How the repository's `actions.lock` covers this occurrence.
+    pub lock: LockCoverage,
 }
 
 /// Repositories whose reusable workflows verify their own ref and fail when it is not a
@@ -296,6 +318,15 @@ impl deps_core::Dependency for GithubActionsDependency {
 
     fn version_literal(&self) -> Option<&str> {
         self.sha_comment().map(ShaComment::literal)
+    }
+
+    fn external_lock(&self) -> Option<deps_core::ExternalLock> {
+        match self.lock {
+            LockCoverage::Unmanaged => None,
+            LockCoverage::Locked { .. } | LockCoverage::Missing | LockCoverage::SharedWithLock => {
+                Some(deps_core::ExternalLock::GithubActionsLock)
+            }
+        }
     }
 }
 
@@ -377,6 +408,7 @@ mod tests {
             is_last_on_line: true,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         };
         assert_eq!(dep.name(), "actions/checkout");
         assert_eq!(
@@ -402,6 +434,7 @@ mod tests {
             is_last_on_line: true,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         };
         assert_eq!(
             dep.version_literal(),
@@ -447,6 +480,7 @@ mod tests {
                 is_last_on_line: true,
                 target: UsesTarget::Action,
                 called_path: None,
+                lock: LockCoverage::Unmanaged,
             }],
             uri,
             dependency_truncation: None,

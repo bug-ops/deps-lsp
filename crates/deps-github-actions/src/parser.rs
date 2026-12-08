@@ -17,7 +17,8 @@
 use deps_core::github::RepoPath;
 
 use crate::types::{
-    GithubActionsDependency, GithubActionsParseResult, PinStyle, ShaComment, UsesTarget,
+    GithubActionsDependency, GithubActionsParseResult, LockCoverage, PinStyle, ShaComment,
+    UsesTarget,
 };
 use deps_core::lsp_helpers::{
     CommentStyle, CommitSha, LineOffsetTable, MarkedScalar, ShaPinTail, byte_span_to_range,
@@ -38,7 +39,8 @@ pub(crate) use deps_core::lsp_helpers::is_tag_shaped;
 
 /// Outcome of classifying a raw `uses:` scalar value's `owner/repo[...]` prefix.
 enum ParsedUses {
-    /// `./local` or `.\local` — a local composite action.
+    /// `./local`, `.\local` or the self-repository `$/path` — an action or workflow of this
+    /// repository.
     Path,
     /// `docker://image:tag` — a Docker Hub / registry image reference.
     Docker,
@@ -69,7 +71,7 @@ fn classify_uses_value(value: &str) -> ParsedUses {
     if value.is_empty() {
         return ParsedUses::Malformed;
     }
-    if value.starts_with("./") || value.starts_with(".\\") {
+    if value.starts_with("./") || value.starts_with(".\\") || value.starts_with("$/") {
         return ParsedUses::Path;
     }
     if value.starts_with("docker://") {
@@ -379,6 +381,7 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
             is_last_on_line,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         };
 
     if let Some(sha) = CommitSha::parse(&site.ref_text) {
@@ -489,6 +492,7 @@ fn build_dependency(
             is_last_on_line: true,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         })),
         ParsedUses::Docker => Some(Ok(GithubActionsDependency {
             name: trimmed_value.clone().into(),
@@ -501,6 +505,7 @@ fn build_dependency(
             is_last_on_line: true,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         })),
         ParsedUses::NoAt { name } => {
             let name_end = span_start + name.len();
@@ -515,6 +520,7 @@ fn build_dependency(
                 is_last_on_line: true,
                 target: UsesTarget::Action,
                 called_path: None,
+                lock: LockCoverage::Unmanaged,
             }))
         }
         ParsedUses::Ref {

@@ -31,6 +31,21 @@ A `require` or `require-dev` value that is not an object is [reported](../cross-
 at its key. `null` and the empty array `[]`, which PHP tools write for an empty object, are not
 reported.
 
+## Constraints That Are Left Alone
+
+A constraint that names a development branch (`dev-main`, `2.5.x-dev`, with or without
+`#<commit>`) is a deliberate pin. It is not reported as outdated and no update rewrites it, even
+inside a union such as `^2.0 || dev-main`. The same holds for an operator Composer does not know
+(`~>`, `=>`): it is not reported as unsatisfiable.
+
+`==` and `<>` are understood, and a `#<reference>` suffix is ignored when versions are matched.
+
+An inline alias is judged by its installed side: in `"2.0.0 as 2.1.0"`, `2.0.0` is scanned for
+vulnerabilities and checked for newer releases. The alias is never rewritten.
+
+Exact pins written with a stability flag, a reference or four segments (`7.4.0.0`) are scanned like
+any exact pin.
+
 ## Version Comparison
 
 `compare_versions` previously discarded everything after the first non-digit character in a

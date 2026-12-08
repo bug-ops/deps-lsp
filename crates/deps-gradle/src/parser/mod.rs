@@ -18,9 +18,10 @@ use crate::types::GradleDependency;
 use deps_core::DependencyKind;
 use deps_core::Result;
 use deps_core::gradle_layout::GradleSettingsFile;
-use deps_core::interpolation::PropertyValue;
+use deps_core::interpolation::{
+    MAX_INTERPOLATED_VALUE_BYTES, PropertyValue, package_name_is_unexpanded_template,
+};
 use deps_core::parser::DependencySource;
-use deps_core::position::{Position, Range};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -36,16 +37,15 @@ pub(crate) use governing::{ScriptGovernance, SeenFilters, governing_filters_chan
 /// ([`CONFIGURATION_SUFFIXES`]) nor the prefix convention
 /// ([`CONFIGURATION_PREFIXES`]) and must be matched literally.
 ///
-/// Includes the pre-Gradle-7 legacy configurations `compile`, `testCompile`,
-/// and `provided`: Gradle still parses them regardless of which DSL a build
+/// Includes the pre-Gradle-7 legacy configuration `provided` (`compile` and
+/// `testCompile` follow the suffix convention): Gradle still parses them regardless of which DSL a build
 /// script uses, so a `build.gradle.kts` migrated from an old `build.gradle`
 /// (or targeting a project not yet updated) can legitimately contain them.
 /// Restricting recognition to one DSL would be silent drift, not an
 /// intentional scoping decision. `classpath` has no variant form at all.
 const CONFIGURATION_LITERALS: &[(&str, DependencyKind)] = &[
     ("classpath", DependencyKind::Build),
-    ("compile", DependencyKind::Normal),
-    ("testCompile", DependencyKind::Normal),
+    ("developmentOnly", DependencyKind::Development),
     ("provided", DependencyKind::Normal),
 ];
 
@@ -64,6 +64,8 @@ const CONFIGURATION_LITERALS: &[(&str, DependencyKind)] = &[
 /// itself treats any name ending in one of these words as that kind of
 /// configuration.
 const CONFIGURATION_SUFFIXES: &[(&str, &str, DependencyKind)] = &[
+    ("compile", "Compile", DependencyKind::Normal),
+    ("runtime", "Runtime", DependencyKind::Normal),
     ("implementation", "Implementation", DependencyKind::Normal),
     ("api", "Api", DependencyKind::Normal),
     ("compileOnly", "CompileOnly", DependencyKind::Normal),
@@ -114,6 +116,15 @@ pub(crate) fn dependency_configuration_kind(config: &str) -> Option<DependencyKi
     } else {
         kind
     })
+}
+
+/// The kind of a configuration the build declares itself.
+pub(crate) fn custom_configuration_kind(config: &str) -> DependencyKind {
+    if has_test_word(config) {
+        DependencyKind::Development
+    } else {
+        DependencyKind::Normal
+    }
 }
 
 /// Returns whether `config` is a recognized Gradle dependency configuration word.
@@ -181,6 +192,120 @@ pub fn resolve_variables(
     }
 }
 
+/// `$name` or `${name}` inside a coordinate.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_NAME_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_.]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+        .expect("RE_NAME_VARIABLE")
+});
+
+/// A string variable the script declares: `def`/`val`/`var`/`String x = "..."` or `ext.x = "..."`.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_LOCAL_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\b(?:def\s|val\s|var\s|String\s|ext\.)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String\s*)?=\s*(?:"([^"$\n]*)"|'([^'\n]*)')"#,
+    )
+    .expect("RE_LOCAL_VARIABLE")
+});
+
+/// An assignment line of an `ext { }` block.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_EXT_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"$\n]*)"|'([^'\n]*)')"#)
+        .expect("RE_EXT_ENTRY")
+});
+
+/// The string variables of a script; `None` for a name assigned two different values.
+fn local_variables(source: Masked<'_>) -> HashMap<&str, Option<&str>> {
+    let ext_bodies = find_blocks(source.structure, BlockKeyword::Ext)
+        .into_iter()
+        .map(|block| {
+            let end = block.close.unwrap_or(source.structure.len());
+            source.slice(block.open + 1..end).code
+        });
+    let assignments = RE_LOCAL_VARIABLE
+        .captures_iter(source.code)
+        .chain(ext_bodies.flat_map(|body| RE_EXT_ENTRY.captures_iter(body)));
+    let mut variables: HashMap<&str, Option<&str>> = HashMap::new();
+    for captures in assignments {
+        let value = captures.get(2).or_else(|| captures.get(3));
+        if let (Some(name), Some(value)) = (captures.get(1), value) {
+            variables
+                .entry(name.as_str())
+                .and_modify(|known| {
+                    if *known != Some(value.as_str()) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(value.as_str()));
+        }
+    }
+    variables
+}
+
+/// Substitutes variables in `group:artifact` names from the script and `gradle.properties`. A
+/// name that stays unresolved is dropped and reported, so it is never looked up unexpanded and
+/// the declaration does not pass as checked (#2440).
+fn resolve_name_variables(
+    result: &mut GradleParseResult,
+    source: Masked<'_>,
+    properties: Option<&HashMap<String, PropertyValue>>,
+) {
+    if !result
+        .dependencies
+        .iter()
+        .any(|dep| package_name_is_unexpanded_template(dep.name.as_str()))
+    {
+        return;
+    }
+    let locals = local_variables(source);
+    let lookup = |name: &str| match locals.get(name) {
+        Some(local) => *local,
+        None => properties?.get(name).map(PropertyValue::as_str),
+    };
+    let invalid = &mut result.invalid_declarations;
+    let mut budget = deps_core::InvalidDeclarationBudget::new(
+        deps_core::MAX_DEPENDENCIES_PER_DOCUMENT.saturating_sub(invalid.len()),
+    );
+    result.dependencies.retain_mut(|dep| {
+        if !package_name_is_unexpanded_template(dep.name.as_str()) {
+            return true;
+        }
+        if let Some(name) = substitute_name(dep.name.as_str(), lookup) {
+            dep.name = name.into();
+            return true;
+        }
+        budget.record_with(invalid, || deps_core::InvalidDeclarationOccurrence {
+            range: dep.name_range,
+            key: dep.configuration.as_str().to_string(),
+            reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+        });
+        false
+    });
+}
+
+/// `name` with every variable replaced; `None` unless the result is a plain `group:artifact`.
+fn substitute_name<'a>(name: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let mut resolved = String::new();
+    let mut copied = 0;
+    for captures in RE_NAME_VARIABLE.captures_iter(name) {
+        let whole = captures.get(0)?;
+        let variable = captures.get(1).or_else(|| captures.get(2))?;
+        resolved.push_str(name.get(copied..whole.start())?);
+        resolved.push_str(lookup(variable.as_str())?);
+        copied = whole.end();
+        if resolved.len() > MAX_INTERPOLATED_VALUE_BYTES {
+            return None;
+        }
+    }
+    resolved.push_str(name.get(copied..)?);
+    let (group, artifact) = resolved.split_once(':')?;
+    let plain =
+        |part: &str| !part.is_empty() && !part.contains(|c: char| c == ':' || c.is_whitespace());
+    (plain(group) && plain(artifact) && !package_name_is_unexpanded_template(&resolved))
+        .then_some(resolved)
+}
+
 /// Returns the resolved value if `value` is a `$name` or `${name}` reference. Returns `None` otherwise.
 fn resolve_variable_ref(
     value: &str,
@@ -203,6 +328,12 @@ pub(crate) enum BlockKeyword {
     Dependencies,
     /// `pluginManagement { }` of a settings file.
     PluginManagement,
+    /// `plugins { }`.
+    Plugins,
+    /// The `version { }` rich-version block of one dependency.
+    Version,
+    /// `ext { }` extra properties.
+    Ext,
 }
 
 impl BlockKeyword {
@@ -211,6 +342,9 @@ impl BlockKeyword {
             Self::Buildscript => "buildscript",
             Self::Dependencies => "dependencies",
             Self::PluginManagement => "pluginManagement",
+            Self::Plugins => "plugins",
+            Self::Version => "version",
+            Self::Ext => "ext",
         }
     }
 }
@@ -326,15 +460,14 @@ pub(crate) fn parse_gradle_with_caches(
         // string used for dispatch above: that string has no scheme/host check, so joining it
         // straight onto `load_gradle_properties` would let a non-file:/remote-host URI read a
         // real gradle.properties from this process's local filesystem.
-        if let Some(dir) = deps_core::lockfile::resolve_manifest_file_path(uri)
+        let props = deps_core::lockfile::resolve_manifest_file_path(uri)
             .as_deref()
             .and_then(std::path::Path::parent)
-        {
-            let props = properties::load_gradle_properties(dir, cache);
-            if !props.is_empty() {
-                resolve_variables(&mut result.dependencies, &props);
-            }
+            .map(|dir| properties::load_gradle_properties(dir, cache));
+        if let Some(props) = props.as_ref().filter(|props| !props.is_empty()) {
+            resolve_variables(&mut result.dependencies, props);
         }
+        resolve_name_variables(&mut result, masked.view(), props.as_ref());
     }
 
     // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
@@ -1469,66 +1602,10 @@ pub(crate) fn apply_repository_content_restrictions(
     }
 }
 
-/// One source line paired with the document-wide [`LineOffsetTable`], so a byte offset within
-/// the line converts to an LSP position in O(1) on an ASCII line and O(log n) on a non-ASCII
-/// one, instead of re-encoding the line's prefix per match (#1701).
-pub(crate) struct SourceLine<'a> {
-    table: &'a LineOffsetTable,
-    content: &'a str,
-    start: usize,
-    idx: u32,
-}
-
-impl<'a> SourceLine<'a> {
-    /// Wraps line `idx` (0-indexed) of `content`, whose text is `text`, against `table` built
-    /// from that same `content`.
-    pub(crate) fn new(
-        table: &'a LineOffsetTable,
-        content: &'a str,
-        idx: usize,
-        text: &'a str,
-    ) -> Self {
-        let start = table.line_start(idx).unwrap_or(0);
-        debug_assert_eq!(
-            content.get(start..start + text.len()),
-            Some(text),
-            "`text` must be line `idx` of `content`"
-        );
-        Self {
-            table,
-            content,
-            start,
-            idx: u32::try_from(idx).unwrap_or(u32::MAX),
-        }
-    }
-
-    /// LSP range of `matched`, which starts `rel_start` bytes into the line.
-    pub(crate) fn range_of(&self, rel_start: usize, matched: &str) -> Range {
-        let start = self
-            .table
-            .byte_offset_to_position(self.content, self.start + rel_start);
-        let end = start
-            .character
-            .saturating_add(saturating_utf16_len(matched));
-        Range::new(start, Position::new(self.idx, end))
-    }
-}
-
-/// The UTF-16 length of a short string (a matched substring, not a whole line), saturating
-/// like [`deps_core::lsp_helpers::byte_to_utf16_offset`] itself.
-///
-/// A range's end position is `start + this length`, computed this way instead of a second
-/// [`deps_core::lsp_helpers::byte_to_utf16_offset`] call on the whole line at the end byte
-/// offset — that call is `O(end)` (it re-encodes the line's entire prefix from byte 0), so
-/// calling it twice per match would redundantly redo the first call's work. `s` is always the
-/// short matched text itself here, so this stays `O(match length)`.
-pub(crate) fn saturating_utf16_len(s: &str) -> u32 {
-    u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deps_core::position::Range;
     use std::assert_matches;
 
     fn make_uri(path: &str) -> Url {
@@ -1834,35 +1911,6 @@ mod tests {
         }
         assert_eq!(found("dependenciesInfo {}"), 0);
         assert_eq!(found("dependenciesInfo{}"), 0);
-    }
-
-    /// `SourceLine::range_of` on a document mixing ASCII, non-ASCII and CRLF lines: the column
-    /// is UTF-16 units within its own line, the line index is the line's own.
-    #[test]
-    fn test_source_line_range_of_mixed_lines() {
-        let content = "ascii a:b\r\n\u{1F600}\u{65E5} a:b \u{1F600} a:b\nlast a:b";
-        let table = LineOffsetTable::new(content);
-        let lines: Vec<_> = content.lines().collect();
-        let expect = [
-            (0, "ascii a:b", vec![6]),
-            (1, "\u{1F600}\u{65E5} a:b \u{1F600} a:b", vec![4, 11]),
-            (2, "last a:b", vec![5]),
-        ];
-        for (idx, text, cols) in expect {
-            assert_eq!(lines[idx], text);
-            let line = SourceLine::new(&table, content, idx, text);
-            let found: Vec<_> = text
-                .match_indices("a:b")
-                .map(|(rel, m)| line.range_of(rel, m))
-                .collect();
-            let got: Vec<_> = found.iter().map(|r| r.start.character).collect();
-            assert_eq!(got, cols, "line {idx}");
-            for r in &found {
-                assert_eq!(r.start.line, idx as u32);
-                assert_eq!(r.end.line, idx as u32);
-                assert_eq!(r.end.character, r.start.character + 3);
-            }
-        }
     }
 
     /// #1212: `includeGroup` inside a repository's `content { }` block is a real static
@@ -3804,5 +3852,64 @@ dependencies {
         }
         let unterminated = "$/".repeat(500_000);
         assert!(parse("build.gradle", &unterminated).dependencies.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod name_variable_tests {
+    use super::*;
+
+    fn parsed(file: &str, content: &str, properties: &str) -> GradleParseResult {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gradle.properties"), properties).unwrap();
+        let uri = Url::from_file_path(dir.path().join(file)).unwrap();
+        parse_gradle(content, &uri).unwrap()
+    }
+
+    /// #2440: names resolve from `gradle.properties` and script variables.
+    #[test]
+    fn variables_in_names_are_substituted() {
+        for (file, content, properties) in [
+            (
+                "build.gradle",
+                "dependencies {\n implementation \"$logGroup:log4j-core:2.14.1\"\n}\n",
+                "logGroup=org.apache.logging.log4j\n",
+            ),
+            (
+                "build.gradle",
+                "def g = 'org.apache.logging.log4j'\ndependencies {\n implementation \"${g}:log4j-core:2.14.1\"\n}\n",
+                "",
+            ),
+            (
+                "build.gradle",
+                "ext {\n a = 'log4j-core'\n}\ndependencies {\n implementation \"org.apache.logging.log4j:$a:2.14.1\"\n}\n",
+                "",
+            ),
+            (
+                "build.gradle.kts",
+                "val g = \"org.apache.logging.log4j\"\ndependencies {\n implementation(\"$g:log4j-core:2.14.1\")\n}\n",
+                "",
+            ),
+        ] {
+            let result = parsed(file, content, properties);
+            assert_eq!(result.dependencies.len(), 1, "{content}");
+            assert_eq!(
+                result.dependencies[0].name,
+                "org.apache.logging.log4j:log4j-core"
+            );
+            assert!(result.invalid_declarations.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unresolved_name_is_reported_and_not_looked_up() {
+        for content in [
+            "dependencies {\n implementation \"$nope:a:1\"\n}\n",
+            "def g = 'x'\ndef g = 'y'\ndependencies {\n implementation \"$g:a:1\"\n}\n",
+        ] {
+            let result = parsed("build.gradle", content, "");
+            assert!(result.dependencies.is_empty(), "{content}");
+            assert_eq!(result.invalid_declarations.len(), 1, "{content}");
+        }
     }
 }

@@ -30,6 +30,18 @@ An `imports` or `scopes` value that is not an object is [reported](../cross-ecos
 at its key (`null` is not reported). An `npm:/` specifier with no package name is reported as
 well.
 
+Entries under `scopes` are checked like `imports`, and so are the directory forms:
+
+```json
+{
+  "imports": { "preact/": "npm:/preact@10/" },
+  "scopes": { "https://example.com/": { "lodash": "npm:lodash@^4.17.0" } }
+}
+```
+
+An `npm:` specifier with a dist-tag (`npm:typescript@next`) is only checked for existence. It is
+never reported as outdated or rewritten.
+
 ## Lock Files
 
 `deno.lock` supplies the in-use version for both `jsr:` and `npm:` imports, so hover, inlay hints and

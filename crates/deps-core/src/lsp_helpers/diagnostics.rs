@@ -1411,6 +1411,10 @@ fn invalid_declaration_notices(diagnostics: &mut Vec<Diagnostic>, parse_result: 
             InvalidDeclarationReason::MalformedCoordinate => "is not a well-formed coordinate",
             InvalidDeclarationReason::MissingCoordinate => "declares no coordinate",
             InvalidDeclarationReason::UnsupportedValue => "has an unsupported value",
+            InvalidDeclarationReason::UnresolvedImport => {
+                "imports a file that could not be followed"
+            }
+            InvalidDeclarationReason::ReplacedByWorkspace => "is replaced by go.work",
         };
         let subject = if key.is_empty() {
             "unnamed declaration".to_owned()

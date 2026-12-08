@@ -17,6 +17,7 @@ mod breaker_tests;
 pub mod config;
 pub mod ecosystem;
 pub mod formatter;
+mod imports;
 pub mod lockfile;
 pub mod parser;
 pub mod registry;

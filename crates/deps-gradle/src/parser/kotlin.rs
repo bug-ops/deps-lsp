@@ -54,16 +54,27 @@ mod tests {
         assert!(result.dependencies[0].version_req.is_none());
     }
 
+    /// #2439: a custom configuration declares dependencies too.
     #[test]
-    fn test_ignore_non_dependency_configurations() {
-        let content = r#"dependencies {
+    fn test_custom_configurations_are_read() {
+        let content = r#"val agent by configurations.creating
+dependencies {
     implementation("a:b:1.0")
-    unknown("c:d:2.0")
+    agent("c:d:2.0")
+    constraints {
+        helper("e:f:3.0")
+    }
+    println("Resolving: all")
 }
 "#;
         let result = parse_kotlin_dsl(content, &make_uri());
-        assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].name, "a:b");
+        let names: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["a:b", "c:d"]);
+        assert!(result.invalid_declarations.is_empty());
     }
 
     #[test]
@@ -191,9 +202,8 @@ mod tests {
     #[test]
     fn test_parens_whitespace_no_false_positive_on_nested_calls() {
         // platform()/enforcedPlatform() BOM wrappers are surfaced as dependencies.
-        // Other nested-call forms (project/module refs, catalog accessors) are not
-        // plain "group:artifact[:version]" string literals, so they must stay
-        // unparsed even with whitespace before the parens.
+        // `kotlin(module)` names an artifact; project refs and catalog accessors do not, so
+        // they must stay unparsed even with whitespace before the parens.
         let content = r#"dependencies {
     implementation (platform("org.springframework.boot:spring-boot-dependencies:3.2.0"))
     implementation (project(":core"))
@@ -202,12 +212,16 @@ mod tests {
 }
 "#;
         let result = parse_kotlin_dsl(content, &make_uri());
-        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(result.dependencies.len(), 2);
         assert_eq!(
             result.dependencies[0].name,
             "org.springframework.boot:spring-boot-dependencies"
         );
         assert_eq!(result.dependencies[0].version_req, Some("3.2.0".into()));
+        assert_eq!(
+            result.dependencies[1].name,
+            "org.jetbrains.kotlin:kotlin-stdlib"
+        );
     }
 
     #[test]
@@ -587,7 +601,7 @@ mod tests {
     /// Kotlin calls always need parentheses; platform wrappers and project references still work.
     #[test]
     fn test_platform_project_and_catalog_references() {
-        let content = "dependencies {\n    implementation(platform(\"a:bom:1\"))\n    implementation(project(\":lib\"))\n    implementation(libs.foo)\n    implementation(kotlin(\"stdlib\"))\n}\n";
+        let content = "dependencies {\n    implementation(platform(\"a:bom:1\"))\n    implementation(project(\":lib\"))\n    implementation(libs.foo)\n}\n";
         assert_eq!(summary(content), [pair("a:bom", "1")]);
     }
 

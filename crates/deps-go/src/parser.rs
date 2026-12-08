@@ -12,6 +12,7 @@
 //! - Note: retract directive is defined in types but not yet parsed
 
 use crate::config::{GoEnvConfig, GoParseContext, GoProxyChain, GoSettingSource};
+use crate::gowork::{self, WorkReplacements, WorkTarget};
 use crate::registry::{MAX_MODULE_PATH_LENGTH, MAX_VERSION_LENGTH};
 use crate::types::{GoDependency, GoDirective};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
@@ -19,6 +20,7 @@ use deps_core::parser::DependencySource;
 use deps_core::position::Range;
 use deps_core::{PackageName, VersionOverride, VersionReq};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use url::Url;
 
@@ -62,7 +64,7 @@ pub struct GoParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
-    /// `require` lines that name no version (#2181), read by
+    /// `require` lines that name no version (#2181) or that `go.work` replaces (#2498), read by
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
 }
@@ -80,7 +82,7 @@ pub fn parse_go_mod(content: &str, doc_uri: &Url) -> GoParseResult {
 
 /// The longest filesystem `replace` target kept, in bytes (Linux's `PATH_MAX`). Every
 /// `require` it covers holds a copy, so an unbounded one grows memory quadratically.
-const MAX_REPLACE_PATH_LENGTH: usize = 4096;
+pub(crate) const MAX_REPLACE_PATH_LENGTH: usize = 4096;
 
 /// The `go.mod` block the parser is inside; the entries of a block omit its keyword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +144,11 @@ impl GoBlock {
 /// bytes) is reported in [`GoParseResult::invalid_declarations`]. A module target is then not
 /// applied, so the `require` is checked as declared; a path is cut short and still applies.
 ///
-/// Only the file itself is read: a `go < 1.17` file that omits transitive requirements gets no
+/// A `replace` in the governing `go.work` overrides the file's own: the `require` is marked
+/// overridden and reported in [`GoParseResult::invalid_declarations`], because the replacement
+/// itself is not checked.
+///
+/// Apart from that, only the file itself is read: a `go < 1.17` file that omits transitive requirements gets no
 /// target for their replacements, and an excluded `require` with an unversioned `replace` gets a
 /// target even if nothing else keeps the module in the build.
 #[must_use]
@@ -164,14 +170,6 @@ pub fn parse_go_mod_with_context(
     // Compile-time-constant patterns; a malformed literal is a build-visible programmer
     // error, not attacker-influenceable input.
     #[expect(clippy::unwrap_used, reason = "constant regex literal")]
-    static MODULE_PATTERN: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^\s*module\s+(\S+)").unwrap());
-    // Same guarantee as MODULE_PATTERN above.
-    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
-    static GO_PATTERN: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^\s*go\s+(\S+)").unwrap());
-    // Same guarantee as MODULE_PATTERN above.
-    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
     // Trailing `(?:\s+(\S+))?` (group 4, the replacement's own version) is optional: a
     // filesystem replacement (`replace X => ./local/path`) carries no version at all (#1202)
     // — a mandatory version there previously made the whole line fail to match, silently
@@ -192,16 +190,11 @@ pub fn parse_go_mod_with_context(
         let Some(line_offset) = line_table.line_start(line_idx) else {
             continue;
         };
+        let line = &*unquote_tokens(line);
         let line_without_comment = strip_line_comment(line);
         let line_trimmed = line_without_comment.trim();
 
-        if let Some(caps) = MODULE_PATTERN.captures(line_trimmed) {
-            module_path = Some(caps[1].to_string());
-        }
-
-        if let Some(caps) = GO_PATTERN.captures(line_trimmed) {
-            go_version = Some(caps[1].to_string());
-        }
+        read_header_directive(line_trimmed, &mut module_path, &mut go_version);
 
         if let Some(opened) = GoBlock::opened_by(line_trimmed) {
             block = opened;
@@ -298,12 +291,20 @@ pub fn parse_go_mod_with_context(
 
     let go_config = crate::config::resolve_with_context(ctx);
 
-    let targets_in_effect = replacements.apply(&mut dependencies);
+    let workspace = gowork::replacements(doc_uri, ctx.process_env.gowork());
+    let targets_in_effect = replacements.apply(&mut dependencies, &workspace);
+    report_workspace_replacements(
+        &dependencies,
+        &workspace,
+        &mut invalid_budget,
+        &mut invalid_declarations,
+    );
 
     let affected_ranges = route_sources(
         &mut dependencies,
         &replacements,
         targets_in_effect,
+        &workspace,
         &go_config,
         &mut budget,
     );
@@ -323,6 +324,66 @@ pub fn parse_go_mod_with_context(
     }
 }
 
+/// Records the `module` and `go` directives.
+fn read_header_directive(
+    line: &str,
+    module_path: &mut Option<String>,
+    go_version: &mut Option<String>,
+) {
+    // Compile-time-constant patterns; a malformed literal is a build-visible programmer
+    // error, not attacker-influenceable input.
+    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
+    static MODULE_PATTERN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\s*module\s+(\S+)").unwrap());
+    // Same guarantee as MODULE_PATTERN above.
+    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
+    static GO_PATTERN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\s*go\s+(\S+)").unwrap());
+
+    if let Some(caps) = MODULE_PATTERN.captures(line) {
+        *module_path = Some(caps[1].to_string());
+    }
+    if let Some(caps) = GO_PATTERN.captures(line) {
+        *go_version = Some(caps[1].to_string());
+    }
+}
+
+/// The `go.work` replacement of `dep`, which only a `require` can have.
+fn workspace_target<'a>(
+    workspace: &'a WorkReplacements,
+    dep: &GoDependency,
+) -> Option<&'a WorkTarget> {
+    match dep.directive {
+        GoDirective::Require | GoDirective::OverriddenRequire(_) => workspace.target_for(
+            dep.module_path.as_str(),
+            dep.version.as_ref().map(VersionReq::as_str),
+        ),
+        GoDirective::ReplaceTarget
+        | GoDirective::Replace
+        | GoDirective::Exclude
+        | GoDirective::Retract => None,
+    }
+}
+
+/// Reports each `require` that `go.work` replaces as not checked.
+fn report_workspace_replacements(
+    dependencies: &[GoDependency],
+    workspace: &WorkReplacements,
+    budget: &mut deps_core::InvalidDeclarationBudget,
+    occurrences: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
+) {
+    for dep in dependencies
+        .iter()
+        .filter(|dep| workspace_target(workspace, dep).is_some())
+    {
+        budget.record_with(occurrences, || deps_core::InvalidDeclarationOccurrence {
+            range: dep.module_path_range,
+            key: dep.module_path.as_str().to_owned(),
+            reason: deps_core::InvalidDeclarationReason::ReplacedByWorkspace,
+        });
+    }
+}
+
 /// Resolves each entry's source and appends one entry per replacement target in effect.
 ///
 /// Returns the module ranges of the entries that fell back to
@@ -332,6 +393,7 @@ fn route_sources(
     dependencies: &mut Vec<GoDependency>,
     replacements: &Replacements,
     targets_in_effect: BTreeSet<usize>,
+    workspace: &WorkReplacements,
     go_config: &GoEnvConfig,
     budget: &mut deps_core::DependencyBudget,
 ) -> Vec<Range> {
@@ -343,9 +405,15 @@ fn route_sources(
         }
     };
     for dep in dependencies.iter_mut() {
-        match replacements.in_effect(dep) {
-            Some((_, Replacement::Path(path_source))) => dep.source = path_source.clone(),
-            Some((_, Replacement::Module(_))) | None => route(dep),
+        match workspace_target(workspace, dep) {
+            Some(WorkTarget::Path(path)) => {
+                dep.source = DependencySource::Path { path: path.clone() };
+            }
+            Some(WorkTarget::Module { .. }) => route(dep),
+            None => match replacements.in_effect(dep) {
+                Some((_, Replacement::Path(path_source))) => dep.source = path_source.clone(),
+                Some((_, Replacement::Module(_))) | None => route(dep),
+            },
         }
     }
     // A target is routed by its own module and never by another `replace`.
@@ -464,7 +532,11 @@ impl Replacements {
 
     /// Marks every `require` that an `exclude` or a module replacement overrides, and returns
     /// the directives whose target is in effect, in source order.
-    fn apply(&self, dependencies: &mut [GoDependency]) -> BTreeSet<usize> {
+    fn apply(
+        &self,
+        dependencies: &mut [GoDependency],
+        workspace: &WorkReplacements,
+    ) -> BTreeSet<usize> {
         let mut targets = BTreeSet::new();
         for dep in dependencies
             .iter_mut()
@@ -472,6 +544,16 @@ impl Replacements {
         {
             if self.excludes(dep) {
                 dep.directive = GoDirective::OverriddenRequire(VersionOverride::Excluded);
+            }
+            // `go.work` overrides this file's replacements.
+            if let Some(target) = workspace_target(workspace, dep) {
+                if let WorkTarget::Module { module, version } = target {
+                    dep.directive = GoDirective::OverriddenRequire(VersionOverride::Replaced {
+                        module: module.as_str().into(),
+                        version: version.as_str().into(),
+                    });
+                }
+                continue;
             }
             if let Some((index, Replacement::Module(Some(target)))) = self.in_effect(dep) {
                 dep.directive = GoDirective::OverriddenRequire(VersionOverride::Replaced {
@@ -535,11 +617,41 @@ fn goproxy_failure_occurrences(
     }
 }
 
+/// Blanks the delimiters of quoted tokens (`"a/b"`, `` `a/b` ``), which `go.mod` and `go.work`
+/// allow anywhere a bare word goes. Byte offsets are preserved. A token holding whitespace or a
+/// backslash escape is left as written.
+pub(crate) fn unquote_tokens(line: &str) -> Cow<'_, str> {
+    let spans: Vec<(usize, usize)> = line
+        .split_whitespace()
+        .filter(|token| {
+            ['"', '`'].into_iter().any(|quote| {
+                token.len() > 2
+                    && token.starts_with(quote)
+                    && token.ends_with(quote)
+                    && !token.contains('\\')
+            })
+        })
+        .filter_map(|token| {
+            let start = line.substr_range(token)?.start;
+            Some((start, start + token.len() - 1))
+        })
+        .collect();
+    if spans.is_empty() {
+        return Cow::Borrowed(line);
+    }
+    let mut unquoted = line.to_owned();
+    for (open, close) in spans {
+        unquoted.replace_range(open..=open, " ");
+        unquoted.replace_range(close..=close, " ");
+    }
+    Cow::Owned(unquoted)
+}
+
 /// Strips line comments from a line (everything after //).
 ///
 /// Handles URL schemes (e.g., https://) to avoid stripping URL paths.
 // `i` comes from `char_indices()`, always a char boundary.
-fn strip_line_comment(line: &str) -> &str {
+pub(crate) fn strip_line_comment(line: &str) -> &str {
     let mut in_url = false;
     for (i, c) in line.char_indices() {
         #[expect(
@@ -749,7 +861,7 @@ fn parse_replace_line(
 /// matches `~/`, wider than Go's own documented rule, but the wider match is still the safe
 /// direction here: worst case a `replace` target Go itself would reject as invalid classifies
 /// as `Path` (no network call) rather than `Registry` (a leak).
-fn is_filesystem_replace_target(target: &str) -> bool {
+pub(crate) fn is_filesystem_replace_target(target: &str) -> bool {
     deps_core::parser::looks_like_filesystem_path(target)
 }
 
@@ -903,6 +1015,98 @@ deps_core::impl_parse_result!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_quoted_tokens_are_unquoted_with_their_offsets() {
+        let content = "module \"example.com/app\"\n\nrequire \"github.com/gin-gonic/gin\" v1.9.0\n\
+                       require (\n\t`golang.org/x/net` \"v0.1.0\" // indirect\n)\n";
+        let uri = deps_core::test_util::test_uri("/test/go.mod");
+        let result = parse_go_mod(content, &uri);
+
+        let names: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|dep| dep.module_path.as_str())
+            .collect();
+        assert_eq!(names, ["github.com/gin-gonic/gin", "golang.org/x/net"]);
+        assert_eq!(result.module_path.as_deref(), Some("example.com/app"));
+        assert_eq!(result.dependencies[0].module_path_range.start.character, 9);
+        assert!(result.invalid_declarations.is_empty());
+    }
+
+    /// Parses `go_mod` next to a `go.work` that uses it and holds `replaces`.
+    fn parse_in_workspace(go_mod: &str, replaces: &str) -> GoParseResult {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("go.work"), format!("use .\n{replaces}")).unwrap();
+        let uri = url::Url::from_file_path(root.path().join("go.mod")).unwrap();
+        parse_go_mod(go_mod, &uri)
+    }
+
+    #[test]
+    fn test_require_replaced_by_go_work_is_overridden() {
+        let result = parse_in_workspace(
+            "require (\n\ta.example/m v1.0.0\n\ta.example/p v1.0.0\n\ta.example/v v2.0.0\n)\n\
+             replace a.example/m => a.example/fork v1.1.0\n",
+            "replace a.example/m => a.example/other v1.2.0\n\
+             replace a.example/p => ../p\n\
+             replace a.example/v v1.0.0 => ../v\n",
+        );
+        let require = |name: &str| {
+            result
+                .dependencies
+                .iter()
+                .find(|dep| {
+                    dep.module_path.as_str() == name && dep.directive != GoDirective::Replace
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            require("a.example/m").directive,
+            GoDirective::OverriddenRequire(VersionOverride::Replaced {
+                module: "a.example/other".into(),
+                version: "v1.2.0".into(),
+            })
+        );
+        std::assert_matches!(require("a.example/p").source, DependencySource::Path { .. });
+        assert_eq!(require("a.example/v").directive, GoDirective::Require);
+        assert!(
+            result
+                .dependencies
+                .iter()
+                .all(|dep| dep.directive != GoDirective::ReplaceTarget),
+            "the go.mod replacement is overridden by go.work"
+        );
+        let flagged: Vec<_> = result
+            .invalid_declarations
+            .iter()
+            .map(|occurrence| occurrence.key.as_str())
+            .collect();
+        assert_eq!(flagged, ["a.example/m", "a.example/p"]);
+    }
+
+    #[test]
+    fn test_require_replaced_by_go_work_is_reported_as_unchecked() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("go.work"),
+            "use .\nreplace github.com/gin-gonic/gin => github.com/gin-gonic/gin v1.9.0\n",
+        )
+        .unwrap();
+        let uri = url::Url::from_file_path(root.path().join("go.mod")).unwrap();
+        let result = parse_go_mod(
+            "module a\n\nrequire github.com/gin-gonic/gin v1.10.0\nrequire golang.org/x/net v0.1.0\n",
+            &uri,
+        );
+
+        let [occurrence] = result.invalid_declarations.as_slice() else {
+            panic!("expected one notice: {:?}", result.invalid_declarations);
+        };
+        assert_eq!(occurrence.key, "github.com/gin-gonic/gin");
+        assert_eq!(
+            occurrence.reason,
+            deps_core::InvalidDeclarationReason::ReplacedByWorkspace
+        );
+    }
     fn test_uri() -> Url {
         Url::parse("file:///test/go.mod").unwrap()
     }

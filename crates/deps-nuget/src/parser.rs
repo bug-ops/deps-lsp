@@ -30,7 +30,7 @@
 use crate::types::{NuGetDependency, PackageManagement};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::position::Range;
-use deps_core::xml_text::{ElementText, FieldText};
+use deps_core::xml_text::{ElementText, FieldText, decode_references};
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -79,6 +79,62 @@ pub struct NuGetParseResult {
     /// Value of `<ManagePackageVersionsCentrally>` in this manifest (`None` if omitted or
     /// unparseable).
     pub(crate) manage_package_versions_centrally: Option<bool>,
+    /// `<Import>` elements, followed by [`crate::imports::follow_imports`] (#2496).
+    pub(crate) imports: Vec<ImportElement>,
+}
+
+/// One `<Import Project="...">` of an MSBuild file.
+#[derive(Debug, Clone)]
+pub(crate) struct ImportElement {
+    /// The `Project` value.
+    pub(crate) project: ImportPath,
+    /// Range of the element's tag name.
+    pub(crate) range: Range,
+    /// The import, or an enclosing element, may not apply.
+    pub(crate) conditional: bool,
+}
+
+/// An `<Import>` path: decoded, or raw when a reference in it cannot be decoded.
+#[derive(Debug, Clone)]
+pub(crate) enum ImportPath {
+    Decoded(String),
+    Undecodable(String),
+}
+
+/// Upper bound on the `<Import>` elements kept per file.
+const MAX_IMPORT_ELEMENTS: usize = 256;
+
+/// The MSBuild item types that name a NuGet package (#2464).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ItemKind {
+    PackageReference,
+    PackageVersion,
+    GlobalPackageReference,
+    PackageDownload,
+}
+
+impl ItemKind {
+    const ALL: [Self; 4] = [
+        Self::PackageReference,
+        Self::PackageVersion,
+        Self::GlobalPackageReference,
+        Self::PackageDownload,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PackageReference => "PackageReference",
+            Self::PackageVersion => "PackageVersion",
+            Self::GlobalPackageReference => "GlobalPackageReference",
+            Self::PackageDownload => "PackageDownload",
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| name_is(tag, kind.as_str()))
+    }
 }
 
 deps_core::impl_parse_result!(
@@ -93,7 +149,10 @@ deps_core::impl_parse_result!(
     }
 );
 
-/// Parses a `.csproj`/`.fsproj`/`.vbproj` MSBuild project file, extracting `PackageReference` entries.
+/// Parses an MSBuild file (`.csproj`/`.fsproj`/`.vbproj`, `.props`, `.targets`), extracting
+/// `PackageReference`, `PackageVersion`, `GlobalPackageReference` and `PackageDownload` items.
+///
+/// An `Include`/`Update` list (`A;B`) yields one dependency per name.
 ///
 /// Supports both the attribute form (`Version="1.0"`) and the child-element metadata form
 /// (`<Version>1.0</Version>`). Central package management entries (no `Version` attribute
@@ -104,17 +163,17 @@ deps_core::impl_parse_result!(
 ///
 /// Returns a [`DepsError::ParseError`] if `content` is not well-formed XML.
 pub fn parse_project_file(content: &str, doc_uri: &Url) -> Result<NuGetParseResult> {
-    parse_reference_elements(content, doc_uri, "PackageReference")
+    parse_reference_elements(content, doc_uri)
 }
 
-/// Parses a `Directory.Packages.props` central package management file, extracting
-/// `PackageVersion` entries.
+/// Parses a `Directory.Packages.props` central package management file, extracting the same
+/// item types as [`parse_project_file`].
 ///
 /// # Errors
 ///
 /// Same as [`parse_project_file`].
 pub fn parse_directory_packages_props(content: &str, doc_uri: &Url) -> Result<NuGetParseResult> {
-    let mut result = parse_reference_elements(content, doc_uri, "PackageVersion")?;
+    let mut result = parse_reference_elements(content, doc_uri)?;
     let management = if result.manage_package_versions_centrally == Some(false) {
         PackageManagement::Direct
     } else {
@@ -154,18 +213,20 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
 
         match event {
             Event::Empty(ref e) | Event::Start(ref e) if e.local_name().as_ref() == "package" => {
-                if let Some(dep) = parse_package_element(content, &line_table, e) {
-                    dependencies.extend(budget.admit(dep));
-                } else {
-                    let tag = e.local_name();
-                    invalid_budget.record_with(&mut invalid_declarations, || {
-                        nameless_element(
-                            content,
-                            &line_table,
-                            attribute_byte_range(content, tag.as_ref()),
-                            tag.as_ref(),
-                        )
-                    });
+                match parse_package_element(content, &line_table, e) {
+                    Ok(dep) => dependencies.extend(budget.admit(dep)),
+                    Err(reason) => {
+                        let tag = e.local_name();
+                        invalid_budget.record_with(&mut invalid_declarations, || {
+                            invalid_element(
+                                content,
+                                &line_table,
+                                attribute_byte_range(content, tag.as_ref()),
+                                tag.as_ref(),
+                                reason,
+                            )
+                        });
+                    }
                 }
             }
             Event::Eof => break,
@@ -182,6 +243,7 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
         dependency_truncation: budget.truncation(),
         invalid_declarations,
         manage_package_versions_centrally: None,
+        imports: Vec::new(),
     })
 }
 
@@ -205,7 +267,7 @@ fn parse_package_element(
     content: &str,
     line_table: &LineOffsetTable,
     e: &BytesStart<'_>,
-) -> Option<NuGetDependency> {
+) -> std::result::Result<NuGetDependency, deps_core::InvalidDeclarationReason> {
     let mut name = None;
     let mut name_span = (0usize, 0usize);
     let mut version = None;
@@ -215,17 +277,19 @@ fn parse_package_element(
         match attr.key.local_name().as_ref() {
             "id" => {
                 name_span = attribute_byte_range(content, &attr.value);
-                name = Some(decode_attr_value(&attr.value));
+                name = Some(decode_references(&attr.value));
             }
             "version" => {
                 version_span = attribute_byte_range(content, &attr.value);
-                version = Some(decode_attr_value(&attr.value));
+                version = decode_references(&attr.value);
             }
             _ => {}
         }
     }
 
-    let name = name?;
+    let name = name
+        .ok_or(deps_core::InvalidDeclarationReason::MissingCoordinate)?
+        .ok_or(deps_core::InvalidDeclarationReason::MalformedCoordinate)?;
     let name_range = span_to_range(content, line_table, name_span);
     // An empty `version=""` attribute must degrade to "no requirement" like an unresolved
     // MSBuild reference does — left unguarded, it gets wrapped into `"[]"`, which
@@ -243,7 +307,7 @@ fn parse_package_element(
         _ => (None, None),
     };
 
-    Some(NuGetDependency {
+    Ok(NuGetDependency {
         name: name.into(),
         name_range,
         version_requirement: version_requirement.map(Into::into),
@@ -257,10 +321,10 @@ fn parse_package_element(
 }
 
 /// Accumulator for a single `PackageReference`/`PackageVersion` entry being parsed.
-#[derive(Default)]
 struct DepAccum {
-    include: Option<(String, (usize, usize))>,
-    update: Option<(String, (usize, usize))>,
+    kind: ItemKind,
+    include: Option<NameAttr>,
+    update: Option<NameAttr>,
     /// The `Remove` attribute value (a `;`-separated list of package names).
     remove: Option<String>,
     /// True inside `<ItemDefinitionGroup>` or `<Target>`, suppressing `MissingCoordinate` when
@@ -268,10 +332,10 @@ struct DepAccum {
     in_metadata_scope: bool,
     /// The item, or any enclosing element, may not apply.
     has_condition: bool,
-    version: Option<(String, (usize, usize))>,
+    version: Option<VersionField>,
     /// The `<Version>` children; they take precedence over the `Version` attribute.
     version_children: VersionChildren,
-    version_override: Option<(String, (usize, usize))>,
+    version_override: Option<VersionField>,
     /// The `<VersionOverride>` children; unconditional overrides mask `Version` / `<Version>`.
     version_override_children: VersionChildren,
     /// The `<Version>` or `<VersionOverride>` child that is currently open.
@@ -281,6 +345,9 @@ struct DepAccum {
     /// Byte span of the element's tag name, anchoring a notice about a nameless element.
     element_span: (usize, usize),
 }
+
+/// A decoded `Include`/`Update` value; `None` when a reference in it cannot be decoded.
+type NameAttr = Option<(String, (usize, usize))>;
 
 /// Which version-carrying child element is currently open inside a `PackageReference`/`PackageVersion`.
 enum OpenChild {
@@ -362,10 +429,9 @@ enum VersionField {
 /// vulnerabilities); otherwise the last child decides. An empty or undecodable candidate
 /// stays one unresolved entry.
 fn combine_version(
-    attribute: Option<(String, (usize, usize))>,
+    attribute: Option<VersionField>,
     children: VersionChildren,
 ) -> Vec<VersionField> {
-    let attribute = attribute.map(|(value, span)| VersionField::Text(value, span));
     let child_field = |outcome: ChildOutcome| match outcome {
         ChildOutcome::Text(text) => {
             let span = text.span();
@@ -395,7 +461,10 @@ fn name_is(actual: &str, expected: &str) -> bool {
 /// Whether an element may keep its descendants from applying: it carries a `Condition`, or it
 /// is a `When`/`Otherwise` branch or a `Target`.
 fn is_conditional_scope(tag: &str, e: &BytesStart<'_>) -> bool {
-    matches!(tag, "When" | "Otherwise" | "Target") || has_condition(e)
+    ["When", "Otherwise", "Target"]
+        .iter()
+        .any(|scope| name_is(tag, scope))
+        || has_condition(e)
 }
 
 fn has_condition(e: &BytesStart<'_>) -> bool {
@@ -404,15 +473,30 @@ fn has_condition(e: &BytesStart<'_>) -> bool {
         .any(|attr| attr.key.local_name().as_ref() == "Condition")
 }
 
+#[derive(Clone, Copy)]
 enum ItemAction {
-    Include {
-        name: String,
-        name_span: (usize, usize),
-    },
-    Update {
-        name: String,
-        name_span: (usize, usize),
-    },
+    Include,
+    Update,
+}
+
+/// The entries of a `;`-separated MSBuild list, trimmed, each with its byte span.
+///
+/// A span narrows to its entry only when the source text is the value itself; otherwise every
+/// entry keeps the whole attribute's span.
+fn split_list(content: &str, value: &str, span: (usize, usize)) -> Vec<(String, (usize, usize))> {
+    let literal = content.get(span.0..span.1).filter(|raw| *raw == value);
+    literal
+        .unwrap_or(value)
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let entry_span = literal
+                .and_then(|_| content.substr_range(entry))
+                .map_or(span, |range| (range.start, range.end));
+            (entry.to_owned(), entry_span)
+        })
+        .collect()
 }
 
 /// Indices of the still-effective items of one package name.
@@ -443,10 +527,10 @@ impl ActiveItems {
 struct Collected<'a> {
     content: &'a str,
     line_table: &'a LineOffsetTable,
-    tag_name: &'a str,
     dependencies: Vec<NuGetDependency>,
-    /// Indices in `self.dependencies` of still-effective items per case-folded NuGet package name.
-    active_by_name: std::collections::HashMap<String, ActiveItems>,
+    /// Indices in `self.dependencies` of still-effective items per item type and case-folded
+    /// NuGet package name.
+    active_by_name: std::collections::HashMap<(ItemKind, String), ActiveItems>,
     /// Indices in `self.dependencies` dropped by an unconditional `Remove`.
     removed: std::collections::HashSet<usize>,
     invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
@@ -457,40 +541,68 @@ struct Collected<'a> {
 
 impl Collected<'_> {
     fn push(&mut self, accum: DepAccum) {
-        if let Some(names) = accum.remove {
+        if let Some(names) = &accum.remove {
             if !accum.has_condition {
                 for name in names.split(';').map(str::trim) {
-                    if let Some(active) = self.active_by_name.remove(&name.to_lowercase()) {
+                    let key = (accum.kind, name.to_lowercase());
+                    if let Some(active) = self.active_by_name.remove(&key) {
                         self.removed.extend(active.indices);
                     }
                 }
             }
             return;
         }
-        let action = match (accum.include, accum.update) {
-            (Some((name, name_span)), _) => ItemAction::Include { name, name_span },
-            (None, Some((name, name_span))) => ItemAction::Update { name, name_span },
+        let (action, attr) = match (&accum.include, &accum.update) {
+            (Some(attr), _) => (ItemAction::Include, attr),
+            (None, Some(attr)) => (ItemAction::Update, attr),
             (None, None) => {
                 if !accum.in_metadata_scope {
-                    self.invalid_budget
-                        .record_with(&mut self.invalid_declarations, || {
-                            nameless_element(
-                                self.content,
-                                self.line_table,
-                                accum.element_span,
-                                self.tag_name,
-                            )
-                        });
+                    self.reject(
+                        &accum,
+                        deps_core::InvalidDeclarationReason::MissingCoordinate,
+                    );
                 }
                 return;
             }
         };
+        let Some((value, span)) = attr else {
+            self.reject(
+                &accum,
+                deps_core::InvalidDeclarationReason::MalformedCoordinate,
+            );
+            return;
+        };
+        let names = split_list(self.content, value, *span);
+        if names.is_empty() {
+            self.reject(
+                &accum,
+                deps_core::InvalidDeclarationReason::MissingCoordinate,
+            );
+            return;
+        }
+        self.apply(action, names, accum);
+    }
 
+    fn reject(&mut self, accum: &DepAccum, reason: deps_core::InvalidDeclarationReason) {
+        self.invalid_budget
+            .record_with(&mut self.invalid_declarations, || {
+                invalid_element(
+                    self.content,
+                    self.line_table,
+                    accum.element_span,
+                    accum.kind.as_str(),
+                    reason,
+                )
+            });
+    }
+
+    fn apply(&mut self, action: ItemAction, names: Vec<(String, (usize, usize))>, accum: DepAccum) {
+        let kind = accum.kind;
         let no_version_or_override = accum.version.is_none()
             && accum.version_children.is_empty()
             && accum.version_override.is_none()
             && accum.version_override_children.is_empty();
-        if matches!(action, ItemAction::Update { .. }) && no_version_or_override {
+        if matches!(action, ItemAction::Update) && no_version_or_override {
             return;
         }
 
@@ -522,67 +634,76 @@ impl Collected<'_> {
                 false,
             )
         };
+        let fields = match kind {
+            ItemKind::PackageDownload => split_download_versions(self.content, fields),
+            ItemKind::PackageReference
+            | ItemKind::PackageVersion
+            | ItemKind::GlobalPackageReference => fields,
+        };
 
-        match action {
-            ItemAction::Include { name, name_span } => {
-                let key = name.to_lowercase();
-                let deps = finalize_dep(
-                    self.content,
-                    self.line_table,
-                    &name,
-                    name_span,
-                    fields,
-                    force_multiple_constraints,
-                );
-                let active = self.active_by_name.entry(key).or_default();
-                for dep in deps {
-                    if let Some(dep) = self.budget.admit(dep) {
-                        active.indices.push(self.dependencies.len());
-                        self.dependencies.push(dep);
+        let shared_version = names.len() > 1;
+        for (name, name_span) in names {
+            let mut deps = finalize_dep(
+                self.content,
+                self.line_table,
+                &name,
+                name_span,
+                &fields,
+                force_multiple_constraints,
+            );
+            if shared_version {
+                // One edit would move every listed package, and findings are told apart by range.
+                for dep in &mut deps {
+                    dep.version_range = None;
+                    dep.indirect_version = None;
+                }
+            }
+            let key = (kind, name.to_lowercase());
+            match action {
+                ItemAction::Include => self.admit(key, deps),
+                ItemAction::Update => self.update(key, deps, is_unconditional_update),
+            }
+        }
+    }
+
+    fn admit(&mut self, key: (ItemKind, String), deps: Vec<NuGetDependency>) {
+        let active = self.active_by_name.entry(key).or_default();
+        for dep in deps {
+            if let Some(dep) = self.budget.admit(dep) {
+                active.indices.push(self.dependencies.len());
+                self.dependencies.push(dep);
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        key: (ItemKind, String),
+        mut deps: Vec<NuGetDependency>,
+        is_unconditional: bool,
+    ) {
+        if is_unconditional {
+            if let Some(prior) = self.active_by_name.remove(&key) {
+                for idx in prior.indices {
+                    if let Some(dep) = self.dependencies.get_mut(idx) {
+                        dep.rewrite_restriction =
+                            Some(deps_core::RewriteRestriction::VersionSelector);
                     }
                 }
             }
-            ItemAction::Update { name, name_span } => {
-                let key = name.to_lowercase();
-                let mut deps = finalize_dep(
-                    self.content,
-                    self.line_table,
-                    &name,
-                    name_span,
-                    fields,
-                    force_multiple_constraints,
-                );
-                if is_unconditional_update {
-                    if let Some(prior) = self.active_by_name.remove(&key) {
-                        for idx in prior.indices {
-                            if let Some(dep) = self.dependencies.get_mut(idx) {
-                                dep.rewrite_restriction =
-                                    Some(deps_core::RewriteRestriction::VersionSelector);
-                            }
-                        }
-                    }
-                    let active = self.active_by_name.entry(key).or_default();
-                    for dep in deps {
-                        if let Some(dep) = self.budget.admit(dep) {
-                            active.indices.push(self.dependencies.len());
-                            self.dependencies.push(dep);
-                        }
-                    }
-                } else {
-                    let active = self.active_by_name.entry(key).or_default();
-                    active.mark_pending(&mut self.dependencies);
-                    for dep in &mut deps {
-                        dep.rewrite_restriction =
-                            Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
-                    }
-                    for dep in deps {
-                        if let Some(dep) = self.budget.admit(dep) {
-                            active.indices.push(self.dependencies.len());
-                            self.dependencies.push(dep);
-                        }
-                    }
-                    active.marked_upto = active.indices.len();
-                }
+            self.admit(key, deps);
+        } else {
+            self.active_by_name
+                .entry(key.clone())
+                .or_default()
+                .mark_pending(&mut self.dependencies);
+            for dep in &mut deps {
+                dep.rewrite_restriction =
+                    Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
+            }
+            self.admit(key.clone(), deps);
+            if let Some(active) = self.active_by_name.get_mut(&key) {
+                active.marked_upto = active.indices.len();
             }
         }
     }
@@ -616,23 +737,28 @@ struct CpmPropertyTracker {
 }
 
 impl CpmPropertyTracker {
+    /// The item type `tag` declares; inside a `<PropertyGroup>` it only names a property.
+    fn item_kind(&self, tag: &str) -> Option<ItemKind> {
+        ItemKind::from_tag(tag).filter(|_| self.property_group_depth == 0)
+    }
+
     fn on_empty(&mut self, tag: &str) {
-        if self.property_group_depth > 0 && tag == "ManagePackageVersionsCentrally" {
+        if self.property_group_depth > 0 && name_is(tag, "ManagePackageVersionsCentrally") {
             self.value = None;
         }
     }
 
     fn on_start(&mut self, tag: &str) {
-        if tag == "PropertyGroup" {
+        if name_is(tag, "PropertyGroup") {
             self.property_group_depth += 1;
-        } else if self.property_group_depth > 0 && tag == "ManagePackageVersionsCentrally" {
+        } else if self.property_group_depth > 0 && name_is(tag, "ManagePackageVersionsCentrally") {
             self.open = Some(ElementText::open());
         }
     }
 
     fn on_text(&mut self, content: &str, raw: &str) {
         if let Some(open) = self.open.as_mut() {
-            open.push_fragment(content, raw, &decode_text(raw));
+            open.push_fragment(content, raw, raw);
         }
     }
 
@@ -649,9 +775,9 @@ impl CpmPropertyTracker {
     }
 
     fn on_end(&mut self, tag: &str) {
-        if tag == "PropertyGroup" {
+        if name_is(tag, "PropertyGroup") {
             self.property_group_depth = self.property_group_depth.saturating_sub(1);
-        } else if tag == "ManagePackageVersionsCentrally"
+        } else if name_is(tag, "ManagePackageVersionsCentrally")
             && let Some(open) = self.open.take()
         {
             self.value = match open.close() {
@@ -690,11 +816,7 @@ pub(crate) fn parse_manage_package_versions_centrally(content: &str) -> Option<b
     tracker.value
 }
 
-fn parse_reference_elements(
-    content: &str,
-    doc_uri: &Url,
-    tag_name: &str,
-) -> Result<NuGetParseResult> {
+fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseResult> {
     let line_table = LineOffsetTable::new(content);
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
@@ -707,7 +829,6 @@ fn parse_reference_elements(
     let mut collected = Collected {
         content,
         line_table: &line_table,
-        tag_name,
         dependencies: Vec::new(),
         active_by_name: std::collections::HashMap::new(),
         removed: std::collections::HashSet::new(),
@@ -718,6 +839,8 @@ fn parse_reference_elements(
         ),
     };
 
+    let mut imports = Vec::new();
+
     loop {
         let text_pos = reader.buffer_position();
         let event = reader
@@ -727,8 +850,8 @@ fn parse_reference_elements(
         match event {
             Event::Empty(ref e) => {
                 let local = e.local_name();
-                if name_is(local.as_ref(), tag_name) {
-                    let mut accum = accum_from_attrs(content, e);
+                if let Some(kind) = cpm_tracker.item_kind(local.as_ref()) {
+                    let mut accum = accum_from_attrs(content, e, kind);
                     accum.in_metadata_scope |= metadata_depth > 0;
                     accum.has_condition |= conditional_ancestors > 0;
                     collected.push(accum);
@@ -745,6 +868,8 @@ fn parse_reference_elements(
                         }
                     }
                 } else {
+                    let conditional = conditional_ancestors > 0;
+                    record_import(&mut imports, content, &line_table, e, conditional);
                     cpm_tracker.on_empty(local.as_ref());
                 }
             }
@@ -753,8 +878,8 @@ fn parse_reference_elements(
                 if is_metadata_scope(local.as_ref()) {
                     metadata_depth += 1;
                 }
-                if name_is(local.as_ref(), tag_name) {
-                    let mut accum = accum_from_attrs(content, e);
+                if let Some(kind) = cpm_tracker.item_kind(local.as_ref()) {
+                    let mut accum = accum_from_attrs(content, e, kind);
                     accum.in_metadata_scope |= metadata_depth > 0;
                     accum.has_condition |= conditional_ancestors > 0;
                     current = Some(accum);
@@ -769,6 +894,8 @@ fn parse_reference_elements(
                     }
                     accum.child_depth += 1;
                 } else {
+                    let conditional = conditional_ancestors > 0;
+                    record_import(&mut imports, content, &line_table, e, conditional);
                     cpm_tracker.on_start(local.as_ref());
                 }
                 let conditional = is_conditional_scope(local.as_ref(), e);
@@ -778,7 +905,7 @@ fn parse_reference_elements(
             Event::Text(ref e) => {
                 let raw = e.trim();
                 if let Some(open) = open_version_child(&mut current) {
-                    open.text.push_fragment(content, raw, &decode_text(raw));
+                    open.text.push_fragment(content, raw, raw);
                 } else {
                     cpm_tracker.on_text(content, raw);
                 }
@@ -813,7 +940,7 @@ fn parse_reference_elements(
                         if accum.child_depth == 0 {
                             close_metadata_child(accum, local.as_ref());
                         }
-                    } else if name_is(local.as_ref(), tag_name)
+                    } else if ItemKind::from_tag(local.as_ref()) == Some(accum.kind)
                         && let Some(accum) = current.take()
                     {
                         collected.push(accum);
@@ -837,7 +964,43 @@ fn parse_reference_elements(
         dependency_truncation: collected.budget.truncation(),
         invalid_declarations: collected.invalid_declarations,
         manage_package_versions_centrally: cpm_tracker.value,
+        imports,
     })
+}
+
+/// Records `e` when it imports a project file; an `Sdk` import names no workspace file.
+fn record_import(
+    imports: &mut Vec<ImportElement>,
+    content: &str,
+    line_table: &LineOffsetTable,
+    e: &BytesStart<'_>,
+    in_conditional_scope: bool,
+) {
+    let tag = e.local_name();
+    if !name_is(tag.as_ref(), "Import") || imports.len() >= MAX_IMPORT_ELEMENTS {
+        return;
+    }
+    let mut project = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.local_name().as_ref() {
+            "Project" => {
+                project = Some(decode_references(&attr.value).map_or_else(
+                    || ImportPath::Undecodable(attr.value.to_string()),
+                    ImportPath::Decoded,
+                ));
+            }
+            "Sdk" => return,
+            _ => {}
+        }
+    }
+    if let Some(project) = project {
+        let span = attribute_byte_range(content, tag.as_ref());
+        imports.push(ImportElement {
+            project,
+            range: span_to_range(content, line_table, span),
+            conditional: in_conditional_scope || has_condition(e),
+        });
+    }
 }
 
 fn close_metadata_child(accum: &mut DepAccum, tag: &str) {
@@ -859,62 +1022,77 @@ fn open_version_child(current: &mut Option<DepAccum>) -> Option<&mut OpenVersion
     Some(current.as_mut()?.open_child.as_mut()?.text_mut())
 }
 
-fn accum_from_attrs(content: &str, e: &BytesStart<'_>) -> DepAccum {
+fn accum_from_attrs(content: &str, e: &BytesStart<'_>, kind: ItemKind) -> DepAccum {
     let mut accum = DepAccum {
+        kind,
+        include: None,
+        update: None,
+        remove: None,
+        in_metadata_scope: false,
+        has_condition: false,
+        version: None,
+        version_children: VersionChildren::default(),
+        version_override: None,
+        version_override_children: VersionChildren::default(),
+        open_child: None,
+        child_depth: 0,
         element_span: attribute_byte_range(content, e.local_name().as_ref()),
-        ..DepAccum::default()
     };
     for attr in e.attributes().flatten() {
+        let span = || attribute_byte_range(content, &attr.value);
+        let name = || decode_references(&attr.value).map(|value| (value, span()));
+        let version = || {
+            decode_references(&attr.value).map_or(VersionField::Unresolved, |value| {
+                VersionField::Text(value, span())
+            })
+        };
         match attr.key.local_name().as_ref() {
-            "Include" => {
-                accum.include = Some((
-                    decode_attr_value(&attr.value),
-                    attribute_byte_range(content, &attr.value),
-                ));
-            }
-            "Update" => {
-                accum.update = Some((
-                    decode_attr_value(&attr.value),
-                    attribute_byte_range(content, &attr.value),
-                ));
-            }
-            "Remove" => accum.remove = Some(decode_attr_value(&attr.value)),
+            "Include" => accum.include = Some(name()),
+            "Update" => accum.update = Some(name()),
+            "Remove" => accum.remove = decode_references(&attr.value),
             "Condition" => accum.has_condition = true,
-            key if name_is(key, "Version") => {
-                accum.version = Some((
-                    decode_attr_value(&attr.value),
-                    attribute_byte_range(content, &attr.value),
-                ));
-            }
-            key if name_is(key, "VersionOverride") => {
-                accum.version_override = Some((
-                    decode_attr_value(&attr.value),
-                    attribute_byte_range(content, &attr.value),
-                ));
-            }
+            key if name_is(key, "Version") => accum.version = Some(version()),
+            key if name_is(key, "VersionOverride") => accum.version_override = Some(version()),
             _ => {}
         }
     }
     accum
 }
 
+/// `PackageDownload` takes a `;`-separated list of exact versions.
+fn split_download_versions(content: &str, fields: Vec<VersionField>) -> Vec<VersionField> {
+    fields
+        .into_iter()
+        .flat_map(|field| match field {
+            VersionField::Text(value, span) if !is_msbuild_reference(&value) => {
+                split_list(content, &value, span)
+                    .into_iter()
+                    .map(|(value, span)| VersionField::Text(value, span))
+                    .collect()
+            }
+            other => vec![other],
+        })
+        .collect()
+}
+
 /// Containers whose item elements need no `Include`: they set metadata on items declared
 /// elsewhere.
 fn is_metadata_scope(tag: &str) -> bool {
-    matches!(tag, "ItemDefinitionGroup" | "Target")
+    name_is(tag, "ItemDefinitionGroup") || name_is(tag, "Target")
 }
 
-/// A notice for a package element that names no package.
-fn nameless_element(
+/// A notice for a package element that names no readable package.
+fn invalid_element(
     content: &str,
     line_table: &LineOffsetTable,
     element_span: (usize, usize),
     tag_name: &str,
+    reason: deps_core::InvalidDeclarationReason,
 ) -> deps_core::InvalidDeclarationOccurrence {
     deps_core::InvalidDeclarationOccurrence {
         range: span_to_range(content, line_table, element_span),
         key: tag_name.to_owned(),
-        reason: deps_core::InvalidDeclarationReason::MissingCoordinate,
+        reason,
     }
 }
 
@@ -925,12 +1103,12 @@ fn finalize_dep(
     line_table: &LineOffsetTable,
     name: &str,
     name_span: (usize, usize),
-    fields: Vec<VersionField>,
+    fields: &[VersionField],
     force_multiple_constraints: bool,
 ) -> Vec<NuGetDependency> {
     let name_range = span_to_range(content, line_table, name_span);
     let resolved: Vec<VersionCandidate> = fields
-        .into_iter()
+        .iter()
         .map(|field| resolve_version_field(content, line_table, field))
         .collect();
     let any_unresolved = resolved.iter().any(|(version, ..)| version.is_none());
@@ -970,16 +1148,29 @@ fn finalize_dep(
 fn resolve_version_field(
     content: &str,
     line_table: &LineOffsetTable,
-    version: VersionField,
+    version: &VersionField,
 ) -> VersionCandidate {
     match version {
-        VersionField::Text(ref v, span) if !v.trim().is_empty() && !is_msbuild_reference(v) => (
-            Some(v.trim().to_string()),
-            Some(span_to_range(content, line_table, span)),
-            indirect_version_at(content, span, v.trim()),
-        ),
+        VersionField::Text(v, span) if !v.trim().is_empty() && !is_msbuild_reference(v) => {
+            let span = trimmed_span(content, *span, v.trim());
+            (
+                Some(v.trim().to_string()),
+                Some(span_to_range(content, line_table, span)),
+                indirect_version_at(content, span, v.trim()),
+            )
+        }
         _ => (None, None, None),
     }
+}
+
+/// Narrows `span` to `value` when only whitespace surrounds it in the source.
+fn trimmed_span(content: &str, span: (usize, usize), value: &str) -> (usize, usize) {
+    content
+        .get(span.0..span.1)
+        .map(str::trim)
+        .filter(|raw| *raw == value)
+        .and_then(|raw| content.substr_range(raw))
+        .map_or(span, |range| (range.start, range.end))
 }
 
 /// A version field's resolved requirement text, its range and how it is spelled.
@@ -1015,18 +1206,6 @@ fn attribute_byte_range(content: &str, raw: &str) -> (usize, usize) {
 /// Adapts a `(start, end)` byte-offset pair to [`deps_core::lsp_helpers::byte_span_to_range`].
 fn span_to_range(content: &str, line_table: &LineOffsetTable, span: (usize, usize)) -> Range {
     deps_core::lsp_helpers::byte_span_to_range(content, line_table, span.0, span.1)
-}
-
-fn decode_attr_value(raw: &str) -> String {
-    quick_xml::escape::unescape(raw)
-        .map(|c| c.into_owned())
-        .unwrap_or_else(|_| raw.to_string())
-}
-
-fn decode_text(raw: &str) -> String {
-    quick_xml::escape::unescape(raw)
-        .map(|c| c.into_owned())
-        .unwrap_or_else(|_| raw.to_owned())
 }
 
 #[cfg(test)]
@@ -2252,5 +2431,120 @@ mod tests {
     #[test]
     fn test_remove_in_unconditional_choose_free_group_still_drops_include() {
         assert!(remove_in("", "").is_empty());
+    }
+
+    fn entry(name: &str, version: &str) -> (String, Option<String>) {
+        (name.to_owned(), Some(version.to_owned()))
+    }
+
+    #[test]
+    fn test_include_list_is_split_and_trimmed() {
+        let xml = r#"<Project><PackageReference Include=" Serilog ; Newtonsoft.Json;" Version=" 12.0.1 " /></Project>"#;
+        let result = parse_project_file(xml, &test_uri()).unwrap();
+        assert_eq!(
+            parse_names(xml),
+            [
+                entry("Serilog", "12.0.1"),
+                entry("Newtonsoft.Json", "12.0.1")
+            ]
+        );
+        assert!(result.invalid_declarations.is_empty());
+        let text =
+            |range: Range| xml.get(range.start.character as usize..range.end.character as usize);
+        for dep in &result.dependencies {
+            assert_eq!(text(dep.name_range), Some(dep.name.as_str()));
+            assert_eq!(dep.version_range, None);
+        }
+
+        let single = r#"<Project><PackageReference Include=" A " Version=" 12.0.1 " /></Project>"#;
+        let dep = &parse_project_file(single, &test_uri())
+            .unwrap()
+            .dependencies[0];
+        let range = dep.version_range.unwrap();
+        assert_eq!(
+            single.get(range.start.character as usize..range.end.character as usize),
+            Some("12.0.1")
+        );
+    }
+
+    #[test]
+    fn test_global_package_reference_and_package_download_are_parsed() {
+        let xml = r#"<Project><ItemGroup>
+<PackageVersion Include="Newtonsoft.Json" Version="12.0.1" />
+<GlobalPackageReference Include="log4net" Version="2.0.0" />
+<packagedownload Include="NLog" Version="[4.0.0];[5.0.0]" />
+</ItemGroup></Project>"#;
+        assert_eq!(
+            parse_names(xml),
+            [
+                entry("Newtonsoft.Json", "12.0.1"),
+                entry("log4net", "2.0.0"),
+                entry("NLog", "[4.0.0]"),
+                entry("NLog", "[5.0.0]"),
+            ]
+        );
+        let central = parse_directory_packages_props(xml, &test_uri()).unwrap();
+        assert_eq!(central.dependencies.len(), 4);
+    }
+
+    #[test]
+    fn test_property_named_like_an_item_is_not_an_item() {
+        let xml = r#"<Project><propertygroup>
+<PackageVersion>1.0.0</PackageVersion>
+<PackageDownload />
+</propertygroup><ItemGroup><PackageReference Include="A" Version="1.0" /></ItemGroup></Project>"#;
+        let result = parse_project_file(xml, &test_uri()).unwrap();
+        assert_eq!(parse_names(xml), [entry("A", "1.0")]);
+        assert!(result.invalid_declarations.is_empty());
+    }
+
+    #[test]
+    fn test_remove_only_drops_its_own_item_type() {
+        let xml = r#"<Project><PackageVersion Include="A" Version="1.0" /><PackageReference Include="A" /><PackageReference Remove="A" /></Project>"#;
+        assert_eq!(parse_names(xml), [entry("A", "1.0")]);
+    }
+
+    #[test]
+    fn test_msbuild_property_and_scope_names_are_case_insensitive() {
+        let xml = "<Project><propertygroup><managepackageversionscentrally>false</managepackageversionscentrally></propertygroup></Project>";
+        assert_eq!(parse_manage_package_versions_centrally(xml), Some(false));
+
+        for (open, close) in [
+            ("<target Name=\"T\">", "</target>"),
+            ("<choose><otherwise>", "</otherwise></choose>"),
+        ] {
+            assert_eq!(
+                remove_in(open, close),
+                [entry("Newtonsoft.Json", "12.0.1")],
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_undecodable_attribute_values_fail_closed() {
+        for attribute in ["Version", "VersionOverride"] {
+            let xml = format!(
+                r#"<Project><PackageReference Include="A" {attribute}="13.&nope;0" /></Project>"#
+            );
+            let result = parse_project_file(&xml, &test_uri()).unwrap();
+            let dep = &result.dependencies[0];
+            assert_eq!(dep.version_requirement, None, "{attribute}");
+            assert_eq!(dep.version_range, None, "{attribute}");
+        }
+
+        let config = r#"<packages><package id="A" version="1.&nope;0" /><package id="B&nope;" version="1.0" /></packages>"#;
+        let project = r#"<Project><PackageReference Include="B&nope;" Version="1.0" /></Project>"#;
+        let from_config = parse_packages_config(config, &test_uri()).unwrap();
+        assert_eq!(from_config.dependencies.len(), 1);
+        assert_eq!(from_config.dependencies[0].version_requirement, None);
+        let from_project = parse_project_file(project, &test_uri()).unwrap();
+        assert!(from_project.dependencies.is_empty());
+        for result in [from_config, from_project] {
+            assert_eq!(
+                result.invalid_declarations[0].reason,
+                deps_core::InvalidDeclarationReason::MalformedCoordinate
+            );
+        }
     }
 }

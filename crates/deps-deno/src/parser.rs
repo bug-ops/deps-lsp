@@ -11,13 +11,13 @@
 //! overlap between the two designs; the value-oriented parsing below (specifier scheme
 //! detection, escape guards) is Deno-specific and has no equivalent there.
 
-use crate::specifier::parse_specifier;
+use crate::specifier::{Scheme, parse_specifier};
 use crate::types::{DenoDependency, DenoDependencySection};
 use deps_core::json_ast::find_last_prop;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::{PackageName, Result, VersionReq};
-use jsonc_parser::ast::{Object, StringLit, Value};
+use jsonc_parser::ast::{Object, ObjectProp, StringLit, Value};
 use jsonc_parser::common::Ranged;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -110,7 +110,7 @@ impl DenoParseContext {
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct DenoParseResult {
-    /// All dependencies found in the `imports` map.
+    /// All dependencies found in the `imports` and `scopes` maps.
     pub dependencies: Vec<DenoDependency>,
     /// Document URI.
     pub uri: Url,
@@ -142,8 +142,8 @@ deps_core::impl_parse_result!(
     }
 );
 
-/// Parses a `deno.json`/`deno.jsonc` file and extracts all `imports` entries with
-/// positions.
+/// Parses a `deno.json`/`deno.jsonc` file and extracts all `imports` and `scopes` entries
+/// with positions.
 ///
 /// # Errors
 ///
@@ -217,30 +217,34 @@ pub fn parse_deno_json_with_context(
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
     if let Some(Value::Object(root)) = root {
-        for section in ["imports", "scopes"] {
-            let Some(prop) = find_last_prop(&root, section) else {
-                continue;
-            };
-            match &prop.value {
-                Value::Object(imports) if section == "imports" => collect_imports(
-                    imports,
-                    content,
-                    &line_table,
-                    &mut dependencies,
-                    &mut invalid_declarations,
-                    &mut budget,
-                ),
-                Value::Object(_) | Value::NullKeyword(_) => {}
-                Value::StringLit(_)
-                | Value::NumberLit(_)
-                | Value::BooleanLit(_)
-                | Value::Array(_) => {
-                    let name = prop.name.range();
-                    invalid_declarations.push(deps_core::InvalidDeclarationOccurrence {
-                        range: byte_span_to_range(content, &line_table, name.start, name.end),
-                        key: section.to_owned(),
-                        reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
-                    });
+        let mut collector = Collector {
+            content,
+            line_table: &line_table,
+            dependencies: &mut dependencies,
+            invalid: &mut invalid_declarations,
+            invalid_budget: deps_core::InvalidDeclarationBudget::new(
+                deps_core::MAX_DEPENDENCIES_PER_DOCUMENT,
+            ),
+            budget: &mut budget,
+        };
+        if let Some(prop) = find_last_prop(&root, "imports")
+            && let Some(imports) = collector.object(prop)
+        {
+            collector.collect(imports, DenoDependencySection::Imports);
+        }
+        if let Some(prop) = find_last_prop(&root, "scopes")
+            && let Some(scopes) = collector.object(prop)
+        {
+            let mut seen_scopes = HashSet::new();
+            let unique: Vec<_> = scopes
+                .properties
+                .iter()
+                .rev()
+                .filter(|scope| seen_scopes.insert(scope.name.as_str().to_string()))
+                .collect();
+            for scope in unique.into_iter().rev() {
+                if let Some(imports) = collector.object(scope) {
+                    collector.collect(imports, DenoDependencySection::Scopes);
                 }
             }
         }
@@ -317,63 +321,106 @@ fn classify_npm_imports(
     npm_config.resolved_registries()
 }
 
-/// Builds a [`DenoDependency`] for every entry in the `imports` object, applying
-/// last-alias-wins deduplication (S6) so a manifest with two entries for the same import
-/// alias produces exactly one dependency — positioned at the *last* occurrence, matching
-/// where its value actually lives once JSON parsing collapses the duplicate.
-fn collect_imports(
-    imports: &Object,
-    content: &str,
-    line_table: &LineOffsetTable,
-    out: &mut Vec<DenoDependency>,
-    invalid: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
-    budget: &mut deps_core::DependencyBudget,
-) {
-    let mut seen_aliases = HashSet::new();
-    let mut collected = Vec::new();
-    let mut invalid_budget =
-        deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+/// The shared state of one document's `imports` and `scopes` walk.
+struct Collector<'a> {
+    content: &'a str,
+    line_table: &'a LineOffsetTable,
+    dependencies: &'a mut Vec<DenoDependency>,
+    invalid: &'a mut Vec<deps_core::InvalidDeclarationOccurrence>,
+    invalid_budget: deps_core::InvalidDeclarationBudget,
+    budget: &'a mut deps_core::DependencyBudget,
+}
 
-    // Walk in reverse (last occurrence first) so the first alias we see for a given key
-    // is the one that wins; earlier (source-order) duplicates are then skipped.
-    for prop in imports.properties.iter().rev() {
-        let alias = prop.name.as_str();
-        if !seen_aliases.insert(alias.to_string()) {
-            continue;
-        }
-        let reason = match &prop.value {
-            // A `null` import deliberately blocks resolution, so it is not a declaration.
-            Value::NullKeyword(_) => continue,
-            Value::StringLit(value_lit) => {
-                if budget.reject_if_exhausted() {
-                    continue;
-                }
-                if let Some(dep) = build_dependency(value_lit, content, line_table) {
-                    collected.extend(budget.admit(dep));
-                    continue;
-                }
-                // A URL, a path, a bare alias, or a directory mapping (`npm:/preact@10/`) is
-                // not a malformed registry dependency; a bare `npm:/` names no package.
-                if crate::specifier::split_scheme(&value_lit.value).is_none_or(|(_, rest)| {
-                    rest.strip_prefix('/').is_some_and(|path| !path.is_empty())
-                }) {
-                    continue;
-                }
-                deps_core::InvalidDeclarationReason::MalformedCoordinate
+impl Collector<'_> {
+    /// The map `prop` holds; a non-`null` non-object is recorded as invalid (#2204).
+    fn object<'p, 'v>(&mut self, prop: &'p ObjectProp<'v>) -> Option<&'p Object<'v>> {
+        match &prop.value {
+            Value::Object(object) => Some(object),
+            Value::NullKeyword(_) => None,
+            Value::StringLit(_) | Value::NumberLit(_) | Value::BooleanLit(_) | Value::Array(_) => {
+                let name = prop.name.range();
+                let range = byte_span_to_range(self.content, self.line_table, name.start, name.end);
+                self.invalid_budget.record_with(self.invalid, || {
+                    deps_core::InvalidDeclarationOccurrence {
+                        range,
+                        key: prop.name.as_str().to_owned(),
+                        reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+                    }
+                });
+                None
             }
-            _ => deps_core::InvalidDeclarationReason::UnsupportedValue,
-        };
-        invalid_budget.record_with(invalid, || deps_core::InvalidDeclarationOccurrence {
-            range: byte_span_to_range(content, line_table, prop.range.start, prop.range.end),
-            key: alias.to_string(),
-            reason,
-        });
+        }
     }
 
-    // Restore source order for the surviving (deduplicated) entries.
-    collected.reverse();
-    out.extend(collected);
-    invalid.reverse();
+    /// Builds a [`DenoDependency`] for every entry of one specifier map, applying
+    /// last-alias-wins deduplication (S6) so a map with two entries for the same alias
+    /// produces exactly one dependency, positioned at the *last* occurrence.
+    fn collect(&mut self, imports: &Object<'_>, section: DenoDependencySection) {
+        let (content, line_table) = (self.content, self.line_table);
+        let mut seen_aliases = HashSet::new();
+        let mut collected = Vec::new();
+        let first_invalid = self.invalid.len();
+
+        // Walk in reverse (last occurrence first) so the first alias we see for a given key
+        // is the one that wins; earlier (source-order) duplicates are then skipped.
+        for prop in imports.properties.iter().rev() {
+            let alias = prop.name.as_str();
+            if !seen_aliases.insert(alias.to_string()) {
+                continue;
+            }
+            let reason = match &prop.value {
+                // A `null` import deliberately blocks resolution, so it is not a declaration.
+                Value::NullKeyword(_) => continue,
+                Value::StringLit(value_lit) => {
+                    if self.budget.reject_if_exhausted() {
+                        continue;
+                    }
+                    if let Some(dep) = build_dependency(value_lit, content, line_table, section) {
+                        collected.extend(self.budget.admit(dep));
+                        continue;
+                    }
+                    // A URL, a path or a bare alias is not a malformed registry dependency; a
+                    // bare `npm:/` names no package.
+                    if crate::specifier::split_scheme(&value_lit.value).is_none_or(|(_, rest)| {
+                        rest.strip_prefix('/').is_some_and(|path| !path.is_empty())
+                    }) {
+                        continue;
+                    }
+                    deps_core::InvalidDeclarationReason::MalformedCoordinate
+                }
+                _ => deps_core::InvalidDeclarationReason::UnsupportedValue,
+            };
+            self.invalid_budget.record_with(self.invalid, || {
+                deps_core::InvalidDeclarationOccurrence {
+                    range: byte_span_to_range(
+                        content,
+                        line_table,
+                        prop.range.start,
+                        prop.range.end,
+                    ),
+                    key: alias.to_string(),
+                    reason,
+                }
+            });
+        }
+
+        // Restore source order for the surviving (deduplicated) entries.
+        collected.reverse();
+        self.dependencies.extend(collected);
+        if let Some(added) = self.invalid.get_mut(first_invalid..) {
+            added.reverse();
+        }
+    }
+}
+
+/// An `npm:` dist-tag floats with the registry, so it is checked for existence only (#2461),
+/// as in `package.json`. JSR has no dist-tags.
+fn requirement(scheme: Scheme, written: String) -> VersionReq {
+    if scheme == Scheme::Npm && deps_npm::parser::is_dist_tag(&written) {
+        VersionReq::new("*")
+    } else {
+        VersionReq::new(written)
+    }
 }
 
 /// Builds a [`DenoDependency`] from one `imports` value's string literal, or `None` if the
@@ -386,6 +433,7 @@ fn build_dependency(
     value_lit: &StringLit,
     content: &str,
     line_table: &LineOffsetTable,
+    section: DenoDependencySection,
 ) -> Option<DenoDependency> {
     let raw_value = value_lit.value.as_ref();
 
@@ -407,9 +455,11 @@ fn build_dependency(
         return Some(DenoDependency {
             name: PackageName::new(parsed.name),
             name_range: byte_span_to_range(content, line_table, inner_start, inner_end),
-            version_req: parsed.version_req.map(VersionReq::new),
+            version_req: parsed
+                .version_req
+                .map(|written| requirement(parsed.scheme, written)),
             version_range: None,
-            section: DenoDependencySection::Imports,
+            section,
             source: deps_core::parser::DependencySource::Registry,
             registry_entry: None,
         });
@@ -437,9 +487,11 @@ fn build_dependency(
         return Some(DenoDependency {
             name: PackageName::new(parsed.name),
             name_range,
-            version_req: parsed.version_req.map(VersionReq::new),
+            version_req: parsed
+                .version_req
+                .map(|written| requirement(parsed.scheme, written)),
             version_range,
-            section: DenoDependencySection::Imports,
+            section,
             source: deps_core::parser::DependencySource::Registry,
             registry_entry: None,
         });
@@ -470,7 +522,7 @@ fn build_dependency(
         name_range,
         version_req: None,
         version_range: None,
-        section: DenoDependencySection::Imports,
+        section,
         source: deps_core::parser::DependencySource::Registry,
         registry_entry: None,
     })
@@ -1165,5 +1217,46 @@ mod tests {
         .unwrap();
 
         assert_eq!(reported(&result), []);
+    }
+
+    /// #2461: a dist-tag is a wildcard, as in `package.json`.
+    #[test]
+    fn test_npm_dist_tag_is_a_wildcard() {
+        let json = r#"{"imports": {"a": "npm:chalk@latest", "b": "npm:react@beta"}}"#;
+        let result = parse_deno_json(json, &test_uri()).unwrap();
+        for dep in &result.dependencies {
+            assert_eq!(dep.version_req, Some("*".into()), "{:?}", dep.name);
+        }
+    }
+
+    /// #2462: directory-form specifiers and `scopes` entries are checked.
+    #[test]
+    fn test_directory_imports_and_scopes_are_dependencies() {
+        let json = r#"{
+  "imports": {"express/": "npm:/express@4.0.0/"},
+  "scopes": {
+    "./vendor/": {"lodash": "npm:lodash@4.17.4", "bad": "jsr:@/x"},
+    "./broken/": 1
+  }
+}"#;
+        let result = parse_deno_json(json, &test_uri()).unwrap();
+        let found: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|dep| (dep.name.as_str(), dep.section))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("npm:express", DenoDependencySection::Imports),
+                ("npm:lodash", DenoDependencySection::Scopes),
+            ]
+        );
+        let keys: Vec<_> = result
+            .invalid_declarations
+            .iter()
+            .map(|occurrence| occurrence.key.as_str())
+            .collect();
+        assert_eq!(keys, ["bad", "./broken/"]);
     }
 }

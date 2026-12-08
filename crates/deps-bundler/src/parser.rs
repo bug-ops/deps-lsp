@@ -1,8 +1,9 @@
 //! Gemfile DSL parser with position tracking.
 //!
-//! Parses Gemfile files using regex-based line parsing to extract dependencies
-//! with precise LSP positions.
+//! Parses Gemfile files by matching regexes against the statements the `lexer` module yields,
+//! to extract dependencies with precise LSP positions.
 
+use crate::lexer::lex;
 use crate::types::{BundlerDependency, DependencyGroup, DependencySource, GemRequire, SourceScope};
 use deps_core::Result;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
@@ -24,6 +25,8 @@ pub struct BundlerParseResult {
     /// `deps_core::MAX_DEPENDENCIES_PER_DOCUMENT` (#796), read by
     /// [`deps_core::ParseResult::dependency_truncation`]'s override below.
     pub dependency_truncation: Option<deps_core::DependencyTruncation>,
+    /// `gem` calls whose name is not a readable string literal, so they are not checked.
+    pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
 }
 
 // Compile-time-constant patterns; a malformed literal is a build-visible programmer error,
@@ -35,6 +38,15 @@ pub struct BundlerParseResult {
 #[expect(clippy::expect_used, reason = "constant regex literal")]
 static GEM_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*gem(?:\s+|\s*\(\s*)['"]([^'"]+)['"]"#).expect("Invalid regex")
+});
+
+/// Matches a `gem` call with an argument, capturing the first one. Tried once [`GEM_PATTERN`]
+/// has failed, to report the declaration instead of dropping it; `gem = x` and `gem.name` do not
+/// match.
+// Same guarantee as GEM_PATTERN above.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static UNREADABLE_GEM_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*gem(?:\s+|\s*\(\s*)([A-Za-z_$@:%\["'*][^,)#]*)"#).expect("Invalid regex")
 });
 
 /// Matches a gem's version-constraint string, e.g. `gem "rails", "~> 7.0"`. Tolerant of a
@@ -936,8 +948,15 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
     let mut pending_gem: Option<PendingGem<'_>> = None;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    for (line_idx, line) in content.lines().enumerate() {
-        let Some(line_start) = line_table.line_start(line_idx) else {
+    let lexed = lex(content);
+    let mut invalid_declarations = Vec::new();
+    let mut invalid_budget = deps_core::dependency_cap::InvalidDeclarationBudget::new(
+        deps_core::MAX_DEPENDENCIES_PER_DOCUMENT,
+    );
+
+    for span in &lexed.statements {
+        let line_start = span.start;
+        let Some(line) = lexed.text.get(span.clone()) else {
             continue;
         };
 
@@ -1175,6 +1194,19 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
                 require,
                 source_scope,
             }));
+        } else if let Some(argument) = UNREADABLE_GEM_PATTERN
+            .captures(line)
+            .and_then(|caps| caps.get(1))
+        {
+            invalid_budget.record_with(&mut invalid_declarations, || {
+                let start = line_start + (line.len() - line.trim_start().len());
+                let end = line_start + line.trim_end().len();
+                deps_core::InvalidDeclarationOccurrence {
+                    range: byte_span_to_range(content, &line_table, start, end),
+                    key: argument.as_str().trim_end().to_owned(),
+                    reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+                }
+            });
         }
     }
 
@@ -1195,6 +1227,7 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
         dependencies,
         uri: doc_uri.clone(),
         dependency_truncation: budget.truncation(),
+        invalid_declarations,
     })
 }
 
@@ -1924,6 +1957,7 @@ deps_core::impl_parse_result!(
         dependencies: dependencies,
         uri: uri,
         dependency_truncation: dependency_truncation,
+        invalid_declarations: invalid_declarations,
     }
 );
 
@@ -1939,6 +1973,109 @@ mod tests {
         #[cfg(not(windows))]
         let path = "/test/Gemfile";
         Url::from_file_path(path).unwrap()
+    }
+
+    fn parsed(gemfile: &str) -> BundlerParseResult {
+        parse_gemfile(gemfile, &test_uri()).unwrap()
+    }
+
+    fn declared(result: &BundlerParseResult) -> Vec<(&str, Option<&str>)> {
+        result
+            .dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str(),
+                    d.version_req.as_ref().map(deps_core::VersionReq::as_str),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_gems_on_one_line_keep_their_own_versions() {
+        let result = parsed(r#"gem "kramdown"; gem "tzinfo", "0.3.0""#);
+        assert_eq!(
+            declared(&result),
+            [("kramdown", None), ("tzinfo", Some("0.3.0"))]
+        );
+        assert_eq!(result.dependencies[0].version_range, None);
+
+        let result = parsed(r#"gem "rack", "2.0.0"; gem "tzinfo", "0.3.0""#);
+        assert_eq!(
+            declared(&result),
+            [("rack", Some("2.0.0")), ("tzinfo", Some("0.3.0"))]
+        );
+        let range = result.dependencies[1].version_range.unwrap();
+        assert_eq!((range.start.character, range.end.character), (36, 41));
+    }
+
+    #[test]
+    fn one_line_block_is_parsed_and_stays_balanced() {
+        let result = parsed(
+            "source 'https://gems.corp' do gem 'a' end\n\
+             group :test do; gem 'b'; end\n\
+             platforms :ruby do gem \"ffi\", \"1.9.0\" end\ngem 'c'",
+        );
+        assert_eq!(
+            declared(&result),
+            [
+                ("a", None),
+                ("b", None),
+                ("ffi", Some("1.9.0")),
+                ("c", None)
+            ]
+        );
+        assert_matches!(
+            result.dependencies[0].source,
+            DependencySource::CustomRegistry { .. }
+        );
+        assert_eq!(result.dependencies[1].group, DependencyGroup::Test);
+        assert_eq!(result.dependencies[3].group, DependencyGroup::Default);
+        assert_eq!(result.dependencies[3].source, DependencySource::Registry);
+    }
+
+    #[test]
+    fn semicolon_inside_a_lambda_keeps_the_later_source() {
+        let result =
+            parsed("gem 'x', install_if: check(\n  a = 1; a\n), source: 'https://gems.corp'\n");
+        assert_matches!(
+            result.dependencies[0].source,
+            DependencySource::CustomRegistry { .. }
+        );
+    }
+
+    #[test]
+    fn heredoc_and_block_comment_gems_are_not_dependencies() {
+        let result = parsed(
+            "desc = <<~TXT\n  gem 'fake', '1.0'\n  TXT\n=begin\ngem 'fake2'\n=end\ngem 'rack', '2.0.0'\n",
+        );
+        assert_eq!(declared(&result), [("rack", Some("2.0.0"))]);
+        assert_eq!(result.dependencies[0].name_range.start.line, 6);
+    }
+
+    #[test]
+    fn percent_q_literals_are_read() {
+        let result = parsed("gem %q(rack), %q(2.0.0)\ngem %Q{yard}, %q[0.9.0]\n");
+        assert_eq!(
+            declared(&result),
+            [("rack", Some("2.0.0")), ("yard", Some("0.9.0"))]
+        );
+        let range = result.dependencies[0].version_range.unwrap();
+        assert_eq!((range.start.character, range.end.character), (17, 22));
+    }
+
+    #[test]
+    fn gem_with_a_non_literal_name_is_reported() {
+        let result = parsed("gem name, '0.3.0'\n  gem(ENV['G'])\ngem = 1\ngem.name = 'x'\n");
+        assert!(result.dependencies.is_empty());
+        let keys: Vec<&str> = result
+            .invalid_declarations
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect();
+        assert_eq!(keys, ["name", "ENV['G']"]);
+        assert_eq!(result.invalid_declarations[1].range.start.character, 2);
     }
 
     #[test]

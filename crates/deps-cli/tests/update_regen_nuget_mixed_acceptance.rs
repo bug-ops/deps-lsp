@@ -163,7 +163,9 @@ async fn mixed_child_main() {
     use deps_core::{ConcreteVersion, EcosystemId, EcosystemRegistry, HttpCache, NetworkMode};
     use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 
-    let root = PathBuf::from(harness::env("REGEN_DIR"));
+    let Some(root) = harness::regen_dir() else {
+        return;
+    };
     let manifest = root.join(harness::env("REGEN_MANIFEST"));
     let id = EcosystemId::from_str(&harness::env("REGEN_ECO")).expect("ecosystem id");
     let content = std::fs::read_to_string(&manifest).expect("manifest");

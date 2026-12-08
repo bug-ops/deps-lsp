@@ -4,9 +4,10 @@
 
 use crate::parser::mask::MaskedSource;
 use crate::parser::notation::Dsl;
-use crate::parser::{GradleParseResult, LineOffsetTable, SourceLine};
+use crate::parser::{Block, BlockKeyword, GradleParseResult, LineOffsetTable, find_blocks};
 use crate::settings_catalogs::{DeclaredCatalogFile, DeclaredCatalogs, MAX_DECLARED_CATALOGS};
 use crate::types::GradleDependency;
+use deps_core::lsp_helpers::byte_span_to_range;
 use deps_core::quote_scan::{CodeSpans, ScanSyntax, read_string_literal};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -196,9 +197,27 @@ pub(crate) fn declared_catalog_files(content: &str, dsl: Dsl) -> DeclaredCatalog
     declared
 }
 
+/// Byte ranges of the bodies of every `plugins { }` block inside a `pluginManagement { }` block.
+fn plugin_blocks(structure: &str) -> Vec<(usize, usize)> {
+    let body = |block: Block, len: usize| (block.open + 1, block.close.unwrap_or(len));
+    find_blocks(structure, BlockKeyword::PluginManagement)
+        .into_iter()
+        .flat_map(|management| {
+            let (start, end) = body(management, structure.len());
+            let inner = structure.get(start..end).unwrap_or_default();
+            find_blocks(inner, BlockKeyword::Plugins)
+                .into_iter()
+                .map(move |plugins| {
+                    let (from, to) = body(plugins, inner.len());
+                    (start + from, start + to)
+                })
+        })
+        .collect()
+}
+
 /// Parses `pluginManagement { plugins { ... } }` blocks from settings.gradle / settings.gradle.kts.
 ///
-/// Unrecognized lines are skipped.
+/// Unrecognized statements are skipped.
 #[must_use]
 pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
     let mut dependencies = Vec::new();
@@ -210,56 +229,15 @@ pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
     };
     let masked = MaskedSource::new(content, dsl);
     let source = masked.view();
-    let mut brace_depth: i32 = 0;
-    let mut in_plugin_management = false;
-    let mut pm_depth: i32 = 0;
-    let mut in_plugins = false;
-    let mut plugins_depth: i32 = 0;
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
+    let range_of = |start: usize, text: &str| {
+        byte_span_to_range(content, &line_table, start, start + text.len())
+    };
 
-    // Blocks are tracked on `structure`, so braces inside strings do not count.
-    let lines = source.structure.lines().zip(source.code.lines());
-    for (line_idx, ((structure, line), original)) in lines.zip(content.lines()).enumerate() {
-        let trimmed = structure.trim();
-
-        if !in_plugin_management && trimmed.starts_with("pluginManagement") && trimmed.contains('{')
-        {
-            in_plugin_management = true;
-            pm_depth = brace_depth + 1;
-        }
-
-        if in_plugin_management
-            && !in_plugins
-            && trimmed.starts_with("plugins")
-            && trimmed.contains('{')
-        {
-            in_plugins = true;
-            plugins_depth = brace_depth + 1;
-        }
-
-        for ch in structure.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth -= 1;
-                    if in_plugins && brace_depth < plugins_depth {
-                        in_plugins = false;
-                    }
-                    if in_plugin_management && brace_depth < pm_depth {
-                        in_plugin_management = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !in_plugins {
-            continue;
-        }
-
-        let src = SourceLine::new(&line_table, content, line_idx, original);
-
-        for caps in RE_PLUGIN.captures_iter(line) {
+    // The same block boundaries governance uses, found on `structure` (#2466).
+    for (body_start, body_end) in plugin_blocks(source.structure) {
+        let code = source.code.get(body_start..body_end).unwrap_or_default();
+        for caps in RE_PLUGIN.captures_iter(code) {
             if budget.reject_if_exhausted() {
                 continue;
             }
@@ -273,14 +251,11 @@ pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
             let artifact_id = format!("{plugin_id}.gradle.plugin");
             let name = format!("{plugin_id}:{artifact_id}");
 
-            let name_range = src.range_of(id_start, plugin_id);
-            let version_range = src.range_of(version_start + leading_ws, version);
-
             dependencies.extend(budget.admit(GradleDependency {
                 name: name.into(),
-                name_range,
+                name_range: range_of(body_start + id_start, plugin_id),
                 version_req: Some(version.to_string().into()),
-                version_range: Some(version_range),
+                version_range: Some(range_of(body_start + version_start + leading_ws, version)),
                 configuration: crate::types::GradleConfiguration::Plugin,
                 source: deps_core::parser::DependencySource::Registry,
                 lock_scope: deps_core::LockScope::Project,
@@ -307,6 +282,21 @@ mod tests {
 
     fn declares(settings: &str, path: &str) -> bool {
         declared_catalog_files(settings, Dsl::Kotlin).contains(std::path::Path::new(path))
+    }
+
+    /// #2466: the braces may sit on their own lines, or everything on one.
+    #[test]
+    fn plugin_blocks_do_not_depend_on_line_layout() {
+        let uri = deps_core::test_util::test_uri("/project/settings.gradle.kts");
+        for content in [
+            "pluginManagement\n{\n    plugins\n    {\n        id(\"a.b\") version \"1.9.0\"\n    }\n}\n",
+            "pluginManagement { plugins { id(\"a.b\") version \"1.9.0\" } }\n",
+            "}\npluginManagement { plugins { id(\"a.b\") version \"1.9.0\" } }\n",
+        ] {
+            let result = parse_settings(content, &uri);
+            assert_eq!(result.dependencies.len(), 1, "{content}");
+            assert_eq!(result.dependencies[0].version_req, Some("1.9.0".into()));
+        }
     }
 
     #[test]

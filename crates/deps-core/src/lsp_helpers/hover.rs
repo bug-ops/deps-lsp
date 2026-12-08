@@ -1428,8 +1428,8 @@ fn push_offline_footer_hover_section(
 /// Suppressed while `offline`: [`push_offline_footer_hover_section`] already covers
 /// that case with its own, broader wording (version *and* vulnerability data), and
 /// showing both footers together would be redundant. Gated on `resolvable` for the
-/// same reason as that function; `SkipReason::unchecked_reason` returning `None` for
-/// `NonRegistrySource` is belt-and-suspenders for the same case.
+/// same reason as that function, except for a gap that the unresolvable source itself
+/// causes (`SkipReason::is_reported_for_unresolvable_source`).
 fn push_skip_reason_footer_hover_section(
     markdown: &mut HoverMarkdown,
     resolvable: bool,
@@ -1439,9 +1439,8 @@ fn push_skip_reason_footer_hover_section(
     if offline {
         return;
     }
-    // A private registry is usually not resolvable, yet its gap must still be reported (#2423).
     if let Some(ScanOutcome::Skipped(reason)) = vuln_outcome
-        && (resolvable || *reason == crate::osv::SkipReason::PrivateRegistrySource)
+        && (resolvable || reason.is_reported_for_unresolvable_source())
         && let Some(text) = reason.unchecked_reason()
     {
         markdown.push_static("\n---\n🔍 *Vulnerability data not checked: ");
@@ -7575,44 +7574,54 @@ mod tests {
         );
     }
 
-    /// #2423: a private registry is not resolvable, yet hover must say it was not checked.
+    /// #2423, #2434: an unresolvable source must still say why it was not checked.
     #[tokio::test]
-    async fn test_generate_hover_skip_reason_footer_shown_for_private_registry_source() {
+    async fn test_generate_hover_skip_reason_footer_shown_for_unresolvable_sources() {
         use crate::osv::{ScanOutcome, SkipReason, VulnerabilityMap};
         use crate::parser::DependencySource;
 
-        let parse_result = SingleDepParseResult {
-            dep: NonRegistryDep(
-                dep_at("corp-pkg"),
-                DependencySource::CustomRegistry {
-                    url: "https://corp.example".into(),
-                },
-            ),
-            uri: crate::test_util::test_uri("/test/Cargo.toml"),
+        let custom = || DependencySource::CustomRegistry {
+            url: "https://corp.example".into(),
         };
-        let mut vulns: VulnerabilityMap = VulnerabilityMap::new();
-        vulns.insert(
-            crate::test_util::vuln_key("corp-pkg"),
-            ScanOutcome::Skipped(SkipReason::PrivateRegistrySource),
-        );
+        let cases = [
+            (SkipReason::PrivateRegistrySource, custom()),
+            (SkipReason::UnverifiedRegistrySource, custom()),
+            (
+                SkipReason::UnresolvedRepositorySource,
+                DependencySource::UnresolvedRepository,
+            ),
+        ];
 
-        let hover = generate_hover(
-            &parse_result,
-            Position::new(0, 2).into(),
-            VersionData::new(&HashMap::new(), &HashMap::new()).with_vulnerabilities(&vulns),
-            &MockRegistry,
-            &MOCK_FORMATTER.for_dependency(),
-            crate::freshness::FreshnessSettings::default(),
-            PublishTime::now(),
-        )
-        .await
-        .expect("hover should be generated");
+        for (reason, source) in cases {
+            let parse_result = SingleDepParseResult {
+                dep: NonRegistryDep(dep_at("corp-pkg"), source),
+                uri: crate::test_util::test_uri("/test/Cargo.toml"),
+            };
+            let mut vulns: VulnerabilityMap = VulnerabilityMap::new();
+            vulns.insert(
+                crate::test_util::vuln_key("corp-pkg"),
+                ScanOutcome::Skipped(reason),
+            );
 
-        assert!(
-            hover.markdown().contains("bound to a private registry"),
-            "got: {}",
-            hover.markdown()
-        );
+            let hover = generate_hover(
+                &parse_result,
+                Position::new(0, 2).into(),
+                VersionData::new(&HashMap::new(), &HashMap::new()).with_vulnerabilities(&vulns),
+                &MockRegistry,
+                &MOCK_FORMATTER.for_dependency(),
+                crate::freshness::FreshnessSettings::default(),
+                PublishTime::now(),
+            )
+            .await
+            .expect("hover should be generated");
+
+            let expected = reason.unchecked_reason().expect("reported reason");
+            assert!(
+                hover.markdown().contains(expected),
+                "{reason:?}: got: {}",
+                hover.markdown()
+            );
+        }
     }
 
     // --- Supply-chain trust signal (spec 037) ---

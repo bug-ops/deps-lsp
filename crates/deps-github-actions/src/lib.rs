@@ -28,11 +28,12 @@
 //! | `…@<40hex> # v4.2.0` | `<40hex> # v4.2.0` | `v4.2.0` (from the comment) | the raw span |
 //! | `…@<40hex>` (no comment) | `<40hex>` | `<40hex>` | `None` |
 //! | `…@main` | `main` | `main` | `None` |
-//! | `./local`, `docker://x:1` | `None` | `None` | `None` |
+//! | `./local`, `$/self`, `docker://x:1` | `None` | `None` | `None` |
 //!
 //! Reusable-workflow calls (`owner/repo/.github/workflows/x.yml@ref`) follow the same rows,
 //! resolved against the host repository's tags (see [`UsesTarget`]).
 
+mod actions_lock;
 #[cfg(test)]
 mod breaker_tests;
 pub mod ecosystem;
@@ -51,8 +52,8 @@ pub use parser::parse_workflow_yaml;
 pub use precommit::parse_precommit_config;
 pub use registry::{GithubActionsRegistry, RepositoryIndexes};
 pub use types::{
-    GithubActionsDependency, GithubActionsParseResult, GithubActionsVersion, PinStyle, ShaComment,
-    UsesTarget,
+    GithubActionsDependency, GithubActionsParseResult, GithubActionsVersion, LockCoverage,
+    PinStyle, ShaComment, UsesTarget,
 };
 
 pub use deps_core::lsp_helpers::ClosingDelimiters;

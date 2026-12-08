@@ -720,6 +720,7 @@ async fn run_update_flow(
         run,
         group,
         publish,
+        stale_locks,
     } = match update {
         Ok(Ok(output)) => output,
         Ok(Err(message)) => return fail(&message),
@@ -790,7 +791,13 @@ async fn run_update_flow(
     if let (Some((repo, branch, publishable, marker, ecosystem)), Some(host), Some(signals)) =
         (ready, args.open_pr, signals.as_mut())
     {
-        let text = pr::describe(repo, &publishable, group.as_ref()).with_marker(&marker);
+        let text = stale_locks
+            .into_iter()
+            .fold(
+                pr::describe(repo, &publishable, group.as_ref()),
+                pr::PullRequestText::with_relock_note,
+            )
+            .with_marker(&marker);
         let superseded = match pr::SupersededPolicy::from_flag(args.close_superseded) {
             pr::SupersededPolicy::Close => Some((&marker, ecosystem.formatter())),
             pr::SupersededPolicy::Keep => None,
@@ -897,6 +904,7 @@ struct UpdateOutput<'a> {
     run: update::UpdateRun,
     group: Option<UpdateGroup>,
     publish: Publish<'a>,
+    stale_locks: std::collections::HashSet<deps_core::ExternalLock>,
 }
 
 /// Warns when default mode wrote `latest` versions that were never checked against OSV.dev.
@@ -1306,6 +1314,20 @@ async fn plan_and_apply_update<'a>(
 
     update::apply_plan(&plan, &manifest.path, &content, dry_run)
         .map_err(|error| error.to_string())?;
+    let stale_locks = update::stale_external_locks(&plan, analysis.parse_result.as_ref());
+    for lock in &stale_locks {
+        let tense = match dry_run {
+            format::DryRun::Yes => "would leave",
+            format::DryRun::No => "left",
+        };
+        eprintln!(
+            "deps-cli: warning: {}: the update {tense} `{}` stale; run `{}` before the next \
+             workflow run",
+            manifest.display_path.display(),
+            lock.path(),
+            lock.relock_command()
+        );
+    }
 
     let gate = deps_cli::update::regen::RegenerationGate::new(
         args.lockfile,
@@ -1324,6 +1346,7 @@ async fn plan_and_apply_update<'a>(
         run,
         group,
         publish,
+        stale_locks,
     })
 }
 

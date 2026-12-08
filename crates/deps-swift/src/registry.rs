@@ -15,13 +15,15 @@ use crate::scm_memo::ScmIdentityMemo;
 use crate::types::{SwiftPackage, SwiftVersion};
 use dashmap::DashMap;
 use deps_core::github::{
-    GithubTag, GithubTagsClient, ReleaseDatesCache, classify_tags_fetch_error, paginate_tags,
-    semver_tags_newest_first, validate_owner_repo,
+    CanonicalRepoName, GithubTag, GithubTagsClient, ReleaseDatesCache, classify_tags_fetch_error,
+    paginate_tags, semver_tags_newest_first, validate_owner_repo,
 };
+use deps_core::lsp_helpers::{LowercaseNaming, NormalizeName, TagIndex};
 use deps_core::parser::DependencySource;
 use deps_core::registry::{CapResult, KeyShape, register_capped_with_occupied};
 use deps_core::{
-    DepsError, EcosystemId, HttpCache, PublishTime, RegistryEndpoint, Result, Version,
+    DepsError, EcosystemId, HttpCache, NormalizedName, PackageName, PublishTime, RegistryEndpoint,
+    Result, Version,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -30,6 +32,12 @@ use std::sync::Arc;
 /// Display name for the registry backing Swift package version lookups,
 /// used in not-found and API-response error messages.
 pub const REGISTRY: &str = "GitHub";
+
+/// Per-repository data learned from tags responses, shared with the formatter.
+pub(crate) type RepositoryIndexes = DashMap<NormalizedName, Arc<TagIndex>>;
+
+/// Upper bound on repositories remembered in a [`RepositoryIndexes`].
+const MAX_REPOSITORY_INDEXES: usize = 1024;
 
 /// Client for fetching Swift package information from GitHub, plus the router that sends
 /// `id:` dependencies to their registered SE-0292 registry clients.
@@ -45,6 +53,8 @@ pub struct SwiftRegistry {
     alternates: Arc<DashMap<String, Arc<PackageRegistryClient>>>,
     /// Identities the trusted default registry returned for repository URLs (spec 088).
     identity_memo: Arc<ScmIdentityMemo>,
+    /// Canonical repository names, for case-sensitive OSV queries.
+    repositories: Arc<RepositoryIndexes>,
 }
 
 impl SwiftRegistry {
@@ -59,6 +69,7 @@ impl SwiftRegistry {
             cache,
             alternates: Arc::new(DashMap::new()),
             identity_memo: Arc::default(),
+            repositories: Arc::default(),
         }
     }
 
@@ -75,7 +86,31 @@ impl SwiftRegistry {
             cache,
             alternates: Arc::new(DashMap::new()),
             identity_memo: Arc::default(),
+            repositories: Arc::default(),
         }
+    }
+
+    /// The repository data shared with [`crate::SwiftFormatter`].
+    pub(crate) const fn repositories(&self) -> &Arc<RepositoryIndexes> {
+        &self.repositories
+    }
+
+    /// Records the canonical casing the tags response carries and announces a change.
+    fn record_canonical_name(&self, name: &str, tags: &[GithubTag]) {
+        let Some(canonical) = tags
+            .iter()
+            .find_map(|tag| CanonicalRepoName::from_commit_url(&tag.commit.url))
+        else {
+            return;
+        };
+        let repository = LowercaseNaming.normalize_package_name(&PackageName::new(name));
+        self.identity_memo.events().replace(
+            &self.repositories,
+            repository.clone(),
+            &repository,
+            TagIndex::default().with_canonical_repo_name(Some(canonical)),
+            MAX_REPOSITORY_INDEXES,
+        );
     }
 
     /// The memo of repository-URL identities shared by every document of this registry.
@@ -208,6 +243,7 @@ impl SwiftRegistry {
                 .map_err(|e| classify_tags_fetch_error(e, name, REGISTRY, self.github.has_token()))
         })
         .await?;
+        self.record_canonical_name(name, &tags.items);
         Ok(tags_to_versions(tags.items))
     }
 
@@ -626,6 +662,54 @@ impl deps_core::Registry for SwiftRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn test_get_versions_records_the_canonical_repository_name() {
+        use deps_core::EcosystemBase;
+        use deps_core::TypedEcosystem;
+        use deps_core::lsp_helpers::DependencyFormatter;
+
+        let mut server = mockito::Server::new_async().await;
+        let _tags = server
+            .mock("GET", "/repos/Vapor/vapor/tags?per_page=100&page=1")
+            .with_body(
+                r#"[{"name":"4.50.0","commit":{"sha":"a","url":"https://api.github.com/repos/vapor/vapor/commits/a"}}]"#,
+            )
+            .create_async()
+            .await;
+        let registry = Arc::new(super::SwiftRegistry::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            &server.url(),
+        ));
+        let ecosystem = crate::SwiftEcosystem::with_context(
+            Arc::clone(&registry),
+            crate::SwiftParseContext::default(),
+        );
+        let mut events = ecosystem.refresh_events().unwrap();
+        let parsed = crate::parse_package_swift(
+            r#".package(url: "https://github.com/Vapor/vapor.git", exact: "4.50.0")"#,
+            &deps_core::test_util::test_uri("/test/Package.swift"),
+        );
+        let dependency = &parsed.dependencies[0];
+        assert!(
+            ecosystem
+                .own_formatter()
+                .osv_package_name(dependency)
+                .is_none()
+        );
+
+        registry.get_versions("Vapor/vapor").await.unwrap();
+
+        assert_eq!(
+            ecosystem
+                .own_formatter()
+                .osv_package_name(dependency)
+                .unwrap()
+                .as_str(),
+            "github.com/vapor/vapor"
+        );
+        assert_matches!(events.try_recv(), Ok(deps_core::RefreshEvent::TagIndex(_)));
+    }
+
     use super::*;
     use deps_core::test_util::capture_tracing_output_async;
     use std::assert_matches;
@@ -919,6 +1003,7 @@ mod tests {
             cache,
             alternates: Arc::new(DashMap::new()),
             identity_memo: Arc::default(),
+            repositories: Arc::default(),
         }
     }
 

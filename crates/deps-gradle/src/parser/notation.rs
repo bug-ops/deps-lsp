@@ -3,14 +3,23 @@
 //! Comments are blanked first, then each dependency-configuration call is tokenized across
 //! lines, so every Gradle notation reaches the same extraction path: a single coordinate
 //! string, several coordinate strings, `group`/`name`/`version` map or named arguments, the
-//! Kotlin positional `("group", "name", "version")` overload, and `platform(...)` wrappers.
+//! Kotlin positional `("group", "name", "version")` overload, `platform(...)`-style wrappers and
+//! `kotlin(module, version)`. Besides `dependencies { }` blocks it reads `dependencies.add(...)`
+//! statements and `with(dependencies) { }` bodies; quoted configuration names and `add(...)` are
+//! calls like any other.
 
-use crate::parser::mask::MaskedSource;
-use crate::parser::{BlockKeyword, GradleParseResult, LineOffsetTable, find_blocks};
+use crate::parser::mask::{Masked, MaskedSource};
+use crate::parser::{
+    BlockKeyword, GradleParseResult, LineOffsetTable, find_blocks, find_matching_brace,
+    starts_inside_word, statement_end,
+};
 use crate::types::{ConfigurationName, GradleConfiguration, GradleDependency};
 use deps_core::position::Range;
 use deps_core::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
+use regex::Regex;
+use std::collections::HashSet;
 use std::ops::Range as ByteRange;
+use std::sync::LazyLock;
 use url::Url;
 
 /// Which build-script dialect is being scanned.
@@ -304,6 +313,12 @@ enum Value {
     },
     /// The arguments of a `platform(...)` wrapper or a Groovy `[...]` list/map literal.
     Nested(Vec<Arg>),
+    /// The arguments of `kotlin(module, version)`.
+    KotlinModule(Vec<Arg>),
+    /// An expression that names no registry artifact: `project(...)`, `files(...)`, a version
+    /// catalog accessor, a closure.
+    // ASSUMPTION: only the forms [`is_local_reference`] lists are known to be harmless.
+    Local,
     /// A wrapper nested past [`MAX_ARGUMENT_NESTING`], skipped without being read.
     TooDeep,
     Opaque,
@@ -331,6 +346,8 @@ struct Arg {
 
 struct Parser<'a> {
     src: &'a str,
+    /// Names the script itself declares; see [`declared_names`].
+    declared: &'a HashSet<&'a str>,
     dsl: Dsl,
     lx: Lexer<'a>,
     /// Whether the call being read ran into the next statement or the end of its block (#2424).
@@ -457,16 +474,13 @@ impl<'a> Parser<'a> {
                     trailing_expression,
                 }
             }
-            Some(t)
-                if t.kind == Kind::Ident
-                    && matches!(self.text(&t.span), "platform" | "enforcedPlatform")
-                    && self.lx.peek_kind() == Some(Kind::Open) =>
-            {
-                self.lx.next_token();
-                self.parse_wrapper(mode)
-            }
+            Some(t) if t.kind == Kind::Ident => self.parse_expression(mode, &t),
             Some(t) if t.kind == Kind::Open && self.text(&t.span) == "[" => {
                 self.parse_wrapper(mode)
+            }
+            Some(t) if t.kind == Kind::LBrace => {
+                self.skip_expression(mode, 0, 1);
+                Value::Local
             }
             Some(t) => {
                 self.skip_expression(
@@ -479,6 +493,42 @@ impl<'a> Parser<'a> {
             None => Value::Opaque,
         };
         Arg { key, value }
+    }
+
+    /// An argument starting with the name `head`, possibly a dotted chain.
+    fn parse_expression(&mut self, mode: Mode, head: &Token) -> Value {
+        let root = self.text(&head.span);
+        let mut last = root;
+        let mut qualified = false;
+        let mut through_dependencies = true;
+        while self.lx.peek().is_some_and(|t| self.text(&t.span) == ".") {
+            self.lx.next_token();
+            let Some(segment) = self.lx.next_token().filter(|t| t.kind == Kind::Ident) else {
+                break;
+            };
+            through_dependencies = last == "dependencies";
+            qualified = true;
+            last = self.text(&segment.span);
+        }
+        let called = self.lx.peek().is_some_and(|t| self.text(&t.span) == "(");
+        if called && through_dependencies {
+            if WRAPPERS.contains(&last) || qualified && last == "create" {
+                self.lx.next_token();
+                return self.parse_wrapper(mode);
+            }
+            if !qualified && last == "kotlin" {
+                self.lx.next_token();
+                return match self.parse_wrapper(mode) {
+                    Value::Nested(args) => Value::KotlinModule(args),
+                    other => other,
+                };
+            }
+        }
+        let indexed = self.lx.peek().is_some_and(|t| self.text(&t.span) == "[");
+        let local =
+            !self.declared.contains(root) && is_local_reference(root, qualified, called || indexed);
+        self.skip_expression(mode, 0, 0);
+        if local { Value::Local } else { Value::Opaque }
     }
 
     /// The arguments of a wrapper whose opening bracket was just consumed.
@@ -514,6 +564,111 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+/// Calls whose argument is the dependency itself.
+const WRAPPERS: [&str; 3] = ["platform", "enforcedPlatform", "testFixtures"];
+
+/// Calls that name local files, projects or the Gradle distribution.
+const LOCAL_CALLS: [&str; 8] = [
+    "project",
+    "files",
+    "fileTree",
+    "zipTree",
+    "gradleApi",
+    "gradleTestKit",
+    "gradleKotlinDsl",
+    "localGroovy",
+];
+
+/// Objects of the build itself, never a coordinate.
+const LOCAL_ROOTS: [&str; 6] = [
+    "libs",
+    "projects",
+    "sourceSets",
+    "configurations",
+    "layout",
+    "android",
+];
+
+/// `def x`, `val x`, `var x`, a typed `Map x` and `ext.x`.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_DECLARED_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:(?:def|val|var)\s+|(?:String|Map|List)(?:<[^>\n]*>)?\s+|ext\.)([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("RE_DECLARED_NAME")
+});
+
+/// An assignment inside an `ext { }` block.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_EXT_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)(?:^|[{;])\s*([A-Za-z_][A-Za-z0-9_]*)\s*=").expect("RE_EXT_NAME")
+});
+
+/// Whether `root` is the usual name of a catalog accessor or of an object of the build.
+fn is_accessor_root(root: &str) -> bool {
+    LOCAL_ROOTS.contains(&root) || root.ends_with("Libs")
+}
+
+/// How far past a declared name its initializer is looked for; bounds the work per declaration.
+const MAX_INITIALIZER_BYTES: usize = 256;
+
+/// Whether the initializer following a declared name writes the values itself: a Groovy list or
+/// map, a Kotlin `mapOf(...)`, or a string.
+fn supplies_values(after_name: &str) -> bool {
+    let window = after_name.floor_char_boundary(MAX_INITIALIZER_BYTES);
+    let after_name = after_name.get(..window).unwrap_or_default();
+    let Some((annotation, value)) = after_name.split_once('=') else {
+        return false;
+    };
+    let value = value.trim_start();
+    !annotation.contains('\n')
+        && (value.starts_with(['[', '"', '\''])
+            || value
+                .split_once('(')
+                .is_some_and(|(call, _)| call == "mapOf" || call.ends_with("MapOf")))
+}
+
+/// The variables and extra properties `structure` declares. A property chain starting with one
+/// may hold a coordinate, so it is not mistaken for a version catalog accessor. An accessor name
+/// counts only when the script writes its values: `val libs = the<LibrariesForLibs>()` is still
+/// the catalog.
+// ASSUMPTION: names declared elsewhere (a parent or applied script, `buildSrc`) are not known.
+fn declared_names(structure: &str) -> HashSet<&str> {
+    let ext_bodies = find_blocks(structure, BlockKeyword::Ext)
+        .into_iter()
+        .map(|block| {
+            let end = block.close.unwrap_or(structure.len());
+            structure.get(block.open..end).unwrap_or_default()
+        });
+    let declarations = std::iter::once((structure, &*RE_DECLARED_NAME))
+        .chain(ext_bodies.map(|body| (body, &*RE_EXT_NAME)));
+    declarations
+        .flat_map(|(text, pattern)| {
+            pattern.captures_iter(text).filter_map(move |captures| {
+                let name = captures.get(1)?;
+                let counts =
+                    !is_accessor_root(name.as_str()) || supplies_values(text.get(name.end()..)?);
+                counts.then_some(name.as_str())
+            })
+        })
+        .collect()
+}
+
+/// Whether an expression starting with `root` is a known non-registry reference: a local call,
+/// a build object, a `*Libs` catalog, or a plain property chain such as a custom catalog's
+/// `deps.junit`. Extra properties (`ext.x`) and constants (`Deps.junit`) may hold coordinates.
+fn is_local_reference(root: &str, qualified: bool, called: bool) -> bool {
+    if is_accessor_root(root) {
+        return true;
+    }
+    if !qualified {
+        return called && LOCAL_CALLS.contains(&root);
+    }
+    !called
+        && root.starts_with(|c: char| c.is_ascii_lowercase())
+        && !matches!(root, "ext" | "extra" | "project" | "rootProject")
 }
 
 /// A coordinate read from a dependency declaration, as byte spans into the scanned text.
@@ -584,11 +739,12 @@ fn coordinate(src: &str, content: &ByteRange<usize>) -> Option<Declared> {
     })
 }
 
-fn has_literal(args: &[Arg]) -> bool {
+/// Whether a call that yielded no dependency has to be reported.
+fn needs_report(args: &[Arg]) -> bool {
     args.iter().any(|arg| match &arg.value {
-        Value::Literal { .. } | Value::TooDeep => true,
-        Value::Nested(inner) => has_literal(inner),
-        Value::Opaque => false,
+        Value::Literal { .. } | Value::TooDeep | Value::Opaque | Value::KotlinModule(_) => true,
+        Value::Nested(inner) => needs_report(inner),
+        Value::Local => false,
     })
 }
 
@@ -662,16 +818,31 @@ impl Literals<'_> {
         })
     }
 
-    /// Interprets one call's arguments. A call that carries a string literal yet yields no
-    /// dependency (a variable version, a non-coordinate string) is reported as unsupported
-    /// instead of vanishing; calls without any literal (`project(...)`, `libs.x`) stay silent.
+    /// `kotlin("stdlib", "1.9.0")` is `org.jetbrains.kotlin:kotlin-stdlib:1.9.0`.
+    fn kotlin_module(&self, args: &[Arg]) -> Option<Declared> {
+        let mut unkeyed = args
+            .iter()
+            .filter(|arg| arg.key.is_none())
+            .map(|a| &a.value);
+        let module = content_of(unkeyed.next())?;
+        let version = unkeyed.next().or_else(|| self.keyed(args, "version"));
+        Some(Declared {
+            group_id: "org.jetbrains.kotlin".to_string(),
+            artifact_id: format!("kotlin-{}", self.src.get(module.clone())?),
+            name_span: module,
+            version: self.version_of(version)?,
+        })
+    }
+
+    /// Interprets one call's arguments. A call that yields no dependency is reported as
+    /// unsupported unless every argument is a known non-registry reference.
     fn interpret(&self, args: &[Arg], out: &mut Vec<Outcome>) {
         if self.is_flat_dir_artifact(args) {
             return;
         }
         let before = out.len();
         self.collect(args, out);
-        if out.len() == before && has_literal(args) {
+        if out.len() == before && needs_report(args) {
             out.push(Outcome::Unsupported);
         }
     }
@@ -697,8 +868,13 @@ impl Literals<'_> {
 
     fn collect(&self, args: &[Arg], out: &mut Vec<Outcome>) {
         for arg in args {
-            if let Value::Nested(inner) = &arg.value {
-                self.interpret(inner, out);
+            match &arg.value {
+                Value::Nested(inner) => self.interpret(inner, out),
+                Value::KotlinModule(inner) => out.push(
+                    self.kotlin_module(inner)
+                        .map_or(Outcome::Unsupported, Outcome::Declared),
+                ),
+                _ => {}
             }
         }
         let is_map = args.iter().any(|arg| {
@@ -718,7 +894,7 @@ impl Literals<'_> {
             .iter()
             .filter(|arg| self.is_notation_arg(arg))
             .map(|arg| &arg.value)
-            .filter(|value| !matches!(value, Value::Nested(_)))
+            .filter(|value| !matches!(value, Value::Nested(_) | Value::KotlinModule(_)))
             .collect();
         let literals: Vec<&ByteRange<usize>> = unkeyed
             .iter()
@@ -742,17 +918,13 @@ impl Literals<'_> {
         }
 
         for value in unkeyed {
-            let Value::Literal {
-                content,
-                trailing_expression,
-            } = value
-            else {
-                continue;
-            };
-            if *trailing_expression {
-                out.push(Outcome::Unsupported);
-            } else {
-                out.extend(coordinate(self.src, content).map(Outcome::Declared));
+            match value {
+                Value::Literal {
+                    content,
+                    trailing_expression: false,
+                } => out.extend(coordinate(self.src, content).map(Outcome::Declared)),
+                Value::Literal { .. } | Value::Opaque => out.push(Outcome::Unsupported),
+                Value::Nested(_) | Value::KotlinModule(_) | Value::Local | Value::TooDeep => {}
             }
         }
     }
@@ -764,42 +936,272 @@ struct Found {
     outcome: Outcome,
 }
 
-fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found> {
+/// Statement words that are never a configuration, whatever their arguments look like.
+const NOT_CONFIGURATIONS: [&str; 10] = [
+    "if", "for", "while", "switch", "when", "println", "print", "module", "exclude", "because",
+];
+
+fn is_identifier(name: &str) -> bool {
+    name.bytes().next().is_some_and(is_ident_start) && name.bytes().all(is_ident_byte)
+}
+
+/// Whether `text` reads as `group:artifact[:version]` rather than a message or a URL.
+fn is_coordinate_shaped(text: &str) -> bool {
+    let mut parts = text.splitn(3, ':');
+    let mut part_is_name = || {
+        parts.next().is_some_and(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "._-${}@".contains(c))
+        })
+    };
+    part_is_name() && part_is_name()
+}
+
+/// How the called name of a statement is to be read.
+#[derive(Debug)]
+enum Callee {
+    /// A configuration the parser knows, or a quoted configuration name.
+    Configuration(ConfigurationName),
+    /// `add(configuration, notation)`.
+    Add,
+    /// Any other name directly inside the block: a dependency only if it holds a coordinate.
+    Custom(ConfigurationName),
+}
+
+/// What preceded the token being read, within one region.
+#[derive(Debug, Default)]
+struct Preceding<'a> {
+    /// The previous token; `None` at the start of the region.
+    last: Option<Kind>,
+    /// The two previous token texts.
+    texts: [&'a str; 2],
+    /// `{ }` levels opened since the region began.
+    depth: usize,
+}
+
+impl<'a> Preceding<'a> {
+    fn starts_statement(&self, token: &Token) -> bool {
+        token.newline_before
+            || matches!(
+                self.last,
+                None | Some(Kind::LBrace | Kind::RBrace | Kind::Semicolon)
+            )
+    }
+
+    fn push(&mut self, kind: Kind, text: &'a str) {
+        match kind {
+            Kind::LBrace => self.depth += 1,
+            Kind::RBrace => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+        self.last = Some(kind);
+        self.texts = [self.texts[1], text];
+    }
+}
+
+impl Parser<'_> {
+    /// The call `token` starts, if any: its callee and arguments.
+    fn call_at(&mut self, token: &Token, preceding: &Preceding<'_>) -> Option<(Callee, ArgList)> {
+        if !matches!(token.kind, Kind::Ident | Kind::Str) {
+            return None;
+        }
+        let next = self.lx.peek()?;
+        let parenthesized = self.text(&next.span) == "(";
+        let line = self.dsl == Dsl::Groovy
+            && !next.newline_before
+            && matches!(next.kind, Kind::Str | Kind::Ident);
+        if !parenthesized && !line {
+            return None;
+        }
+        let callee = self.callee(token, preceding, parenthesized)?;
+        let mode = if parenthesized {
+            self.lx.next_token();
+            Mode::Parenthesized
+        } else {
+            Mode::Line
+        };
+        Some((callee, self.parse_call(mode)))
+    }
+
+    fn callee(
+        &self,
+        token: &Token,
+        preceding: &Preceding<'_>,
+        parenthesized: bool,
+    ) -> Option<Callee> {
+        let starts = preceding.starts_statement(token);
+        let direct = starts && preceding.depth == 0;
+        if token.kind == Kind::Str {
+            let name = self.text(&token.content);
+            if !starts || !is_identifier(name) {
+                return None;
+            }
+            let known = ConfigurationName::parse(name);
+            if known.is_none() && !direct {
+                return None;
+            }
+            let name = known.unwrap_or_else(|| ConfigurationName::declared(name));
+            return Some(Callee::Configuration(name));
+        }
+        let name = self.text(&token.span);
+        if name == "add" && (starts || preceding.texts == ["dependencies", "."]) {
+            return Some(Callee::Add);
+        }
+        if let Some(known) = ConfigurationName::parse(name) {
+            return Some(Callee::Configuration(known));
+        }
+        if !direct || NOT_CONFIGURATIONS.contains(&name) {
+            return None;
+        }
+        // Paren-less custom calls take a string or `group:`-style arguments, so `def x = ...`
+        // is not read as a call.
+        let mut ahead = self.lx.clone();
+        let first = ahead.next_token()?.kind;
+        let keyed = ahead
+            .next_token()
+            .is_some_and(|t| self.text(&t.span) == ":");
+        (parenthesized || first == Kind::Str || keyed)
+            .then(|| Callee::Custom(ConfigurationName::declared(name)))
+    }
+}
+
+impl Literals<'_> {
+    fn literal_text(&self, arg: &Arg) -> Option<&str> {
+        self.src.get(content_of(Some(&arg.value))?)
+    }
+
+    /// Whether an argument, possibly inside a wrapper, reads as a coordinate.
+    fn holds_coordinate(&self, args: &[Arg]) -> bool {
+        args.iter().any(|arg| match &arg.value {
+            Value::Nested(inner) => self.holds_coordinate(inner),
+            _ => self.literal_text(arg).is_some_and(is_coordinate_shaped),
+        })
+    }
+
+    /// The configuration and outcomes of one call; `None` when it declares nothing.
+    fn outcomes(&self, callee: Callee, call: ArgList) -> Option<(ConfigurationName, Vec<Outcome>)> {
+        let mut args = call.args;
+        let unclosed = call.end == CallEnd::Unclosed;
+        let mut outcomes = Vec::new();
+        let read = |args: &[Arg], outcomes: &mut Vec<Outcome>| {
+            if unclosed {
+                outcomes.push(Outcome::Unsupported);
+            } else {
+                self.interpret(args, outcomes);
+            }
+        };
+        let configuration = match callee {
+            Callee::Configuration(configuration) => {
+                read(&args, &mut outcomes);
+                configuration
+            }
+            Callee::Add => {
+                if args.is_empty() {
+                    return None;
+                }
+                let first = args.remove(0);
+                read(&args, &mut outcomes);
+                if let Some(name) = self.literal_text(&first).filter(|name| is_identifier(name)) {
+                    ConfigurationName::declared(name)
+                } else {
+                    // A computed configuration name: the declaration cannot be attributed.
+                    if !outcomes.is_empty() {
+                        outcomes = vec![Outcome::Unsupported];
+                    }
+                    ConfigurationName::declared("add")
+                }
+            }
+            Callee::Custom(configuration) => {
+                if unclosed
+                    || !(self.holds_coordinate(&args) || self.keyed(&args, "group").is_some())
+                {
+                    return None;
+                }
+                read(&args, &mut outcomes);
+                configuration
+            }
+        };
+        Some((configuration, outcomes))
+    }
+}
+
+/// Longest dependency closure searched for a `version { }` block; bounds the work when many
+/// closures are never closed.
+const MAX_CLOSURE_BYTES: usize = 4096;
+
+/// Applies the `version { strictly/require/prefer }` block of the dependency closure opening at
+/// `open`: `strictly` and `require` replace the declared version, `prefer` only fills a gap.
+fn apply_rich_version(source: Masked<'_>, open: usize, region_end: usize, declared: &mut Declared) {
+    let limit = source
+        .structure
+        .floor_char_boundary(region_end.min(open.saturating_add(MAX_CLOSURE_BYTES)));
+    let window = source.structure.get(..limit).unwrap_or_default();
+    let close = find_matching_brace(window, open).unwrap_or(limit);
+    let closure = source.slice(open + 1..close);
+    let Some(block) = find_blocks(closure.structure, BlockKeyword::Version)
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    let body = block.open + 1..block.close.unwrap_or(closure.structure.len());
+    let offset = open + 1 + body.start;
+    let rich = closure.slice(body);
+    let constraint = |word: &str| {
+        rich.structure.match_indices(word).find_map(|(at, _)| {
+            if starts_inside_word(rich.structure, at) {
+                return None;
+            }
+            let content = literal_arguments(rich.code, at + word.len())?
+                .into_iter()
+                .next()?;
+            trimmed_span(rich.code.get(content.clone())?, offset + content.start)
+        })
+    };
+    if let Some(version) = constraint("strictly").or_else(|| constraint("require")) {
+        declared.version = Some(version);
+    } else if declared.version.is_none() {
+        declared.version = constraint("prefer");
+    }
+}
+
+fn scan_region(
+    source: Masked<'_>,
+    declared: &HashSet<&str>,
+    region: ByteRange<usize>,
+    dsl: Dsl,
+) -> Vec<Found> {
+    let src = source.code;
+    let region_end = region.end;
     let mut parser = Parser {
         src,
+        declared,
         dsl,
         end: CallEnd::Closed,
         lx: Lexer::new(src, region.start, region.end),
         nesting_left: MAX_ARGUMENT_NESTING,
     };
     let literals = Literals { src };
+    let mut preceding = Preceding::default();
     let mut found = Vec::new();
     while let Some(token) = parser.lx.next_token() {
-        if token.kind != Kind::Ident {
-            continue;
-        }
-        let configuration = parser.text(&token.span);
-        let Some(configuration) = ConfigurationName::parse(configuration) else {
+        let call = parser.call_at(&token, &preceding);
+        preceding.push(token.kind, parser.text(&token.span));
+        let Some((callee, call)) = call else {
             continue;
         };
-        let call = match parser.lx.peek() {
-            Some(next) if next.kind == Kind::Open => {
-                parser.lx.next_token();
-                parser.parse_call(Mode::Parenthesized)
-            }
-            Some(next)
-                if dsl == Dsl::Groovy
-                    && !next.newline_before
-                    && matches!(next.kind, Kind::Str | Kind::Ident) =>
-            {
-                parser.parse_call(Mode::Line)
-            }
-            _ => continue,
+        // The call's tokens were consumed: what follows starts afresh.
+        preceding.last = Some(Kind::Close);
+        preceding.texts = ["", ""];
+        let Some((configuration, mut outcomes)) = literals.outcomes(callee, call) else {
+            continue;
         };
-        let mut outcomes = Vec::new();
-        match call.end {
-            CallEnd::Closed => literals.interpret(&call.args, &mut outcomes),
-            CallEnd::Unclosed => outcomes.push(Outcome::Unsupported),
+        if let Some(next) = parser.lx.peek().filter(|t| t.kind == Kind::LBrace)
+            && let [Outcome::Declared(declared)] = outcomes.as_mut_slice()
+        {
+            apply_rich_version(source, next.span.start, region_end, declared);
         }
         found.extend(outcomes.into_iter().map(|outcome| Found {
             configuration: configuration.clone(),
@@ -841,12 +1243,61 @@ pub(super) fn literal_arguments(src: &str, after_name: usize) -> Option<Vec<Byte
     }
 }
 
-/// Byte ranges of the bodies of every `dependencies { }` block of `structure`.
+/// Byte ranges to scan: the bodies of every `dependencies { }` and `with(dependencies) { }`
+/// block, and each `dependencies.<configuration>` statement outside them.
 fn dependency_regions(structure: &str) -> Vec<ByteRange<usize>> {
-    find_blocks(structure, BlockKeyword::Dependencies)
+    let mut regions: Vec<ByteRange<usize>> = find_blocks(structure, BlockKeyword::Dependencies)
         .into_iter()
         .map(|block| block.open + 1..block.close.unwrap_or(structure.len()))
-        .collect()
+        .collect();
+    let blocks = regions.len();
+    let body_of = |rest: &str| {
+        let rest = rest.trim_start();
+        let open = structure.len() - rest.len();
+        rest.starts_with('{')
+            .then(|| open + 1..find_matching_brace(structure, open).unwrap_or(structure.len()))
+    };
+    let word = BlockKeyword::Dependencies.as_str();
+    // End of the last region added here: matches inside it are already scanned, which also
+    // keeps repeated unclosed openers linear.
+    let mut covered = 0;
+    for (at, _) in structure.match_indices(word) {
+        let head = structure.get(..at).unwrap_or_default();
+        let known = regions.get(..blocks).unwrap_or_default();
+        let inside = at < covered
+            || known
+                .get(known.partition_point(|region| region.end <= at))
+                .is_some_and(|region| region.contains(&at));
+        if inside || starts_inside_word(structure, at) && !head.ends_with('.') {
+            continue;
+        }
+        let after = structure.get(at + word.len()..).unwrap_or_default();
+        let with_receiver = head
+            .trim_end()
+            .strip_suffix('(')
+            .is_some_and(|head| head.trim_end().ends_with("with"));
+        let added = regions.len();
+        if with_receiver && let Some(rest) = after.trim_start().strip_prefix(')') {
+            regions.extend(body_of(rest));
+        } else if let Some(member) = after.strip_prefix('.') {
+            let start = structure.len() - member.len();
+            let name_len = member
+                .bytes()
+                .position(|b| !is_ident_byte(b))
+                .unwrap_or(member.len());
+            let (name, rest) = member.split_at(name_len);
+            if matches!(name, "apply" | "run") {
+                regions.extend(body_of(rest));
+            } else if name == "add" || ConfigurationName::parse(name).is_some() {
+                regions.push(start..statement_end(structure, start));
+            }
+        }
+        if let Some(region) = regions.get(added) {
+            covered = region.end;
+        }
+    }
+    regions.sort_unstable_by_key(|region| region.start);
+    regions
 }
 
 /// Parses a Groovy or Kotlin build script into its dependency declarations.
@@ -870,8 +1321,9 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
     let mut invalid_budget =
         deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
+    let declared = declared_names(source.structure);
     for region in dependency_regions(source.structure) {
-        for found in scan_region(source.code, region, dsl) {
+        for found in scan_region(source, &declared, region, dsl) {
             match found.outcome {
                 Outcome::Declared(declared) => {
                     if budget.reject_if_exhausted() {
@@ -957,6 +1409,228 @@ mod tests {
             let result = parse_build_script(&content, &uri, Dsl::Groovy);
             assert_eq!(result.dependencies.len(), 1, "{opening}");
             assert_eq!(result.invalid_declarations.len(), 1, "{opening}");
+        }
+    }
+
+    fn parsed(content: &str, dsl: Dsl) -> GradleParseResult {
+        let uri = deps_core::test_util::test_uri("/project/build.gradle");
+        parse_build_script(content, &uri, dsl)
+    }
+
+    fn coordinates(result: &GradleParseResult) -> Vec<(&str, Option<&str>)> {
+        result
+            .dependencies
+            .iter()
+            .map(|d| {
+                let version = d.version_req.as_ref().map(deps_core::VersionReq::as_str);
+                (d.name.as_str(), version)
+            })
+            .collect()
+    }
+
+    /// #2438: `add(...)`, quoted names, `dependencies.` receivers and `create(...)`.
+    #[test]
+    fn alternative_call_forms_are_read() {
+        let block = |call: &str| format!("dependencies {{\n    {call}\n}}\n");
+        for (dsl, content) in [
+            (Dsl::Kotlin, block("\"implementation\"(\"g:a:1\")")),
+            (Dsl::Kotlin, block("add(\"implementation\", \"g:a:1\")")),
+            (Dsl::Groovy, block("add('implementation', 'g:a:1')")),
+            (Dsl::Groovy, block("add 'implementation', 'g:a:1'")),
+            (Dsl::Groovy, block("'implementation'('g:a:1')")),
+            (Dsl::Groovy, block("'implementation' 'g:a:1'")),
+            (Dsl::Groovy, "dependencies.implementation 'g:a:1'\n".into()),
+            (
+                Dsl::Groovy,
+                "dependencies.add('implementation', 'g:a:1')\n".into(),
+            ),
+            (
+                Dsl::Kotlin,
+                "project.dependencies.add(\"implementation\", \"g:a:1\")\n".into(),
+            ),
+            (
+                Dsl::Kotlin,
+                block("implementation(dependencies.create(\"g:a:1\"))"),
+            ),
+            (
+                Dsl::Kotlin,
+                "with(dependencies) {\n    implementation(\"g:a:1\")\n}\n".into(),
+            ),
+            (
+                Dsl::Groovy,
+                block("testImplementation(testFixtures('g:a:1'))"),
+            ),
+            (Dsl::Kotlin, block("shadow(platform(\"g:a:1\"))")),
+        ] {
+            let result = parsed(&content, dsl);
+            assert_eq!(coordinates(&result), [("g:a", Some("1"))], "{content}");
+            assert!(result.invalid_declarations.is_empty(), "{content}");
+        }
+    }
+
+    /// #2438: `strictly`/`require` are the requirement, `prefer` only fills a gap.
+    #[test]
+    fn rich_version_blocks_are_read() {
+        for (declared, block, expected) in [
+            ("g:a", "strictly(\"2\")", "2"),
+            ("g:a", "require(\"2\")", "2"),
+            ("g:a", "prefer(\"2\")", "2"),
+            ("g:a:1", "prefer(\"2\")", "1"),
+            ("g:a:1", "strictly(\"2\")\n prefer(\"3\")", "2"),
+        ] {
+            let content = format!(
+                "dependencies {{\n implementation(\"{declared}\") {{\n version {{\n {block}\n }}\n }}\n}}\n"
+            );
+            let result = parsed(&content, Dsl::Kotlin);
+            assert_eq!(coordinates(&result), [("g:a", Some(expected))], "{content}");
+        }
+    }
+
+    /// #2441: `kotlin(module, version)` names a Kotlin artifact.
+    #[test]
+    fn kotlin_helper_is_read() {
+        let result = parsed(
+            "dependencies {\n implementation(kotlin(\"stdlib\", \"1.3.0\"))\n}\n",
+            Dsl::Kotlin,
+        );
+        assert_eq!(
+            coordinates(&result),
+            [("org.jetbrains.kotlin:kotlin-stdlib", Some("1.3.0"))]
+        );
+    }
+
+    /// #2441, #2438: an argument that may name an artifact is reported, never dropped.
+    #[test]
+    fn unreadable_arguments_are_reported() {
+        for (dsl, call) in [
+            (Dsl::Groovy, "implementation(true ? 'g:a:1' : 'h:b:2')"),
+            (Dsl::Kotlin, "implementation(dep)"),
+            (Dsl::Groovy, "implementation dep"),
+            (
+                Dsl::Kotlin,
+                "listOf(\"g:a:1\").forEach { implementation(it) }",
+            ),
+            (Dsl::Kotlin, "implementation(Deps.junit)"),
+            (Dsl::Kotlin, "implementation(rootProject.ext.junit)"),
+            (Dsl::Kotlin, "add(conf, \"g:a:1\")"),
+            (
+                Dsl::Groovy,
+                "['implementation', 'api'].each { add(it, 'g:a:1') }",
+            ),
+        ] {
+            let content = format!("dependencies {{\n {call}\n}}\n");
+            let result = parsed(&content, dsl);
+            assert_eq!(result.invalid_declarations.len(), 1, "{call}");
+        }
+    }
+
+    /// #2441: a property chain rooted at a name the script declares may hold a coordinate.
+    #[test]
+    fn chains_rooted_at_script_declarations_are_reported() {
+        for declaration in [
+            "ext.deps = [log4j: 'g:a:1']",
+            "ext {\n deps = [log4j: 'g:a:1']\n}",
+            "ext { deps = [log4j: 'g:a:1'] }",
+            "def deps = [log4j: 'g:a:1']",
+            "Map<String, String> deps = [log4j: 'g:a:1']",
+            "val deps = mapOf(\"log4j\" to \"g:a:1\")",
+        ] {
+            let content =
+                format!("{declaration}\ndependencies {{\n implementation deps.log4j\n}}\n");
+            let result = parsed(&content, Dsl::Groovy);
+            assert_eq!(result.invalid_declarations.len(), 1, "{declaration}");
+        }
+    }
+
+    /// An accessor name the script fills with values is not the catalog; one bound to the
+    /// catalog or a build object still is.
+    #[test]
+    fn declared_accessor_names_are_judged_by_their_initializer() {
+        for (declaration, reported) in [
+            ("ext.libs = [junit: 'g:a:1']", 1),
+            ("ext {\n libs = [junit: 'g:a:1']\n}", 1),
+            ("def testLibs = [junit: 'g:a:1']", 1),
+            ("val libs = mapOf(\"junit\" to \"g:a:1\")", 1),
+            ("val libs: Map<String, String> = mutableMapOf()", 1),
+            ("def libs = 'g:a:1'", 1),
+            (
+                "val libs = the<org.gradle.accessors.dm.LibrariesForLibs>()",
+                0,
+            ),
+            ("val libs = rootProject.libs", 0),
+            ("val sourceSets = the<SourceSetContainer>()", 0),
+            ("def libs = rootProject.extensions.getByName('libs')", 0),
+        ] {
+            let root = if declaration.contains("testLibs") {
+                "testLibs"
+            } else if declaration.contains("sourceSets") {
+                "sourceSets"
+            } else {
+                "libs"
+            };
+            let content =
+                format!("{declaration}\ndependencies {{\n implementation({root}.junit)\n}}\n");
+            let result = parsed(&content, Dsl::Groovy);
+            assert_eq!(result.invalid_declarations.len(), reported, "{declaration}");
+        }
+    }
+
+    /// #2441: local references stay silent.
+    #[test]
+    fn local_references_are_silent() {
+        for call in [
+            "implementation(project(\":core\"))",
+            "implementation(files(\"a.jar\"))",
+            "implementation(fileTree(\"libs\"))",
+            "implementation(libs.junit)",
+            "implementation(libs.findLibrary(\"junit\").get())",
+            "implementation(testLibs.bundles.junit)",
+            "implementation(deps.junit)",
+            "implementation(projects.core)",
+            "implementation(platform(libs.bom))",
+            "testImplementation(testFixtures(project(\":core\")))",
+            "testImplementation(sourceSets[\"main\"].output)",
+            "implementation(gradleApi())",
+            "add(\"implementation\", libs.junit)",
+        ] {
+            let content = format!("dependencies {{\n {call}\n}}\n");
+            let result = parsed(&content, Dsl::Kotlin);
+            assert!(result.dependencies.is_empty(), "{call}");
+            assert!(result.invalid_declarations.is_empty(), "{call}");
+        }
+    }
+
+    /// Repeated unclosed openers must not make the scan quadratic.
+    #[test]
+    fn unclosed_openers_are_scanned_in_linear_time() {
+        for opener in ["dependencies.apply {\n", "with(dependencies) {\n"] {
+            let result = parsed(&opener.repeat(20_000), Dsl::Kotlin);
+            assert!(result.dependencies.is_empty());
+        }
+        let closures = format!(
+            "dependencies {{\n{}",
+            "implementation(\"g:a:1\") {\n".repeat(5_000)
+        );
+        assert!(!parsed(&closures, Dsl::Kotlin).dependencies.is_empty());
+    }
+
+    /// Declarations without an initializer, on many lines or one, must not each scan the rest
+    /// of the file.
+    #[test]
+    fn declarations_are_read_in_linear_time() {
+        for (label, unit) in [
+            ("gradle declaration lines", "def libs\n"),
+            ("gradle declarations on one line", "def libs; "),
+            ("gradle initializers without a call", "def libs = x; "),
+        ] {
+            let result = deps_core::test_util::scaling::assert_scaling(
+                label,
+                deps_core::test_util::scaling::ExpectedGrowth::Linear,
+                20_000,
+                |repeats| unit.repeat(repeats),
+                |content| parsed(content, Dsl::Groovy),
+            );
+            assert!(result.dependencies.is_empty());
         }
     }
 }

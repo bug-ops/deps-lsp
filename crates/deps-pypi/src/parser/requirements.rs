@@ -11,11 +11,12 @@
 //! `product-requirements.txt`) from producing spurious network requests and
 //! diagnostics.
 
-use super::{ParseResult, PypiParser, RequirementRef};
+use super::{ParseResult, PypiParser, RequirementRef, Segment, SourceMap};
 use crate::config::PypiIndexConfig;
 use crate::error::Result;
 use crate::types::{PypiDependencySection, PypiDependencySource};
-use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
+use deps_core::RewriteRestriction;
+use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::net_policy::RegistryAccessPolicy;
 use url::Url;
 
@@ -135,10 +136,6 @@ impl PypiParser {
     /// # Errors
     ///
     /// Same as [`Self::parse_requirements`] — never actually errs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "8 mutable accumulators shared across the directive and line loops"
-    )]
     pub fn parse_requirements_with_policy(
         &self,
         content: &str,
@@ -150,9 +147,8 @@ impl PypiParser {
         // file-wide, not from-this-line-down, so every declaration must be collected before
         // any dependency's source is resolved — a dependency declared *before* a late
         // `--index-url` line must still route through it.
-        let config = collect_index_config(content, policy);
-
         let line_table = LineOffsetTable::new(content);
+        let config = collect_index_config(content, &line_table, policy);
         let mut dependencies = Vec::new();
         let mut document_links = Vec::new();
         let mut blocked_registries = Vec::new();
@@ -164,62 +160,21 @@ impl PypiParser {
         let mut invalid_budget =
             deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-        let mut lines = content.lines().enumerate().peekable();
-        while let Some((line_idx, raw_line)) = lines.next() {
-            let Some(mut line_start) = line_table.line_start(line_idx) else {
-                continue;
-            };
-
-            // A leading BOM is skipped like whitespace rather than stripped
-            // from `content` — stripping would desync every later offset by
-            // 3 bytes from the document the editor holds.
-            let line = if line_idx == 0 {
-                match raw_line.strip_prefix('\u{feff}') {
-                    Some(stripped) => {
-                        line_start += raw_line.len() - stripped.len();
-                        stripped
-                    }
-                    None => raw_line,
-                }
-            } else {
-                raw_line
-            };
-
+        for logical in logical_lines(content, &line_table) {
             // Cut at the first `#` at index 0 or preceded by ASCII
             // whitespace (pip's own `COMMENT_RE`), which protects URL
             // fragments (`#egg=name`) that are never whitespace-preceded.
             // Deliberately quote-unaware, matching pip's identical behavior:
             // `pkg==1.0; extra == "a #b"` mis-cuts inside the quoted marker,
             // same as it would in pip itself.
-            let without_comment = strip_comment(line);
-            let trimmed = without_comment.trim();
-            if trimmed.is_empty() {
+            let without_comment = strip_comment(&logical.text);
+            let text = without_comment.trim();
+            if text.is_empty() {
                 continue;
             }
 
             let leading_ws = without_comment.len() - without_comment.trim_start().len();
-            let abs_start = line_start + leading_ws;
-
-            // A line ending in `\` (after comment-stripping) is a
-            // continuation: parse the requirement from this first physical
-            // line alone, and consume the following continuation lines
-            // without parsing them. `version_range` is nulled below whenever
-            // a continuation was present — continuations in practice exist
-            // to carry `--hash`/per-requirement options, so suppressing the
-            // "update version" edit is correct in every realistic case.
-            let (text, had_continuation) = match trimmed.strip_suffix('\\') {
-                Some(stripped) => {
-                    while let Some((_, next_raw)) = lines.peek() {
-                        let continues = strip_comment(next_raw).trim().ends_with('\\');
-                        lines.next();
-                        if !continues {
-                            break;
-                        }
-                    }
-                    (stripped.trim_end(), true)
-                }
-                None => (trimmed, false),
-            };
+            let map = SourceMap::new(&logical.segments).shifted(leading_ws);
 
             // Option lines: recognized by an exact match on the token's name
             // (accepting both `--opt value` and `--opt=value` spellings) so
@@ -235,14 +190,12 @@ impl PypiParser {
                         && let Some((target, target_offset)) =
                             extract_option_target(first_token, text)
                     {
-                        let target_abs_start = abs_start + target_offset;
-                        let target_abs_end = target_abs_start + target.len();
                         document_links.push(RequirementRef {
-                            range: byte_span_to_range(
+                            range: map.range(
                                 content,
                                 &line_table,
-                                target_abs_start,
-                                target_abs_end,
+                                target_offset,
+                                target_offset + target.len(),
                             ),
                             target: target.to_string(),
                         });
@@ -275,17 +228,11 @@ impl PypiParser {
                 continue;
             }
 
-            let abs_end = abs_start + req_text.len();
-            match self.parse_pep508_requirement(
-                req_text,
-                Some(abs_start..abs_end),
-                content,
-                &line_table,
-            ) {
+            match self.parse_pep508_requirement(req_text, Some(map), content, &line_table) {
                 Ok(mut dep) => {
                     dep.section = PypiDependencySection::Requirements;
-                    if had_continuation || had_hash_option {
-                        dep.version_range = None;
+                    if had_hash_option {
+                        dep.rewrite_restriction = Some(RewriteRestriction::HashPinned);
                     }
                     // A strong signal is derived from the *parsed* dependency,
                     // not a raw-text scan of the line: scanning for tokens like
@@ -339,7 +286,7 @@ impl PypiParser {
                     if looks_like_requirement(req_text) {
                         invalid_budget.record_with(&mut invalid_declarations, || {
                             deps_core::InvalidDeclarationOccurrence {
-                                range: byte_span_to_range(content, &line_table, abs_start, abs_end),
+                                range: map.range(content, &line_table, 0, req_text.len()),
                                 key: super::invalid_requirement_key(req_text).to_owned(),
                                 reason: super::invalid_requirement_reason(&e),
                             }
@@ -384,34 +331,72 @@ impl PypiParser {
     }
 }
 
-/// Pass 1 of the two-pass parse (fixes S2): scans every physical line of `content` and
+/// One requirement line as pip reads it: `\`-continued physical lines joined.
+struct LogicalLine {
+    text: String,
+    segments: Vec<Segment>,
+}
+
+/// Joins physical lines the way pip's `join_lines` does: a line ending in `\` continues on the
+/// next one, unless it is a comment line, which also ends a continuation.
+///
+/// A leading BOM is skipped rather than stripped from `content`, which would desync every later
+/// offset from the document the editor holds.
+fn logical_lines<'a>(
+    content: &'a str,
+    line_table: &'a LineOffsetTable,
+) -> impl Iterator<Item = LogicalLine> + 'a {
+    let mut lines = content.lines().enumerate();
+    std::iter::from_fn(move || {
+        let mut logical = LogicalLine {
+            text: String::new(),
+            segments: Vec::new(),
+        };
+        for (line_idx, raw_line) in lines.by_ref() {
+            let Some(mut physical) = line_table.line_start(line_idx) else {
+                continue;
+            };
+            let mut line = raw_line;
+            if line_idx == 0
+                && let Some(stripped) = line.strip_prefix('\u{feff}')
+            {
+                physical += line.len() - stripped.len();
+                line = stripped;
+            }
+            let is_comment = line.trim_start().starts_with('#');
+            // Keeps the comment whitespace-preceded once appended to a continuation.
+            if is_comment && !logical.segments.is_empty() {
+                logical.text.push(' ');
+            }
+            let continued = line.strip_suffix('\\').filter(|_| !is_comment);
+            logical.segments.push(Segment {
+                logical: logical.text.len(),
+                physical,
+            });
+            logical
+                .text
+                .push_str(continued.map_or(line, |l| l.trim_end_matches('\\')));
+            if continued.is_none() {
+                return Some(logical);
+            }
+        }
+        (!logical.segments.is_empty()).then_some(logical)
+    })
+}
+
+/// Pass 1 of the two-pass parse (fixes S2): scans every logical line of `content` and
 /// collects every `--index-url <url>`/`--index-url=<url>`/`-i <url>`/`--extra-index-url
 /// <url>`/`--extra-index-url=<url>` occurrence into a [`PypiIndexConfig`], regardless of its
-/// position relative to any dependency line. Mirrors [`PypiParser::parse_requirements_with_policy`]'s
-/// main loop's comment-stripping/trimming, but does not need continuation-joining: an
-/// option's target is read from its own physical line only, matching pip's own line-oriented
-/// option grammar (a continued `--index-url` value is not a realistic real-world shape).
-fn collect_index_config(content: &str, policy: &RegistryAccessPolicy) -> PypiIndexConfig {
+/// position relative to any dependency line.
+fn collect_index_config(
+    content: &str,
+    line_table: &LineOffsetTable,
+    policy: &RegistryAccessPolicy,
+) -> PypiIndexConfig {
     let mut config = PypiIndexConfig::new();
 
-    for (line_idx, raw_line) in content.lines().enumerate() {
-        // A leading BOM on the first physical line is not ASCII/Unicode whitespace, so
-        // `str::trim()` alone never removes it — without stripping it here the same way the
-        // main parsing loop below does, a file starting with a BOM immediately followed by
-        // `--index-url`/`--extra-index-url` would have that line's leading token read as
-        // `"\u{feff}--index-url"` (fails the `starts_with('-')` check) and silently skip the
-        // whole declaration, leaving every dependency in the file resolving against
-        // `pypi.org` instead (validator finding S1).
-        let line = if line_idx == 0 {
-            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
-        } else {
-            raw_line
-        };
-        let without_comment = strip_comment(line);
-        let trimmed = without_comment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    for logical in logical_lines(content, line_table) {
+        let trimmed = strip_comment(&logical.text).trim();
 
         let Some(first_token) = trimmed.split_whitespace().next() else {
             continue;
@@ -1141,40 +1126,115 @@ mod tests {
 
     // --- pip-compile shape (S1) ---
 
+    /// #2449: a hash pin keeps its range, so it is checked; only the rewrite is withheld.
     #[test]
-    fn test_pip_compile_continuation_with_hashes() {
-        let content =
-            "pkg==1.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\nother==2.0\n";
-        let result = parse(content);
-        assert_eq!(result.dependencies.len(), 2);
-        let pkg = result
-            .dependencies
-            .iter()
-            .find(|d| d.name == "pkg")
-            .unwrap();
-        assert_eq!(pkg.version_range, None);
-        let other = result
-            .dependencies
-            .iter()
-            .find(|d| d.name == "other")
-            .unwrap();
-        assert!(other.version_range.is_some());
+    fn test_hash_pinned_requirement_keeps_range_and_restricts_rewrite() {
+        for content in [
+            "pkg==1.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\nother==2.0\n",
+            "pkg==1.0 --hash=sha256:aaaa\nother==2.0\n",
+            "pkg==1.0 \\\r\n    --hash=sha256:aaaa\r\nother==2.0\r\n",
+        ] {
+            let result = parse(content);
+            let [pkg, other] = result.dependencies.as_slice() else {
+                panic!("{content:?}: {:?}", result.dependencies);
+            };
+            assert_eq!(slice(content, pkg.version_range.unwrap()), "==1.0");
+            assert_eq!(
+                pkg.rewrite_restriction,
+                Some(RewriteRestriction::HashPinned)
+            );
+            assert_eq!(other.rewrite_restriction, None);
+        }
+    }
+
+    /// #2499: continuation lines are joined before parsing, as pip does.
+    #[test]
+    fn test_continuation_between_name_and_specifier_keeps_the_pin() {
+        for content in [
+            "jinja2 \\\n    ==3.1.2\n",
+            "jinja2\\\n==3.1.2\n",
+            "\u{feff}jinja2 \\\r\n    ==3.1.2\r\n",
+            "jinja2 \\\n \\\n    ==3.1.2",
+        ] {
+            let result = parse(content);
+            let dep = &result.dependencies[0];
+            assert_eq!(
+                dep.version_req.as_ref().map(deps_core::VersionReq::as_str),
+                Some("==3.1.2"),
+                "{content:?}"
+            );
+            assert_eq!(slice(content, dep.version_range.unwrap()), "==3.1.2");
+            assert_eq!(dep.name_range.start.line, 0);
+            assert_eq!(dep.rewrite_restriction, None);
+        }
     }
 
     #[test]
-    fn test_inline_hash_single_line_nulls_version_range() {
-        let content = "pkg==1.0 --hash=sha256:aaaa\n";
-        let result = parse(content);
-        assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].version_range, None);
+    fn test_position_on_a_continued_specifier_finds_the_dependency() {
+        use deps_core::lsp_helpers::DependencyFormatter;
+        let result = parse("jinja2 \\\n    ==3.1.2\n");
+        let dep = &result.dependencies[0];
+        let on = |line, character| {
+            crate::formatter::PypiFormatter
+                .is_position_on_dependency(dep, deps_core::position::Position::new(line, character))
+        };
+        assert!(on(0, 2));
+        assert!(on(1, 6));
+        assert!(!on(1, 20));
     }
 
     #[test]
-    fn test_non_hash_continuation_still_nulls_version_range() {
-        let content = "pkg \\\n    ==1.0\n";
+    fn test_comment_line_ends_a_continuation() {
+        let content = "alpha==1.0 \\\n# note \\\nbeta==2.0\n";
         let result = parse(content);
-        assert_eq!(result.dependencies.len(), 1);
-        assert_eq!(result.dependencies[0].version_range, None);
+        let names: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
+    }
+
+    /// #2450: the range holds the specifier alone, without parentheses or trailing blanks.
+    #[test]
+    fn test_specifier_range_excludes_parentheses_and_blanks() {
+        for (content, expected) in [
+            ("urllib3 (==1.24.1)\n", "==1.24.1"),
+            (
+                "urllib3 ( >=1.0, <2 ) ; python_version >= \"3\"\n",
+                ">=1.0, <2",
+            ),
+            (
+                "flask[async] == 0.12.0 ; python_version >= \"3\"\n",
+                "== 0.12.0",
+            ),
+            ("jinja2 == 2.10  # comment\n", "== 2.10"),
+        ] {
+            let result = parse(content);
+            let range = result.dependencies[0].version_range.unwrap();
+            assert_eq!(slice(content, range), expected, "{content:?}");
+        }
+    }
+
+    /// #2450: a rewrite changes the version text only.
+    #[test]
+    fn test_rewrite_keeps_specifier_spacing() {
+        use deps_core::lsp_helpers::DependencyFormatter;
+        let version = deps_core::ConcreteVersion::new("3.1.6");
+        for (content, expected) in [
+            ("jinja2 == 2.10\n", "== 3.1.6"),
+            ("jinja2==2.10\n", "==3.1.6"),
+            ("jinja2 >= 2.10, < 3\n", ">= 3.1.6, < 4"),
+            ("jinja2 >=2.10, <  3\n", ">=3.1.6, <  4"),
+            ("jinja2 <  3, >= 2.10\n", ">= 3.1.6, <  4"),
+        ] {
+            let result = parse(content);
+            let dep = &result.dependencies[0];
+            let current = dep.version_req.as_ref().unwrap().as_str();
+            let rewritten = crate::formatter::PypiFormatter
+                .format_version_replacing_for(dep, &version, current);
+            assert_eq!(rewritten, expected, "{content:?}");
+        }
     }
 
     // --- Skipped shapes (§3.6) ---

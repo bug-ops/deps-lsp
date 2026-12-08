@@ -286,6 +286,20 @@ impl OsvNaming for PypiFormatter {}
 impl DependencyFormatter for PypiFormatter {
     type Dep = PypiDependency;
 
+    /// Keeps the whitespace the manifest wrote inside the specifier.
+    fn format_version_replacing_for(
+        &self,
+        dep: &PypiDependency,
+        version: &ConcreteVersion,
+        current: &str,
+    ) -> String {
+        let rendered = self.format_version_replacing(version, current);
+        if rendered == current {
+            return rendered;
+        }
+        dep.spacing.apply(&rendered)
+    }
+
     /// A Poetry `^`/`~` requirement names the whole `version`: truncating it would admit older
     /// releases than the target.
     fn format_version_replacing_floor_for(
@@ -309,13 +323,19 @@ impl DependencyFormatter for PypiFormatter {
         position: deps_core::position::Position,
     ) -> bool {
         let name_range = dep.name_range();
+        let version_range = dep.version_range();
 
+        // A continued requirement writes its specifier on a later line.
         if position.line != name_range.start.line {
-            return false;
+            return version_range.is_some_and(|r| {
+                position.line == r.start.line
+                    && position.character >= r.start.character.saturating_sub(2)
+                    && position.character <= r.end.character.saturating_add(2)
+            });
         }
 
-        let end_char = dep
-            .version_range()
+        let end_char = version_range
+            .filter(|r| r.end.line == name_range.start.line)
             .map_or(name_range.end.character, |r| r.end.character);
 
         let start_char = name_range.start.character.saturating_sub(2);
@@ -928,6 +948,7 @@ mod tests {
                 native_cooldown: None,
                 uv_index: None,
                 rewrite_restriction: None,
+                spacing: crate::types::SpecifierSpacing::default(),
             }
         }
 
@@ -1056,6 +1077,7 @@ mod tests {
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
+            spacing: crate::types::SpecifierSpacing::default(),
         };
 
         for (manifest, osv) in [
@@ -1123,6 +1145,7 @@ mod tests {
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
+            spacing: crate::types::SpecifierSpacing::default(),
         };
 
         let formatter = PypiFormatter;

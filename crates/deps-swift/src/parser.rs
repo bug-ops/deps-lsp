@@ -409,7 +409,30 @@ fn locate<'c>(
 /// as its own named function so its callers and the offset-preservation contract below
 /// stay stable regardless of where the scan itself lives.
 fn strip_comments(content: &str) -> String {
-    deps_core::quote_scan::blank_comments(content, deps_core::quote_scan::ScanSyntax::Swift)
+    blank_raw_delimiters(deps_core::quote_scan::blank_comments(
+        content,
+        deps_core::quote_scan::ScanSyntax::Swift,
+    ))
+}
+
+/// A raw string literal without quotes or backslashes, which therefore reads like a plain one.
+#[expect(clippy::expect_used, reason = "constant regex literal")]
+static RE_RAW_STRING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?P<open>#+)"[^"\\\n]*"(?P<close>#+)"#).expect("RE_RAW_STRING"));
+
+/// Blanks the `#` delimiters of such literals (`#"..."#`), preserving byte offsets.
+fn blank_raw_delimiters(mut content: String) -> String {
+    let spans: Vec<_> = RE_RAW_STRING
+        .captures_iter(&content)
+        .filter_map(|cap| Some((cap.name("open")?.range(), cap.name("close")?.range())))
+        .filter(|(open, close)| open.len() == close.len())
+        .flat_map(<[_; 2]>::from)
+        .collect();
+    for span in spans {
+        let spaces = " ".repeat(span.len());
+        content.replace_range(span, &spaces);
+    }
+    content
 }
 
 /// Exclusive upper-bound major for `upToNextMajor`/`from:` requirements.
@@ -829,6 +852,21 @@ fn parse_with_resolver(content: &str, uri: &Url, resolver: IdResolver<'_>) -> Sw
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_raw_string_literals_are_read_with_their_offsets() {
+        let uri = deps_core::test_util::test_uri("/test/Package.swift");
+        let content =
+            r###".package(url: ##"https://github.com/vapor/vapor.git"##, exact: #"4.50.0"#)"###;
+        let parsed = parse_package_swift(content, &uri);
+        let [dependency] = parsed.dependencies.as_slice() else {
+            panic!("expected one dependency");
+        };
+        assert_eq!(dependency.name.as_str(), "vapor/vapor");
+        assert_eq!(dependency.version_literal.as_deref(), Some("4.50.0"));
+        let column = u32::try_from(content.find("4.50.0").unwrap()).unwrap();
+        assert_eq!(dependency.version_range.unwrap().start.character, column);
+    }
     use deps_core::Dependency;
     use std::assert_matches;
 

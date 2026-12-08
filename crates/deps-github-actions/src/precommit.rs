@@ -12,7 +12,7 @@
 
 use crate::parser::{RefSite, build_ref_dependency, misshapen_declarations, sort_by_position};
 use crate::types::UsesTarget;
-use crate::types::{GithubActionsDependency, GithubActionsParseResult};
+use crate::types::{GithubActionsDependency, GithubActionsParseResult, LockCoverage};
 use deps_core::lsp_helpers::{
     CommentStyle, LineOffsetTable, MarkedScalar, byte_span_to_range, is_plain_null,
 };
@@ -396,6 +396,7 @@ fn non_resolvable(
         is_last_on_line: true,
         target: UsesTarget::Action,
         called_path: None,
+        lock: LockCoverage::Unmanaged,
     }
 }
 

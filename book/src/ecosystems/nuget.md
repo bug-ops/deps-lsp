@@ -19,6 +19,17 @@ NuGet is the ecosystem with the most manifest formats `deps-lsp` supports in one
   `PackageReference` `Version`'s floor semantics), normalized internally to a bracketed
   `[1.0.0]` range so the same interval parser handles both forms.
 
+- **`Directory.Build.props`/`Directory.Build.targets`**, and files pulled in with `<Import>` (see
+  [Imports and shared build files](#imports-and-shared-build-files)).
+
+In every MSBuild file, `PackageReference`, `PackageVersion`, `GlobalPackageReference` and
+`PackageDownload` items are read. A `PackageDownload` version list (`[1.0.0];[2.0.0]`) is split.
+Element and property names are matched case-insensitively, as MSBuild does.
+
+An `Include` or `Update` list such as `Include="Serilog;Newtonsoft.Json"` is split into separate
+packages. They share one `Version` attribute, so they are checked for vulnerabilities but get no
+outdated hint or version edit.
+
 ```xml
 <ItemGroup>
   <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
@@ -52,6 +63,34 @@ package management, the run is refused as `other-floating-requirements`. If the 
 `lockfile-pin-not-kept` and restores it. Other lock-file-only pins stay
 untouched (see the CLI chapter).
 
+## Imports and Shared Build Files
+
+Packages added by an imported file belong to your project, so literal relative `.props` and
+`.targets` imports are followed, up to 32 files per manifest:
+
+```xml
+<Import Project="build\common.props" />
+```
+
+Findings for those packages appear on the `<Import>` element. Imported packages get no outdated
+finding ([#2525](https://github.com/bug-ops/deps-lsp/issues/2525)), and they cannot be edited or
+renamed from there. Change the version in the file that declares it. A custom file such as
+`common.props` is not a manifest of its own, so `deps-cli check common.props` does not accept it.
+
+An import that cannot be followed (a property such as `$(RepoRoot)`, a wildcard, an absolute path, a
+missing file without a `Condition`) is reported as `imports a file that could not be followed`. It
+counts as not checked. .NET toolchain imports such as `$(MSBuildToolsPath)` are ignored.
+
+In the editor, saving an imported file does not refresh the importing project until that project is
+edited or reopened.
+
+### Pre-commit hook
+
+The repository's [`deps-lsp-check` hook](../cli.md#pre-commit-hook) runs on
+`.csproj`/`.fsproj`/`.vbproj`, `Directory.Packages.props`, `Directory.Build.props`,
+`Directory.Build.targets` and `packages.config`. Other imported files do not trigger it on their
+own.
+
 ## Nested and Conditional `<Version>` Elements
 
 MSBuild lets a project set an item's version in the `Version` attribute, in `<Version>` child
@@ -81,8 +120,8 @@ hover and the outdated diagnostic can appear once per candidate.
 **Updates.** Every candidate is checked for vulnerabilities, and each outdated one is flagged on its own
 line. Items with several candidates are never rewritten in bulk: the code lens, "Update all outdated" and
 `deps-cli update` leave them alone, because picking one version would collapse the conditions. `deps-cli
-update` lists them in the plan as `one of several per-environment constraints; rewriting it would
-collapse the split`. To change one, use the per-position quick fix on that candidate. A single conditional child with no
+update` lists them in the plan as `one of several version constraints of this package; rewriting it would
+collapse them`. To change one, use the per-position quick fix on that candidate. A single conditional child with no
 other candidate is read as the version.
 
 ## `Update`, `Remove`, and `VersionOverride`

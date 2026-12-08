@@ -1,7 +1,9 @@
 //! `pyproject.toml` parsing: PEP 621, PEP 735, Poetry, and PEP 517/518
 //! build-system requires.
 
-use super::{ParseResult, PypiParser, normalize_marker_string, span_start, span_to_range};
+use super::{
+    ParseResult, PypiParser, Segment, SourceMap, normalize_marker_string, span_start, span_to_range,
+};
 use crate::config::PypiIndexConfig;
 use crate::error::Result;
 use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource};
@@ -506,7 +508,10 @@ impl PypiParser {
             };
             match self.parse_pep508_requirement(
                 dep_str,
-                Some(value.span.start..value.span.end),
+                Some(SourceMap::new(&[Segment {
+                    logical: 0,
+                    physical: value.span.start,
+                }])),
                 content,
                 line_table,
             ) {
@@ -764,6 +769,7 @@ impl PypiParser {
                 native_cooldown: None,
                 uv_index: None,
                 rewrite_restriction: None,
+                spacing: crate::types::SpecifierSpacing::default(),
             });
         }
 
@@ -845,6 +851,7 @@ impl PypiParser {
                 native_cooldown: None,
                 uv_index: None,
                 rewrite_restriction: None,
+                spacing: crate::types::SpecifierSpacing::default(),
             });
         }
 
