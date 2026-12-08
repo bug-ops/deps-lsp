@@ -253,9 +253,16 @@ bound to `mavenLocal()` are never looked up publicly.
 `mavenContent {}` is read like `content {}`, as are the dotted (`repositories.maven { }`,
 `repositories.exclusiveContent { }`), chained and parenthesized-closure forms.
 
-Build scripts and version catalogs also obey the filters of the nearest settings file (except those
-under `pluginManagement {}` or `buildscript {}`) and of the root build script beside it. Every filter
-in the root build script applies to the whole build.
+Filters declared elsewhere in the build apply too. For a build script or version catalog,
+`deps-lsp` and `deps-cli` read:
+
+| Source | What is read |
+|---|---|
+| Nearest settings file | Its filters, except those under `pluginManagement {}` or `buildscript {}` |
+| Root and parent build scripts | Every filter applies, including a root script renamed with a literal `rootProject.buildFileName` |
+| Applied scripts | `apply from:`, `apply(from = ...)` and `apply { from(...) }` with a literal relative path, optionally via `rootDir`, `projectDir` or `file(...)` |
+| Build logic | Sources under `src/main` in `buildSrc` and in literal `includeBuild(...)` paths of `pluginManagement` |
+| Settings declaring a catalog | For a catalog outside the build, the settings files that declare it and their build |
 
 ```groovy
 repositories {
@@ -273,19 +280,43 @@ repositories {
   claims every dependency in the file for that repository.
 - A filtered repository whose URL is not a literal (`maven { url = repoUrl; content { ... } }`)
   still claims the dependencies its filter matches.
-- A settings or root build script that cannot be read claims every dependency.
-- Past a limit (64 filter regexes or 512 filters per file, 1 KiB per regex, 1 MiB compiled, 2 KiB per
-  repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
+- A governing file that cannot be read, or an applied script or build-logic source over 1 MiB,
+  claims every dependency.
+- A symlink in the sources of build logic (`src`, `src/main` or anything below) claims every
+  dependency. Symlinks there are never followed.
+- A content filter that cannot be tied to a repository claims every dependency: one outside a
+  readable `repositories {}` block, or any filter method name in a Java plugin source.
+- An exceeded budget claims every dependency: more than 32 applied scripts or 4 levels of nesting,
+  8 included plugin builds, 256 build-logic sources or 32 MiB of governing files, and the limits
+  on directories walked and filters kept.
+- A catalog whose declaring settings files could not all be searched or read claims every
+  dependency, unless it is the root build's `gradle/libs.versions.toml` or that build declares it.
+- Past a per-file limit (64 filter regexes or 512 filters, 1 KiB per regex, 1 MiB compiled, 2 KiB
+  per repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
 
 Claimed dependencies get no public version or vulnerability lookup. The public shorthands never
-claim any.
+claim any. When a whole build is stopped, the log names the file that caused it, once, with the
+text `no dependency is looked up publicly`.
 
-When the repository itself cannot be determined (a computed URL, a `mavenLocal()` exclusive group,
-an unreadable file or filter, or an exceeded limit),
-[`deps-cli check --fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails.
+[`deps-cli check --fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails
+for claimed dependencies, whether they are bound to a private repository with a literal URL or to
+one that cannot be determined.
 
-**Known limitation**: filters in scripts pulled in with `apply from:` or in convention plugins (such
-as `buildSrc`) are not read. Dependencies they cover are looked up publicly.
+**Known limitations.** In these cases filters can be missed, so a private coordinate can reach a
+public registry:
+
+- `apply from:` with a remote URL or a computed path is not followed (a warning is logged).
+- Build logic added by a top-level `includeBuild(...)`, outside `pluginManagement`, is not read.
+- A project relocated with `project(':x').projectDir = file(...)` is governed by the scripts above
+  its directory on disk, not by its logical parents.
+- Declaring settings files are searched up to two levels below each of the four directories above a
+  catalog. A catalog more than four levels below the declaring build is not governed by it.
+
+In the editor, changes to applied scripts, build logic and a renamed root script are not watched:
+an open document picks them up the next time it is parsed.
+
+The opposite also happens: `includeBuild("..")` in a sample project's `pluginManagement` scans the
+whole parent repository, which can exhaust the budgets and stop every public lookup for the sample.
 
 ## Version Completion (Maven)
 

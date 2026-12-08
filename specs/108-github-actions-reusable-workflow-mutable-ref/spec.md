@@ -17,6 +17,7 @@ issue:
   - 2409
   - 2410
   - 2411
+  - 2422
 ---
 
 # Feature: Mutable-ref diagnostic for reusable-workflow calls
@@ -38,8 +39,8 @@ LSP server and in `deps-cli check`.
 
 - Step-level branch pins (`owner/repo@main`), which still get no finding
   ([[031-github-actions-sha-pin-diagnostic/spec]], branch pins deferred).
-- Checking the called path at a target other than the latest release (cooldown-fallback or security-fix
-  target older than latest); such a target is rewritten without the FR-008 check.
+- Checking older tags in the editor while the latest release contains the called path, and tags outside
+  the FR-009 window (for example an older security-fix tag offered as a quick fix).
 
 Version lookup, SHA pinning and SHA-comment verification, first excluded here, are covered by FR-006
 (issue #2400).
@@ -148,8 +149,8 @@ that a release tag ref (`@vX.Y.Z`) is required, so SHA pinning is not applicable
 ### FR-008
 
 WHEN the GitHub contents API answers `404` for the path a reusable-workflow call or subdirectory action
-names at the tag an update to the latest release would write THE SYSTEM SHALL NOT rewrite the tag or SHA
-pin, and `deps-cli update` SHALL report the call as skipped (`NotSafelyEditable`, called path missing at
+names at the tag an update would write (latest release or an older target checked under FR-009) THE
+SYSTEM SHALL NOT rewrite or offer to rewrite the tag or SHA pin to it, and `deps-cli update` SHALL report the call as skipped (`NotSafelyEditable`, called path missing at
 the target tag) with its current and target versions.
 
 > [!note]
@@ -159,12 +160,27 @@ the target tag) with its current and target versions.
 
 **Priority**: must
 
+### FR-009
+
+WHEN the latest release is proven to lack the called path THE SYSTEM SHALL also check, after versions are
+fetched, the targets of the newest stable releases above the current ref (as many as version completion
+lists; prereleases only when the current ref is one), reading the already fetched release list. WHEN the
+latest release is not proven to lack the path THE SYSTEM SHALL NOT check older tags in that pass.
+
+WHEN `deps-cli update` has planned its writes THE SYSTEM SHALL check the exact versions it is about to
+write and, if one is proven to lack the path, plan again without writing it.
+
+> [!note]
+> Offline, nothing is checked. Over the probe budget the target is written unchecked and `update` warns.
+
+**Priority**: must
+
 ## 4. Non-Functional Requirements
 
 ### NFR-PERF-001
 
 Lookups for the same host repository share the tag index. The only request type added for called paths
-is the FR-008 contents request: at most one per repository, path and target tag in a probe pass, drawn
+is the contents request of FR-008 and FR-009: at most one per repository, path and target tag in a probe pass, drawn
 from the shared probe budget, with the answer reused for 15 minutes.
 
 ### NFR-SEC-001
@@ -183,7 +199,8 @@ Ref text and name in the message are sanitized, truncated and redacted as for st
 | Escaped value that cannot be located | Reported as unsupported |
 | Latest tag no longer contains the called file | Ref not rewritten; `update` reports a skip (FR-008) |
 | Path probe offline, rate-limited or over budget | Ref rewritten as before (FR-008) |
-| Cooldown-fallback or security-fix target older than latest | Called path not checked |
+| Older target, latest lacks the path | Checked within the FR-009 window |
+| Older target, latest has the path | Checked by `deps-cli update` when it writes it; unchecked in the editor |
 | `slsa-github-generator` workflow | Finding without SHA advice; tag updates still apply (FR-007) |
 
 ## 6. Success Criteria

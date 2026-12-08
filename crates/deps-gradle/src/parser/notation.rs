@@ -25,7 +25,10 @@ pub(crate) enum Dsl {
 impl Dsl {
     /// The dialect of the build or settings script at `path`.
     pub(crate) fn of_script(path: &std::path::Path) -> Self {
-        if path.extension().is_some_and(|ext| ext == "kts") {
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "kts" || ext == "kt")
+        {
             Self::Kotlin
         } else {
             Self::Groovy
@@ -306,6 +309,20 @@ enum Value {
     Opaque,
 }
 
+/// Whether an argument list reached its `)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallEnd {
+    Closed,
+    Unclosed,
+}
+
+/// The arguments of one call.
+#[derive(Debug)]
+struct ArgList {
+    args: Vec<Arg>,
+    end: CallEnd,
+}
+
 #[derive(Debug)]
 struct Arg {
     key: Option<ByteRange<usize>>,
@@ -314,7 +331,10 @@ struct Arg {
 
 struct Parser<'a> {
     src: &'a str,
+    dsl: Dsl,
     lx: Lexer<'a>,
+    /// Whether the call being read ran into the next statement or the end of its block (#2424).
+    end: CallEnd,
     /// Wrapper levels still allowed below the current one.
     nesting_left: u8,
 }
@@ -343,10 +363,47 @@ impl<'a> Parser<'a> {
         self.at_boundary(mode, false) || self.lx.peek_kind() == Some(Kind::Comma)
     }
 
+    /// Whether the open argument list cannot continue with the next token, `braces` being the
+    /// `{` opened inside it: that token starts another declaration or closes the enclosing
+    /// block. Marks the call [`CallEnd::Unclosed`]; the token is left for the caller.
+    fn at_unclosed_boundary(&mut self, braces: usize) -> bool {
+        let mut ahead = self.lx.clone();
+        let stops = match ahead.next_token() {
+            None => true,
+            Some(token) if token.kind == Kind::RBrace => braces == 0,
+            Some(token) => {
+                token.kind == Kind::Ident
+                    && token.newline_before
+                    && ConfigurationName::parse(self.text(&token.span)).is_some()
+                    && ahead.next_token().is_some_and(|next| {
+                        self.text(&next.span) == "("
+                            || (self.dsl == Dsl::Groovy
+                                && !next.newline_before
+                                && matches!(next.kind, Kind::Str | Kind::Ident))
+                    })
+            }
+        };
+        if stops {
+            self.end = CallEnd::Unclosed;
+        }
+        stops
+    }
+
+    fn parse_call(&mut self, mode: Mode) -> ArgList {
+        self.end = CallEnd::Closed;
+        let args = self.parse_args(mode);
+        ArgList {
+            args,
+            end: self.end,
+        }
+    }
+
     fn parse_args(&mut self, mode: Mode) -> Vec<Arg> {
         let mut args = Vec::new();
         let mut after_comma = false;
-        while !self.at_boundary(mode, after_comma) {
+        while !(self.at_boundary(mode, after_comma)
+            || mode == Mode::Parenthesized && self.at_unclosed_boundary(0))
+        {
             args.push(self.parse_arg(mode));
             after_comma = self.lx.peek_kind() == Some(Kind::Comma);
             if after_comma {
@@ -363,11 +420,17 @@ impl<'a> Parser<'a> {
 
     fn finish_call(&mut self) {
         let mut depth = 0usize;
-        while let Some(token) = self.lx.next_token() {
+        let mut braces = 0usize;
+        while !self.at_unclosed_boundary(braces) {
+            let Some(token) = self.lx.next_token() else {
+                return;
+            };
             match token.kind {
                 Kind::Open => depth += 1,
                 Kind::Close if depth == 0 => return,
                 Kind::Close => depth -= 1,
+                Kind::LBrace => braces += 1,
+                Kind::RBrace => braces = braces.saturating_sub(1),
                 _ => {}
             }
         }
@@ -387,7 +450,7 @@ impl<'a> Parser<'a> {
             Some(t) if t.kind == Kind::Str => {
                 let trailing_expression = !self.at_arg_end(mode);
                 if trailing_expression {
-                    self.skip_expression(mode, 0);
+                    self.skip_expression(mode, 0, 0);
                 }
                 Value::Literal {
                     content: t.content,
@@ -408,7 +471,8 @@ impl<'a> Parser<'a> {
             Some(t) => {
                 self.skip_expression(
                     mode,
-                    usize::from(matches!(t.kind, Kind::Open | Kind::LBrace)),
+                    usize::from(t.kind == Kind::Open),
+                    usize::from(t.kind == Kind::LBrace),
                 );
                 Value::Opaque
             }
@@ -420,7 +484,7 @@ impl<'a> Parser<'a> {
     /// The arguments of a wrapper whose opening bracket was just consumed.
     fn parse_wrapper(&mut self, mode: Mode) -> Value {
         let Some(remaining) = self.nesting_left.checked_sub(1) else {
-            self.skip_expression(mode, 1);
+            self.skip_expression(mode, 1, 0);
             return Value::TooDeep;
         };
         self.nesting_left = remaining;
@@ -429,17 +493,23 @@ impl<'a> Parser<'a> {
         Value::Nested(args)
     }
 
-    fn skip_expression(&mut self, mode: Mode, mut depth: usize) {
+    /// Skips the rest of one argument, `parens` and `braces` being already open in it.
+    fn skip_expression(&mut self, mode: Mode, mut parens: usize, mut braces: usize) {
         loop {
-            if depth == 0 && self.at_arg_end(mode) {
+            if parens == 0 && braces == 0 && self.at_arg_end(mode) {
+                return;
+            }
+            if (mode == Mode::Parenthesized || parens > 0) && self.at_unclosed_boundary(braces) {
                 return;
             }
             let Some(token) = self.lx.next_token() else {
                 return;
             };
             match token.kind {
-                Kind::Open | Kind::LBrace => depth += 1,
-                Kind::Close | Kind::RBrace => depth = depth.saturating_sub(1),
+                Kind::Open => parens += 1,
+                Kind::Close => parens = parens.saturating_sub(1),
+                Kind::LBrace => braces += 1,
+                Kind::RBrace => braces = braces.saturating_sub(1),
                 _ => {}
             }
         }
@@ -697,6 +767,8 @@ struct Found {
 fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found> {
     let mut parser = Parser {
         src,
+        dsl,
+        end: CallEnd::Closed,
         lx: Lexer::new(src, region.start, region.end),
         nesting_left: MAX_ARGUMENT_NESTING,
     };
@@ -710,22 +782,25 @@ fn scan_region(src: &str, region: ByteRange<usize>, dsl: Dsl) -> Vec<Found> {
         let Some(configuration) = ConfigurationName::parse(configuration) else {
             continue;
         };
-        let args = match parser.lx.peek() {
+        let call = match parser.lx.peek() {
             Some(next) if next.kind == Kind::Open => {
                 parser.lx.next_token();
-                parser.parse_args(Mode::Parenthesized)
+                parser.parse_call(Mode::Parenthesized)
             }
             Some(next)
                 if dsl == Dsl::Groovy
                     && !next.newline_before
                     && matches!(next.kind, Kind::Str | Kind::Ident) =>
             {
-                parser.parse_args(Mode::Line)
+                parser.parse_call(Mode::Line)
             }
             _ => continue,
         };
         let mut outcomes = Vec::new();
-        literals.interpret(&args, &mut outcomes);
+        match call.end {
+            CallEnd::Closed => literals.interpret(&call.args, &mut outcomes),
+            CallEnd::Unclosed => outcomes.push(Outcome::Unsupported),
+        }
         found.extend(outcomes.into_iter().map(|outcome| Found {
             configuration: configuration.clone(),
             config_span: token.span.clone(),
@@ -831,5 +906,57 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
         invalid_declarations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2424: calls that are closed keep reading across lines.
+    #[test]
+    fn closed_multiline_calls_are_not_cut_short() {
+        for (dsl, call) in [
+            (
+                Dsl::Kotlin,
+                "implementation(\n platform(\n \"g:a:1\"\n )\n )",
+            ),
+            (
+                Dsl::Kotlin,
+                "implementation(\n group = \"g\",\n name = \"a\",\n version = \"1\"\n )",
+            ),
+            (
+                Dsl::Kotlin,
+                "implementation(\"g:a:1\") {\n exclude(group = \"x\")\n }",
+            ),
+            (
+                Dsl::Groovy,
+                "implementation(\n group: 'g', name: 'a', version: '1'\n )",
+            ),
+            (
+                Dsl::Groovy,
+                "implementation 'g:a:1', {\n transitive = false\n }",
+            ),
+        ] {
+            let content = format!("dependencies {{\n {call}\n}}\n");
+            let uri = deps_core::test_util::test_uri("/project/build.gradle");
+            let result = parse_build_script(&content, &uri, dsl);
+            assert_eq!(result.dependencies.len(), 1, "{call}");
+            assert!(result.invalid_declarations.is_empty(), "{call}");
+        }
+    }
+
+    /// #2424: a Groovy paren-less call around an unclosed wrapper is reported too.
+    #[test]
+    fn unclosed_wrapper_of_a_parenless_call_costs_one_declaration() {
+        let uri = deps_core::test_util::test_uri("/project/build.gradle");
+        for opening in ["platform(", "project("] {
+            let content = format!(
+                "dependencies {{\n implementation {opening}\n implementation 'g:a:1'\n}}\n"
+            );
+            let result = parse_build_script(&content, &uri, Dsl::Groovy);
+            assert_eq!(result.dependencies.len(), 1, "{opening}");
+            assert_eq!(result.invalid_declarations.len(), 1, "{opening}");
+        }
     }
 }

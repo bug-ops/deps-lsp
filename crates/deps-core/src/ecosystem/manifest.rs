@@ -74,6 +74,12 @@ pub trait ParsedManifest: ParseResult + crate::sealed::ParsedManifest {
         phase: crate::lsp_helpers::ProbePhase,
     ) -> BoxFuture<'_, crate::lsp_helpers::ProbeReport>;
 
+    /// Checks the versions an update is about to write, see [`TypedEcosystem::target_probes`].
+    fn target_probes<'a>(
+        &'a self,
+        targets: &'a crate::lsp_helpers::ProbeTargets,
+    ) -> BoxFuture<'a, crate::lsp_helpers::ProbeReport>;
+
     /// Inlay hints for the document, see [`TypedEcosystem::inlay_hints`].
     #[cfg(feature = "lsp-responses")]
     fn generate_inlay_hints<'a>(
@@ -276,6 +282,13 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
         phase: crate::lsp_helpers::ProbePhase,
     ) -> BoxFuture<'_, crate::lsp_helpers::ProbeReport> {
         self.ecosystem.probes(self.view(), phase)
+    }
+
+    fn target_probes<'a>(
+        &'a self,
+        targets: &'a crate::lsp_helpers::ProbeTargets,
+    ) -> BoxFuture<'a, crate::lsp_helpers::ProbeReport> {
+        self.ecosystem.target_probes(self.view(), targets)
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -756,6 +769,17 @@ mod tests {
             ))
         }
 
+        fn target_probes<'a>(
+            &'a self,
+            parsed: ParsedView<'a, Self::Parsed>,
+            _targets: &'a crate::lsp_helpers::ProbeTargets,
+        ) -> BoxFuture<'a, crate::lsp_helpers::ProbeReport> {
+            self.record("target_probes", parsed);
+            Box::pin(std::future::ready(
+                crate::lsp_helpers::ProbeReport::default(),
+            ))
+        }
+
         fn decorate_diagnostics<'a>(
             &'a self,
             parsed: ParsedView<'a, Self::Parsed>,
@@ -940,6 +964,9 @@ mod tests {
             .background_probes(crate::lsp_helpers::ProbePhase::PreFetch)
             .await;
         manifest
+            .target_probes(&crate::lsp_helpers::ProbeTargets::default())
+            .await;
+        manifest
             .generate_diagnostics(
                 versions(),
                 &uri,
@@ -980,6 +1007,7 @@ mod tests {
         let expected_hooks: &[&str] = &[
             "depends_on",
             "probes",
+            "target_probes",
             "diagnostics",
             #[cfg(feature = "lsp-responses")]
             "inlay_hints",

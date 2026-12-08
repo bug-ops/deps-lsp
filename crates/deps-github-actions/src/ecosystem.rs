@@ -26,9 +26,12 @@ use url::Url;
 
 use crate::GitTagsFlavor;
 use crate::formatter::GithubActionsFormatter;
+use crate::path_probe::PathQuestion;
 use crate::registry::GithubActionsRegistry;
 use crate::types::{GithubActionsDependency, GithubActionsParseResult, PinStyle};
-use deps_core::lsp_helpers::{CommentCheck, ProbePhase, ProbePlan, ProbeReport, UnknownRefTarget};
+use deps_core::lsp_helpers::{
+    CommentCheck, NormalizeName, ProbePhase, ProbePlan, ProbeReport, ProbeTargets, UnknownRefTarget,
+};
 
 #[cfg(feature = "lsp-responses")]
 mod lsp;
@@ -312,6 +315,14 @@ fn actions_completion_insert_text(metadata: &dyn deps_core::Metadata) -> Option<
     }
 }
 
+/// The questions in first-asked order, each once.
+fn distinct(questions: impl Iterator<Item = PathQuestion>) -> Vec<PathQuestion> {
+    let mut seen = std::collections::HashSet::new();
+    questions
+        .filter(|question| seen.insert(question.clone()))
+        .collect()
+}
+
 impl TypedEcosystem for GithubActionsEcosystem {
     type Parsed = GithubActionsParseResult;
     type Formatter = GithubActionsFormatter;
@@ -342,24 +353,47 @@ impl TypedEcosystem for GithubActionsEcosystem {
         parsed: ParsedView<'a, GithubActionsParseResult>,
         phase: ProbePhase,
     ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
-        let dependencies: &[GithubActionsDependency] = match phase {
-            ProbePhase::PreFetch => &[],
-            ProbePhase::PostFetch => parsed.own_dependencies(),
-        };
-        let plan = probe_plan(&self.formatter, dependencies);
-        let mut seen = std::collections::HashSet::new();
-        let paths: Vec<_> = dependencies
-            .iter()
-            .filter_map(|dep| self.formatter.path_question(dep))
-            .filter(|question| seen.insert(question.clone()))
-            .collect();
         Box::pin(async move {
+            let dependencies: &[GithubActionsDependency] = match phase {
+                ProbePhase::PreFetch => &[],
+                ProbePhase::PostFetch => parsed.own_dependencies(),
+            };
+            let plan = probe_plan(&self.formatter, dependencies);
+            let latest = distinct(
+                dependencies
+                    .iter()
+                    .filter_map(|dep| self.formatter.latest_path_question(dep)),
+            );
             let report = if plan.is_empty() {
                 ProbeReport::default()
             } else {
                 self.registry.run_probes(&plan).await.report
             };
-            report.merge(self.registry.run_path_probes(&paths).await)
+            let report = report.merge(self.registry.run_path_probes(&latest).await);
+            let window = distinct(
+                dependencies
+                    .iter()
+                    .flat_map(|dep| self.formatter.window_path_questions(dep)),
+            );
+            report.merge(self.registry.run_path_probes(&window).await)
+        })
+    }
+
+    /// Path questions for exactly the versions about to be written (#2422).
+    fn target_probes<'a>(
+        &'a self,
+        parsed: ParsedView<'a, GithubActionsParseResult>,
+        targets: &'a ProbeTargets,
+    ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
+        Box::pin(async move {
+            let questions = distinct(parsed.own_dependencies().iter().flat_map(|dep| {
+                let package = self.formatter.normalize_package_name(&dep.name);
+                targets
+                    .for_dependency(&package, &dep.name_range)
+                    .filter_map(|version| self.formatter.path_question(dep, version))
+                    .collect::<Vec<_>>()
+            }));
+            self.registry.run_path_probes(&questions).await
         })
     }
 

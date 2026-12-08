@@ -288,6 +288,20 @@ including the missing-path check and the tag-only SLSA generator.
 pre-commit is the `PreCommit` flavor of this ecosystem type: both share one GitHub tags registry,
 tag index and rate budget when enabled together.
 
+## Older Update Targets
+
+A release can lack the file a `uses:` calls, for example a workflow added in a later release or an
+action directory that did not exist yet.
+
+- `deps-cli update` checks the exact versions it is about to write, including older ones such as a
+  security fix. A target that lacks the called path is not written.
+- The editor checks older tags only when the latest release lacks the path. It then checks the
+  newest releases above your current ref and stops offering those that lack it. While the latest
+  release has the path, older tags are not checked.
+
+These checks use the GitHub API budget. Without `GITHUB_TOKEN` some can be skipped, and a skipped
+target is not treated as missing; `deps-cli update` logs a warning.
+
 ## Release-Freshness Coverage (shared with Swift)
 
 GitHub Actions sources release dates from the same `deps_core::github::ReleaseDatesCache` Swift

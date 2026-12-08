@@ -89,6 +89,13 @@ checkout (#1132) — so a stale or hostile file never leaks into the result. A *
 that path cannot be removed this way, so the action refuses to start before `deps-cli` even
 runs; neither `sarif-file` nor `exit-code` is set in that case.
 
+## GitHub token
+
+Pass the job's own token to raise the GitHub API limit: `env: { GITHUB_TOKEN: "${{ github.token }}" }`.
+Prefer it, or a fine-grained personal access token with an expiry date, over a long-lived token:
+`api.github.com` does not yet negotiate post-quantum TLS, so traffic recorded today could be
+decrypted later.
+
 ## Inputs
 
 | Input | Description | Default |

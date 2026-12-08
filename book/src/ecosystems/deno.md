@@ -63,7 +63,8 @@ diagnostics, completion, and inlay hints query the resolved alternate registry â
 OSV, because the registry cannot be verified as a mirror of npmjs, and it is reported as "Vulnerability
 data not checked" exactly like the same dependency in `package.json` (see
 [npm](npm.md#customprivate-registries)). A specifier routed by an `@scope:registry=` entry is treated as
-private and skipped silently.
+private: it is not sent to OSV either, hover says so, and
+[`--fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails on it.
 
 ## Release-Freshness Coverage
 

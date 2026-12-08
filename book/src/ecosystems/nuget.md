@@ -161,8 +161,9 @@ the machine.
 because the feeds cannot be verified as a mirror of `nuget.org`. This covers a chain where
 `<clear/>` or `<remove key="nuget.org"/>` left no `nuget.org` hop, and also an additive chain that
 still reaches `nuget.org` next to an extra feed. The skip is reported through the "vulnerability
-data not checked" stderr note of `deps-cli check` and `--fail-on unchecked`. Only a dependency
-routed by a `<packageSourceMapping>` group stays silent.
+data not checked" stderr note of `deps-cli check` and `--fail-on unchecked`. A dependency
+routed by a `<packageSourceMapping>` group is private: it is not scanned either, and
+`--fail-on unchecked` fails on it.
 
 **Additive by default**: a `NuGet.Config` with no `<clear/>` adds its declared
 sources alongside the implicit `api.nuget.org` source, matching `nuget.exe`'s

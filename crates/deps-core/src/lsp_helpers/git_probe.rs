@@ -9,15 +9,17 @@
 //! stored, so the pin it concerns stays silent.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use super::{CommitSha, RequirementStatus, TagName, is_dot_segment, is_tag_shaped};
-use crate::NormalizedName;
 use crate::cache::BodyLimit;
+use crate::position::Range;
 use crate::swr_store::{Recency, SwrPolicy, SwrStore, Upserted};
+use crate::{ConcreteVersion, NormalizedName};
 
 /// Entries each evidence store keeps before evicting the least recently used one.
 pub const EVIDENCE_STORE_CAPACITY: usize = 4096;
@@ -197,6 +199,89 @@ impl ProbeReport {
     #[must_use]
     pub const fn unanswered(&self) -> usize {
         self.skipped_over_budget + self.inconclusive
+    }
+}
+
+/// How many releases a version list offers for one dependency: completion items, and the
+/// older update targets a probe pass checks.
+pub const MAX_COMPLETION_VERSIONS: usize = 5;
+
+/// One version an update is about to write for one dependency of a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    /// The dependency's normalized name.
+    pub package: NormalizedName,
+    /// The dependency name's span, which tells two occurrences of one package apart.
+    pub name_range: Range,
+    /// The version the edit writes.
+    pub version: ConcreteVersion,
+}
+
+/// The write targets of a planned update, handed to
+/// [`TypedEcosystem::target_probes`](crate::TypedEcosystem::target_probes) so an ecosystem can
+/// check exactly what is about to be written.
+///
+/// Deduplicated and capped at [`EVIDENCE_STORE_CAPACITY`] entries.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lsp_helpers::{LowercaseNaming, NormalizeName, ProbeTarget, ProbeTargets};
+/// use deps_core::position::Range;
+/// use deps_core::{ConcreteVersion, PackageName};
+///
+/// let package = LowercaseNaming.normalize_package_name(&PackageName::new("actions/checkout"));
+/// let target = ProbeTarget {
+///     package: package.clone(),
+///     name_range: Range::default(),
+///     version: ConcreteVersion::new("v4.0.0"),
+/// };
+/// let mut targets = ProbeTargets::default();
+/// assert!(targets.insert(target.clone()));
+/// assert!(!targets.insert(target));
+/// assert_eq!(targets.for_dependency(&package, &Range::default()).count(), 1);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ProbeTargets {
+    versions: HashMap<(NormalizedName, Range), Vec<ConcreteVersion>>,
+    len: usize,
+}
+
+impl ProbeTargets {
+    /// Adds `target`; `false` when it is already present or the set is full.
+    pub fn insert(&mut self, target: ProbeTarget) -> bool {
+        if self.len >= EVIDENCE_STORE_CAPACITY {
+            return false;
+        }
+        let versions = self
+            .versions
+            .entry((target.package, target.name_range))
+            .or_default();
+        if versions.contains(&target.version) {
+            return false;
+        }
+        versions.push(target.version);
+        self.len += 1;
+        true
+    }
+
+    /// The distinct versions to be written for the dependency of `package` named at
+    /// `name_range`.
+    pub fn for_dependency(
+        &self,
+        package: &NormalizedName,
+        name_range: &Range,
+    ) -> impl Iterator<Item = &ConcreteVersion> {
+        self.versions
+            .get(&(package.clone(), *name_range))
+            .into_iter()
+            .flatten()
+    }
+
+    /// Whether there is nothing to check.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -827,6 +912,24 @@ impl CommitEvidenceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_targets_refuse_inserts_past_the_cap() {
+        let package = NormalizedName::for_test("o/r");
+        let target = |n: usize| ProbeTarget {
+            package: package.clone(),
+            name_range: Range::default(),
+            version: ConcreteVersion::new(format!("{n}.0.0")),
+        };
+        let mut targets = ProbeTargets::default();
+        assert!((0..EVIDENCE_STORE_CAPACITY).all(|n| targets.insert(target(n))));
+
+        assert!(!targets.insert(target(EVIDENCE_STORE_CAPACITY)));
+        assert_eq!(
+            targets.for_dependency(&package, &Range::default()).count(),
+            EVIDENCE_STORE_CAPACITY
+        );
+    }
 
     #[test]
     fn probe_ref_accepts_plain_tag_shapes() {

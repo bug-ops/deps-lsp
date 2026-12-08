@@ -407,7 +407,9 @@ mod npm_cases {
         for (key, outcome) in &outcomes {
             assert_matches!(
                 outcome,
-                deps_core::osv::ScanOutcome::Skipped(deps_core::osv::SkipReason::NonRegistrySource),
+                deps_core::osv::ScanOutcome::Skipped(
+                    deps_core::osv::SkipReason::PrivateRegistrySource
+                ),
                 "{key:?}"
             );
         }
@@ -415,7 +417,7 @@ mod npm_cases {
 
     /// RT-004: a whitespace edit on a fully loaded document performs no registry request and
     /// leaves the OSV scan plan current. The `.npmrc` registry is a non-public route, so the OSV
-    /// scan records a `NonRegistrySource` skip for the dependency instead of querying osv.dev.
+    /// scan records a `PrivateRegistrySource` skip for the dependency instead of querying osv.dev.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rt_004_whitespace_edit_on_loaded_document_requests_nothing() {
         let mut registry = mockito::Server::new_async().await;

@@ -51,8 +51,9 @@ unchanged.
 **Vulnerability scanning (Bundler).** A gem served by a mirror declared with a top-level
 `source "<url>"` line or a per-gem `source:` option is not sent to OSV, because the mirror cannot
 be verified as a copy of rubygems.org. The skip is reported: `deps-cli check` prints the
-"vulnerability data not checked" stderr note and `--fail-on unchecked` fails the run. Gems covered
-by a `source "<url>" do ... end` block, and `git:`, `github:` and `path:` gems, stay silent.
+"vulnerability data not checked" stderr note and `--fail-on unchecked` fails the run. A gem in a
+`source "<url>" do ... end` block is private: it is not scanned either, and `--fail-on unchecked`
+fails on it. `git:`, `github:` and `path:` gems stay silent.
 
 **Dart (`pubspec.yaml`)**: see [Dart](dart.md#customprivate-registries-issue-980) for the
 equivalent `hosted:` classification.

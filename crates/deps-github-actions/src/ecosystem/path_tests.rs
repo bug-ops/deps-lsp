@@ -251,7 +251,7 @@ async fn over_budget_path_probes_are_counted_and_do_not_block_updates() {
     let questions: Vec<_> = (0..10_000)
         .map_while(|n| {
             let parsed = parse(&format!("o/r/a{n}@v1.0.0"));
-            eco.formatter.path_question(&parsed.dependencies[0])
+            eco.formatter.latest_path_question(&parsed.dependencies[0])
         })
         .collect();
 
@@ -261,6 +261,79 @@ async fn over_budget_path_probes_are_counted_and_do_not_block_updates() {
     assert_eq!(report.issued + report.skipped_over_budget, questions.len());
     let last = parse(&format!("o/r/a{}@v1.0.0", questions.len() - 1));
     assert_eq!(rewrite(&eco.formatter, &last), "v2.0.0");
+}
+
+/// The refs one post-fetch pass asks about the called workflow when every ref answers
+/// `status`, sorted.
+async fn asked_refs(tags: &[&str], uses_ref: &str, status: usize) -> Vec<String> {
+    let mut server = mockito::Server::new_async().await;
+    let body: Vec<String> = tags
+        .iter()
+        .zip("123456789".chars())
+        .map(|(tag, c)| format!(r#"{{"name": "{tag}", "commit": {{"sha": "{}"}}}}"#, sha(c)))
+        .collect();
+    let _tags = server
+        .mock("GET", "/repos/o/r/tags")
+        .match_query(mockito::Matcher::Any)
+        .with_body(format!("[{}]", body.join(",")))
+        .create_async()
+        .await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let _contents = server
+        .mock("GET", mockito::Matcher::Regex("/contents/".into()))
+        .match_query(mockito::Matcher::Any)
+        .with_status(status)
+        .with_body_from_request(move |request| {
+            let query = request.path_and_query().split_once("ref=").unwrap().1;
+            seen.lock().unwrap().push(query.to_string());
+            b"{}".to_vec()
+        })
+        .create_async()
+        .await;
+    let registry =
+        GithubActionsRegistry::for_test(Arc::new(deps_core::HttpCache::new()), server.url(), true);
+    let eco = GithubActionsEcosystem::with_registry(Arc::new(registry), GitTagsFlavor::Actions);
+    eco.registry.get_versions("o/r").await.unwrap();
+    let parsed = parse(&format!("o/r/.github/workflows/old.yml@{uses_ref}"));
+
+    eco.probes(ParsedView::new(&parsed), ProbePhase::PostFetch)
+        .await;
+
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    asked
+}
+
+#[tokio::test]
+async fn older_targets_are_asked_only_after_an_absent_latest() {
+    let tags = [
+        "v1.0.0",
+        "v2.0.0",
+        "v3.0.0",
+        "v4.0.0",
+        "v5.0.0",
+        "v6.0.0",
+        "v7.0.0",
+        "v8.0.0-rc.1",
+    ];
+
+    assert_eq!(asked_refs(&tags, "v1.0.0", 200).await, ["v7.0.0"]);
+    assert_eq!(
+        asked_refs(&tags, "v1.0.0", 404).await,
+        ["v3.0.0", "v4.0.0", "v5.0.0", "v6.0.0", "v7.0.0"]
+    );
+    assert_eq!(asked_refs(&tags, "v5.0.0", 404).await, ["v6.0.0", "v7.0.0"]);
+}
+
+#[tokio::test]
+async fn prerelease_targets_are_asked_for_a_prerelease_pin() {
+    let tags = ["v1.0.0-rc.1", "v2.0.0-rc.1", "v3.0.0"];
+
+    assert_eq!(
+        asked_refs(&tags, "v1.0.0-rc.1", 404).await,
+        ["v2.0.0-rc.1", "v3.0.0"]
+    );
 }
 
 #[test]

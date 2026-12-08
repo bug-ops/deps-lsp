@@ -107,8 +107,8 @@ fn npm_top_level_registry_reports_unscoped_and_unmatched_scoped_names() {
     assert_eq!(verdicts["@types/node"], unverified);
     assert_eq!(
         verdicts["@myorg/lib"],
-        Verdict::Skipped(SkipReason::NonRegistrySource),
-        "a scope entry is a private registry by convention and stays silent"
+        Verdict::Skipped(SkipReason::PrivateRegistrySource),
+        "a scope entry is a private registry by convention"
     );
 }
 
@@ -235,7 +235,7 @@ fn go_nosumdb_only_module_with_every_hop_rejected_is_reported() {
 }
 
 #[test]
-fn go_private_modules_stay_silent() {
+fn go_private_modules_are_reported_as_private() {
     for env in [
         MapEnv::new().with_var("GOPRIVATE", "github.com/gin-gonic"),
         MapEnv::new()
@@ -250,7 +250,7 @@ fn go_private_modules_stay_silent() {
     ] {
         assert_eq!(
             go_verdicts(&env, GO_MOD)[GIN],
-            Verdict::Skipped(SkipReason::NonRegistrySource)
+            Verdict::Skipped(SkipReason::PrivateRegistrySource)
         );
     }
 }

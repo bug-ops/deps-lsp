@@ -50,6 +50,20 @@ passing a run that checked nothing.
 This action requires a Linux runner (`runs-on: ubuntu-latest` or similar) — it is a Docker
 action, which GitHub Actions only runs on Linux.
 
+## GitHub token
+
+To raise the GitHub API limit, pass the job's own token to the step:
+
+```yaml
+      - uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+```
+
+Prefer this token, or a fine-grained personal access token with an expiry date, over a long-lived
+one. `api.github.com` does not yet negotiate post-quantum TLS, so traffic recorded today could be
+decrypted later.
+
 ## Inputs
 
 | Input | Description | Default |

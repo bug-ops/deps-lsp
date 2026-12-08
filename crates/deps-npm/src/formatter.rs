@@ -829,7 +829,8 @@ impl DependencyFormatter for NpmFormatter {
 
     /// A dependency routed by the top-level `registry=` entry is an unverified mirror of npmjs
     /// (an Artifactory/Nexus/Verdaccio proxy); a scope entry and every non-registry specifier
-    /// stay private and silent (#1917).
+    /// are private (#1917): a scope registry is reported as such (#2423), a non-registry
+    /// specifier stays silent.
     fn non_public_route(&self, dep: &NpmDependency) -> NonPublicRoute {
         dep.registry_entry()
             .map_or(NonPublicRoute::Private, NpmRegistryEntry::non_public_route)

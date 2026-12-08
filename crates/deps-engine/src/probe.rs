@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use deps_core::lsp_helpers::{ProbeEffect, ProbePhase, ProbeReport};
+use deps_core::lsp_helpers::{ProbeEffect, ProbePhase, ProbeReport, ProbeTargets};
 use deps_core::{Ecosystem, NetworkMode, ParsedManifest};
 use url::Url;
 
@@ -49,6 +49,34 @@ pub async fn run_background_probes(
         return ProbeReport::default();
     }
     document.background_probes(phase).await
+}
+
+/// Checks the versions an update is about to write; on [`ProbeEffect::Republish`] the caller
+/// plans once more.
+///
+/// Offline runs issue nothing, like [`run_background_probes`].
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn run(parsed: &dyn deps_core::ParsedManifest) {
+/// use deps_core::NetworkMode;
+/// use deps_core::lsp_helpers::ProbeTargets;
+/// use deps_engine::probe::run_target_probes;
+///
+/// let report = run_target_probes(parsed, &ProbeTargets::default(), NetworkMode::Online).await;
+/// println!("{} targets unchecked", report.unanswered());
+/// # }
+/// ```
+pub async fn run_target_probes(
+    document: &dyn ParsedManifest,
+    targets: &ProbeTargets,
+    network: NetworkMode,
+) -> ProbeReport {
+    if network.is_offline() {
+        return ProbeReport::default();
+    }
+    document.target_probes(targets).await
 }
 
 /// What the [`ProbePhase::PreFetch`] probes decided about a parse result.

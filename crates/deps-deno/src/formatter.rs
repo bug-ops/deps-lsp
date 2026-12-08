@@ -242,8 +242,8 @@ impl DependencyFormatter for DenoFormatter {
     }
 
     /// An `npm:` import routed by the top-level `.npmrc` `registry=` is an unverified mirror
-    /// of npmjs, exactly as for `package.json`; a scope entry and every other source stay
-    /// private and silent (#1965).
+    /// of npmjs, exactly as for `package.json`; a scope entry and every other source are
+    /// private (#1965), and a private registry among them is reported as such (#2423).
     fn non_public_route(&self, dep: &DenoDependency) -> NonPublicRoute {
         dep.registry_entry.map_or(
             NonPublicRoute::Private,

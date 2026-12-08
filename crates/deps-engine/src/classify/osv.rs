@@ -264,7 +264,15 @@ pub fn build_scan_targets(
         let key = deps_core::osv::vuln_key_for(dep, Some(&keys), formatter);
 
         if bound.public_content().is_none() {
-            let reason = bound.non_public_skip_reason();
+            let reason = match bound.non_public_skip_reason() {
+                // Without an OSV ecosystem no registry would be scanned, private or not (#2423).
+                deps_core::osv::StructuralSkipReason::PrivateRegistrySource
+                    if ecosystem.osv_ecosystem().is_none() =>
+                {
+                    deps_core::osv::StructuralSkipReason::NonRegistrySource
+                }
+                reason => reason,
+            };
             skipped.insert(key, ScanOutcome::Skipped(reason.as_skip_reason()));
             return;
         }
@@ -361,7 +369,7 @@ enum DepCheckClassification<'a> {
     /// A version selector: no upgrade is offered for it, so nothing is checked or recorded.
     VersionSelector,
     /// `formatter.public_content` returned `None`; carries whether the skip stays silent
-    /// (`NonRegistrySource`) or is reported (`UnverifiedRegistrySource`, #1917).
+    /// (`NonRegistrySource`) or is reported (any other reason, #1917, #2423).
     NonPublicSource(deps_core::osv::StructuralSkipReason),
     /// No registry-cached version list yet for this dependency — absence, not a structural
     /// skip: a later commit populating `cached_versions` can still turn this into a real
@@ -2109,9 +2117,6 @@ mod tests {
                     sdk: "flutter".to_string(),
                 },
                 DependencySource::Workspace,
-                DependencySource::CustomRegistry {
-                    url: "https://private.example.com".to_string(),
-                },
             ];
 
             for source in sources {
@@ -2139,6 +2144,44 @@ mod tests {
                 assert_matches!(
                     skipped.get(&deps_core::test_util::vuln_key("pkg")),
                     Some(ScanOutcome::Skipped(SkipReason::NonRegistrySource))
+                );
+            }
+        }
+
+        /// #2423: a private registry is a reported gap, except where no OSV ecosystem exists.
+        #[test]
+        fn build_scan_targets_private_registry_skip_depends_on_osv_ecosystem() {
+            for (ecosystem, expected) in [
+                (EcosystemId::Cargo, SkipReason::PrivateRegistrySource),
+                (EcosystemId::GitlabCi, SkipReason::NonRegistrySource),
+                (EcosystemId::PreCommit, SkipReason::NonRegistrySource),
+            ] {
+                let parse_result = MockParseResult {
+                    deps: vec![MockDep {
+                        name: PackageName::new("pkg"),
+                        version_req: Some(VersionReq::new("1.0.0")),
+                        source: DependencySource::CustomRegistry {
+                            url: "https://private.example.com".to_string(),
+                        },
+                    }],
+                };
+
+                let (targets, skipped) = build_scan_targets(
+                    stub_document_with(
+                        parse_result,
+                        StubFormatter::DEFAULT.for_dependency::<MockDep>(),
+                        ecosystem,
+                    )
+                    .as_ref(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                );
+
+                assert!(targets.is_empty());
+                assert_matches!(
+                    skipped.get(&deps_core::test_util::vuln_key("pkg")),
+                    Some(ScanOutcome::Skipped(reason)) if *reason == expected,
+                    "{ecosystem:?}"
                 );
             }
         }

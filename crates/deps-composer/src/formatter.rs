@@ -1059,7 +1059,8 @@ impl DependencyFormatter for ComposerFormatter {
 
     /// A package left without `packagist.org` (disabled in `repositories`) while a registry-shaped
     /// (`composer`) repository remains is served by an unverified mirror, so the skipped OSV scan
-    /// is reported (#2377). A `vcs`/`path`/`package`-only setup stays silent.
+    /// is reported (#2377). Every other route is private: a registry source is reported as such
+    /// (#2423), git and path dependencies stay silent.
     fn non_public_route(&self, dep: &ComposerDependency) -> NonPublicRoute {
         let is_mirror = matches!(dep.source, DependencySource::CustomRegistry { .. })
             && dep.packagist_replacement == Some(PackagistReplacement::Mirror);

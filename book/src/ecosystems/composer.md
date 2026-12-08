@@ -89,7 +89,8 @@ When Packagist is disabled and a registry-shaped repository such as a `composer`
 that repository can serve any package name and cannot be verified as a Packagist mirror. The
 skipped OSV scan is then reported: `deps-cli check` prints the "vulnerability data not checked"
 stderr note and `--fail-on unchecked` fails the run. When only `vcs`, `path`, `artifact` or
-`package` repositories remain, the run stays silent.
+`package` repositories remain, a package with no `only` binding is treated as private:
+`--fail-on unchecked` fails on it. A package bound by `only` to a VCS or path repository stays silent.
 
 A bare `vcs`/`path`/`artifact` repository entry with no `only` filter has no static
 per-package name binding in `composer.json` itself (Composer tries every declared

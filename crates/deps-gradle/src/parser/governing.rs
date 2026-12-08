@@ -1,0 +1,1556 @@
+//! Repository filters declared outside a manifest that govern it (#2405, #2421): settings files,
+//! root and parent build scripts, scripts applied with `apply from:`, build logic (`buildSrc` and
+//! the builds included by `pluginManagement`), and the settings declaring an out-of-root catalog.
+//!
+//! The rule throughout is to fail closed only on evidence (an unreadable file, a filter that
+//! cannot be bound to a repository, an exhausted budget, an incomplete lookup), never on mere
+//! dynamism. Every file is read through an mtime-gated cache and every traversal is bounded.
+
+use crate::parser::mask::{Masked, MaskedSource};
+use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
+use crate::parser::properties::{GradlePropertiesCache, UNREADABLE_WARNING};
+use crate::parser::{
+    BUILD_SCRIPT_NAMES, BlockKeyword, ClaimingRepository, RepositoryContentRestriction,
+    filter_names, find_blocks, find_matching_brace, has_settings_file, is_settings_file,
+    scan_repositories, skipped_blocks, unreadable_restriction, warn_unevaluated,
+};
+use crate::settings_catalogs::{Lookup, SettingsCatalogCache};
+use deps_core::fs_probe;
+use deps_core::gradle_layout::GradleSettingsFile;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Deepest chain of `apply from:` followed.
+const MAX_APPLY_DEPTH: u8 = 4;
+/// Most applied scripts read for one parse.
+const MAX_APPLIED_SCRIPTS: usize = 32;
+/// Most `includeBuild` paths of one `pluginManagement` walked.
+const MAX_PLUGIN_BUILDS: usize = 8;
+/// Most directories visited in one build-logic build.
+const MAX_WALK_DIRECTORIES: usize = 512;
+/// Most build-logic source files read for one parse, over all builds.
+const MAX_BUILD_LOGIC_SOURCES: usize = 256;
+/// Largest plugin source or applied script read.
+const MAX_GOVERNING_FILE_BYTES: u64 = 1 << 20;
+/// Most bytes of governing files considered for one parse.
+const MAX_GOVERNING_BYTES: u64 = 32 << 20;
+/// Most directory entries listed in one build-logic build.
+const MAX_WALK_ENTRIES: usize = 8192;
+/// Most restrictions collected from governing files for one parse.
+const MAX_GOVERNING_RESTRICTIONS: usize = 2048;
+
+/// What one governing file declares.
+#[derive(Debug, Default, Hash)]
+pub(crate) struct ScriptGovernance {
+    restrictions: Vec<RepositoryContentRestriction>,
+    applied: AppliedScripts,
+    /// `rootProject.buildFileName`, in a settings file.
+    build_file_name: Option<BuildFileName>,
+    /// `includeBuild` paths of a settings file's `pluginManagement`.
+    plugin_builds: Vec<PathBuf>,
+    /// A content-filter call outside every recognized `repositories` body.
+    unbound_filter: bool,
+}
+
+/// The distinct `apply from:` targets of one script.
+#[derive(Debug, Default, Hash)]
+struct AppliedScripts {
+    targets: Vec<AppliedScript>,
+    /// Targets past [`MAX_APPLIED_SCRIPTS`] were dropped.
+    truncated: bool,
+}
+
+impl AppliedScripts {
+    fn push(&mut self, script: AppliedScript) {
+        if self.targets.contains(&script) {
+            return;
+        }
+        if self.targets.len() < MAX_APPLIED_SCRIPTS {
+            self.targets.push(script);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+/// The target of an `apply from:`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AppliedScript {
+    Resolved {
+        anchor: ScriptAnchor,
+        path: PathBuf,
+    },
+    /// A URL or a computed expression, which is not followed.
+    Dynamic,
+}
+
+/// What a relative applied path is resolved against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ScriptAnchor {
+    ProjectDir,
+    RootDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BuildFileName {
+    Literal(PathBuf),
+    Dynamic,
+}
+
+/// Why some declaration may be unseen, so no dependency may be looked up publicly.
+#[derive(Debug)]
+enum GoverningGap {
+    Unreadable(PathBuf),
+    UnboundFilter(PathBuf),
+    WalkBudget(PathBuf),
+    ScriptBudget(PathBuf),
+    CatalogSettingsSkipped(PathBuf),
+}
+
+impl GoverningGap {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Unreadable(path)
+            | Self::UnboundFilter(path)
+            | Self::WalkBudget(path)
+            | Self::ScriptBudget(path)
+            | Self::CatalogSettingsSkipped(path) => path,
+        }
+    }
+
+    const fn reason(&self) -> &'static str {
+        match self {
+            Self::Unreadable(_) => UNREADABLE_WARNING,
+            Self::UnboundFilter(_) => {
+                "a content filter is not inside a readable repositories block"
+            }
+            Self::WalkBudget(_) => "build logic exceeds the scan budget",
+            Self::ScriptBudget(_) => "applied scripts or repository filters exceed the budget",
+            Self::CatalogSettingsSkipped(_) => {
+                "settings files that may declare this catalog were not read"
+            }
+        }
+    }
+}
+
+/// How a source file is read, from its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    /// Groovy or Kotlin, whose repository declarations are parsed.
+    Script(Dsl),
+    /// Java, which is not parsed: any content-filter name counts as evidence.
+    Java,
+}
+
+impl SourceKind {
+    fn of(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()? {
+            "gradle" | "groovy" | "kts" | "kt" => Some(Self::Script(Dsl::of_script(path))),
+            "java" => Some(Self::Java),
+            _ => None,
+        }
+    }
+}
+
+/// Reads one governing file.
+fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
+    let dsl = match SourceKind::of(path) {
+        Some(SourceKind::Java) => {
+            let masked = MaskedSource::new(content, Dsl::Groovy);
+            return ScriptGovernance {
+                unbound_filter: filter_names(masked.view().structure).next().is_some(),
+                ..ScriptGovernance::default()
+            };
+        }
+        Some(SourceKind::Script(dsl)) => dsl,
+        None => Dsl::of_script(path),
+    };
+    let scan = scan_repositories(content, dsl, skipped_blocks(path));
+    warn_unevaluated(&scan.restrictions);
+    let masked = MaskedSource::new(content, dsl);
+    let view = masked.view();
+    let is_settings = is_settings_file(path);
+    ScriptGovernance {
+        restrictions: scan.restrictions,
+        applied: applied_scripts(view),
+        build_file_name: is_settings.then(|| build_file_name(view)).flatten(),
+        plugin_builds: if is_settings {
+            plugin_builds(view)
+        } else {
+            Vec::new()
+        },
+        unbound_filter: scan.unbound_filter,
+    }
+}
+
+/// Offsets just past every whole-word `word` of `structure`.
+fn word_ends<'a>(structure: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    structure.match_indices(word).filter_map(move |(at, _)| {
+        let end = at + word.len();
+        let bytes = structure.as_bytes();
+        let inside = at
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|&b| is_name_byte(b))
+            || bytes.get(end).is_some_and(|&b| is_name_byte(b));
+        (!inside).then_some(end)
+    })
+}
+
+/// The scripts applied by `apply from:`, `apply(from = ...)` or `apply { from(...) }`.
+fn applied_scripts(source: Masked<'_>) -> AppliedScripts {
+    let mut applied = AppliedScripts::default();
+    // Matches inside a block already read are skipped, so nesting costs one pass.
+    let mut resume = 0;
+    for end in word_ends(source.structure, "apply") {
+        if end < resume {
+            continue;
+        }
+        let rest = source.code.get(end..).unwrap_or_default().trim_start();
+        if rest.starts_with('{') {
+            if !applies_to_a_project(source.structure, end - "apply".len()) {
+                continue;
+            }
+            let open = source.code.len() - rest.len();
+            let close = find_matching_brace(source.structure, open);
+            let block = source.slice(open..close.unwrap_or(source.structure.len()));
+            for from in word_ends(block.structure, "from") {
+                let value = block.code.get(from..).unwrap_or_default().trim_start();
+                // `from(x)`, `from x`, and a nested `apply from: x`.
+                let value = value
+                    .strip_prefix(['(', ':', '='])
+                    .unwrap_or(value)
+                    .trim_start();
+                applied.push(applied_target(value));
+            }
+            let Some(close) = close else {
+                break;
+            };
+            resume = close + 1;
+            continue;
+        }
+        let rest = rest.strip_prefix('(').unwrap_or(rest).trim_start();
+        let Some(rest) = rest.strip_prefix("from") else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix([':', '=']) else {
+            continue;
+        };
+        applied.push(applied_target(value.trim_start()));
+    }
+    applied
+}
+
+/// Whether the `apply` at `at` is called on a project: bare, `project.` or `rootProject.`.
+/// Any other receiver is Kotlin's scope function, whose `from` is not a script.
+fn applies_to_a_project(structure: &str, at: usize) -> bool {
+    let before = structure.get(..at).unwrap_or_default().trim_end();
+    let Some(receiver) = before.strip_suffix('.') else {
+        return true;
+    };
+    let receiver = receiver.trim_end();
+    ["project", "rootProject"].iter().any(|name| {
+        receiver.strip_suffix(name).is_some_and(|head| {
+            !head
+                .bytes()
+                .next_back()
+                .is_some_and(|b| b == b'.' || is_name_byte(b))
+        })
+    })
+}
+
+/// Reads the value of `from`.
+fn applied_target(value: &str) -> AppliedScript {
+    for (call, anchor) in [
+        ("rootProject.file", ScriptAnchor::RootDir),
+        ("project.file", ScriptAnchor::ProjectDir),
+        ("file", ScriptAnchor::ProjectDir),
+    ] {
+        if let Some(argument) = value
+            .strip_prefix(call)
+            .and_then(|rest| rest.trim_start().strip_prefix('('))
+        {
+            return literal_target(argument.trim_start(), anchor);
+        }
+    }
+    literal_target(value, ScriptAnchor::ProjectDir)
+}
+
+/// The string literal at the start of `value`, when nothing is concatenated to it.
+fn leading_literal(value: &str) -> Option<&str> {
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (text, rest) = value.get(1..)?.split_once(quote)?;
+    (!rest.trim_start().starts_with('+') && !text.contains('\n')).then_some(text)
+}
+
+/// The path after a leading `$rootDir/`-like interpolation, braced or not.
+fn directory_prefix(text: &str) -> Option<(&str, ScriptAnchor)> {
+    let reference = text.strip_prefix('$')?;
+    [
+        ("rootDir", ScriptAnchor::RootDir),
+        ("project.rootDir", ScriptAnchor::RootDir),
+        ("rootProject.rootDir", ScriptAnchor::RootDir),
+        ("rootProject.projectDir", ScriptAnchor::RootDir),
+        ("projectDir", ScriptAnchor::ProjectDir),
+        ("project.projectDir", ScriptAnchor::ProjectDir),
+    ]
+    .into_iter()
+    .find_map(|(name, anchor)| {
+        let rest = match reference.strip_prefix('{') {
+            Some(braced) => braced.strip_prefix(name)?.strip_prefix('}')?,
+            None => reference.strip_prefix(name)?,
+        };
+        Some((rest.strip_prefix('/')?, anchor))
+    })
+}
+
+fn literal_target(value: &str, anchor: ScriptAnchor) -> AppliedScript {
+    let Some(mut text) = leading_literal(value) else {
+        return AppliedScript::Dynamic;
+    };
+    let mut anchor = anchor;
+    if let Some((rest, prefixed)) = directory_prefix(text) {
+        (text, anchor) = (rest, prefixed);
+    }
+    if text.is_empty() || text.contains('$') || text.contains("://") {
+        return AppliedScript::Dynamic;
+    }
+    AppliedScript::Resolved {
+        anchor,
+        path: PathBuf::from(text),
+    }
+}
+
+fn build_file_name(source: Masked<'_>) -> Option<BuildFileName> {
+    word_ends(source.structure, "rootProject.buildFileName")
+        .filter_map(|end| {
+            let rest = source.code.get(end..)?.trim_start().strip_prefix('=')?;
+            Some(
+                leading_literal(rest.trim_start())
+                    .filter(|name| !name.is_empty() && !name.contains('$'))
+                    .map_or(BuildFileName::Dynamic, |name| {
+                        BuildFileName::Literal(PathBuf::from(name))
+                    }),
+            )
+        })
+        .last()
+}
+
+/// The literal `includeBuild` paths of `pluginManagement`, at most one past the cap.
+fn plugin_builds(source: Masked<'_>) -> Vec<PathBuf> {
+    let mut builds = Vec::new();
+    for block in find_blocks(source.structure, BlockKeyword::PluginManagement) {
+        let body = block.open..block.close.unwrap_or(source.structure.len());
+        let body = source.slice(body);
+        for end in word_ends(body.structure, "includeBuild") {
+            let path = literal_arguments(body.code, end)
+                .and_then(|spans| body.code.get(spans.first()?.clone()))
+                .filter(|path| !path.is_empty() && !path.contains('$'));
+            builds.extend(path.map(PathBuf::from));
+            if builds.len() > MAX_PLUGIN_BUILDS {
+                return builds;
+            }
+        }
+    }
+    builds
+}
+
+/// The source files of one build-logic build, valid while every visited directory is unchanged.
+#[derive(Debug)]
+pub(crate) struct BuildLogicListing {
+    directories: Vec<(PathBuf, Option<SystemTime>)>,
+    sources: Vec<PathBuf>,
+    gap: Option<ListingGap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListingGap {
+    Unreadable,
+    Budget,
+    /// A symlink where sources can be, which is not followed.
+    Symlink(PathBuf),
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs_probe::metadata(path).ok()?.modified().ok()
+}
+
+impl BuildLogicListing {
+    pub(crate) fn is_current(&self) -> bool {
+        !matches!(self.gap, Some(ListingGap::Unreadable))
+            && self
+                .directories
+                .iter()
+                .all(|(dir, mtime)| mtime.is_some() && modified(dir) == *mtime)
+    }
+
+    /// Lists the sources under every `src/main` of the build at `root`. Symlinks and hidden
+    /// directories are never followed; outside `src/main`, build outputs and the other source
+    /// sets are skipped.
+    pub(crate) fn walk(root: &Path) -> Self {
+        let mut listing = Self {
+            directories: Vec::new(),
+            sources: Vec::new(),
+            gap: None,
+        };
+        let mut pending = VecDeque::from([(root.to_path_buf(), false)]);
+        let mut entries_left = MAX_WALK_ENTRIES;
+        while let Some((dir, in_main)) = pending.pop_front() {
+            if listing.directories.len() >= MAX_WALK_DIRECTORIES {
+                listing.gap = Some(ListingGap::Budget);
+                break;
+            }
+            let mtime = modified(&dir);
+            listing.directories.push((dir.clone(), mtime));
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                listing.gap = Some(ListingGap::Unreadable);
+                continue;
+            };
+            let in_src = !in_main && dir.file_name().is_some_and(|name| name == "src");
+            for entry in entries {
+                let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind)))
+                else {
+                    listing.gap = Some(ListingGap::Unreadable);
+                    continue;
+                };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let pruned = fs_probe::PRUNED_WALK_DIRECTORIES.contains(&name.as_ref());
+                // A link that may hold sources: under `src/main`, on the way to it, or to any
+                // other directory the walk would enter.
+                if kind.is_symlink()
+                    && !name.starts_with('.')
+                    && (in_main
+                        || name == "src"
+                        || (in_src && name == "main")
+                        || (!in_src
+                            && !pruned
+                            && fs_probe::metadata(&entry.path()).is_ok_and(|m| m.is_dir())))
+                {
+                    listing.gap = Some(ListingGap::Symlink(entry.path()));
+                    continue;
+                }
+                let skipped = kind.is_dir()
+                    && (name.starts_with('.')
+                        || (in_src && name != "main")
+                        || (!in_main && pruned));
+                if skipped {
+                    continue;
+                }
+                let Some(left) = entries_left.checked_sub(1) else {
+                    listing.gap = Some(ListingGap::Budget);
+                    return listing;
+                };
+                entries_left = left;
+                if kind.is_dir() {
+                    pending.push_back((entry.path(), in_main || in_src));
+                } else if in_main && kind.is_file() && SourceKind::of(&entry.path()).is_some() {
+                    if listing.sources.len() >= MAX_BUILD_LOGIC_SOURCES {
+                        listing.gap = Some(ListingGap::Budget);
+                        return listing;
+                    }
+                    listing.sources.push(entry.path());
+                }
+            }
+        }
+        listing.sources.sort_unstable();
+        listing
+    }
+}
+
+/// A script still to be read, with the project directory its relative paths start from.
+struct Pending {
+    path: PathBuf,
+    project_dir: PathBuf,
+    depth: u8,
+}
+
+/// The restrictions gathered for one manifest.
+struct Collector<'a> {
+    manifest: &'a Path,
+    cache: &'a GradlePropertiesCache,
+    restrictions: Vec<RepositoryContentRestriction>,
+    visited: HashSet<PathBuf>,
+    applied: usize,
+    sources: usize,
+    bytes: u64,
+    failed_closed: bool,
+}
+
+impl Collector<'_> {
+    /// Warns once about something not followed, which alone is no reason to fail closed.
+    fn note(&self, path: &Path, what: &'static str) {
+        if self.cache.first_warning(path, what) {
+            tracing::warn!(path = %path.display(), "{what}");
+        }
+    }
+
+    fn gap(&mut self, gap: &GoverningGap) {
+        if self.cache.first_warning(gap.path(), gap.reason()) {
+            tracing::warn!(
+                path = %gap.path().display(),
+                "{}; no dependency is looked up publicly",
+                gap.reason()
+            );
+        }
+        if !self.failed_closed {
+            self.failed_closed = true;
+            self.restrictions
+                .push(unreadable_restriction(&ClaimingRepository::Unresolved));
+        }
+    }
+
+    fn add(&mut self, path: &Path, restrictions: &[RepositoryContentRestriction]) {
+        let room = MAX_GOVERNING_RESTRICTIONS.saturating_sub(self.restrictions.len());
+        self.restrictions
+            .extend(restrictions.iter().take(room).cloned());
+        if restrictions.len() > room {
+            self.gap(&GoverningGap::ScriptBudget(path.to_path_buf()));
+        }
+    }
+
+    /// Counts `path` against the byte budget, from its size so that cold and warm parses
+    /// agree; `false` when it must not be read.
+    fn charge(&mut self, path: &Path, limit: u64) -> bool {
+        // Once spent, the gap is already recorded and reported.
+        if self.bytes > MAX_GOVERNING_BYTES {
+            return false;
+        }
+        let length = fs_probe::metadata(path).map_or(0, |metadata| metadata.len());
+        if length > limit {
+            self.cache.replace_seen(path, SeenFilters::Unreadable);
+            self.gap(&GoverningGap::Unreadable(path.to_path_buf()));
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(length);
+        let within = self.bytes <= MAX_GOVERNING_BYTES;
+        if !within {
+            self.gap(&GoverningGap::ScriptBudget(path.to_path_buf()));
+        }
+        within
+    }
+
+    /// Takes the declarations of the governing file at `path`.
+    fn take(&mut self, path: &Path, parsed: &ScriptGovernance) {
+        self.add(path, &parsed.restrictions);
+        if parsed.unbound_filter {
+            self.gap(&GoverningGap::UnboundFilter(path.to_path_buf()));
+        }
+    }
+
+    fn load(&mut self, path: &Path) -> Option<std::sync::Arc<ScriptGovernance>> {
+        let parsed = self
+            .cache
+            .governance(path, |content| parse_governance(path, content));
+        if parsed.is_none() {
+            // Seen as unreadable, so that a later fix counts as a change.
+            self.cache.replace_seen(path, SeenFilters::Unreadable);
+            self.gap(&GoverningGap::Unreadable(path.to_path_buf()));
+        }
+        parsed
+    }
+
+    /// Reads the script at `path` and everything it applies. The manifest's own declarations are
+    /// read from its text, not from here.
+    fn script(&mut self, path: PathBuf, project_dir: &Path, root: &Path) {
+        if path == self.manifest || !fs_probe::is_file(&path) {
+            return;
+        }
+        if !self.visited.insert(path.clone()) || !self.charge(&path, u64::MAX) {
+            return;
+        }
+        let Some(parsed) = self.load(&path) else {
+            return;
+        };
+        self.cache.record_seen(&path, SeenFilters::of(&*parsed));
+        self.take(&path, &parsed);
+        self.follow(&path, &parsed.applied, project_dir, root);
+    }
+
+    /// Reads, breadth first, the scripts `applied` by the script at `from`.
+    fn follow(&mut self, from: &Path, applied: &AppliedScripts, project_dir: &Path, root: &Path) {
+        let mut pending = VecDeque::new();
+        self.enqueue(&mut pending, from, applied, project_dir, root, 1);
+        while let Some(Pending {
+            path,
+            project_dir,
+            depth,
+        }) = pending.pop_front()
+        {
+            if path == self.manifest || !self.visited.insert(path.clone()) {
+                continue;
+            }
+            if depth > MAX_APPLY_DEPTH || self.applied >= MAX_APPLIED_SCRIPTS {
+                self.gap(&GoverningGap::ScriptBudget(path));
+                continue;
+            }
+            self.applied += 1;
+            if !self.charge(&path, MAX_GOVERNING_FILE_BYTES) {
+                continue;
+            }
+            let Some(parsed) = self.load(&path) else {
+                continue;
+            };
+            self.cache.record_seen(&path, SeenFilters::of(&*parsed));
+            self.take(&path, &parsed);
+            self.enqueue(
+                &mut pending,
+                &path,
+                &parsed.applied,
+                &project_dir,
+                root,
+                depth + 1,
+            );
+        }
+    }
+
+    /// A relative path is tried against both the declaring script's project and the manifest's,
+    /// covering `subprojects { apply from: 'x' }`; every existing candidate is read.
+    fn enqueue(
+        &mut self,
+        pending: &mut VecDeque<Pending>,
+        from: &Path,
+        applied: &AppliedScripts,
+        project_dir: &Path,
+        root: &Path,
+        depth: u8,
+    ) {
+        if applied.truncated {
+            self.gap(&GoverningGap::ScriptBudget(from.to_path_buf()));
+        }
+        for script in &applied.targets {
+            let AppliedScript::Resolved { anchor, path } = script else {
+                self.note(
+                    from,
+                    "`apply from:` with a URL or a computed path is not followed",
+                );
+                continue;
+            };
+            let bases = match anchor {
+                ScriptAnchor::RootDir => [Some(root), None],
+                ScriptAnchor::ProjectDir => [Some(project_dir), self.manifest.parent()],
+            };
+            for base in bases.into_iter().flatten() {
+                if let Some(path) = fs_probe::lexically_normalize(&base.join(path))
+                    && fs_probe::is_file(&path)
+                {
+                    pending.push_back(Pending {
+                        path,
+                        project_dir: base.to_path_buf(),
+                        depth,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Everything governing the build rooted at `root`, for a manifest in `project_dir`.
+    fn build(&mut self, root: &Path, project_dir: &Path) {
+        let mut root_scripts: Option<PathBuf> = None;
+        let mut plugin_builds = vec![root.join("buildSrc")];
+        for settings in GradleSettingsFile::ALL.map(|file| root.join(file.file_name())) {
+            self.script(settings.clone(), root, root);
+            if !fs_probe::is_file(&settings) {
+                continue;
+            }
+            let Some(parsed) = self
+                .cache
+                .governance(&settings, |content| parse_governance(&settings, content))
+            else {
+                continue;
+            };
+            match &parsed.build_file_name {
+                Some(BuildFileName::Literal(name)) => {
+                    root_scripts = fs_probe::lexically_normalize(&root.join(name));
+                }
+                Some(BuildFileName::Dynamic) => {
+                    self.note(&settings, "a computed root build file name is not followed");
+                }
+                None => {}
+            }
+            if parsed.plugin_builds.len() > MAX_PLUGIN_BUILDS {
+                self.gap(&GoverningGap::WalkBudget(settings));
+            }
+            plugin_builds.extend(
+                parsed
+                    .plugin_builds
+                    .iter()
+                    .take(MAX_PLUGIN_BUILDS)
+                    .filter_map(|path| fs_probe::lexically_normalize(&root.join(path))),
+            );
+        }
+
+        // ASSUMPTION: every filter of a root or parent build script is applied, not only the
+        // `allprojects`/`subprojects` ones: over-claiming never leaks a private coordinate.
+        match root_scripts {
+            Some(script) => self.script(script, root, root),
+            None => {
+                for name in BUILD_SCRIPT_NAMES {
+                    self.script(root.join(name), root, root);
+                }
+            }
+        }
+        if project_dir.starts_with(root) {
+            for parent in fs_probe::config_ancestors(project_dir)
+                .skip(1)
+                .take_while(|dir| *dir != root && dir.starts_with(root))
+            {
+                for name in BUILD_SCRIPT_NAMES {
+                    self.script(parent.join(name), parent, root);
+                }
+            }
+        }
+        for build in plugin_builds {
+            self.build_logic(&build);
+        }
+    }
+
+    fn build_logic(&mut self, build: &Path) {
+        let is_directory = fs_probe::metadata(build).is_ok_and(|m| m.is_dir());
+        if !is_directory || !self.visited.insert(build.to_path_buf()) {
+            return;
+        }
+        let listing = self.cache.build_logic(build);
+        match &listing.gap {
+            Some(ListingGap::Symlink(link)) => {
+                self.gap(&GoverningGap::Unreadable(link.clone()));
+            }
+            Some(ListingGap::Budget) => {
+                self.gap(&GoverningGap::WalkBudget(build.to_path_buf()));
+            }
+            Some(ListingGap::Unreadable) => {
+                self.gap(&GoverningGap::Unreadable(build.to_path_buf()));
+            }
+            None => {}
+        }
+        for source in &listing.sources {
+            if source == self.manifest {
+                continue;
+            }
+            if self.sources >= MAX_BUILD_LOGIC_SOURCES {
+                self.gap(&GoverningGap::WalkBudget(build.to_path_buf()));
+                break;
+            }
+            self.sources += 1;
+            if !self.charge(source, MAX_GOVERNING_FILE_BYTES) {
+                continue;
+            }
+            let Some(parsed) = self.load(source) else {
+                continue;
+            };
+            self.take(source, &parsed);
+            self.follow(source, &parsed.applied, build, build);
+        }
+    }
+}
+
+/// Repository filters declared outside `manifest` that govern it. `script` is the manifest's
+/// text and dialect when it is itself a build script.
+pub(super) fn governing_restrictions(
+    manifest: &Path,
+    script: Option<(&str, Dsl)>,
+    cache: &GradlePropertiesCache,
+    catalogs: &SettingsCatalogCache,
+) -> Vec<RepositoryContentRestriction> {
+    let Some(project_dir) = manifest.parent() else {
+        return Vec::new();
+    };
+    let ancestor = fs_probe::config_ancestors(project_dir).find(|dir| has_settings_file(dir));
+    let mut collector = Collector {
+        manifest,
+        cache,
+        restrictions: Vec::new(),
+        visited: HashSet::new(),
+        applied: 0,
+        sources: 0,
+        bytes: 0,
+        failed_closed: false,
+    };
+
+    let mut roots: Vec<PathBuf> = ancestor.map(Path::to_path_buf).into_iter().collect();
+    if script.is_none() {
+        let declaring = catalogs.declaring_settings(manifest, None);
+        // A catalog an ancestor root governs, by convention or by declaring it, is not failed
+        // closed for a sibling build that may be unseen.
+        let owned = ancestor.is_some_and(|root| manifest == root.join("gradle/libs.versions.toml"))
+            || declaring.dirs.iter().any(|dir| manifest.starts_with(dir));
+        if declaring.lookup == Lookup::Incomplete && !owned {
+            collector.gap(&GoverningGap::CatalogSettingsSkipped(
+                manifest.to_path_buf(),
+            ));
+        }
+        for dir in declaring.dirs {
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+    }
+
+    if let Some((content, dsl)) = script {
+        let masked = MaskedSource::new(content, dsl);
+        // The manifest's own filters are read by its parser; only unbound ones are added here.
+        if filter_names(masked.view().structure).next().is_some()
+            && scan_repositories(content, dsl, skipped_blocks(manifest)).unbound_filter
+        {
+            collector.gap(&GoverningGap::UnboundFilter(manifest.to_path_buf()));
+        }
+        let root = ancestor.unwrap_or(project_dir);
+        collector.follow(manifest, &applied_scripts(masked.view()), project_dir, root);
+    }
+    for root in &roots {
+        let project = if script.is_some() { project_dir } else { root };
+        collector.build(root, project);
+    }
+    collector.restrictions
+}
+
+/// Whether a change of the script at `path` can change how other files are routed (#2405): it
+/// is a settings file or a build script below one, and what it declares differs from what was
+/// last seen.
+pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCache) -> bool {
+    let is_settings = is_settings_file(path);
+    let below_settings = || {
+        path.parent()
+            .is_some_and(|dir| fs_probe::config_ancestors(dir).any(has_settings_file))
+    };
+    if !is_settings && !below_settings() {
+        return false;
+    }
+    let seen = if fs_probe::is_file(path) {
+        cache
+            .governance(path, |content| parse_governance(path, content))
+            .map_or(SeenFilters::Unreadable, |parsed| SeenFilters::of(&*parsed))
+    } else {
+        SeenFilters::Missing
+    };
+    // A settings file never seen may have moved the build root; a build script never seen
+    // matters only if it declares something.
+    cache.replace_seen(path, seen).map_or_else(
+        || is_settings || seen != SeenFilters::of(&ScriptGovernance::default()),
+        |previous| previous != seen,
+    )
+}
+
+/// What a governing script declared when last looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeenFilters {
+    Missing,
+    Unreadable,
+    /// Hash of the declarations.
+    Declared(u64),
+}
+
+impl SeenFilters {
+    pub(super) fn of<T: Hash>(declared: &T) -> Self {
+        let mut hasher = DefaultHasher::new();
+        declared.hash(&mut hasher);
+        Self::Declared(hasher.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_gradle_with_caches;
+    use deps_core::parser::DependencySource;
+    use url::Url;
+
+    const FILTER: &str = "repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } } }\n";
+    const SCRIPT: &str = "dependencies { implementation 'com.acme:secret:1.0' }\n";
+
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (relative, content) in files {
+            write(&root.join(relative), content);
+        }
+        (dir, root)
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn source_with(manifest: &Path, catalogs: &SettingsCatalogCache) -> DependencySource {
+        let content = std::fs::read_to_string(manifest).unwrap();
+        let uri = Url::from_file_path(manifest).unwrap();
+        let cache = GradlePropertiesCache::new();
+        parse_gradle_with_caches(&content, &uri, &cache, catalogs)
+            .unwrap()
+            .dependencies[0]
+            .source
+            .clone()
+    }
+
+    fn source(manifest: &Path) -> DependencySource {
+        source_with(manifest, &SettingsCatalogCache::new())
+    }
+
+    #[test]
+    fn applied_forms_are_resolved_or_marked_dynamic() {
+        let resolved = |anchor, path: &str| AppliedScript::Resolved {
+            anchor,
+            path: PathBuf::from(path),
+        };
+        let project = ScriptAnchor::ProjectDir;
+        let root = ScriptAnchor::RootDir;
+        for (script, expected) in [
+            ("apply from: 'a.gradle'", resolved(project, "a.gradle")),
+            (
+                "apply(from: \"${rootDir}/a.gradle\")",
+                resolved(root, "a.gradle"),
+            ),
+            (
+                "apply(from = \"$projectDir/a.gradle\")",
+                resolved(project, "a.gradle"),
+            ),
+            (
+                "apply from: project.file('a.gradle')",
+                resolved(project, "a.gradle"),
+            ),
+            (
+                "apply from: \"${rootProject.projectDir}/a.gradle\"",
+                resolved(root, "a.gradle"),
+            ),
+            (
+                "apply from: 'https://h.example/a.gradle'",
+                AppliedScript::Dynamic,
+            ),
+            ("apply from: \"$dir/a.gradle\"", AppliedScript::Dynamic),
+            ("apply from: 'a' + suffix", AppliedScript::Dynamic),
+            ("apply from: scripts.repos", AppliedScript::Dynamic),
+        ] {
+            let masked = MaskedSource::new(script, Dsl::Groovy);
+            assert_eq!(
+                applied_scripts(masked.view()).targets,
+                [expected],
+                "{script}"
+            );
+        }
+        for ignored in ["apply plugin: 'java'", "// apply from: 'a.gradle'"] {
+            let masked = MaskedSource::new(ignored, Dsl::Groovy);
+            assert!(
+                applied_scripts(masked.view()).targets.is_empty(),
+                "{ignored}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfiltered_and_dynamic_applied_scripts_change_nothing() {
+        let (_dir, root) = project(&[
+            ("settings.gradle", ""),
+            (
+                "build.gradle",
+                "apply from: rootProject.file('gradle/x.gradle')\napply from: remoteUrl\n",
+            ),
+            ("gradle/x.gradle", "ext.x = 1\n"),
+            ("app/build.gradle", SCRIPT),
+        ]);
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn a_manifests_own_applied_script_is_read_without_a_settings_file() {
+        let script = format!("apply from: 'repos.gradle'\n{SCRIPT}");
+        let (_dir, root) = project(&[("build.gradle", &script), ("repos.gradle", FILTER)]);
+        assert_ne!(
+            source(&root.join("build.gradle")),
+            DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn an_apply_chain_past_the_depth_cap_fails_closed() {
+        let script = format!("apply from: 's0.gradle'\n{SCRIPT}");
+        let (_dir, root) = project(&[("build.gradle", &script)]);
+        for i in 0..=MAX_APPLY_DEPTH {
+            let next = format!("apply from: 's{}.gradle'\n", i + 1);
+            write(&root.join(format!("s{i}.gradle")), &next);
+        }
+        let last = root.join(format!("s{}.gradle", MAX_APPLY_DEPTH + 1));
+        write(&last, "ext.x = 1\n");
+        assert_eq!(
+            source(&root.join("build.gradle")),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn a_plugin_class_in_a_build_package_binds_its_private_filter() {
+        let (_dir, root) = project(&[
+            ("settings.gradle", ""),
+            (
+                "buildSrc/src/main/kotlin/com/acme/build/Repos.kt",
+                "fun f(p: Project) { p.repositories { maven { url = uri(\"https://p.example/m2\"); content { includeGroup(\"com.acme\") } } } }\n",
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::CustomRegistry {
+                url: "https://p.example/m2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_package_named_like_a_build_output_is_still_walked() {
+        let (_dir, root) = project(&[
+            ("settings.gradle", ""),
+            (
+                "buildSrc/src/main/kotlin/com/acme/build/Repos.kt",
+                "fun f(h: Handler) { h.includeGroup(\"com.acme\") }\n",
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn filter_names_in_comments_and_strings_are_no_evidence() {
+        let parsed = parse_governance(
+            Path::new("P.kt"),
+            "// includeGroup\nval s = \"exclusiveContent\"\nval includeGroupName = 1\n",
+        );
+        assert!(!parsed.unbound_filter);
+        let java = parse_governance(Path::new("P.java"), "/* includeGroup */ class P {}\n");
+        assert!(!java.unbound_filter);
+    }
+
+    #[test]
+    fn more_plugin_builds_than_the_cap_fail_closed() {
+        let includes: String = (0..=MAX_PLUGIN_BUILDS)
+            .map(|i| ["includeBuild('b", &i.to_string(), "')\n"].concat())
+            .collect();
+        let settings = format!("pluginManagement {{\n{includes}}}\n");
+        let (_dir, root) = project(&[("settings.gradle", &settings), ("app/build.gradle", SCRIPT)]);
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn more_listed_entries_than_the_cap_fail_closed() {
+        let (_dir, root) = project(&[("settings.gradle", ""), ("app/build.gradle", SCRIPT)]);
+        let resources = root.join("buildSrc/src/main/resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        for i in 0..MAX_WALK_ENTRIES {
+            std::fs::write(resources.join(format!("{i}.txt")), "").unwrap();
+        }
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn restrictions_past_the_cap_leave_exactly_one_claim_all() {
+        let manifest = Path::new("/project/build.gradle");
+        let cache = GradlePropertiesCache::new();
+        let mut collector = Collector {
+            manifest,
+            cache: &cache,
+            restrictions: Vec::new(),
+            visited: HashSet::new(),
+            applied: 0,
+            sources: 0,
+            bytes: 0,
+            failed_closed: false,
+        };
+        let filters = scan_repositories(FILTER, Dsl::Groovy, &[]).restrictions;
+        let many = vec![filters[0].clone(); MAX_GOVERNING_RESTRICTIONS + 1];
+
+        collector.add(manifest, &many);
+        collector.add(manifest, &many);
+
+        assert_eq!(collector.restrictions.len(), MAX_GOVERNING_RESTRICTIONS + 1);
+        assert!(collector.failed_closed);
+    }
+
+    fn assert_closed(root: &Path) {
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    fn assert_acme_bound(manifest: &Path) {
+        assert_eq!(
+            source(manifest),
+            DependencySource::CustomRegistry {
+                url: "https://p.example/m2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn catalogs_deeper_than_a_sibling_are_governed_inside_and_outside_git() {
+        let catalog = "[libraries]\nsecret = \"com.acme:secret:1.0\"\n";
+        for (settings, declared, path) in [
+            (
+                "app/settings.gradle",
+                "../shared/gradle/libs.versions.toml",
+                "shared/gradle/libs.versions.toml",
+            ),
+            (
+                "projects/app/settings.gradle",
+                "../../shared/libs.versions.toml",
+                "shared/libs.versions.toml",
+            ),
+        ] {
+            for git in [false, true] {
+                let text = format!(
+                    "dependencyResolutionManagement {{\n{FILTER}versionCatalogs {{ create('l') {{ from(files('{declared}')) }} }}\n}}\n"
+                );
+                let (_dir, root) = project(&[(settings, &text), (path, catalog)]);
+                if git {
+                    std::fs::create_dir(root.join(".git")).unwrap();
+                }
+                assert_acme_bound(&root.join(path));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_where_sources_can_be_fails_closed() {
+        for (link, target) in [
+            ("buildSrc/src/main/kotlin/Repos.kt", "real/Repos.kt"),
+            ("buildSrc/src/main/kotlin", "real"),
+            ("buildSrc/src", "real"),
+            ("buildSrc/src/main", "real"),
+        ] {
+            let (_dir, root) = project(&[
+                ("settings.gradle", ""),
+                ("real/Repos.kt", "class Repos\n"),
+                ("app/build.gradle", SCRIPT),
+            ]);
+            let link = root.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.join(target), &link).unwrap();
+            assert_closed(&root);
+        }
+    }
+
+    #[test]
+    fn an_oversized_source_or_script_fails_closed() {
+        let oversized = " ".repeat(usize::try_from(MAX_GOVERNING_FILE_BYTES).unwrap() + 1);
+        for files in [
+            [
+                ("buildSrc/src/main/kotlin/Big.kt", oversized.as_str()),
+                ("build.gradle", ""),
+            ],
+            [
+                ("big.gradle", oversized.as_str()),
+                ("build.gradle", "apply from: 'big.gradle'\n"),
+            ],
+        ] {
+            let (_dir, root) = project(&files);
+            write(&root.join("settings.gradle"), "");
+            write(&root.join("app/build.gradle"), SCRIPT);
+            assert_closed(&root);
+        }
+    }
+
+    #[test]
+    fn an_exhausted_byte_budget_fails_closed() {
+        let (_dir, root) = project(&[("a.gradle", "xx")]);
+        let manifest = root.join("build.gradle");
+        let cache = GradlePropertiesCache::new();
+        let mut collector = Collector {
+            manifest: &manifest,
+            cache: &cache,
+            restrictions: Vec::new(),
+            visited: HashSet::new(),
+            applied: 0,
+            sources: 0,
+            bytes: MAX_GOVERNING_BYTES - 1,
+            failed_closed: false,
+        };
+
+        assert!(!collector.charge(&root.join("a.gradle"), u64::MAX));
+        assert!(collector.failed_closed);
+        assert_eq!(collector.restrictions.len(), 1);
+    }
+
+    #[test]
+    fn sources_over_all_builds_share_one_budget_and_stay_cached() {
+        let includes: String = (0..MAX_PLUGIN_BUILDS)
+            .map(|i| ["includeBuild('b", &i.to_string(), "')\n"].concat())
+            .collect();
+        let settings = format!("pluginManagement {{\n{includes}}}\n");
+        let (_dir, root) = project(&[("settings.gradle", &settings), ("app/build.gradle", SCRIPT)]);
+        for build in 0..MAX_PLUGIN_BUILDS {
+            for i in 0..40 {
+                write(
+                    &root.join(format!("b{build}/src/main/kotlin/F{i}.kt")),
+                    "class F\n",
+                );
+            }
+        }
+        let manifest = root.join("app/build.gradle");
+        let uri = Url::from_file_path(&manifest).unwrap();
+        let cache = GradlePropertiesCache::new();
+        let parse = || {
+            parse_gradle_with_caches(SCRIPT, &uri, &cache, &SettingsCatalogCache::new())
+                .unwrap()
+                .dependencies[0]
+                .source
+                .clone()
+        };
+        assert_eq!(parse(), DependencySource::UnresolvedRepository);
+        // Spelled as the parser sees it: `root` is a `\\?\` path on Windows, the URI is not.
+        let first = uri.to_file_path().unwrap();
+        let first = first
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("b0/src/main/kotlin/F0.kt");
+        let cached = cache.governance(&first, |_| panic!("read again")).unwrap();
+        assert_eq!(parse(), DependencySource::UnresolvedRepository);
+        let again = cache.governance(&first, |_| panic!("read again")).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cached, &again));
+    }
+
+    #[test]
+    fn a_truncated_apply_list_fails_closed() {
+        let applies: String = (0..=MAX_APPLIED_SCRIPTS)
+            .map(|i| ["apply from: 'missing", &i.to_string(), ".gradle'\n"].concat())
+            .collect();
+        let (_dir, root) = project(&[
+            ("settings.gradle", ""),
+            ("build.gradle", &applies),
+            ("app/build.gradle", SCRIPT),
+        ]);
+        assert_closed(&root);
+    }
+
+    #[test]
+    fn the_block_form_of_apply_is_followed() {
+        for apply in [
+            "apply { from(\"repos.gradle\") }",
+            "apply {\n from 'repos.gradle'\n}",
+        ] {
+            let (_dir, root) = project(&[
+                ("settings.gradle", ""),
+                ("build.gradle", apply),
+                ("repos.gradle", FILTER),
+                ("app/build.gradle", SCRIPT),
+            ]);
+            assert_acme_bound(&root.join("app/build.gradle"));
+        }
+    }
+
+    /// Unclosed and nested blocks must not be rescanned; a quadratic scan needs minutes here.
+    #[test]
+    fn many_apply_blocks_are_read_in_linear_time() {
+        let started = std::time::Instant::now();
+        for script in [
+            "apply {\n".repeat(200_000),
+            ["apply {\n".repeat(100_000), "}\n".repeat(100_000)].concat(),
+        ] {
+            let masked = MaskedSource::new(&script, Dsl::Groovy);
+            assert!(applied_scripts(masked.view()).targets.is_empty());
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_apply_after_an_unclosed_block_is_still_read() {
+        let masked = MaskedSource::new("apply {\napply from: 'a.gradle'\n", Dsl::Groovy);
+        assert_eq!(
+            applied_scripts(masked.view()).targets,
+            [AppliedScript::Resolved {
+                anchor: ScriptAnchor::ProjectDir,
+                path: "a.gradle".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_spent_byte_budget_is_reported_once() {
+        let (_dir, root) = project(&[("a.gradle", "x"), ("b.gradle", "x")]);
+        let manifest = root.join("build.gradle");
+        let cache = GradlePropertiesCache::new();
+        let mut collector = Collector {
+            manifest: &manifest,
+            cache: &cache,
+            restrictions: Vec::new(),
+            visited: HashSet::new(),
+            applied: 0,
+            sources: 0,
+            bytes: MAX_GOVERNING_BYTES,
+            failed_closed: false,
+        };
+        let reason = GoverningGap::ScriptBudget(PathBuf::new()).reason();
+
+        assert!(!collector.charge(&root.join("a.gradle"), u64::MAX));
+        assert!(!collector.charge(&root.join("b.gradle"), u64::MAX));
+
+        assert!(!cache.first_warning(&root.join("a.gradle"), reason));
+        assert!(cache.first_warning(&root.join("b.gradle"), reason));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_subproject_of_an_included_build_fails_closed() {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\n",
+            ),
+            ("build-logic/settings.gradle", "include(':convention')\n"),
+            ("real-convention/src/main/kotlin/Repos.kt", "class Repos\n"),
+            ("app/build.gradle", SCRIPT),
+        ]);
+        std::os::unix::fs::symlink(
+            root.join("real-convention"),
+            root.join("build-logic/convention"),
+        )
+        .unwrap();
+        assert_closed(&root);
+    }
+
+    #[test]
+    fn every_project_and_root_directory_prefix_is_resolved() {
+        for (name, anchor) in [
+            ("rootDir", ScriptAnchor::RootDir),
+            ("project.rootDir", ScriptAnchor::RootDir),
+            ("rootProject.rootDir", ScriptAnchor::RootDir),
+            ("rootProject.projectDir", ScriptAnchor::RootDir),
+            ("projectDir", ScriptAnchor::ProjectDir),
+            ("project.projectDir", ScriptAnchor::ProjectDir),
+        ] {
+            for prefix in [format!("${name}"), format!("${{{name}}}")] {
+                let script = format!("apply from: \"{prefix}/a.gradle\"");
+                let masked = MaskedSource::new(&script, Dsl::Groovy);
+                assert_eq!(
+                    applied_scripts(masked.view()).targets,
+                    [AppliedScript::Resolved {
+                        anchor,
+                        path: "a.gradle".into()
+                    }],
+                    "{script}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unbound_filter_in_any_governing_script_fails_closed() {
+        let helper = "ext.corp = { r -> r.maven { content { includeGroup 'com.acme' } } }\n";
+        for script in [
+            "settings.gradle",
+            "build.gradle",
+            "group/build.gradle",
+            "applied.gradle",
+        ] {
+            let (_dir, root) = project(&[
+                ("settings.gradle", ""),
+                ("build.gradle", "apply from: 'applied.gradle'\n"),
+                ("group/app/build.gradle", SCRIPT),
+            ]);
+            let applied = if script == "build.gradle" {
+                format!("apply from: 'applied.gradle'\n{helper}")
+            } else {
+                helper.to_owned()
+            };
+            write(&root.join(script), &applied);
+            assert_eq!(
+                source(&root.join("group/app/build.gradle")),
+                DependencySource::UnresolvedRepository,
+                "{script}"
+            );
+        }
+        let own = format!("{helper}{SCRIPT}");
+        let (_dir, root) = project(&[("build.gradle", &own)]);
+        assert_eq!(
+            source(&root.join("build.gradle")),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn only_a_project_receiver_makes_an_apply_block_a_script_application() {
+        let targets = |script: &str| {
+            let masked = MaskedSource::new(script, Dsl::Kotlin);
+            applied_scripts(masked.view()).targets.len()
+        };
+        for script in [
+            "tasks.jar.get().apply { from(\"assets/logo.png\") }",
+            "spec?.apply { from(\"a\") }",
+            "copySpec\n    .apply { from(\"a\") }",
+            "myproject.apply { from(\"a\") }",
+        ] {
+            assert_eq!(targets(script), 0, "{script}");
+        }
+        for script in [
+            "apply { from(\"a\") }",
+            "project.apply { from(\"a\") }",
+            "rootProject.apply { from(\"a\") }",
+        ] {
+            assert_eq!(targets(script), 1, "{script}");
+        }
+    }
+
+    #[test]
+    fn an_incomplete_lookup_fails_closed_beside_an_ancestor_root() {
+        let catalog = "[libraries]\nsecret = \"com.acme:secret:1.0\"\n";
+        let (_dir, root) = project(&[
+            ("settings.gradle", ""),
+            ("other/settings.gradle", ""),
+            ("shared/libs.versions.toml", catalog),
+            ("gradle/libs.versions.toml", catalog),
+        ]);
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let exhausted = SettingsCatalogCache::new();
+        exhausted.exhaust_budget();
+        assert_eq!(
+            source_with(&root.join("shared/libs.versions.toml"), &exhausted),
+            DependencySource::UnresolvedRepository
+        );
+        assert_eq!(
+            source_with(&root.join("gradle/libs.versions.toml"), &exhausted),
+            DependencySource::Registry,
+            "the root's own default catalog"
+        );
+    }
+
+    /// Filters of the plugin classpath are skipped on purpose, not unbound.
+    #[test]
+    fn filters_in_skipped_blocks_do_not_fail_closed() {
+        let classpath = "buildscript { repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } } } }\n";
+        let plugins = "pluginManagement { repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } } } }\n";
+        let (_dir, root) = project(&[
+            ("settings.gradle", plugins),
+            ("build.gradle", classpath),
+            ("app/build.gradle", &format!("{classpath}{SCRIPT}")),
+        ]);
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn an_incomplete_lookup_spares_a_catalog_its_ancestor_root_declares() {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "dependencyResolutionManagement { versionCatalogs { create('l') { from(files('shared/libs.versions.toml')) } } }\n",
+            ),
+            ("other/settings.gradle", ""),
+            (
+                "shared/libs.versions.toml",
+                "[libraries]\nsecret = \"com.acme:secret:1.0\"\n",
+            ),
+        ]);
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let exhausted = SettingsCatalogCache::new();
+        exhausted.exhaust_budget();
+        assert_eq!(
+            source_with(&root.join("shared/libs.versions.toml"), &exhausted),
+            DependencySource::Registry
+        );
+    }
+
+    /// The source of the dependency when `buildSrc` and an included build hold `sources` each.
+    fn source_with_build_logic(sources: [usize; 2]) -> DependencySource {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('logic') }\n",
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+        for (build, count) in ["buildSrc", "logic"].into_iter().zip(sources) {
+            for i in 0..count {
+                write(&root.join(format!("{build}/src/main/kotlin/F{i}.kt")), "");
+            }
+        }
+        source(&root.join("app/build.gradle"))
+    }
+
+    #[test]
+    fn build_logic_sources_past_the_per_parse_cap_fail_closed() {
+        let half = MAX_BUILD_LOGIC_SOURCES / 2;
+        assert_eq!(
+            source_with_build_logic([half, half]),
+            DependencySource::Registry
+        );
+        assert_eq!(
+            source_with_build_logic([half, half + 1]),
+            DependencySource::UnresolvedRepository
+        );
+        assert_eq!(
+            source_with_build_logic([MAX_BUILD_LOGIC_SOURCES + 1, 0]),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn walked_directories_past_the_cap_fail_closed_until_removed() {
+        let (_dir, root) = project(&[("settings.gradle", ""), ("app/build.gradle", SCRIPT)]);
+        let main = root.join("buildSrc/src/main");
+        // With `buildSrc`, `src` and `main` themselves this is one past the cap.
+        for i in 0..MAX_WALK_DIRECTORIES - 2 {
+            std::fs::create_dir_all(main.join(format!("p{i}"))).unwrap();
+        }
+        let cache = GradlePropertiesCache::new();
+        let build = root.join("buildSrc");
+        assert_eq!(cache.build_logic(&build).gap, Some(ListingGap::Budget));
+        assert_closed(&root);
+
+        std::fs::remove_dir(main.join("p0")).unwrap();
+        assert_eq!(cache.build_logic(&build).gap, None);
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn a_listing_is_taken_again_after_a_source_is_added() {
+        let (_dir, root) = project(&[("buildSrc/src/main/groovy/a.gradle", "")]);
+        let cache = GradlePropertiesCache::new();
+        let build = root.join("buildSrc");
+        assert_eq!(cache.build_logic(&build).sources.len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&build.join("src/main/groovy/b.gradle"), "");
+        assert_eq!(cache.build_logic(&build).sources.len(), 2);
+    }
+
+    #[test]
+    fn a_budget_skipped_settings_parse_fails_closed() {
+        let (_dir, root) = project(&[
+            ("other/settings.gradle", ""),
+            (
+                "shared/libs.versions.toml",
+                "[libraries]\nsecret = \"com.acme:secret:1.0\"\n",
+            ),
+        ]);
+        let exhausted = SettingsCatalogCache::new();
+        exhausted.exhaust_budget();
+        let path = root.join("shared/libs.versions.toml");
+        assert_eq!(
+            source_with(&path, &exhausted),
+            DependencySource::UnresolvedRepository
+        );
+        assert_eq!(source(&path), DependencySource::Registry);
+    }
+}

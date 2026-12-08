@@ -108,32 +108,90 @@ impl GithubActionsFormatter {
         })
     }
 
-    /// The question to ask before moving `gha_dep` to its repository's latest release, `None`
-    /// when it calls no path or has nothing to move.
-    pub(crate) fn path_question(&self, gha_dep: &GithubActionsDependency) -> Option<PathQuestion> {
-        let path = gha_dep.called_path.clone()?;
-        deps_core::github::validate_owner_repo(gha_dep.name.as_str()).ok()?;
-        let repository = self.normalize_package_name(&gha_dep.name);
-        let latest = self.probe_stores.latest(&repository)?;
+    /// The ref an update of `gha_dep` to `version` would write, `None` when it writes none or
+    /// leaves the pin as it is.
+    fn write_target(
+        &self,
+        gha_dep: &GithubActionsDependency,
+        version: &ConcreteVersion,
+    ) -> Option<ProbeRef> {
         let target = match &gha_dep.pin {
             Some(PinStyle::Tag) => {
                 let written = gha_dep.version_req.as_ref()?.as_str();
                 let index = self.tag_index.get(&gha_dep.name);
-                let version = ConcreteVersion::new(latest.tag.as_str());
-                let target = git_tag_replacement(written, &version, index.as_deref());
+                let target = git_tag_replacement(written, version, index.as_deref());
                 (target != written).then_some(target)?
             }
-            Some(PinStyle::Sha { sha, .. }) if *sha != latest.commit => {
-                latest.tag.as_str().to_string()
+            Some(PinStyle::Sha { sha, .. }) => {
+                let (tag, commit) = self.release_commit_for(&gha_dep.name, version.as_str())?;
+                (commit != *sha).then(|| tag.as_str().to_string())?
             }
-            Some(PinStyle::Sha { .. } | PinStyle::Branch) | None => return None,
+            Some(PinStyle::Branch) | None => return None,
         };
+        ProbeRef::parse(&target)
+    }
+
+    /// The question to ask before moving `gha_dep` to `version`, `None` when it calls no path
+    /// or the move writes nothing.
+    pub(crate) fn path_question(
+        &self,
+        gha_dep: &GithubActionsDependency,
+        version: &ConcreteVersion,
+    ) -> Option<PathQuestion> {
+        let path = gha_dep.called_path.clone()?;
+        deps_core::github::validate_owner_repo(gha_dep.name.as_str()).ok()?;
         Some(PathQuestion {
-            repository,
+            repository: self.normalize_package_name(&gha_dep.name),
             package: gha_dep.name.clone(),
             path,
-            target: ProbeRef::parse(&target)?,
+            target: self.write_target(gha_dep, version)?,
         })
+    }
+
+    /// [`Self::path_question`] for the repository's latest release.
+    pub(crate) fn latest_path_question(
+        &self,
+        gha_dep: &GithubActionsDependency,
+    ) -> Option<PathQuestion> {
+        let latest = self
+            .probe_stores
+            .latest(&self.normalize_package_name(&gha_dep.name))?;
+        self.path_question(gha_dep, &ConcreteVersion::new(latest.tag.as_str()))
+    }
+
+    /// The questions for the older targets of a dependency whose latest release is proven to
+    /// lack the called path, read from the already fetched release list (#2422).
+    pub(crate) fn window_path_questions(
+        &self,
+        gha_dep: &GithubActionsDependency,
+    ) -> Vec<PathQuestion> {
+        let latest_is_absent = self
+            .latest_path_question(gha_dep)
+            .is_some_and(|question| self.calls_missing_path(gha_dep, question.target.as_str()));
+        if !latest_is_absent {
+            return Vec::new();
+        }
+        let tagged = match &gha_dep.pin {
+            Some(PinStyle::Sha { sha, .. }) => self
+                .tag_index
+                .get(&gha_dep.name)
+                .and_then(|index| index.tag_for_sha(sha).map(str::to_owned)),
+            Some(PinStyle::Tag | PinStyle::Branch) | None => None,
+        };
+        let current = tagged.as_deref().or_else(|| {
+            gha_dep
+                .version_req
+                .as_ref()
+                .map(deps_core::VersionReq::as_str)
+        });
+        self.path_evidence
+            .releases_above(
+                &self.normalize_package_name(&gha_dep.name),
+                current.unwrap_or_default(),
+            )
+            .iter()
+            .filter_map(|version| self.path_question(gha_dep, version))
+            .collect()
     }
 
     /// The stored answer to "is `written` a branch of `name`", for a ref a probe may ask about.
@@ -504,17 +562,8 @@ impl DependencyFormatter for GithubActionsFormatter {
         gha_dep: &GithubActionsDependency,
         version: &ConcreteVersion,
     ) -> bool {
-        let target = match &gha_dep.pin {
-            Some(PinStyle::Tag) => gha_dep.version_req.as_ref().map(|written| {
-                let index = self.tag_index.get(&gha_dep.name);
-                git_tag_replacement(written.as_str(), version, index.as_deref())
-            }),
-            Some(PinStyle::Sha { .. }) => self
-                .release_commit_for(&gha_dep.name, version.as_str())
-                .map(|(tag, _)| tag.as_str().to_string()),
-            Some(PinStyle::Branch) | None => None,
-        };
-        target.is_some_and(|target| self.calls_missing_path(gha_dep, &target))
+        self.write_target(gha_dep, version)
+            .is_some_and(|target| self.calls_missing_path(gha_dep, target.as_str()))
     }
 
     fn commit_rewrite_for(

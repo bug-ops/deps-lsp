@@ -413,7 +413,8 @@ impl DependencyFormatter for NuGetFormatter {
 
     /// A dependency on a plain feed chain, whether it dropped nuget.org (`<clear/>`,
     /// `<remove key="nuget.org"/>`) or merely adds a feed, is an unverified mirror whose skipped
-    /// OSV scan is reported (#1947, #2372); `<packageSourceMapping>` groups stay silent.
+    /// OSV scan is reported (#1947, #2372); `<packageSourceMapping>` groups are
+    /// reported as a private registry (#2423).
     fn non_public_route(&self, dep: &NuGetDependency) -> NonPublicRoute {
         match dep.feed_route() {
             Some(NuGetFeedRoute::ReplacesPublic | NuGetFeedRoute::SupplementsPublic) => {

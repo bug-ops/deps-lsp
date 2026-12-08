@@ -92,9 +92,10 @@ pub struct CheckArgs {
     /// Packagist; an incomplete or failed scan, a dependency missing from an existing lock
     /// file, or a dependency whose satisfying lock-file entries were not all scanned even
     /// though some already carry advisories; a Gradle dependency bound to a repository whose
-    /// location cannot be determined or to the local Maven cache; or a declaration that could
-    /// not be read), or when vulnerability scanning is disabled in the config. A Gradle
-    /// dependency bound to a private repository with a literal URL is not counted. It adds to the
+    /// location cannot be determined or to the local Maven cache; a dependency bound to a private
+    /// registry; or a declaration that could not be read), or when vulnerability scanning is
+    /// disabled in the config. Git, path and URL dependencies are not counted, nor are GitLab
+    /// CI and pre-commit sources, which have no advisory data. It adds to the
     /// categories rather than replacing them: `--fail-on unchecked` keeps the default
     /// `vulnerable,yanked,unsatisfiable,quarantined`, and `--fail-on outdated,unchecked` fails on `outdated`
     /// plus the gate. It cannot be combined with `--offline`, which checks nothing (exit 2).

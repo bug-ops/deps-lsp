@@ -19,8 +19,9 @@ use deps_cli::report::{
     Category, CheckContext, CheckReport, FailOnPolicy, FailOnToken, OsvCoverage, check_manifest,
 };
 use deps_cli::update::ignore::IgnoreRules;
-use deps_cli::update::{Outcome, UpdatePlan, plan_updates};
+use deps_cli::update::{Outcome, SkipReason, UpdatePlan, plan_updates};
 use deps_core::diagnostic::DiagnosticKind;
+use deps_core::edit::UnplannableReason;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::osv::OsvClient;
 use deps_core::policy_config::PolicyConfig;
@@ -445,9 +446,9 @@ async fn security_update_reports_a_fix_tag_without_the_called_path() {
     let Outcome::Skipped { reason, target } = &item.outcome else {
         panic!("expected a skip: {item:#?}");
     };
-    assert_eq!(
-        format!("{reason:?}"),
-        "NotSafelyEditable(CalledPathMissing)"
+    std::assert_matches!(
+        reason,
+        SkipReason::NotSafelyEditable(UnplannableReason::CalledPathMissing)
     );
     assert_eq!(
         target.as_ref().map(deps_core::ConcreteVersion::as_str),
