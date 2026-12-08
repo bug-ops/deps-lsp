@@ -75,6 +75,9 @@ pub fn non_public_skip_reason<F: crate::lsp_helpers::DependencyFormatter>(
     dep: &F::Dep,
     formatter: &F,
 ) -> StructuralSkipReason {
+    if crate::Dependency::source(dep) == crate::parser::DependencySource::UnresolvedRepository {
+        return StructuralSkipReason::UnresolvedRepositorySource;
+    }
     match formatter.non_public_route(dep) {
         NonPublicRoute::UnverifiedMirror if formatter.osv_package_name(dep).is_some() => {
             StructuralSkipReason::UnverifiedRegistrySource
@@ -4824,6 +4827,26 @@ mod tests {
             total.load(Ordering::SeqCst),
             1,
             "C must reuse B's in-flight cell rather than issuing a second, redundant fetch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod non_public_skip_reason_tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_repository_source_is_not_a_silent_skip() {
+        use crate::lsp_helpers::ProbeDependency;
+
+        let dep = crate::test_util::StubDependency::probe(
+            crate::PackageName::new("g:a"),
+            crate::parser::DependencySource::UnresolvedRepository,
+        );
+
+        assert_eq!(
+            non_public_skip_reason(&dep, &crate::test_util::StubFormatter::DEFAULT),
+            StructuralSkipReason::UnresolvedRepositorySource
         );
     }
 }

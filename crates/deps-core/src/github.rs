@@ -500,6 +500,62 @@ impl GithubTagsClient {
             .map(|response| response.body)
     }
 
+    /// Asks whether `path` exists in `name` (`owner/repo`, already validated) at `git_ref`:
+    /// `GET {api_base}/repos/{name}/contents/{path}?ref={git_ref}`.
+    ///
+    /// A `200` means the path exists; a `404` surfaces as [`DepsError::HttpStatus`]. A failed
+    /// revalidation fails the call instead of serving a stored answer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the underlying HTTP/cache error unchanged;
+    /// [`DepsError::ResponseTooLarge`] for a listing past [`COMPARE_BODY_LIMIT`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run() -> deps_core::error::Result<()> {
+    /// use deps_core::HttpCache;
+    /// use deps_core::github::{GithubTagsClient, RepoPath};
+    /// use deps_core::lsp_helpers::ProbeRef;
+    /// use std::sync::Arc;
+    ///
+    /// let client = GithubTagsClient::new(Arc::new(HttpCache::new()));
+    /// let path = RepoPath::parse(".github/workflows/ci.yml").expect("safe path");
+    /// let tag = ProbeRef::parse("v2.0.0").expect("tag-shaped");
+    /// client.fetch_path_at_ref("owner/repo", &path, &tag).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(
+        skip(self, path),
+        fields(name = %crate::redact::redact_declaration_key(name))
+    )]
+    pub async fn fetch_path_at_ref(
+        &self,
+        name: &str,
+        path: &RepoPath,
+        git_ref: &ProbeRef,
+    ) -> Result<Bytes> {
+        let url = format!(
+            "{}/repos/{name}/contents/{}?ref={}",
+            self.api_base,
+            path.as_str(),
+            git_ref.as_path_segment()
+        );
+        self.cache
+            .get_cached_trusted_origin_limited(
+                &url,
+                &self.trusted_origin,
+                self.auth(),
+                None,
+                RevalidationFailure::Fail,
+                COMPARE_BODY_LIMIT,
+            )
+            .await
+            .map(|response| response.body)
+    }
+
     /// Compares `base...head` in `name` (`owner/repo`, already validated) and returns the
     /// summary response:
     /// `GET {api_base}/repos/{name}/compare/{base}...{head}?per_page=1&page=2`.
@@ -541,6 +597,47 @@ impl GithubTagsClient {
             .map(|response| response.body)
     }
 }
+
+/// A repository-relative file or directory path that is safe to put in a request URL.
+///
+/// Built from manifest text, so only plain segments (`[A-Za-z0-9._-]`, never `.`/`..`) are
+/// accepted: nothing written in a manifest can retarget a token-bearing request.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::github::RepoPath;
+///
+/// assert!(RepoPath::parse(".github/workflows/ci.yml").is_some());
+/// assert!(RepoPath::parse("../secrets").is_none());
+/// assert!(RepoPath::parse("a?ref=b").is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoPath(String);
+
+impl RepoPath {
+    /// `None` for an empty, overlong or unsafe path.
+    #[must_use]
+    pub fn parse(written: &str) -> Option<Self> {
+        let safe = |segment: &str| {
+            !segment.is_empty()
+                && !is_dot_segment(segment)
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        (written.len() <= MAX_REPO_PATH_BYTES && written.split('/').all(safe))
+            .then(|| Self(written.to_string()))
+    }
+
+    /// The path as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+const MAX_REPO_PATH_BYTES: usize = 512;
 
 /// The base commit of a compare request.
 ///

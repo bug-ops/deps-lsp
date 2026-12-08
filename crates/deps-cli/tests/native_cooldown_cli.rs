@@ -30,6 +30,10 @@ use deps_core::policy_config::{
 use deps_core::{Ecosystem, EcosystemId, EcosystemRegistry, HttpCache};
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use serde_json::json;
+use server_gate::build_together;
+
+#[path = "common/server_gate.rs"]
+mod server_gate;
 
 const DAY: i64 = 86_400;
 const MANIFEST: &str =
@@ -110,6 +114,15 @@ struct Fixture {
 }
 
 async fn fixture(setup: Setup) -> Fixture {
+    let [fixture] = fixtures([setup]).await;
+    fixture
+}
+
+async fn fixtures<const N: usize>(setups: [Setup; N]) -> [Fixture; N] {
+    build_together(setups, build_fixture).await
+}
+
+async fn build_fixture(setup: Setup) -> Fixture {
     let mut index = mockito::Server::new_async().await;
     let lines = setup
         .versions
@@ -395,12 +408,12 @@ async fn update_without_native_config_applies_the_latest() {
 
 #[tokio::test]
 async fn update_applies_latest_published_beyond_the_window() {
-    let control = fixture(Setup::latest_age(Some(WINDOW_7D), 3 * DAY)).await;
+    let [control, fx] =
+        fixtures([3, 8].map(|days| Setup::latest_age(Some(WINDOW_7D), days * DAY))).await;
     assert!(
         applied(&control.update_plan().await).is_empty(),
         "control: inside the window nothing is applied"
     );
-    let fx = fixture(Setup::latest_age(Some(WINDOW_7D), 8 * DAY)).await;
     let plan = fx.update_plan().await;
     assert_eq!(applied(&plan), ["3.9.0"]);
     assert!(within_native(&plan).is_empty());
@@ -410,9 +423,12 @@ async fn update_applies_latest_published_beyond_the_window() {
 async fn opt_out_update_and_check_match_a_project_without_native_config() {
     let mut off = Setup::latest_age(Some(WINDOW_7D), 3 * DAY);
     off.honor = NativeCooldownMode::Ignore;
-    let off = fixture(off).await;
-    let none = fixture(Setup::latest_age(None, 3 * DAY)).await;
-    let on = fixture(Setup::latest_age(Some(WINDOW_7D), 3 * DAY)).await;
+    let [off, none, on] = fixtures([
+        off,
+        Setup::latest_age(None, 3 * DAY),
+        Setup::latest_age(Some(WINDOW_7D), 3 * DAY),
+    ])
+    .await;
     assert_ne!(
         on.check_messages().await,
         none.check_messages().await,
@@ -449,14 +465,13 @@ async fn security_only_applies_the_fix_inside_the_window_and_annotates_the_reaso
         fixed: Some("3.9.0"),
         only_version: Some("3.8.0"),
     });
-    let held = fixture(held).await;
     let mut plain = Setup::latest_age(None, 3 * DAY);
     plain.advisory = Some(Advisory {
         introduced: "0",
         fixed: Some("3.9.0"),
         only_version: Some("3.8.0"),
     });
-    let plain = fixture(plain).await;
+    let [held, plain] = fixtures([held, plain]).await;
 
     let (h, p) = (held.security_plan().await, plain.security_plan().await);
     assert_eq!(
@@ -491,7 +506,7 @@ async fn check_reports_the_advisory_identically_with_and_without_a_window() {
     held.advisory = Some(advisory());
     let mut none = Setup::latest_age(None, 3 * DAY);
     none.advisory = Some(advisory());
-    let (held, none) = (fixture(held).await, fixture(none).await);
+    let [held, none] = fixtures([held, none]).await;
     let pick = |ms: Vec<String>| {
         ms.into_iter()
             .filter(|m| m.contains(ADVISORY))
@@ -523,8 +538,7 @@ fn flagged_latest_setup(config: Option<&'static str>) -> Setup {
 
 #[tokio::test]
 async fn flagged_and_held_latest_still_applies_the_valid_fallback_exactly_as_before() {
-    let held = fixture(flagged_latest_setup(Some(WINDOW_7D))).await;
-    let none = fixture(flagged_latest_setup(None)).await;
+    let [held, none] = fixtures([Some(WINDOW_7D), None].map(flagged_latest_setup)).await;
     let (h, n) = (held.update_plan().await, none.update_plan().await);
     assert!(
         !applied(&n).is_empty(),
@@ -556,8 +570,7 @@ async fn fallback_under_a_native_hold_names_the_window_not_the_freshness_cooldow
 
 #[tokio::test]
 async fn native_window_adds_no_osv_request_in_the_fallback_round() {
-    let held = fixture(flagged_latest_setup(Some(WINDOW_7D))).await;
-    let none = fixture(flagged_latest_setup(None)).await;
+    let [held, none] = fixtures([Some(WINDOW_7D), None].map(flagged_latest_setup)).await;
     held.update_plan().await;
     none.update_plan().await;
     let (h, n) = (
@@ -570,8 +583,8 @@ async fn native_window_adds_no_osv_request_in_the_fallback_round() {
 
 #[tokio::test]
 async fn native_window_adds_no_osv_request_for_a_plain_held_latest() {
-    let held = fixture(Setup::latest_age(Some(WINDOW_7D), 3 * DAY)).await;
-    let none = fixture(Setup::latest_age(None, 3 * DAY)).await;
+    let [held, none] =
+        fixtures([Some(WINDOW_7D), None].map(|config| Setup::latest_age(config, 3 * DAY))).await;
     held.update_plan().await;
     none.update_plan().await;
     assert_eq!(

@@ -106,8 +106,8 @@ against the tag with zero SHA-to-tag network resolution.
 - A SHA pin is classified only once the repository's tag index is loaded; while it is cold, or
   when the index was truncated by the 30-page fetch cap, a SHA missing from it stays unverified
   rather than being called outdated
-- A reusable-workflow call is updated to the host repository's latest release tag, which is not
-  checked to still contain the called workflow file
+- The check that a called workflow or action path exists at the latest release tag is skipped
+  offline or when rate-limited, and does not cover older update targets
 - The publish-date/freshness signal requires `GITHUB_TOKEN`: without it, the second
   `/releases` fetch is skipped and hover/completion omit publish ages (the tags fetch
   itself still works unauthenticated)

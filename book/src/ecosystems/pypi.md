@@ -234,7 +234,8 @@ detected from its body, so both kinds of index work. Yanked files (`data-yanked`
 `<meta name="pypi:project-status">` tag (with the optional `pypi:project-status-reason`) is honoured
 too, so `deprecated`, `archived` and `quarantined` projects are reported as described in
 [Deprecated, Archived, and Quarantined Projects](#deprecated-archived-and-quarantined-projects).
-The public `pypi.org` lookup stays JSON-only.
+The public `pypi.org` lookup stays JSON-only. Files whose version strings are equal under PEP 440 are
+listed as one version.
 
 An HTML page counts as a package listing only when one of these holds:
 

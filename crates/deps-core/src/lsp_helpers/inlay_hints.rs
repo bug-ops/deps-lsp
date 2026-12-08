@@ -89,7 +89,7 @@ fn unverified_latest_marker(
     use crate::parser::DependencySource;
     let source = dep.source();
     match source {
-        DependencySource::CustomRegistry { .. } => {
+        DependencySource::CustomRegistry { .. } | DependencySource::UnresolvedRepository => {
             (!formatter.can_resolve_source(&source)).then_some(NOT_LOOKED_UP_MARKER)
         }
         DependencySource::AlternateRegistry { .. } => versions

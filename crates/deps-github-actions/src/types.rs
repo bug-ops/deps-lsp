@@ -1,5 +1,6 @@
 //! GitHub Actions dependency and version types.
 
+use deps_core::github::RepoPath;
 use deps_core::lsp_helpers::{
     ClosingDelimiters, CommentSlot, CommentTag, CommitSha, ShaPinComment, ShaPinTail,
 };
@@ -115,6 +116,7 @@ impl deps_core::lsp_helpers::ProbeDependency for GithubActionsDependency {
             is_plain_scalar: true,
             is_last_on_line: true,
             target: UsesTarget::Action,
+            called_path: None,
         }
     }
 
@@ -214,9 +216,24 @@ pub struct GithubActionsDependency {
     pub is_last_on_line: bool,
     /// Whether the ref calls an action or a reusable workflow.
     pub target: UsesTarget,
+    /// The path inside the repository that a reusable-workflow call or subdirectory action
+    /// names; `None` for a repository-root action and for a path unsafe to ask the API about.
+    pub called_path: Option<RepoPath>,
 }
 
+/// Repositories whose reusable workflows verify their own ref and fail when it is not a
+/// release tag (the SLSA generator documents `@vX.Y.Z` only).
+const TAG_REQUIRED_WORKFLOW_REPOSITORIES: &[&str] = &["slsa-framework/slsa-github-generator"];
+
 impl GithubActionsDependency {
+    /// Whether the called workflow breaks when referenced by commit SHA (#2411).
+    pub(crate) fn requires_tag_ref(&self) -> bool {
+        self.target == UsesTarget::ReusableWorkflow
+            && TAG_REQUIRED_WORKFLOW_REPOSITORIES
+                .iter()
+                .any(|repository| repository.eq_ignore_ascii_case(self.name.as_str()))
+    }
+
     /// The SHA pin's comment, when the step is a commented [`PinStyle::Sha`].
     #[must_use]
     pub const fn sha_comment(&self) -> Option<&ShaComment> {
@@ -359,6 +376,7 @@ mod tests {
             is_plain_scalar: true,
             is_last_on_line: true,
             target: UsesTarget::Action,
+            called_path: None,
         };
         assert_eq!(dep.name(), "actions/checkout");
         assert_eq!(
@@ -383,6 +401,7 @@ mod tests {
             is_plain_scalar: true,
             is_last_on_line: true,
             target: UsesTarget::Action,
+            called_path: None,
         };
         assert_eq!(
             dep.version_literal(),
@@ -427,6 +446,7 @@ mod tests {
                 is_plain_scalar: true,
                 is_last_on_line: true,
                 target: UsesTarget::Action,
+                called_path: None,
             }],
             uri,
             dependency_truncation: None,

@@ -522,7 +522,8 @@ fn resolve_watched_config(
     registry: &deps_core::EcosystemRegistry,
     path: &std::path::Path,
 ) -> Option<WatchedConfigChange> {
-    let matches = registry.for_watched_config(path);
+    let mut matches = registry.for_watched_config(path);
+    matches.retain(|m| m.ecosystem.watched_config_changed(path));
     if matches.is_empty() {
         return None;
     }
@@ -1556,21 +1557,10 @@ impl LanguageServer for Backend {
         // glob-pattern watches to the client. Timeout-bounded (#493 S1): tower-lsp-server
         // dispatches via `buffer_unordered(LSP_DISPATCH_CONCURRENCY)`, so a hanging client
         // would permanently burn one of only 4 concurrent message slots.
+        // Gradle settings files are among the watched configs, which also covers a settings file
+        // declaring, or no longer declaring, an open document (#2180).
         let mut patterns = self.state.ecosystem_registry.all_lockfile_patterns();
         patterns.extend(self.state.ecosystem_registry.all_watched_config_patterns());
-        // A settings file can declare, or stop declaring, an open document (#2180).
-        if self
-            .state
-            .ecosystem_registry
-            .get(deps_core::EcosystemId::Gradle)
-            .is_some()
-        {
-            patterns.extend(
-                GradleSettingsFile::ALL
-                    .iter()
-                    .map(|settings| format!("**/{}", settings.file_name())),
-            );
-        }
         match tokio::time::timeout(
             CLIENT_REFRESH_TIMEOUT,
             file_watcher::register_lock_file_watchers(&self.client, &patterns),
@@ -1956,8 +1946,8 @@ impl LanguageServer for Backend {
                 .iter()
                 .any(|settings| settings.file_name() == filename)
             {
+                // No `continue`: the file is also a watched config of its subtree (#2405).
                 declarations_changed = true;
-                continue;
             }
 
             if let Some(ecosystem) = self.state.ecosystem_registry.for_lockfile(filename) {
@@ -3004,6 +2994,63 @@ mod tests {
             "watched config file change did not trigger a reparse of the open document: {}",
             after.value
         );
+    }
+
+    /// #2405: a `settings.gradle` change reparses the open build scripts it governs. Every
+    /// dependency stays claimed by a private repository, so nothing is fetched.
+    #[cfg(feature = "gradle")]
+    #[tokio::test]
+    async fn test_settings_gradle_change_reparses_governed_build_script() {
+        use tower_lsp_server::ls_types::{FileChangeType, FileEvent, TextDocumentItem};
+
+        let settings_for = |host: &str| {
+            format!(
+                "dependencyResolutionManagement {{ repositories {{ maven {{ url 'https://{host}/m2'; content {{ includeGroup 'com.acme' }} }} }} }}\n"
+            )
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let settings = temp_dir.path().join("settings.gradle");
+        std::fs::write(&settings, settings_for("one.example")).unwrap();
+        let manifest = temp_dir.path().join("app/build.gradle");
+        std::fs::create_dir(manifest.parent().unwrap()).unwrap();
+        let content = "dependencies { implementation 'com.acme:secret:1.0' }\n";
+        std::fs::write(&manifest, content).unwrap();
+        let uri = Uri::from_file_path(&manifest).unwrap();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "groovy".to_string(),
+                    version: 1,
+                    text: content.to_string(),
+                },
+            })
+            .await;
+        let key = crate::lsp_types_interop::canonicalize_uri(&uri);
+        let source = || {
+            let document = backend.state.get_document(&key).expect("open document");
+            let parsed = document.parse_result().expect("parsed document");
+            parsed.dependencies()[0].source()
+        };
+        let claimed_by = |host: &str| deps_core::parser::DependencySource::CustomRegistry {
+            url: format!("https://{host}/m2"),
+        };
+        assert_eq!(source(), claimed_by("one.example"));
+
+        std::fs::write(&settings, settings_for("second.example")).unwrap();
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Uri::from_file_path(&settings).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+
+        assert_eq!(source(), claimed_by("second.example"));
     }
 
     /// Issue #1232 end-to-end: a single `.npmrc` `didChangeWatchedFiles` event must reparse

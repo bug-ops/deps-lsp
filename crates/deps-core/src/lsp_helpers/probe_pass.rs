@@ -495,7 +495,21 @@ pub struct ProbeOutcome {
 }
 
 /// Awaits `requests` with at most [`PROBE_CONCURRENCY`] in flight, in completion order.
-async fn run_bounded<F: Future>(requests: Vec<F>) -> Vec<F::Output> {
+///
+/// Public for a probe pass an ecosystem runs beside [`run_probe_pass`].
+///
+/// # Examples
+///
+/// ```
+/// # async fn run() {
+/// use deps_core::lsp_helpers::run_bounded;
+///
+/// let mut answers = run_bounded(vec![std::future::ready(1), std::future::ready(2)]).await;
+/// answers.sort_unstable();
+/// assert_eq!(answers, [1, 2]);
+/// # }
+/// ```
+pub async fn run_bounded<F: Future>(requests: Vec<F>) -> Vec<F::Output> {
     stream::iter(requests)
         .buffer_unordered(PROBE_CONCURRENCY)
         .collect()

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core**: `StructuralSkipReason` gains `UnresolvedRepositorySource` (#2427)
+- **deps-cli**: `--fail-on unchecked` now fails when a Gradle repository cannot be resolved (computed URL, `mavenLocal()` exclusive group, unreadable file or filter, exceeded limit) (#2427)
+- **deps-core**: `UnplannableReason`, `ReportOnlyReason` and `VulnFixSkip` gain `CalledPathMissing` (#2427)
+- **deps-gradle**: repository filters from the settings and root build scripts, `mavenContent`, dotted and parenthesized forms and `mavenLocal()` exclusive groups now keep dependencies off public registries (#2427)
 - **deps-core**: `DepsError::UnsupportedEcosystem` and `DepsError::InvalidUri` carry `UnsupportedSubject` / `InvalidUriTarget` instead of `String` (#2420)
 - **deps-github-actions**: reusable-workflow calls are now resolvable, so `update` rewrites them and `check` / `--fail-on outdated` reports them (#2420)
 - **deps-bundler**: the unused field `BundlerDependency::platforms` is removed (#2420)
@@ -43,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
+- **deps-core**: `DependencySource::UnresolvedRepository`, `github::RepoPath`, `GithubTagsClient::fetch_path_at_ref` and `run_bounded` (#2427)
 - **deps-github-actions**: reusable-workflow refs get version lookup, SHA-pin quick fix, SHA comment verification and `update` edits (#2420)
 - **deps-github-actions**: `mutable-ref` diagnostic for reusable-workflow `uses:` refs (#2382)
 - **deps-core**: `lockfile::read_and_parse_packages`, `completion::PACKAGE_NAME_COMPLETION_LIMIT` and `cache_policy::evict_arbitrary_from_hash_map_if_full` (#2404)
@@ -60,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- **deps-gradle**: filter regexes are capped per file; slashy strings, unterminated templates and nested comments in settings scripts are read correctly (#2427)
+- **deps-github-actions**: no SHA pin for the SLSA generator, no update to a latest release lacking the called path, and `manual edit` wording when no fix exists (#2427)
+- **deps-pypi**: HTML-only indexes list one entry per PEP 440 version (#2427)
+- **deps-cli** (tests): the native cooldown tests no longer deadlock on the mockito server pool (#2427)
 - **security**: `serde_json` updated to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#2420)
 - **deps-gradle**: deeply nested lists, `platform()` calls or repository braces no longer overflow the stack (#2420)
 - **deps-gradle**: long unterminated strings and many `buildscript` blocks parse in linear time (#2420)

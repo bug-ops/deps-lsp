@@ -234,7 +234,7 @@ is classified as a custom-registry source the same way Maven's `systemPath` is (
 `google()`/`mavenCentral()`/`gradlePluginPortal()`/`mavenLocal()` (which frequently carry
 their own `content {}` filter, e.g. Android's canonical `google { content {
 includeGroupByRegex("androidx.*") } }`) are never reclassified this way, since they are
-themselves registry-shaped. A `content {}` restriction declared inside a `buildscript {}`
+themselves registry-shaped (the exception is `exclusiveContent` with `mavenLocal()`, below). A `content {}` restriction declared inside a `buildscript {}`
 block (plugin resolution) never affects the project's own `dependencies {}` classification.
 
 `includeGroupAndSubgroups("com.acme")` matches the group `com.acme` and every group below it, such
@@ -247,7 +247,15 @@ Within one of these levels, the first declared restriction wins.
 argument is ignored, so every version of a matching module counts as claimed.
 
 `exclusiveContent {}` works the same way: its `filter {}` binds the matching dependencies to the
-`forRepository {}` repository. A public shorthand such as `google()` there stays public.
+`forRepository {}` repository. A public shorthand such as `google()` there stays public, but groups
+bound to `mavenLocal()` are never looked up publicly.
+
+`mavenContent {}` is read like `content {}`, as are the dotted (`repositories.maven { }`,
+`repositories.exclusiveContent { }`), chained and parenthesized-closure forms.
+
+Build scripts and version catalogs also obey the filters of the nearest settings file (except those
+under `pluginManagement {}` or `buildscript {}`) and of the root build script beside it. Every filter
+in the root build script applies to the whole build.
 
 ```groovy
 repositories {
@@ -265,13 +273,19 @@ repositories {
   claims every dependency in the file for that repository.
 - A filtered repository whose URL is not a literal (`maven { url = repoUrl; content { ... } }`)
   still claims the dependencies its filter matches.
+- A settings or root build script that cannot be read claims every dependency.
+- Past a limit (64 filter regexes or 512 filters per file, 1 KiB per regex, 1 MiB compiled, 2 KiB per
+  repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
 
 Claimed dependencies get no public version or vulnerability lookup. The public shorthands never
 claim any.
 
-**Known limitation**: the dotted forms `repositories.maven { }` and
-`repositories.exclusiveContent { }` are not read, and neither are repositories declared in another
-file, such as `settings.gradle`. Dependencies they cover are looked up publicly.
+When the repository itself cannot be determined (a computed URL, a `mavenLocal()` exclusive group,
+an unreadable file or filter, or an exceeded limit),
+[`deps-cli check --fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails.
+
+**Known limitation**: filters in scripts pulled in with `apply from:` or in convention plugins (such
+as `buildSrc`) are not read. Dependencies they cover are looked up publicly.
 
 ## Version Completion (Maven)
 

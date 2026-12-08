@@ -2,11 +2,13 @@
 //!
 //! Provides key-value parsing and directory-walking lookup.
 
+use crate::parser::{RepositoryContentRestriction, SeenFilters};
+use deps_core::cache_policy::evict_arbitrary_from_hash_map_if_full;
 use deps_core::interpolation::PropertyValue;
 use deps_core::{DEFAULT_MAX_CACHED_FILES, MtimeFileCache};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Parses a gradle.properties content into key-value pairs.
 ///
@@ -39,7 +41,18 @@ pub fn parse_properties(content: &str) -> HashMap<String, PropertyValue> {
 /// `gradle.properties` was re-read and re-parsed on every call to [`load_gradle_properties`]
 /// instead of being cached across calls.
 #[derive(Debug)]
-pub struct GradlePropertiesCache(MtimeFileCache<HashMap<String, PropertyValue>>);
+pub struct GradlePropertiesCache {
+    properties: MtimeFileCache<HashMap<String, PropertyValue>>,
+    /// Repository filters of the settings and root build scripts governing other files (#2405).
+    repositories: MtimeFileCache<Vec<RepositoryContentRestriction>>,
+    governing: Mutex<GoverningState>,
+}
+
+#[derive(Debug, Default)]
+struct GoverningState {
+    seen: HashMap<PathBuf, SeenFilters>,
+    unreadable: HashSet<PathBuf>,
+}
 
 impl Default for GradlePropertiesCache {
     fn default() -> Self {
@@ -51,17 +64,61 @@ impl GradlePropertiesCache {
     /// Creates an empty cache.
     #[must_use]
     pub fn new() -> Self {
-        Self(MtimeFileCache::new(
-            DEFAULT_MAX_CACHED_FILES,
-            "gradle properties",
-        ))
+        Self {
+            properties: MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "gradle properties"),
+            repositories: MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "gradle repositories"),
+            governing: Mutex::default(),
+        }
+    }
+
+    fn governing(&self) -> MutexGuard<'_, GoverningState> {
+        self.governing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remembers what `path` declared the first time it governed a parse.
+    pub(super) fn record_seen(&self, path: &Path, seen: SeenFilters) {
+        let mut state = self.governing();
+        state.unreadable.remove(path);
+        if !state.seen.contains_key(path) {
+            evict_arbitrary_from_hash_map_if_full(&mut state.seen, DEFAULT_MAX_CACHED_FILES);
+            state.seen.insert(path.to_path_buf(), seen);
+        }
+    }
+
+    /// Stores what `path` declares now and returns what it declared before.
+    pub(super) fn replace_seen(&self, path: &Path, seen: SeenFilters) -> Option<SeenFilters> {
+        let mut state = self.governing();
+        if !state.seen.contains_key(path) {
+            evict_arbitrary_from_hash_map_if_full(&mut state.seen, DEFAULT_MAX_CACHED_FILES);
+        }
+        state.seen.insert(path.to_path_buf(), seen)
+    }
+
+    /// Whether `path` has not been reported as unreadable since it was last read.
+    pub(super) fn first_unreadable(&self, path: &Path) -> bool {
+        let mut state = self.governing();
+        if state.unreadable.len() >= DEFAULT_MAX_CACHED_FILES {
+            state.unreadable.clear();
+        }
+        state.unreadable.insert(path.to_path_buf())
+    }
+
+    /// The repository filters of the script at `path`, cached like the properties.
+    pub(super) fn repository_restrictions(
+        &self,
+        path: &Path,
+        parse: impl FnOnce(&str) -> Vec<RepositoryContentRestriction>,
+    ) -> Option<Arc<Vec<RepositoryContentRestriction>>> {
+        self.repositories.get_or_parse(path, parse)
     }
 
     /// Returns `path`'s parsed properties, from cache if `path`'s mtime is unchanged.
     /// `None` if `path` does not exist, is not a regular file, exceeds
     /// [`deps_core::MAX_CACHED_FILE_BYTES`], or cannot be read.
     fn get_or_parse(&self, path: &Path) -> Option<Arc<HashMap<String, PropertyValue>>> {
-        self.0.get_or_parse(path, parse_properties)
+        self.properties.get_or_parse(path, parse_properties)
     }
 }
 

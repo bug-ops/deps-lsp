@@ -1,5 +1,6 @@
 //! GitHub Actions ecosystem formatter.
 
+use crate::path_probe::{PathEvidence, PathQuestion};
 use crate::registry::RepositoryIndexes;
 #[cfg(doc)]
 use deps_core::lsp_helpers::TagIndex;
@@ -33,6 +34,7 @@ pub struct GithubActionsFormatter {
     /// probes, read synchronously by diagnostics, status and hover. Empty unless shared with
     /// the registry through [`Self::with_probe_stores`].
     pub(crate) probe_stores: Arc<ProbeStores>,
+    path_evidence: Arc<PathEvidence>,
     /// Which manifest family this formatter renders; decides the [`deps_core::EcosystemId`] every shared
     /// helper is keyed on and the comment spelling of a new SHA pin.
     pub(crate) flavor: GitTagsFlavor,
@@ -72,6 +74,7 @@ impl GithubActionsFormatter {
         Self {
             tag_index,
             probe_stores: Arc::new(ProbeStores::default()),
+            path_evidence: Arc::new(PathEvidence::default()),
             flavor: GitTagsFlavor::Actions,
         }
     }
@@ -89,6 +92,48 @@ impl GithubActionsFormatter {
     pub fn with_probe_stores(mut self, probe_stores: Arc<ProbeStores>) -> Self {
         self.probe_stores = probe_stores;
         self
+    }
+
+    /// Reads path evidence from the registry's probe pass.
+    pub(crate) fn with_path_evidence(mut self, path_evidence: Arc<PathEvidence>) -> Self {
+        self.path_evidence = path_evidence;
+        self
+    }
+
+    /// Whether the path `gha_dep` calls is proven missing at `target`.
+    fn calls_missing_path(&self, gha_dep: &GithubActionsDependency, target: &str) -> bool {
+        gha_dep.called_path.as_ref().is_some_and(|path| {
+            self.path_evidence
+                .is_absent(&self.normalize_package_name(&gha_dep.name), path, target)
+        })
+    }
+
+    /// The question to ask before moving `gha_dep` to its repository's latest release, `None`
+    /// when it calls no path or has nothing to move.
+    pub(crate) fn path_question(&self, gha_dep: &GithubActionsDependency) -> Option<PathQuestion> {
+        let path = gha_dep.called_path.clone()?;
+        deps_core::github::validate_owner_repo(gha_dep.name.as_str()).ok()?;
+        let repository = self.normalize_package_name(&gha_dep.name);
+        let latest = self.probe_stores.latest(&repository)?;
+        let target = match &gha_dep.pin {
+            Some(PinStyle::Tag) => {
+                let written = gha_dep.version_req.as_ref()?.as_str();
+                let index = self.tag_index.get(&gha_dep.name);
+                let version = ConcreteVersion::new(latest.tag.as_str());
+                let target = git_tag_replacement(written, &version, index.as_deref());
+                (target != written).then_some(target)?
+            }
+            Some(PinStyle::Sha { sha, .. }) if *sha != latest.commit => {
+                latest.tag.as_str().to_string()
+            }
+            Some(PinStyle::Sha { .. } | PinStyle::Branch) | None => return None,
+        };
+        Some(PathQuestion {
+            repository,
+            package: gha_dep.name.clone(),
+            path,
+            target: ProbeRef::parse(&target)?,
+        })
     }
 
     /// The stored answer to "is `written` a branch of `name`", for a ref a probe may ask about.
@@ -392,11 +437,19 @@ impl DependencyFormatter for GithubActionsFormatter {
         match &gha_dep.pin {
             Some(PinStyle::Tag) => {
                 let index = self.tag_index.get(gha_dep.name());
-                git_tag_replacement(current, version, index.as_deref())
+                let target = git_tag_replacement(current, version, index.as_deref());
+                if self.calls_missing_path(gha_dep, &target) {
+                    current.to_string()
+                } else {
+                    target
+                }
             }
             Some(PinStyle::Sha { .. }) => gha_dep
                 .sha_pin_tail()
-                .zip(self.release_commit_for(gha_dep.name(), version.as_str()))
+                .zip(
+                    self.release_commit_for(gha_dep.name(), version.as_str())
+                        .filter(|(tag, _)| !self.calls_missing_path(gha_dep, tag.as_str())),
+                )
                 .map_or_else(
                     || gha_dep.version_literal().unwrap_or(current).to_string(),
                     |(tail, (tag, sha))| {
@@ -444,6 +497,24 @@ impl DependencyFormatter for GithubActionsFormatter {
             }
             None => text(),
         }
+    }
+
+    fn target_lacks_called_path(
+        &self,
+        gha_dep: &GithubActionsDependency,
+        version: &ConcreteVersion,
+    ) -> bool {
+        let target = match &gha_dep.pin {
+            Some(PinStyle::Tag) => gha_dep.version_req.as_ref().map(|written| {
+                let index = self.tag_index.get(&gha_dep.name);
+                git_tag_replacement(written.as_str(), version, index.as_deref())
+            }),
+            Some(PinStyle::Sha { .. }) => self
+                .release_commit_for(&gha_dep.name, version.as_str())
+                .map(|(tag, _)| tag.as_str().to_string()),
+            Some(PinStyle::Branch) | None => None,
+        };
+        target.is_some_and(|target| self.calls_missing_path(gha_dep, &target))
     }
 
     fn commit_rewrite_for(
@@ -1079,6 +1150,7 @@ mod tests {
             is_plain_scalar: true,
             is_last_on_line: true,
             target: UsesTarget::Action,
+            called_path: None,
         }
     }
 

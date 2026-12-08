@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use crate::parser::notation::Dsl;
 use deps_core::ecosystem::ClaimBound;
 use deps_core::gradle_layout::{GradleSettingsFile, is_version_catalog_file};
 use deps_core::{DEFAULT_MAX_CACHED_FILES, FileStamp, MtimeFileCache, fs_probe};
@@ -278,8 +279,10 @@ impl SettingsCatalogCache {
     }
 
     fn parsed(&self, settings: &Path) -> Option<Arc<DeclaredCatalogs>> {
-        self.files
-            .get_or_parse(settings, crate::parser::settings::declared_catalog_files)
+        let dsl = Dsl::of_script(settings);
+        self.files.get_or_parse(settings, |content| {
+            crate::parser::settings::declared_catalog_files(content, dsl)
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, ForwardState> {
@@ -402,7 +405,10 @@ impl SettingsCatalogCache {
                     }
                     None => self.files.get_or_parse(&settings, |content| {
                         self.parses_used.fetch_add(1, Ordering::Relaxed);
-                        crate::parser::settings::declared_catalog_files(content)
+                        crate::parser::settings::declared_catalog_files(
+                            content,
+                            Dsl::of_script(&settings),
+                        )
                     }),
                 };
                 listing.settings.push((settings, stamp));
@@ -536,7 +542,7 @@ mod tests {
             settings.push_str(&format!("  from(files(\"gradle/c{index}.toml\"))\n"));
         }
         settings.push_str("}\n");
-        let declared = crate::parser::settings::declared_catalog_files(&settings);
+        let declared = crate::parser::settings::declared_catalog_files(&settings, Dsl::Kotlin);
         std::fs::write(root.join("settings.gradle.kts"), settings).unwrap();
         let cache = SettingsCatalogCache::new();
 
@@ -668,6 +674,30 @@ mod tests {
             assert!(DeclaredCatalogFile::parse(raw).is_none(), "{raw}");
         }
         assert!(DeclaredCatalogFile::parse("../shared/Deps.TOML").is_some());
+    }
+
+    /// #2413: each settings file is scanned in its own DSL; only Kotlin comments nest.
+    #[test]
+    fn the_settings_extension_selects_the_comment_syntax() {
+        let content = format!("/* /* */\n{}*/\n", declaring("ghost.toml"));
+        for (name, declared) in [("settings.gradle.kts", false), ("settings.gradle", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            write(&root.join(name), &content);
+            write(&root.join("child").join(name), &content);
+            let cache = SettingsCatalogCache::new();
+
+            assert_eq!(
+                !cache.declared_by(&root.join(name)).is_empty(),
+                declared,
+                "{name}"
+            );
+            assert_eq!(
+                !cache.list_children(&root).0.declared.is_empty(),
+                declared,
+                "{name} forward"
+            );
+        }
     }
 
     #[test]

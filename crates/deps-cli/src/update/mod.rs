@@ -598,6 +598,9 @@ impl SkipReason {
                 Self::NotSafelyEditable(UnplannableReason::MultipleConstraints)
             }
             deps_core::edit::ReportOnlyReason::PeerRange => Self::PeerRange,
+            deps_core::edit::ReportOnlyReason::CalledPathMissing => {
+                Self::NotSafelyEditable(UnplannableReason::CalledPathMissing)
+            }
         }
     }
 }
@@ -880,6 +883,9 @@ impl PlannedUpdateItem {
             }
             UnplannableReason::NoOpRewrite => {
                 "no single unambiguous rewrite exists for this dependency's requirement syntax"
+            }
+            UnplannableReason::CalledPathMissing => {
+                "the called file or path does not exist at the target tag"
             }
             UnplannableReason::MultipleConstraints => {
                 "one of several per-environment constraints; rewriting it would collapse the split"

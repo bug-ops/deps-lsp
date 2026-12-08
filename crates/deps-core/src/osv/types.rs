@@ -2070,6 +2070,10 @@ pub enum SkipReason {
     /// override, a Go `GOPROXY` chain with every hop rejected), so it was never queried and the
     /// user is told so (#1917). Unlike [`Self::NonRegistrySource`] this is surfaced, not silent.
     UnverifiedRegistrySource,
+    /// `dep.source()` is [`crate::parser::DependencySource::UnresolvedRepository`]: it is bound
+    /// to a repository that cannot be queried (unknown location, or the local Maven cache), so
+    /// it was not queried. Surfaced, not silent.
+    UnresolvedRepositorySource,
     /// No lockfile-resolved or concrete version was available (§3 steps 1-3).
     NoConcreteVersion,
     /// A tag was resolved (e.g. a SHA pin's hover `**Resolved**` line) but it is a moving
@@ -2191,6 +2195,7 @@ impl SkipReason {
             Self::UnverifiedRegistrySource => Some(CoverageGap::UnverifiedRegistry),
             Self::QueryFailed => Some(CoverageGap::QueryFailed),
             Self::Truncated
+            | Self::UnresolvedRepositorySource
             | Self::CanonicalNameUnconfirmed
             | Self::SiblingTagsUnknown
             | Self::LockAlternativesUnchecked
@@ -2214,6 +2219,7 @@ impl SkipReason {
         match self {
             Self::NonRegistrySource => "non-registry-source",
             Self::UnverifiedRegistrySource => "unverified-registry-source",
+            Self::UnresolvedRepositorySource => "unresolved-repository-source",
             Self::NoConcreteVersion => "no-concrete-version",
             Self::ResolvedTagNotFullVersion => "resolved-tag-not-full-version",
             Self::UnmappableName => "unmappable-name",
@@ -2279,6 +2285,10 @@ impl SkipReason {
             Self::UnverifiedRegistrySource => {
                 Some("the registry is not verified as a public mirror, so it was not queried")
             }
+            Self::UnresolvedRepositorySource => Some(
+                "it is bound to a repository that cannot be queried (unknown location or local \
+                 cache), so it was not queried",
+            ),
             Self::NoConcreteVersion => Some("no resolved or exact version was available to query"),
             Self::ResolvedTagNotFullVersion => {
                 Some("the resolved tag is not a full version, so it was not queried")
@@ -2334,6 +2344,7 @@ impl SkipReason {
             self,
             Self::NonRegistrySource
                 | Self::UnverifiedRegistrySource
+                | Self::UnresolvedRepositorySource
                 | Self::UnmappableName
                 | Self::TemplatedName
                 | Self::UnmappableEcosystem
@@ -2375,6 +2386,8 @@ pub enum StructuralSkipReason {
     NonRegistrySource,
     /// See [`SkipReason::UnverifiedRegistrySource`].
     UnverifiedRegistrySource,
+    /// See [`SkipReason::UnresolvedRepositorySource`].
+    UnresolvedRepositorySource,
     /// See [`SkipReason::UnmappableName`].
     UnmappableName,
     /// See [`SkipReason::TemplatedName`].
@@ -2391,6 +2404,7 @@ impl StructuralSkipReason {
         match self {
             Self::NonRegistrySource => SkipReason::NonRegistrySource,
             Self::UnverifiedRegistrySource => SkipReason::UnverifiedRegistrySource,
+            Self::UnresolvedRepositorySource => SkipReason::UnresolvedRepositorySource,
             Self::UnmappableName => SkipReason::UnmappableName,
             Self::TemplatedName => SkipReason::TemplatedName,
             Self::UnmappableEcosystem => SkipReason::UnmappableEcosystem,
@@ -2402,7 +2416,9 @@ impl StructuralSkipReason {
     #[must_use]
     pub const fn depends_on_source(self) -> bool {
         match self {
-            Self::NonRegistrySource | Self::UnverifiedRegistrySource => true,
+            Self::NonRegistrySource
+            | Self::UnverifiedRegistrySource
+            | Self::UnresolvedRepositorySource => true,
             Self::UnmappableName | Self::TemplatedName | Self::UnmappableEcosystem => false,
         }
     }
@@ -2437,7 +2453,20 @@ impl From<StructuralSkipReason> for SkipReason {
 
 #[cfg(test)]
 mod skip_reason_unchecked_reason_tests {
-    use super::SkipReason;
+    use super::{CoverageGap, LockPresence, SkipReason};
+
+    /// A dependency whose repository is unknown counts against `--fail-on unchecked`.
+    #[test]
+    fn unresolved_repository_skip_is_a_surfaced_coverage_gap() {
+        let reason = SkipReason::UnresolvedRepositorySource;
+
+        assert_eq!(
+            reason.coverage_gap(LockPresence::Absent),
+            Some(CoverageGap::ScanIncomplete)
+        );
+        assert!(reason.unchecked_reason().is_some());
+        assert!(reason.is_structural());
+    }
 
     /// Table-driven coverage for every `SkipReason` variant (issue #1392 tester gap 2) —
     /// the doctest on `unchecked_reason` only asserts `NoConcreteVersion`/`NonRegistrySource`.

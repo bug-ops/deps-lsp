@@ -1349,6 +1349,7 @@ fn listed_version(candidate: &str) -> Option<String> {
 /// Builds the catalog from a PEP 503 HTML project page served by an alternate index.
 ///
 /// The page carries no version list, so versions are derived from the release filenames.
+/// PEP 440-equal spellings are one version, listed as first seen.
 /// The page counts as an index listing only on a positive signal: at least one anchor whose
 /// filename is a release of `package_name`, or the PEP 629 `pypi:repository-version` meta tag
 /// (a genuinely empty listing). Otherwise (an SSO sign-in page, an unauthenticated 203, a
@@ -1363,7 +1364,7 @@ fn parse_simple_html_catalog(package_name: &str, data: &[u8]) -> Option<ParsedSi
         .iter()
         .filter_map(|f| parse_version_from_filename(&f.filename, &normalized_name))
         .filter_map(listed_version)
-        .filter(|v| seen.insert(v.clone()))
+        .filter(|v| Version::from_str(v).is_ok_and(|parsed| seen.insert(parsed)))
         .collect();
     let files = files
         .into_iter()
@@ -1983,6 +1984,25 @@ mod tests {
         assert_eq!(
             seen,
             [("2.0rc1".to_owned(), false), ("1.0.post1".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn test_parse_simple_html_catalog_dedupes_pep440_equal_spellings() {
+        let page = br#"<a href="a">pkg-2.0.rc1.tar.gz</a>
+<a href="b" data-yanked="">pkg-2.0rc1-py3-none-any.whl</a>
+<a href="c">pkg-2.0-rc1.tar.gz</a>
+<a href="d">pkg-1.0.tar.gz</a>
+<a href="e">pkg-1.0.0-py3-none-any.whl</a>"#;
+        let catalog = parse_simple_html_catalog("pkg", page).expect("listing");
+        let seen: Vec<(String, bool)> = catalog
+            .versions
+            .iter()
+            .map(|v| (v.version.to_string(), v.yanked))
+            .collect();
+        assert_eq!(
+            seen,
+            [("2.0.rc1".to_owned(), true), ("1.0".to_owned(), false)]
         );
     }
 

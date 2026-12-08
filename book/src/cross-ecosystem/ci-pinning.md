@@ -62,16 +62,25 @@ org/repo reusable workflow is pinned to the mutable ref `main`; pin to a full co
 The editor and `deps-cli check` (category `mutable-ref`) report it with the same severity and on/off
 settings as step pins, and `--offline` runs report it too, since no lookup is involved. Pin the ref
 by hand when it is a branch or an abbreviated SHA, when the `uses:` value is quoted, or when other
-YAML follows it on the same line (flow style, such as `{uses: ..., secrets: inherit}`).
+YAML follows it on the same line (flow style, such as `{uses: ..., secrets: inherit}`). The message
+says "manual edit" when no fix exists, including when the repository's tags are not loaded (the
+SLSA generator below has its own message).
+
+Workflows of `slsa-framework/slsa-github-generator` must be referenced by a release tag
+(`@vX.Y.Z`), so no SHA pin is offered for them. A mutable ref is still reported, without the advice to
+pin a SHA.
 
 A remote call is otherwise handled like a step `uses:`: version and vulnerability checks against the
 called repository's tags, SHA-comment verification, the "Pin to commit SHA" quick fix and "Pin N"
 lens for tag refs (under the same conditions as above), and rewriting by "Update all outdated
 dependencies" and `deps-cli update`.
 
-**Warning:** an update targets the repository's latest release tag without checking that the tag
-still contains the called workflow file. Review the change (`deps-cli update --dry-run`) before
-merging.
+An update targets the repository's latest release tag. If GitHub answers that the called workflow
+file, or the subdirectory of a subdirectory action, does not exist there, nothing is rewritten and
+`deps-cli update` reports it as `skipped` (exit `1`).
+
+**Warning:** offline or rate-limited runs cannot make this check, and a target older than the latest
+release is not checked. Review the change (`deps-cli update --dry-run`) before merging.
 
 Local calls (`./.github/workflows/x.yml`) are not flagged.
 

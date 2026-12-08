@@ -639,6 +639,7 @@ pub struct OsvCoverage {
     query_failed: usize,
     lock_alternatives_unchecked: usize,
     unreadable_declarations: usize,
+    unqueryable_repository: usize,
 }
 
 impl OsvCoverage {
@@ -652,6 +653,7 @@ impl OsvCoverage {
             query_failed: 0,
             lock_alternatives_unchecked: 0,
             unreadable_declarations: 0,
+            unqueryable_repository: 0,
         }
     }
 
@@ -714,6 +716,9 @@ impl OsvCoverage {
                 ScanOutcome::Skipped(SkipReason::LockAlternativesUnchecked) => {
                     coverage.lock_alternatives_unchecked += 1;
                 }
+                ScanOutcome::Skipped(SkipReason::UnresolvedRepositorySource) => {
+                    coverage.unqueryable_repository += 1;
+                }
                 ScanOutcome::Skipped(reason) => {
                     let reason_lock = if unlocked.contains(key) {
                         LockPresence::Absent
@@ -762,6 +767,7 @@ impl OsvCoverage {
         self.query_failed += other.query_failed;
         self.lock_alternatives_unchecked += other.lock_alternatives_unchecked;
         self.unreadable_declarations += other.unreadable_declarations;
+        self.unqueryable_repository += other.unqueryable_repository;
     }
 
     /// Dependencies whose vulnerability data was not checked, across all gap classes.
@@ -772,6 +778,7 @@ impl OsvCoverage {
             + self.query_failed
             + self.lock_alternatives_unchecked
             + self.unreadable_declarations
+            + self.unqueryable_repository
     }
 
     /// The stderr note for this run, or `None` when every dependency was either checked or
@@ -792,6 +799,13 @@ impl OsvCoverage {
                 dependency_count(self.scan_incomplete)
             )
         });
+        let unqueryable = (self.unqueryable_repository > 0).then(|| {
+            format!(
+                "vulnerability data not checked for {} (bound to a repository that cannot be \
+                 queried)",
+                dependency_count(self.unqueryable_repository)
+            )
+        });
         let failed = (self.query_failed > 0).then(|| {
             format!(
                 "vulnerability data unavailable for {} (OSV query failed)",
@@ -805,7 +819,7 @@ impl OsvCoverage {
             };
             format!("vulnerability data not checked for {declarations} could not be read")
         });
-        let notes: Vec<String> = [unverified, incomplete, failed, unreadable]
+        let notes: Vec<String> = [unverified, incomplete, unqueryable, failed, unreadable]
             .into_iter()
             .flatten()
             .collect();
@@ -2055,6 +2069,27 @@ mod tests {
             &HashMap::new(),
         );
         assert!(finding.advisory.is_none());
+    }
+
+    #[test]
+    fn unqueryable_repository_note_gives_no_token_advice() {
+        let map: VulnerabilityMap = HashMap::from([(
+            deps_core::test_util::vuln_key("a"),
+            ScanOutcome::Skipped(SkipReason::UnresolvedRepositorySource),
+        )]);
+        let coverage = OsvCoverage::from_vulnerabilities(
+            Some(&map),
+            deps_core::osv::LockPresence::Absent,
+            &HashSet::new(),
+        );
+
+        assert_eq!(coverage.unchecked(), 1);
+        assert_eq!(
+            coverage.note().as_deref(),
+            Some(
+                "vulnerability data not checked for 1 dependency (bound to a repository that cannot be queried)"
+            )
+        );
     }
 
     #[test]

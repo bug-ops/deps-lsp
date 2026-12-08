@@ -1,7 +1,7 @@
 //! Byte-offset-preserving views of a Groovy/Kotlin build script, so that block and keyword
 //! scanning never reads the inside of a comment or a string literal.
 
-use crate::parser::notation::{Dsl, is_name_byte, string_end};
+use crate::parser::notation::{Dsl, is_name_byte, multiline_template_end, string_end};
 use std::ops::Range;
 
 /// A build script with comments blanked, in two variants of the same byte length.
@@ -9,6 +9,9 @@ use std::ops::Range;
 pub(super) struct MaskedSource {
     code: String,
     structure: String,
+    /// Delimiter offsets of every blanked slashy string.
+    slashy: Vec<(usize, usize)>,
+    templates_skipped: bool,
 }
 
 /// A borrowed, equally sliced pair of [`MaskedSource`] variants.
@@ -26,6 +29,36 @@ impl Masked<'_> {
         Self {
             code: self.code.get(range.clone()).unwrap_or_default(),
             structure: self.structure.get(range).unwrap_or_default(),
+        }
+    }
+}
+
+/// Bytes beyond one pass over the file that failed multi-line template searches may read.
+const TEMPLATE_SEARCH_SLACK: usize = 64 * 1024;
+
+/// Finds the ends of multi-line templates. Failed searches share one budget, so that many
+/// unterminated openers cannot make the scan quadratic.
+struct TemplateSearch {
+    budget: usize,
+    /// Set once a template could not be searched for: the views may then be wrong.
+    skipped: bool,
+}
+
+impl TemplateSearch {
+    fn end(&mut self, bytes: &[u8], open: usize) -> Option<usize> {
+        // Only a line with `${` can continue; this look is linear, as a miss skips the line.
+        let line = bytes.get(open..find_or_end(bytes, open, b"\n"))?;
+        if !line.windows(2).any(|pair| pair == b"${") {
+            return None;
+        }
+        let end = bytes.len().min(open.saturating_add(self.budget));
+        match multiline_template_end(bytes, open, end) {
+            Ok(close) => Some(close),
+            Err(stop) => {
+                self.skipped |= stop >= end && end < bytes.len();
+                self.budget = self.budget.saturating_sub(stop.saturating_sub(open));
+                None
+            }
         }
     }
 }
@@ -96,16 +129,86 @@ fn ends_at_word_boundary(head: &[u8]) -> bool {
     head.last().is_none_or(|&b| !(is_name_byte(b) || b == b'.'))
 }
 
-/// Index of the `/` closing the slashy string opened at `open`, on the same line.
-fn slashy_end(bytes: &[u8], open: usize) -> Option<usize> {
+/// Whether the `/` at `at` follows a token after which only a string can start, so the string
+/// may span lines without risk of swallowing code after a division.
+fn opens_multiline_slashy(code: &[u8], at: usize) -> bool {
+    let before = code.get(..at).unwrap_or_default().trim_ascii_end();
+    before
+        .last()
+        .is_some_and(|last| b"=([{,:~!&|?".contains(last))
+}
+
+/// Whether the `/` at `at` starts the argument of a paren-less call (`println /}/`): a space
+/// before it and none after, following a name that begins the statement.
+fn is_command_argument(code: &[u8], at: usize) -> bool {
+    let before = code.get(..at).unwrap_or_default();
+    if before.last() != Some(&b' ')
+        || code
+            .get(at + 1)
+            .is_none_or(|&next| next.is_ascii_whitespace() || next == b'=')
+    {
+        return false;
+    }
+    let mut head = before.iter().rev().skip_while(|&&byte| byte == b' ');
+    let mut name_start = None;
+    let preceding = head.find(|&&byte| {
+        let in_name = is_name_byte(byte);
+        if in_name {
+            name_start = Some(byte);
+        }
+        !in_name
+    });
+    // `head` stopped at the first byte before the name; skip its indentation.
+    let preceding = preceding
+        .into_iter()
+        .chain(head)
+        .find(|&&byte| !matches!(byte, b' ' | b'\t' | b'\r'));
+    name_start.is_some_and(|byte| byte.is_ascii_alphabetic())
+        && preceding.is_none_or(|&byte| matches!(byte, b'\n' | b'{' | b';'))
+}
+
+/// Index of the `/` closing the slashy string opened at `open`, `None` past the line end unless
+/// `multiline`. A `/` on a later line closes only before a statement or argument end, so a
+/// string still being typed does not swallow code up to some URL or comment.
+fn slashy_end(bytes: &[u8], open: usize, multiline: bool) -> Option<usize> {
     let mut i = open + 1;
+    let mut crossed_line = false;
     loop {
         match bytes.get(i)? {
-            b'\n' => return None,
+            b'\n' if !multiline => return None,
+            b'\n' => {
+                crossed_line = true;
+                i += 1;
+            }
             b'\\' if bytes.get(i + 1) == Some(&b'/') => i += 2,
-            b'/' => return Some(i),
+            b'/' => {
+                return (!crossed_line || ends_expression(bytes, i + 1)).then_some(i);
+            }
             _ => i += 1,
         }
+    }
+}
+
+fn ends_expression(bytes: &[u8], from: usize) -> bool {
+    bytes
+        .get(from..)
+        .unwrap_or_default()
+        .iter()
+        .find(|&&byte| !matches!(byte, b' ' | b'\t' | b'\r'))
+        .is_none_or(|byte| b"\n),]};.".contains(byte))
+}
+
+/// Blanks the braces an unterminated string's remainder (`range`) opens, and those closing them,
+/// so a half-typed `"${` does not shift the brace depth of the rest of the file (#2414).
+fn blank_unterminated_braces(structure: &mut [u8], range: Range<usize>) {
+    let mut depth = 0usize;
+    for byte in structure.get_mut(range).into_iter().flatten() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            _ => continue,
+        }
+        *byte = b' ';
     }
 }
 
@@ -129,6 +232,11 @@ impl MaskedSource {
         let bytes = content.as_bytes();
         let mut code = bytes.to_vec();
         let mut structure = bytes.to_vec();
+        let mut slashy = Vec::new();
+        let mut templates = TemplateSearch {
+            budget: bytes.len().saturating_add(TEMPLATE_SEARCH_SLACK),
+            skipped: false,
+        };
         let mut i = 0;
         // Cleared after the first unterminated `$/`, so later ones do not rescan the file.
         let mut dollar_slashy_closable = dsl == Dsl::Groovy;
@@ -148,13 +256,18 @@ impl MaskedSource {
                 blank(&mut structure, i + 3..close);
                 (close + 3).min(bytes.len())
             } else if matches!(byte, b'"' | b'\'') {
-                string_end(bytes, i, bytes.len()).map_or_else(
-                    || find_or_end(bytes, i, b"\n"),
-                    |close| {
-                        blank(&mut structure, i + 1..close);
-                        close + 1
-                    },
-                )
+                let close = string_end(bytes, i, bytes.len())
+                    .or_else(|| (byte == b'"').then(|| templates.end(bytes, i)).flatten());
+                if let Some(close) = close {
+                    blank(&mut structure, i + 1..close);
+                    close + 1
+                } else {
+                    let end = find_or_end(bytes, i, b"\n");
+                    blank_unterminated_braces(&mut structure, i..end);
+                    // The statement lexer reads `code` and must not nest on them either.
+                    blank_unterminated_braces(&mut code, i..end);
+                    end
+                }
             } else if dollar_slashy_closable
                 && rest.starts_with(b"$/")
                 && !i
@@ -172,11 +285,12 @@ impl MaskedSource {
                 }
             } else if dsl == Dsl::Groovy
                 && byte == b'/'
-                && can_start_slashy(&code, i)
-                && let Some(close) = slashy_end(bytes, i)
+                && (can_start_slashy(&code, i) || is_command_argument(&code, i))
+                && let Some(close) = slashy_end(bytes, i, opens_multiline_slashy(&code, i))
             {
                 blank(&mut code, i + 1..close);
                 blank(&mut structure, i + 1..close);
+                slashy.push((i, close));
                 close + 1
             } else {
                 i + 1
@@ -186,6 +300,51 @@ impl MaskedSource {
         Self {
             code: String::from_utf8_lossy(&code).into_owned(),
             structure: String::from_utf8_lossy(&structure).into_owned(),
+            slashy,
+            templates_skipped: templates.skipped,
+        }
+    }
+
+    /// Whether some multi-line template was given up on, so braces may be misread and no
+    /// repository declaration can be trusted to be complete.
+    pub(super) const fn templates_skipped(&self) -> bool {
+        self.templates_skipped
+    }
+
+    /// Adapts the views for reading repository declarations: slashy strings become `"` strings
+    /// in `code`, and the parentheses around a closure argument (`content({ })`) are blanked.
+    /// A slashy string containing `"` stays blank, so its filter is unreadable.
+    pub(super) fn for_repository_filters(self, content: &str) -> Self {
+        let mut code = self.code.into_bytes();
+        let mut structure = self.structure.into_bytes();
+        for &(open, close) in &self.slashy {
+            let Some(text) = content.as_bytes().get(open + 1..close) else {
+                continue;
+            };
+            if text.contains(&b'"') || text.contains(&b'\n') {
+                continue;
+            }
+            if let Some(target) = code.get_mut(open + 1..close) {
+                target.copy_from_slice(text);
+                for at in [open, close] {
+                    if let Some(byte) = code.get_mut(at) {
+                        *byte = b'"';
+                    }
+                }
+            }
+        }
+        for at in closure_parentheses(&structure) {
+            for view in [&mut code, &mut structure] {
+                if let Some(byte) = view.get_mut(at) {
+                    *byte = b' ';
+                }
+            }
+        }
+        Self {
+            code: String::from_utf8_lossy(&code).into_owned(),
+            structure: String::from_utf8_lossy(&structure).into_owned(),
+            slashy: self.slashy,
+            templates_skipped: self.templates_skipped,
         }
     }
 
@@ -196,6 +355,33 @@ impl MaskedSource {
             structure: &self.structure,
         }
     }
+}
+
+/// Offsets of the `(` and `)` that enclose nothing but a `{ }` closure.
+fn closure_parentheses(structure: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    // For each open brace, the `(` right before it.
+    let mut braces = Vec::new();
+    let mut paren = None;
+    for (at, &byte) in structure.iter().enumerate() {
+        match byte {
+            b'{' => braces.push(paren),
+            b'}' => {
+                if let Some(Some(open)) = braces.pop() {
+                    let rest = structure.get(at + 1..).unwrap_or_default();
+                    let gap = rest.len() - rest.trim_ascii_start().len();
+                    if rest.get(gap) == Some(&b')') {
+                        offsets.extend([open, at + 1 + gap]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            paren = (byte == b'(').then_some(at);
+        }
+    }
+    offsets
 }
 
 #[cfg(test)]
@@ -236,6 +422,32 @@ mod tests {
                 content.len()
             );
         }
+    }
+
+    /// Every scanner stays linear on inputs that defeat a naive look-ahead. A quadratic one
+    /// needs minutes on these sizes.
+    #[test]
+    fn adversarial_inputs_are_scanned_in_linear_time() {
+        let started = std::time::Instant::now();
+        for line in [
+            "/*\"*/\"${\n",
+            "\"${ '' \n",
+            "x = /a\n",
+            "x = \\/ =\\/\n",
+            "a /b ",
+            "repositories.a\n",
+            "content({\n",
+        ] {
+            let content = line.repeat(100_000);
+            for dsl in [Dsl::Groovy, Dsl::Kotlin] {
+                crate::parser::parse_repository_content_restrictions(&content, dsl);
+            }
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_mins(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

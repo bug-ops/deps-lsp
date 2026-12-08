@@ -3098,6 +3098,26 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
         crate::lsp_helpers::CommitRewrite::NotACommitPin
     }
 
+    /// Whether rewriting `dep` to `version` would call a file or directory that is proven
+    /// absent there, so the planner reports the row instead of writing it (#2410).
+    ///
+    /// Default: `false` — only ecosystems that call a path inside a repository override this.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::ConcreteVersion;
+    /// use deps_core::lsp_helpers::DependencyFormatter;
+    ///
+    /// fn writable<F: DependencyFormatter>(formatter: &F, dep: &F::Dep) -> bool {
+    ///     !formatter.target_lacks_called_path(dep, &ConcreteVersion::new("v2.0.0"))
+    /// }
+    /// ```
+    fn target_lacks_called_path(&self, dep: &Self::Dep, version: &ConcreteVersion) -> bool {
+        let _ = (dep, version);
+        false
+    }
+
     /// Where the sibling release tags of `dep`'s *candidate* versions (registry latest, upgrade
     /// candidates, a recommended fix target) come from, so phase B's OSV checks can evaluate
     /// them like phase A evaluates the in-use version's siblings (#1727).

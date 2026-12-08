@@ -6,7 +6,7 @@ pub mod catalog;
 pub mod groovy;
 pub mod kotlin;
 mod mask;
-mod notation;
+pub(crate) mod notation;
 pub mod properties;
 pub mod settings;
 
@@ -15,11 +15,15 @@ use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
 use crate::types::GradleDependency;
 use deps_core::DependencyKind;
 use deps_core::Result;
+use deps_core::gradle_layout::GradleSettingsFile;
 use deps_core::interpolation::PropertyValue;
+use deps_core::parser::DependencySource;
 use deps_core::position::{Position, Range};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 use url::Url;
 
 pub use deps_core::lsp_helpers::LineOffsetTable;
@@ -193,6 +197,8 @@ pub(crate) enum BlockKeyword {
     Buildscript,
     /// `dependencies { }`.
     Dependencies,
+    /// `pluginManagement { }` of a settings file.
+    PluginManagement,
 }
 
 impl BlockKeyword {
@@ -200,6 +206,7 @@ impl BlockKeyword {
         match self {
             Self::Buildscript => "buildscript",
             Self::Dependencies => "dependencies",
+            Self::PluginManagement => "pluginManagement",
         }
     }
 }
@@ -314,17 +321,150 @@ pub fn parse_gradle_with_cache(
                 resolve_variables(&mut result.dependencies, &props);
             }
         }
+    }
 
-        // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
-        // real static per-group binding, unlike general-purpose `repositories { }` DSL
-        // evaluation — pure text analysis, no filesystem access needed.
-        let restrictions = parse_repository_content_restrictions(content, dsl);
-        if !restrictions.is_empty() {
-            apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
-        }
+    // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
+    // real static per-group binding, unlike general-purpose `repositories { }` DSL evaluation.
+    let mut restrictions = dsl.map_or_else(Vec::new, |dsl| {
+        parse_repository_content_restrictions(content, dsl)
+    });
+    // Settings files declare only plugins, which the project repositories do not govern.
+    if matches!(
+        kind,
+        GradleManifestKind::Catalog
+            | GradleManifestKind::KotlinBuild
+            | GradleManifestKind::GroovyBuild
+    ) && let Some(path) = deps_core::lockfile::resolve_manifest_file_path(uri)
+    {
+        restrictions.extend(governing_restrictions(&path, cache));
+    }
+    if !restrictions.is_empty() {
+        apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
     }
 
     Ok(result)
+}
+
+/// The blocks of a script at `path` whose repositories do not govern project dependencies.
+fn skipped_blocks(path: &Path) -> &'static [BlockKeyword] {
+    if is_settings_file(path) {
+        &[BlockKeyword::Buildscript, BlockKeyword::PluginManagement]
+    } else {
+        &[BlockKeyword::Buildscript]
+    }
+}
+
+fn is_settings_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        GradleSettingsFile::ALL
+            .iter()
+            .any(|settings| name == settings.file_name())
+    })
+}
+
+/// Build script names, in the order their filters are applied.
+pub(crate) const BUILD_SCRIPT_NAMES: [&str; 2] = ["build.gradle", "build.gradle.kts"];
+
+fn has_settings_file(dir: &Path) -> bool {
+    GradleSettingsFile::ALL
+        .iter()
+        .any(|settings| deps_core::fs_probe::is_file(&dir.join(settings.file_name())))
+}
+
+/// Whether a change of the script at `path` can change how other files are routed (#2405): it
+/// is a settings file or the build script next to one, and its repository filters differ from
+/// the ones last seen.
+pub(crate) fn governing_filters_changed(
+    path: &Path,
+    cache: &properties::GradlePropertiesCache,
+) -> bool {
+    let is_settings = is_settings_file(path);
+    if !is_settings && !path.parent().is_some_and(has_settings_file) {
+        return false;
+    }
+    let current = deps_core::fs_probe::is_file(path).then(|| {
+        cache.repository_restrictions(path, |content| {
+            repository_restrictions(content, Dsl::of_script(path), skipped_blocks(path))
+        })
+    });
+    let seen = match &current {
+        Some(Some(restrictions)) => SeenFilters::of(restrictions),
+        Some(None) => SeenFilters::Unreadable,
+        None => SeenFilters::Missing,
+    };
+    // A settings file never seen may have moved the build root; a build script never seen
+    // matters only if it declares filters.
+    cache.replace_seen(path, seen).map_or_else(
+        || is_settings || seen != SeenFilters::of(&[]),
+        |previous| previous != seen,
+    )
+}
+
+/// What a governing script declared when last looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeenFilters {
+    Missing,
+    Unreadable,
+    /// Hash of the declared filters.
+    Declared(u64),
+}
+
+impl SeenFilters {
+    fn of(restrictions: &[RepositoryContentRestriction]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        restrictions.hash(&mut hasher);
+        Self::Declared(hasher.finish())
+    }
+}
+
+/// Repository filters declared outside `manifest` that govern it (#2405): those of the nearest
+/// settings file and of the build script next to it.
+fn governing_restrictions(
+    manifest: &Path,
+    cache: &properties::GradlePropertiesCache,
+) -> Vec<RepositoryContentRestriction> {
+    let Some(start) = manifest.parent() else {
+        return Vec::new();
+    };
+    let Some(root) =
+        deps_core::fs_probe::config_ancestors(start).find(|dir| has_settings_file(dir))
+    else {
+        return Vec::new();
+    };
+
+    let settings = GradleSettingsFile::ALL.map(|file| root.join(file.file_name()));
+    // ASSUMPTION: every filter of the root build script is applied to the whole build, not only
+    // the `allprojects`/`subprojects` ones: over-claiming never leaks a private coordinate.
+    let root_builds = BUILD_SCRIPT_NAMES.map(|name| root.join(name));
+
+    let mut restrictions = Vec::new();
+    for path in settings.into_iter().chain(root_builds) {
+        if path == manifest || !deps_core::fs_probe::is_file(&path) {
+            continue;
+        }
+        let dsl = Dsl::of_script(&path);
+        let skipped = skipped_blocks(&path);
+        match cache.repository_restrictions(&path, |content| {
+            repository_restrictions(content, dsl, skipped)
+        }) {
+            Some(parsed) => {
+                cache.record_seen(&path, SeenFilters::of(&parsed));
+                restrictions.extend(parsed.iter().cloned());
+            }
+            None => {
+                // Seen as unreadable, so that a later fix counts as a change.
+                cache.replace_seen(&path, SeenFilters::Unreadable);
+                if cache.first_unreadable(&path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "repository declarations cannot be read; no dependency is looked up publicly"
+                    );
+                }
+                restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved));
+            }
+        }
+    }
+    restrictions
 }
 
 deps_core::impl_parse_result!(
@@ -338,19 +478,56 @@ deps_core::impl_parse_result!(
 );
 
 /// One `content { includeGroup(...) }`-style restriction read from a `repositories { }` block
-/// (#1212), naming the repository's own declared `url` (empty when the block declares none,
-/// e.g. a named repository resolved by a plugin).
-#[derive(Debug, Clone)]
+/// (#1212), naming the repository that claims the matching dependencies.
+#[derive(Debug, Clone, Hash)]
 pub(crate) struct RepositoryContentRestriction {
     /// What the repository's `content { }` block binds to it.
     filter: ContentFilter,
-    /// The repository's own declared `url`, becoming `CustomRegistry`'s `url` field for a
-    /// matching dependency.
-    repository_url: String,
+    /// The repository claiming a matching dependency.
+    repository: ClaimingRepository,
+}
+
+/// The repository behind a content filter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ClaimingRepository {
+    /// Its declared URL, shared by every filter of the repository.
+    Url(Arc<str>),
+    /// No URL can be read, or the repository is the local Maven cache.
+    Unresolved,
+}
+
+impl ClaimingRepository {
+    /// A URL past [`MAX_REPOSITORY_URL_BYTES`] is not kept.
+    fn url(url: &str) -> Self {
+        if url.len() > MAX_REPOSITORY_URL_BYTES {
+            Self::Unresolved
+        } else {
+            Self::Url(url.into())
+        }
+    }
+
+    fn source(&self) -> DependencySource {
+        match self {
+            Self::Url(url) => DependencySource::CustomRegistry {
+                url: url.to_string(),
+            },
+            Self::Unresolved => DependencySource::UnresolvedRepository,
+        }
+    }
+
+    /// The URL's host only: the full URL may carry credentials.
+    fn log_host(&self) -> Option<String> {
+        match self {
+            Self::Url(url) => Url::parse(url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned)),
+            Self::Unresolved => None,
+        }
+    }
 }
 
 /// One `content { }` rule, a closed set: matched exhaustively, never recovered from a string.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 enum ContentFilter {
     /// `includeGroup`: the dependency's exact group id.
     Group(String),
@@ -428,14 +605,31 @@ enum GroupRegex {
     Unevaluable,
 }
 
+/// By variant and pattern: `Regex` itself is not hashable.
+impl Hash for GroupRegex {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Exact(re) | Self::Superset(re) => re.as_str().hash(state),
+            Self::Unevaluable => {}
+        }
+    }
+}
+
 impl GroupRegex {
     fn new(source: &str) -> Self {
-        let unescaped = source.replace("\\\\", "\\");
+        if source.len() > MAX_FILTER_REGEX_BYTES {
+            return Self::Unevaluable;
+        }
+        let unescaped = ascii_classes(&source.replace("\\\\", "\\"));
         if let Some(regex) = compile_anchored(&unescaped) {
             return Self::Exact(regex);
         }
-        compile_anchored(&neutralize_lookarounds(&unescaped))
-            .map_or(Self::Unevaluable, Self::Superset)
+        let neutralized = neutralize_lookarounds(&unescaped);
+        if neutralized == unescaped {
+            return Self::Unevaluable;
+        }
+        compile_anchored(&neutralized).map_or(Self::Unevaluable, Self::Superset)
     }
 
     fn is_match(&self, group_id: &str) -> bool {
@@ -592,81 +786,180 @@ pub(crate) fn find_block_spans(structure: &str, keyword: BlockKeyword) -> Vec<(u
         .collect()
 }
 
-/// Scans `content` for every `repositories { }` block and, within each, every nested
-/// repository entry (`maven { ... }`, `ivy { ... }`, etc.) that declares a `content { }`
-/// restriction or sits in an `exclusiveContent { }` wrapper, returning one
+/// Scans `content` for every `repositories` declaration and, within each, every nested
+/// repository entry (`maven { ... }`, `ivy { ... }`, etc.) that declares a `content { }` or
+/// `mavenContent { }` restriction or sits in an `exclusiveContent { }` wrapper, returning one
 /// [`RepositoryContentRestriction`] per `include*` call found. A filter that cannot be read
 /// claims every dependency, so a private coordinate is never looked up publicly.
 ///
-/// Skips any `repositories { }` block nested inside a `buildscript { }` block (#1212
-/// impl-critic S1, see [`find_block_spans`]) — that scopes plugin resolution, not the
-/// project's own dependencies.
-// Every slice bound here comes from `str::find` of an ASCII literal ("repositories", "{") or
-// from `find_matching_brace`'s brace byte position — always a char boundary.
-#[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
+/// Skips any declaration inside a `buildscript { }` block (#1212 impl-critic S1, see
+/// [`find_block_spans`]) — that scopes plugin resolution, not the project's own dependencies.
 pub(crate) fn parse_repository_content_restrictions(
     content: &str,
     dsl: Dsl,
 ) -> Vec<RepositoryContentRestriction> {
-    let mut restrictions = Vec::new();
-    let masked = MaskedSource::new(content, dsl);
+    repository_restrictions(content, dsl, &[BlockKeyword::Buildscript])
+}
+
+/// [`parse_repository_content_restrictions`], ignoring declarations inside any `skipped` block.
+// Every slice bound here comes from `str::find` of an ASCII literal ("repositories", "{") or
+// from `find_matching_brace`'s brace byte position — always a char boundary.
+#[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
+fn repository_restrictions(
+    content: &str,
+    dsl: Dsl,
+    skipped: &[BlockKeyword],
+) -> Vec<RepositoryContentRestriction> {
+    let mut scan = FilterScan::default();
+    let masked = MaskedSource::new(content, dsl).for_repository_filters(content);
+    if masked.templates_skipped() {
+        scan.push(unreadable_restriction(&ClaimingRepository::Unresolved));
+    }
     let source = masked.view();
     let content = source.structure;
-    let buildscript_spans = find_block_spans(content, BlockKeyword::Buildscript);
+    let skipped_spans: Vec<_> = skipped
+        .iter()
+        .map(|&keyword| find_block_spans(content, keyword))
+        .collect();
     let mut search_from = 0usize;
 
-    // TODO(#2406): the `repositories.exclusiveContent { }` dotted form is not read.
     while let Some(rel) = content[search_from..].find("repositories") {
         let kw_start = search_from + rel;
         let after_kw = kw_start + "repositories".len();
+        search_from = after_kw;
 
         // Skip a longer identifier merely containing "repositories" (e.g. a hypothetical
         // "myRepositories" call) — never a real Gradle block.
-        let preceded_by_ident_char = content
-            .as_bytes()
-            .get(kw_start.wrapping_sub(1))
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        if kw_start > 0 && preceded_by_ident_char {
-            search_from = after_kw;
+        if starts_inside_word(content, kw_start) {
             continue;
         }
 
-        // S1: a `repositories { }` inside `buildscript { }` configures plugin resolution —
-        // skip straight past the whole enclosing `buildscript { }` block.
-        if let Some((_, span_end)) = enclosing_span(&buildscript_spans, kw_start) {
+        if let Some((_, span_end)) = skipped_spans
+            .iter()
+            .find_map(|spans| enclosing_span(spans, kw_start))
+        {
             search_from = span_end + 1;
             continue;
         }
 
         let rest = &content[after_kw..];
         let trimmed = rest.trim_start();
-        if !trimmed.starts_with('{') {
-            search_from = after_kw;
+        let at = after_kw + (rest.len() - trimmed.len());
+        // `repositories.maven { }` declares the same as `repositories { maven { } }`.
+        let (body, next) = if trimmed.starts_with('.') {
+            let end = statement_end(content, at + 1);
+            (at + 1..end, end)
+        } else if trimmed.starts_with('{') {
+            let Some(close) = find_matching_brace(content, at) else {
+                break;
+            };
+            (at + 1..close, close + 1)
+        } else {
             continue;
-        }
-        let open = after_kw + (rest.len() - trimmed.len());
-        let Some(close) = find_matching_brace(content, open) else {
-            break;
         };
 
-        extract_repository_entries(
-            source.slice(open + 1..close),
-            MAX_REPOSITORY_NESTING,
-            &mut restrictions,
-        );
-        search_from = close + 1;
+        extract_repository_entries(source.slice(body), MAX_REPOSITORY_NESTING, &mut scan);
+        search_from = next;
     }
 
-    // Warned here, not per occurrence, so a crafted file cannot flood the log.
-    if restrictions
-        .iter()
-        .any(|restriction| matches!(restriction.filter, ContentFilter::Unreadable))
-    {
-        tracing::warn!(
-            "a repository content filter cannot be read; the repository is assumed to serve every dependency"
-        );
+    scan.warn_once();
+    scan.restrictions
+}
+
+/// Offset just past the statement starting at `from`: a line break or `;` outside brackets ends
+/// it unless the next line chains with `.` or opens the block.
+fn statement_end(structure: &str, from: usize) -> usize {
+    let bytes = structure.as_bytes();
+    let mut depth = 0usize;
+    let mut at = from;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                let Some(outer) = depth.checked_sub(1) else {
+                    return at;
+                };
+                depth = outer;
+            }
+            b';' if depth == 0 => return at,
+            b'\n' if depth == 0 => {
+                let rest = structure.get(at..).unwrap_or_default().trim_start();
+                if !rest.starts_with(['.', '{']) {
+                    return at;
+                }
+                at = structure.len() - rest.len();
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
     }
-    restrictions
+    at
+}
+
+/// The restrictions found so far in one file, and what is left of its regex budget.
+#[derive(Default)]
+struct FilterScan {
+    restrictions: Vec<RepositoryContentRestriction>,
+    regexes_compiled: usize,
+    overflowed: bool,
+}
+
+impl FilterScan {
+    /// Keeps `restriction`; past [`MAX_FILE_RESTRICTIONS`] one claim-all stands for the rest.
+    fn push(&mut self, restriction: RepositoryContentRestriction) {
+        if self.restrictions.len() < MAX_FILE_RESTRICTIONS {
+            self.restrictions.push(restriction);
+        } else if !self.overflowed {
+            self.overflowed = true;
+            self.restrictions
+                .push(unreadable_restriction(&ClaimingRepository::Unresolved));
+        }
+    }
+
+    /// Compiles `source`, or gives up past [`MAX_FILTER_REGEXES`]: an unevaluated pattern claims
+    /// every group.
+    fn regex(&mut self, source: &str) -> GroupRegex {
+        if self.regexes_compiled >= MAX_FILTER_REGEXES {
+            return GroupRegex::Unevaluable;
+        }
+        self.regexes_compiled += 1;
+        GroupRegex::new(source)
+    }
+
+    // Warned once per file, not per occurrence, so a crafted file cannot flood the log.
+    fn warn_once(&self) {
+        if self
+            .restrictions
+            .iter()
+            .any(|restriction| matches!(restriction.filter, ContentFilter::Unreadable))
+        {
+            tracing::warn!(
+                "a repository content filter cannot be read; the repository is assumed to serve every dependency"
+            );
+        }
+        let unevaluable = self.restrictions.iter().find(|restriction| {
+            matches!(
+                &restriction.filter,
+                ContentFilter::GroupRegex(GroupRegex::Unevaluable)
+                    | ContentFilter::ModuleRegex {
+                        group: GroupRegex::Unevaluable,
+                        ..
+                    }
+                    | ContentFilter::ModuleRegex {
+                        module: GroupRegex::Unevaluable,
+                        ..
+                    }
+            )
+        });
+        if let Some(restriction) = unevaluable {
+            let host = restriction.repository.log_host();
+            tracing::warn!(
+                repository_host = host.as_deref().unwrap_or("unknown"),
+                "a repository filter pattern cannot be evaluated; the repository is assumed to serve every dependency"
+            );
+        }
+    }
 }
 
 /// Extracts a URL argument from the repository call's own parens immediately preceding `open`
@@ -726,8 +1019,26 @@ const MAX_REPOSITORY_NESTING: u8 = 16;
 /// Longest repository call argument list read back from its `{`.
 const MAX_CALL_ARGUMENT_BYTES: usize = 4096;
 
-/// Stands in for the URL of a repository that claims dependencies without a readable one.
-const UNRESOLVED_REPOSITORY: &str = "unresolved repository";
+/// Most filter patterns compiled per file; further ones are treated as unevaluable (#2416).
+const MAX_FILTER_REGEXES: usize = 64;
+
+/// Longest filter pattern compiled.
+const MAX_FILTER_REGEX_BYTES: usize = 1024;
+
+/// Most filter restrictions kept per file.
+const MAX_FILE_RESTRICTIONS: usize = 512;
+
+/// Longest repository URL kept.
+const MAX_REPOSITORY_URL_BYTES: usize = 2048;
+
+/// Compiled-size limit of one filter pattern.
+const MAX_FILTER_REGEX_COMPILED_BYTES: usize = 1 << 20;
+
+/// The blocks that restrict what a repository serves.
+const CONTENT_BLOCKS: [&str; 2] = ["content", "mavenContent"];
+
+/// The shorthand of the local Maven cache.
+const LOCAL_REPOSITORY: &str = "mavenLocal";
 
 /// Repository shorthands that name a public or local-cache repository.
 const PUBLIC_REPOSITORIES: &[&str] = &[
@@ -735,16 +1046,12 @@ const PUBLIC_REPOSITORIES: &[&str] = &[
     "gradlePluginPortal",
     "jcenter",
     "mavenCentral",
-    "mavenLocal",
+    LOCAL_REPOSITORY,
 ];
 
 /// Splits a `repositories { }` block's body into its individual `name { ... }` entries (via
 /// [`find_matching_brace`]) and extracts each entry's content restrictions, if any.
-fn extract_repository_entries(
-    body: Masked<'_>,
-    nesting_left: u8,
-    out: &mut Vec<RepositoryContentRestriction>,
-) {
+fn extract_repository_entries(body: Masked<'_>, nesting_left: u8, scan: &mut FilterScan) {
     let mut pos = 0usize;
     while let Some(rel) = body.structure.get(pos..).and_then(|rest| rest.find('{')) {
         let open = pos + rel;
@@ -753,31 +1060,36 @@ fn extract_repository_entries(
         };
         pos = close + 1;
         let entry = body.slice(open..close + 1);
+        let head = body.structure.get(..open).unwrap_or_default().trim_end();
 
-        let is_exclusive = body
-            .structure
-            .get(..open)
-            .is_some_and(|head| head.trim_end().ends_with("exclusiveContent"));
-        if is_exclusive {
-            push_exclusive_content(entry, out);
+        if head.ends_with("exclusiveContent") {
+            push_exclusive_content(entry, scan);
             continue;
         }
 
-        // Only the entry's own filter: the repositories nested in a wrapper block are judged,
-        // each with its own URL, by the recursion below.
-        if let Some(content_body) = find_direct_block(entry, "content") {
-            let url = RE_REPOSITORY_URL
-                .captures(entry.code)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-                .or_else(|| extract_call_paren_url(body.code, open));
+        // `maven("...").content { }`: the filter of the repository it is chained to.
+        let receiver = CONTENT_BLOCKS
+            .iter()
+            .find_map(|keyword| head.strip_suffix(keyword))
+            .and_then(|before| before.trim_end().strip_suffix('.'));
+        if let Some(receiver) = receiver {
+            let url = extract_call_paren_url(body.code, receiver.len());
+            let name = repository_call_name(body.structure, receiver.len());
+            push_repository_filters(body.slice(open + 1..close), url, name, scan);
+            continue;
+        }
 
-            if let Some(url) = url {
-                push_filters(content_body, &url, out);
-            } else if !is_public_repository(repository_call_name(body.structure, open)) {
-                // The public shorthands (`google()`, `mavenCentral()`, ...) stay public, any
-                // other repository with an unreadable URL fails closed.
-                push_filters(content_body, UNRESOLVED_REPOSITORY, out);
+        // Only the entry's own filters: the repositories nested in a wrapper block are judged,
+        // each with its own URL, by the recursion below.
+        for keyword in CONTENT_BLOCKS {
+            if let Some(content_body) = find_direct_block(entry, keyword) {
+                let url = RE_REPOSITORY_URL
+                    .captures(entry.code)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+                    .or_else(|| extract_call_paren_url(body.code, open));
+                let name = repository_call_name(body.structure, open);
+                push_repository_filters(content_body, url, name, scan);
             }
         }
 
@@ -786,17 +1098,33 @@ fn extract_repository_entries(
         // that would send a sibling's private coordinate to the public registry.
         let inner = body.slice(open + 1..close);
         if let Some(remaining) = nesting_left.checked_sub(1) {
-            extract_repository_entries(inner, remaining, out);
+            extract_repository_entries(inner, remaining, scan);
         } else if inner.structure.contains("include")
             || inner.structure.contains("exclusiveContent")
         {
-            out.push(unreadable_restriction(UNRESOLVED_REPOSITORY));
+            scan.push(unreadable_restriction(&ClaimingRepository::Unresolved));
         }
     }
 }
 
+/// Adds the filters of a repository's content block. The public shorthands (`google()`,
+/// `mavenCentral()`, ...) stay public; any other repository with an unreadable URL fails closed.
+fn push_repository_filters(
+    content_body: Masked<'_>,
+    url: Option<String>,
+    call_name: &str,
+    scan: &mut FilterScan,
+) {
+    let repository = match url {
+        Some(url) => ClaimingRepository::url(&url),
+        None if is_public_repository(call_name) => return,
+        None => ClaimingRepository::Unresolved,
+    };
+    push_filters(content_body, &repository, scan);
+}
+
 /// Binds the `filter { }` of an `exclusiveContent { }` block to its `forRepository { }`.
-fn push_exclusive_content(block: Masked<'_>, out: &mut Vec<RepositoryContentRestriction>) {
+fn push_exclusive_content(block: Masked<'_>, scan: &mut FilterScan) {
     let repository = find_nested_block(block, "forRepository");
     let url = repository.and_then(|repository| {
         RE_REPOSITORY_URL
@@ -805,29 +1133,32 @@ fn push_exclusive_content(block: Masked<'_>, out: &mut Vec<RepositoryContentRest
             .and_then(|c| c.get(1))
             .map(|m| m.as_str())
     });
+    // A group exclusive to the local cache is usually unpublished, so it is not public (#2407).
     let is_public = url.is_none()
         && repository.is_some_and(|repository| {
             let mut names = repository.structure.trim_start().split(is_name_boundary);
-            names.next().is_some_and(is_public_repository)
+            names
+                .next()
+                .is_some_and(|name| is_public_repository(name) && name != LOCAL_REPOSITORY)
         });
     if is_public {
         return;
     }
-    let url = url.unwrap_or(UNRESOLVED_REPOSITORY);
+    let repository = url.map_or(ClaimingRepository::Unresolved, ClaimingRepository::url);
     // Every `filter { }` claims its groups; one that names none claims everything.
     let mut rest = block;
     let mut filtered = false;
     while let Some((filter, end)) = next_nested_block(rest, "filter") {
-        let before = out.len();
-        push_filters(filter, url, out);
-        if out.len() == before {
-            out.push(unreadable_restriction(url));
+        let before = scan.restrictions.len();
+        push_filters(filter, &repository, scan);
+        if scan.restrictions.len() == before {
+            scan.push(unreadable_restriction(&repository));
         }
         filtered = true;
         rest = rest.slice(end..rest.structure.len());
     }
     if !filtered {
-        out.push(unreadable_restriction(url));
+        scan.push(unreadable_restriction(&repository));
     }
 }
 
@@ -904,10 +1235,10 @@ fn find_direct_block<'a>(entry: Masked<'a>, keyword: &str) -> Option<Masked<'a>>
     find_nested_block(entry.slice(start..entry.structure.len()), keyword)
 }
 
-fn unreadable_restriction(repository_url: &str) -> RepositoryContentRestriction {
+fn unreadable_restriction(repository: &ClaimingRepository) -> RepositoryContentRestriction {
     RepositoryContentRestriction {
         filter: ContentFilter::Unreadable,
-        repository_url: repository_url.to_string(),
+        repository: repository.clone(),
     }
 }
 
@@ -938,8 +1269,8 @@ impl IncludeMethod {
     }
 
     /// The filter this call declares; `None` when the argument count does not fit.
-    fn filter(self, args: &[&str], repository_url: &str) -> Option<ContentFilter> {
-        let regex = |source: &str| group_regex_for(source, repository_url);
+    fn filter(self, args: &[&str], scan: &mut FilterScan) -> Option<ContentFilter> {
+        let mut regex = |source: &str| scan.regex(source);
         Some(match (self, args) {
             (Self::Group, [group]) => ContentFilter::Group((*group).to_string()),
             (Self::GroupAndSubgroups, [group]) => {
@@ -978,11 +1309,7 @@ fn constant_text(code: &str, content: std::ops::Range<usize>) -> Option<&str> {
 }
 
 /// Adds one restriction per `include*` call of a `content { }` or `filter { }` body.
-fn push_filters(
-    block: Masked<'_>,
-    repository_url: &str,
-    out: &mut Vec<RepositoryContentRestriction>,
-) {
+fn push_filters(block: Masked<'_>, repository: &ClaimingRepository, scan: &mut FilterScan) {
     // One claim-all per block is enough, and keeps a crafted file from flooding the log.
     let mut unreadable = false;
     for (start, _) in block.structure.match_indices("include") {
@@ -1002,16 +1329,16 @@ fn push_filters(
                 .into_iter()
                 .map(|span| constant_text(block.code, span))
                 .collect::<Option<Vec<_>>>()?;
-            method.filter(&args, repository_url)
+            method.filter(&args, scan)
         });
         match filter {
-            Some(filter) => out.push(RepositoryContentRestriction {
+            Some(filter) => scan.push(RepositoryContentRestriction {
                 filter,
-                repository_url: repository_url.to_string(),
+                repository: repository.clone(),
             }),
             None if !unreadable => {
                 unreadable = true;
-                out.push(unreadable_restriction(repository_url));
+                scan.push(unreadable_restriction(repository));
             }
             None => {}
         }
@@ -1060,24 +1387,37 @@ fn next_nested_block<'a>(entry: Masked<'a>, keyword: &str) -> Option<(Masked<'a>
 /// this parser captures the raw source text, so the near-universal real-world spelling
 /// (`includeGroupByRegex("com\\.acme.*")`) would otherwise never match anything.
 fn compile_anchored(pattern: &str) -> Option<Regex> {
-    Regex::new(&format!("^(?:{pattern})$")).ok()
+    RegexBuilder::new(&format!("^(?:{pattern})$"))
+        .size_limit(MAX_FILTER_REGEX_COMPILED_BYTES)
+        .build()
+        .ok()
 }
 
-/// Builds the [`GroupRegex`] for a repository's `includeGroupByRegex`, warning when the
-/// pattern cannot be evaluated: that repository then claims every dependency of the manifest.
-/// Only the repository host is logged, never its full URL (which may carry credentials).
-fn group_regex_for(source: &str, repository_url: &str) -> GroupRegex {
-    let regex = GroupRegex::new(source);
-    if matches!(regex, GroupRegex::Unevaluable) {
-        let host = Url::parse(repository_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned));
-        tracing::warn!(
-            repository_host = host.as_deref().unwrap_or("unknown"),
-            "includeGroupByRegex pattern cannot be evaluated; the repository is assumed to serve every dependency"
-        );
+/// Spells out `\w`, `\d`, `\s` and their negations as the ASCII classes `java.util.regex`
+/// means by default: the Unicode ones of the `regex` crate match more than Gradle and a short
+/// repetition of them exceeds the compiled-size limit.
+fn ascii_classes(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('w') => out.push_str("[0-9A-Za-z_]"),
+            Some('W') => out.push_str("[^0-9A-Za-z_]"),
+            Some('d') => out.push_str("[0-9]"),
+            Some('D') => out.push_str("[^0-9]"),
+            Some('s') => out.push_str(r"[\t\n\x0B\x0C\r ]"),
+            Some('S') => out.push_str(r"[^\t\n\x0B\x0C\r ]"),
+            escaped => {
+                out.push(ch);
+                out.extend(escaped);
+            }
+        }
     }
-    regex
+    out
 }
 
 /// Replaces every lookaround group (`(?=`, `(?!`, `(?<=`, `(?<!`) in `pattern` with the empty
@@ -1140,7 +1480,8 @@ fn skip_group(text: &str) -> &str {
 }
 
 /// Applies every [`RepositoryContentRestriction`] to `dependencies`, reclassifying a matching
-/// dependency's `source` to [`deps_core::parser::DependencySource::CustomRegistry`] (#1212).
+/// dependency's `source` to [`deps_core::parser::DependencySource::CustomRegistry`] (#1212), or
+/// to `UnresolvedRepository` when the claiming repository has no readable URL.
 /// Literal filters are tried first, then regexes, then unevaluable regexes (#2389); within one
 /// precedence the first declared restriction wins. An `includeGroupByRegex` pattern that cannot
 /// be evaluated degrades toward matching more (see `GroupRegex`), never less.
@@ -1152,14 +1493,12 @@ pub(crate) fn apply_repository_content_restrictions(
     ordered.sort_by_key(|restriction| restriction.filter.precedence());
     for restriction in ordered {
         for dep in dependencies.iter_mut() {
-            if matches!(dep.source, deps_core::parser::DependencySource::Registry)
+            if matches!(dep.source, DependencySource::Registry)
                 && restriction
                     .filter
                     .matches(dep.group_id(), dep.artifact_id())
             {
-                dep.source = deps_core::parser::DependencySource::CustomRegistry {
-                    url: restriction.repository_url.clone(),
-                };
+                dep.source = restriction.repository.source();
             }
         }
     }
@@ -1579,8 +1918,8 @@ repositories {
         assert_eq!(restrictions.len(), 1);
         assert_matches!(&restrictions[0].filter, ContentFilter::Group(g) if g == "com.acme");
         assert_eq!(
-            restrictions[0].repository_url,
-            "https://repo.acme.internal/maven"
+            restrictions[0].repository,
+            ClaimingRepository::url("https://repo.acme.internal/maven")
         );
 
         let mut deps = vec![
@@ -1642,8 +1981,8 @@ repositories {
         assert_eq!(restrictions.len(), 1);
         assert_matches!(&restrictions[0].filter, ContentFilter::Group(g) if g == "com.acme");
         assert_eq!(
-            restrictions[0].repository_url,
-            "https://repo.acme.internal/maven"
+            restrictions[0].repository,
+            ClaimingRepository::url("https://repo.acme.internal/maven")
         );
     }
 
@@ -1666,8 +2005,8 @@ repositories {
         let restrictions = parse_repository_content_restrictions(positional, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
-            restrictions[0].repository_url,
-            "https://repo.acme.internal/maven"
+            restrictions[0].repository,
+            ClaimingRepository::url("https://repo.acme.internal/maven")
         );
 
         let named = r#"
@@ -1682,8 +2021,8 @@ repositories {
         let restrictions = parse_repository_content_restrictions(named, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
-            restrictions[0].repository_url,
-            "https://repo.acme.internal/maven"
+            restrictions[0].repository,
+            ClaimingRepository::url("https://repo.acme.internal/maven")
         );
 
         let mut deps = vec![GradleDependency {
@@ -1909,8 +2248,8 @@ repositories {
         let restrictions = parse_repository_content_restrictions(with_uri, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
-            restrictions[0].repository_url,
-            "https://repo.acme.internal/maven"
+            restrictions[0].repository,
+            ClaimingRepository::url("https://repo.acme.internal/maven")
         );
 
         let bare = r#"
@@ -1926,8 +2265,8 @@ repositories {
         let restrictions = parse_repository_content_restrictions(bare, Dsl::Groovy);
         assert_eq!(restrictions.len(), 1);
         assert_eq!(
-            restrictions[0].repository_url,
-            "https://repo.acme.internal/maven"
+            restrictions[0].repository,
+            ClaimingRepository::url("https://repo.acme.internal/maven")
         );
 
         let mut deps = vec![GradleDependency {
@@ -2238,14 +2577,14 @@ repositories {
         assert!(
             restrictions.iter().any(
                 |r| matches!(&r.filter, ContentFilter::Group(g) if g == "com.a")
-                    && r.repository_url == "https://a.internal/maven"
+                    && r.repository == ClaimingRepository::url("https://a.internal/maven")
             ),
             "com.a's restriction must be present: {restrictions:?}"
         );
         assert!(
             restrictions.iter().any(
                 |r| matches!(&r.filter, ContentFilter::Group(g) if g == "com.b")
-                    && r.repository_url == "https://b.internal/maven"
+                    && r.repository == ClaimingRepository::url("https://b.internal/maven")
             ),
             "com.b's restriction must be present: {restrictions:?}"
         );
@@ -2333,7 +2672,7 @@ repositories {
             assert!(
                 restrictions.iter().any(
                     |r| matches!(&r.filter, ContentFilter::Group(g) if g == group)
-                        && r.repository_url == url
+                        && r.repository == ClaimingRepository::url(url)
                 ),
                 "{group}'s restriction must be present: {restrictions:?}"
             );
@@ -2464,7 +2803,7 @@ dependencies {
         apply_repository_content_restrictions(&mut deps, &restrictions);
         matches!(
             deps[0].source,
-            deps_core::parser::DependencySource::CustomRegistry { .. }
+            DependencySource::CustomRegistry { .. } | DependencySource::UnresolvedRepository
         )
     }
 
@@ -2590,6 +2929,378 @@ repositories {
 "#;
         assert!(!is_private(content, "com.acme", "x"));
         assert!(is_private(content, "com.corp", "x"));
+    }
+
+    fn parsed_source(content: &str, name: &str) -> DependencySource {
+        let result = parse_gradle(content, &make_uri(name)).unwrap();
+        let secret = result
+            .dependencies
+            .iter()
+            .find(|d| d.group_id() == "com.acme")
+            .unwrap_or_else(|| panic!("no com.acme dependency in {content}"));
+        secret.source.clone()
+    }
+
+    fn private_url() -> DependencySource {
+        DependencySource::CustomRegistry {
+            url: "https://p.example/m2".into(),
+        }
+    }
+
+    /// #2406: dotted, chained and parenthesized spellings keep their content filters.
+    #[test]
+    fn dotted_chained_and_parenthesized_declarations_are_filtered() {
+        let exclusive = "forRepository { maven { url 'https://p.example/m2' } }\n filter { includeGroup 'com.acme' }";
+        let repo = "maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } }";
+        for declaration in [
+            format!("repositories.exclusiveContent {{ {exclusive} }}"),
+            format!("repositories.{repo}"),
+            "repositories { maven(\"https://p.example/m2\").content { includeGroup(\"com.acme\") } }".into(),
+            "repositories.maven(\"https://p.example/m2\")\n    .content { includeGroup(\"com.acme\") }".into(),
+            "repositories { maven(\"https://p.example/m2\").mavenContent({ includeGroup(\"com.acme\") }) }".into(),
+            format!("repositories {{ exclusiveContent({{ {exclusive} }}) }}"),
+            "repositories { maven { url 'https://p.example/m2'; content({ includeGroup 'com.acme' }) } }".into(),
+            format!("repositories({{ {repo} }})"),
+        ] {
+            let content =
+                format!("{declaration}\ndependencies {{ implementation 'com.acme:secret:1.0' }}\n");
+            assert_eq!(
+                parsed_source(&content, "/project/build.gradle"),
+                private_url(),
+                "{declaration}"
+            );
+        }
+    }
+
+    /// #2407: `mavenContent` filters bind like `content`, and a group exclusive to the local
+    /// cache is not public.
+    #[test]
+    fn maven_content_and_maven_local_exclusive_groups_are_not_public() {
+        let content = "repositories {\n maven { url 'https://p.example/m2'; mavenContent { includeGroup 'com.acme' } }\n mavenCentral()\n}\ndependencies { implementation 'com.acme:secret:1.0' }\n";
+        assert_eq!(
+            parsed_source(content, "/project/build.gradle"),
+            private_url()
+        );
+
+        let local = "repositories {\n exclusiveContent { forRepository { mavenLocal() }\n filter { includeGroup 'com.acme' } }\n mavenCentral()\n}\ndependencies { implementation 'com.acme:secret:1.0' }\n";
+        assert_eq!(
+            parsed_source(local, "/project/build.gradle"),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    /// #2408: a computed repository URL is a typed state, not a sentinel URL.
+    #[test]
+    fn computed_repository_url_is_an_unresolved_repository() {
+        let content = "repositories { maven(repoUrl) { content { includeGroup 'com.acme' } } }\ndependencies { implementation 'com.acme:secret:1.0' }\n";
+        assert_eq!(
+            parsed_source(content, "/project/build.gradle"),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    /// #2415: a slashy filter argument is read instead of claiming everything.
+    #[test]
+    fn slashy_filter_arguments_are_read() {
+        let content = "repositories { maven { url 'https://p.example/m2'; content { includeGroupByRegex(/com\\.acme/) } } }\ndependencies {\n implementation 'com.acme:secret:1.0'\n implementation 'org.other:x:1.0'\n}\n";
+        let result = parse_gradle(content, &make_uri("/project/build.gradle")).unwrap();
+        let sources: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.source.clone())
+            .collect();
+        assert_eq!(sources, [private_url(), DependencySource::Registry]);
+    }
+
+    /// #2415: multi-line and command-argument slashy strings do not hide declarations, and a
+    /// division is not one.
+    #[test]
+    fn multiline_and_command_slashy_strings_keep_declarations() {
+        for statement in [
+            "def a = /first\n } /",
+            "println /}/",
+            "def b = total / 2 // }",
+            "total /= 2",
+        ] {
+            let content = format!("dependencies {{\n{statement}\nimplementation 'g:a:1'\n}}\n");
+            let result = parse_gradle(&content, &make_uri("/project/build.gradle")).unwrap();
+            assert_eq!(result.dependencies.len(), 1, "{statement}");
+        }
+    }
+
+    /// #2414: an unterminated template loses only its own line.
+    #[test]
+    fn unterminated_template_loses_only_its_line() {
+        let content = "dependencies {\n implementation(\"g:a:${x)\n implementation(\"g:b:2\")\n}\ndependencies { implementation(\"g:c:3\") }\n";
+        let result = parse_gradle(content, &make_uri("/project/build.gradle.kts")).unwrap();
+        let names: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.artifact_id())
+            .collect();
+        assert_eq!(names, ["b", "c"]);
+    }
+
+    /// #2416: patterns past the per-file cap are not compiled and claim every group.
+    #[test]
+    fn regex_filters_past_the_cap_claim_everything() {
+        let calls =
+            "includeGroupByRegex('(?:(?:a{50}){50}){3}')\n".repeat(MAX_FILTER_REGEXES + 300);
+        let content = format!(
+            "repositories {{ maven {{ url 'https://p.example/m2'; content {{ {calls} }} }} }}\n"
+        );
+        let restrictions = parse_repository_content_restrictions(&content, Dsl::Groovy);
+        let count = |wanted: fn(&GroupRegex) -> bool| {
+            restrictions
+                .iter()
+                .filter(|r| matches!(&r.filter, ContentFilter::GroupRegex(re) if wanted(re)))
+                .count()
+        };
+        assert_eq!(
+            count(|re| matches!(re, GroupRegex::Exact(_))),
+            MAX_FILTER_REGEXES
+        );
+        assert_eq!(count(|re| matches!(re, GroupRegex::Unevaluable)), 300);
+        assert!(is_private(&content, "org.other", "x"));
+    }
+
+    /// Filters and URLs past the per-file caps fail closed instead of growing without bound.
+    #[test]
+    fn restriction_and_url_caps_fail_closed() {
+        let calls = "includeGroup 'g.a'\n".repeat(MAX_FILE_RESTRICTIONS * 3);
+        let content = format!(
+            "repositories {{ maven {{ url 'https://p.example/m2'; content {{ {calls} }} }} }}\n"
+        );
+        let restrictions = parse_repository_content_restrictions(&content, Dsl::Groovy);
+        assert_eq!(restrictions.len(), MAX_FILE_RESTRICTIONS + 1);
+        assert!(is_private(&content, "org.other", "x"));
+
+        let url = format!("https://p.example/{}", "a".repeat(MAX_REPOSITORY_URL_BYTES));
+        let content = format!(
+            "repositories {{ maven {{ url '{url}'; content {{ includeGroup 'com.acme' }} }} }}\ndependencies {{ implementation 'com.acme:secret:1.0' }}\n"
+        );
+        assert_eq!(
+            parsed_source(&content, "/project/build.gradle"),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    fn source_under(files: &[(&str, &str)]) -> DependencySource {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let uri = Url::from_file_path(dir.path().join("app/build.gradle.kts")).unwrap();
+        let result = parse_gradle(
+            "dependencies { implementation(\"com.acme:secret:1.0\") }",
+            &uri,
+        )
+        .unwrap();
+        result.dependencies[0].source.clone()
+    }
+
+    /// A governing file that cannot be read (here: past the size cap) fails closed.
+    #[test]
+    fn unreadable_governing_file_claims_every_dependency() {
+        let oversized = " ".repeat(usize::try_from(deps_core::MAX_CACHED_FILE_BYTES).unwrap() + 1);
+
+        assert_eq!(
+            source_under(&[("settings.gradle", &oversized)]),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    /// Kotlin DSL governing files count, and a settings `buildscript { }` does not.
+    #[test]
+    fn kotlin_governing_files_apply_and_settings_buildscript_is_skipped() {
+        let repositories = "repositories { maven(\"https://p.example/m2\") { content { includeGroup(\"com.acme\") } } }";
+        let managed = format!("dependencyResolutionManagement {{ {repositories} }}");
+        let buildscript = format!("buildscript {{ {repositories} }}");
+
+        assert_eq!(
+            source_under(&[("settings.gradle.kts", &managed)]),
+            private_url()
+        );
+        assert_eq!(
+            source_under(&[
+                ("settings.gradle.kts", ""),
+                ("build.gradle.kts", repositories)
+            ]),
+            private_url()
+        );
+        assert_eq!(
+            source_under(&[("settings.gradle.kts", &buildscript)]),
+            DependencySource::Registry
+        );
+    }
+
+    /// Past the template search budget the declarations cannot be trusted: claim everything.
+    #[test]
+    fn exhausted_template_search_fails_closed() {
+        let content = "/*\"*/\"${\n".repeat(20_000);
+
+        assert!(is_private(&content, "org.other", "x"));
+    }
+
+    /// A template spanning lines is one string: its braces must not close `repositories` early.
+    #[test]
+    fn multiline_template_does_not_hide_a_later_filter() {
+        let content = "repositories {\n maven {\n  name = \"x${\n   'y' }\"\n }\n maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } }\n}\ndependencies { implementation 'com.acme:secret:1.0' }\n";
+
+        assert_eq!(
+            parsed_source(content, "/project/build.gradle"),
+            private_url()
+        );
+    }
+
+    /// Fixing an unreadable root script reparses its dependents even when it declares nothing.
+    #[test]
+    fn fixing_an_unreadable_governing_script_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = properties::GradlePropertiesCache::new();
+        let root = dir.path().join("build.gradle");
+        let app = Url::from_file_path(dir.path().join("app/build.gradle")).unwrap();
+        let oversized = " ".repeat(usize::try_from(deps_core::MAX_CACHED_FILE_BYTES).unwrap() + 1);
+        std::fs::write(dir.path().join("settings.gradle"), "").unwrap();
+        std::fs::write(&root, oversized).unwrap();
+        parse_gradle_with_cache("", &app, &cache).unwrap();
+
+        std::fs::write(&root, "// fixed\n").unwrap();
+
+        assert!(governing_filters_changed(&root, &cache));
+    }
+
+    /// Only a governing script whose filters changed reparses other files.
+    #[test]
+    fn only_changed_governing_filters_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = properties::GradlePropertiesCache::new();
+        let settings = dir.path().join("settings.gradle");
+        let root = dir.path().join("build.gradle");
+        let app = dir.path().join("app/build.gradle");
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        let filtered = "allprojects { repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } } } }\n";
+        std::fs::write(&settings, "").unwrap();
+        std::fs::write(&root, "// plain\n").unwrap();
+        std::fs::write(&app, filtered).unwrap();
+        parse_gradle_with_cache("", &Url::from_file_path(&app).unwrap(), &cache).unwrap();
+
+        assert!(!governing_filters_changed(&app, &cache), "governs nothing");
+        assert!(!governing_filters_changed(&root, &cache));
+        assert!(!governing_filters_changed(&settings, &cache));
+
+        std::fs::write(&root, filtered).unwrap();
+        // A dependent parsed before the watch event must not hide the change.
+        parse_gradle_with_cache("", &Url::from_file_path(&app).unwrap(), &cache).unwrap();
+        assert!(governing_filters_changed(&root, &cache));
+        assert!(!governing_filters_changed(&root, &cache));
+
+        std::fs::remove_file(&root).unwrap();
+        assert!(governing_filters_changed(&root, &cache));
+    }
+
+    /// An unterminated slashy string being typed must not mask what follows it.
+    #[test]
+    fn unterminated_multiline_slashy_keeps_declarations() {
+        for tail in [
+            "repositories { maven { url 'https://p.example/m2' } }",
+            "// note",
+            "/* note */",
+        ] {
+            let content =
+                format!("def a = /typing\ndependencies {{ implementation 'g:a:1' }}\n{tail}\n");
+            let result = parse_gradle(&content, &make_uri("/project/build.gradle")).unwrap();
+            assert_eq!(result.dependencies.len(), 1, "{tail}");
+        }
+    }
+
+    #[test]
+    fn unicode_filter_patterns_compile() {
+        for pattern in [r"\w{30}", r"[\w.-]{1,40}", r"com\.\w+(\.\w+)*"] {
+            assert_matches!(GroupRegex::new(pattern), GroupRegex::Exact(_), "{pattern}");
+        }
+    }
+
+    /// #2416: the source length and the compiled size of one pattern are both bounded.
+    #[test]
+    fn oversized_filter_patterns_are_not_evaluated() {
+        let longest = "a".repeat(MAX_FILTER_REGEX_BYTES);
+        assert_matches!(GroupRegex::new(&longest), GroupRegex::Exact(_));
+        assert_matches!(
+            GroupRegex::new(&format!("{longest}a")),
+            GroupRegex::Unevaluable
+        );
+        assert_matches!(
+            GroupRegex::new("(?:(?:a{100}){100}){100}"),
+            GroupRegex::Unevaluable
+        );
+    }
+
+    /// #2415: a slashy argument that cannot become a quoted string stays unreadable.
+    #[test]
+    fn slashy_argument_with_quote_or_newline_claims_everything() {
+        for argument in ["/com\"acme/", "/com\nacme/"] {
+            let content = format!(
+                "repositories {{ maven {{ url 'https://p.example/m2'; content {{ includeGroupByRegex({argument}) }} }} }}\n"
+            );
+            assert!(is_private(&content, "org.other", "x"), "{argument}");
+        }
+    }
+
+    /// The change detector sees a different pattern and a different repository.
+    #[test]
+    fn seen_filters_follow_pattern_and_repository() {
+        let seen = |url: &str, pattern: &str| {
+            SeenFilters::of(&parse_repository_content_restrictions(
+                &format!(
+                    "repositories {{ maven {{ url '{url}'; content {{ includeGroupByRegex('{pattern}') }} }} }}\n"
+                ),
+                Dsl::Groovy,
+            ))
+        };
+        let base = seen("https://p.example/m2", "com.a.*");
+        assert_eq!(base, seen("https://p.example/m2", "com.a.*"));
+        assert_ne!(base, seen("https://p.example/m2", "com.b.*"));
+        assert_ne!(base, seen("https://q.example/m2", "com.a.*"));
+    }
+
+    /// #2405: filters of the settings file and of the root build script govern subprojects and
+    /// version catalogs; plugin repositories do not.
+    #[test]
+    fn settings_and_root_build_filters_govern_other_files() {
+        let filtered = "exclusiveContent {\n forRepository { maven { url 'https://p.example/m2' } }\n filter { includeGroup 'com.acme' }\n }\n mavenCentral()";
+        let script = "dependencies { implementation 'com.acme:secret:1.0' }\n";
+        let catalog = "[libraries]\nsecret = \"com.acme:secret:1.0\"\n";
+        for (file, declaration, expected) in [
+            (
+                "settings.gradle",
+                format!("dependencyResolutionManagement {{ repositories {{ {filtered} }} }}"),
+                private_url(),
+            ),
+            (
+                "build.gradle",
+                format!("allprojects {{ repositories {{ {filtered} }} }}"),
+                private_url(),
+            ),
+            (
+                "settings.gradle",
+                format!("pluginManagement {{ repositories {{ {filtered} }} }}"),
+                DependencySource::Registry,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("settings.gradle"), "").unwrap();
+            std::fs::write(dir.path().join(file), &declaration).unwrap();
+            for (manifest, content) in [
+                ("app/build.gradle", script),
+                ("gradle/libs.versions.toml", catalog),
+            ] {
+                let path = dir.path().join(manifest);
+                let uri = Url::from_file_path(&path).unwrap();
+                let result = parse_gradle(content, &uri).unwrap();
+                assert_eq!(result.dependencies[0].source, expected, "{file} {manifest}");
+            }
+        }
     }
 }
 

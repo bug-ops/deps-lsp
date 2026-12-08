@@ -12,10 +12,11 @@ use deps_core::hover::Hover;
 use deps_core::lsp_helpers::ShaPinning;
 use deps_core::{
     EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, TypedParseResult,
-    diagnostic::{Diagnostic, Severity},
+    diagnostic::{Diagnostic, DiagnosticKind, GitTagsPlatform, Severity},
     lsp_helpers::{
-        FixAvailability, GitTagsPinning, MutablePinPolicy, MutableRefPin, PinSubject,
-        git_tags_diagnostics,
+        FixAvailability, GitTagsPinning, MAX_DIAGNOSTIC_VALUE_CHARS, MutablePinPolicy,
+        MutableRefPin, PinSubject, git_tags_diagnostics, redact_name_for_diagnostic,
+        sanitize_and_truncate_for_diagnostic,
     },
 };
 use std::sync::Arc;
@@ -117,6 +118,7 @@ impl GithubActionsEcosystem {
     pub fn with_registry(registry: Arc<GithubActionsRegistry>, flavor: GitTagsFlavor) -> Self {
         let formatter = GithubActionsFormatter::new(registry.tag_index())
             .with_probe_stores(registry.probe_stores())
+            .with_path_evidence(registry.path_evidence())
             .with_flavor(flavor);
         Self {
             registry,
@@ -340,14 +342,24 @@ impl TypedEcosystem for GithubActionsEcosystem {
         parsed: ParsedView<'a, GithubActionsParseResult>,
         phase: ProbePhase,
     ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
-        let plan = (phase == ProbePhase::PostFetch)
-            .then(|| probe_plan(&self.formatter, parsed.own_dependencies()))
-            .filter(|plan| !plan.is_empty());
+        let dependencies: &[GithubActionsDependency] = match phase {
+            ProbePhase::PreFetch => &[],
+            ProbePhase::PostFetch => parsed.own_dependencies(),
+        };
+        let plan = probe_plan(&self.formatter, dependencies);
+        let mut seen = std::collections::HashSet::new();
+        let paths: Vec<_> = dependencies
+            .iter()
+            .filter_map(|dep| self.formatter.path_question(dep))
+            .filter(|question| seen.insert(question.clone()))
+            .collect();
         Box::pin(async move {
-            match plan {
-                Some(plan) => self.registry.run_probes(&plan).await.report,
-                None => ProbeReport::default(),
-            }
+            let report = if plan.is_empty() {
+                ProbeReport::default()
+            } else {
+                self.registry.run_probes(&plan).await.report
+            };
+            report.merge(self.registry.run_path_probes(&paths).await)
         })
     }
 
@@ -552,7 +564,30 @@ fn extract_prefix(line: &str, character: u32) -> &str {
 /// [`GithubActionsEcosystem::decorate_hover`]'s footer guard reaches the same predicate
 /// through `resolve_static_sha_pin`.
 pub(crate) fn is_sha_pinnable_tag(gha_dep: &GithubActionsDependency) -> bool {
-    gha_dep.pin == Some(PinStyle::Tag) && gha_dep.is_plain_scalar && gha_dep.is_last_on_line
+    gha_dep.pin == Some(PinStyle::Tag)
+        && gha_dep.is_plain_scalar
+        && gha_dep.is_last_on_line
+        && !gha_dep.requires_tag_ref()
+}
+
+/// The mutable-ref finding for a workflow that must stay on a tag: no SHA advice (#2411).
+fn tag_required_diagnostic(
+    gha_dep: &GithubActionsDependency,
+    anchor: deps_core::position::Range,
+    ref_text: &str,
+    severity: Severity,
+) -> Diagnostic {
+    let name = redact_name_for_diagnostic(&gha_dep.name);
+    let tag = sanitize_and_truncate_for_diagnostic(ref_text, MAX_DIAGNOSTIC_VALUE_CHARS);
+    Diagnostic::new(
+        DiagnosticKind::MutableRefPin(GitTagsPlatform::GithubActions),
+        anchor,
+        format!(
+            "{name} reusable workflow requires a release tag ref (`@vX.Y.Z`), so commit SHA \
+             pinning is not applicable; `{tag}` remains a mutable ref"
+        ),
+    )
+    .with_severity(severity)
 }
 
 /// Builds one mutable-ref-pin [`Diagnostic`] (issue #473) per diagnosable-as-tag step in
@@ -596,7 +631,19 @@ fn mutable_ref_pin_diagnostics(
                 .as_ref()
                 .map(deps_core::VersionReq::as_str)
                 .filter(|ref_text| policy.is_mutable_ref(ref_text))?;
-            let fix = if is_sha_pinnable_tag(gha_dep) {
+            let anchor = gha_dep.version_range?;
+            if gha_dep.requires_tag_ref() {
+                return Some(tag_required_diagnostic(gha_dep, anchor, ref_text, severity));
+            }
+            // A reusable workflow is reported without registry confirmation, so a fix is only
+            // promised once the tag index can supply it (#2409).
+            let is_resolvable = match gha_dep.target {
+                UsesTarget::Action => true,
+                UsesTarget::ReusableWorkflow => tag_index
+                    .get(&gha_dep.name)
+                    .is_some_and(|index| index.sha_for_tag(ref_text).is_some()),
+            };
+            let fix = if is_resolvable && is_sha_pinnable_tag(gha_dep) {
                 FixAvailability::Automated
             } else {
                 FixAvailability::ManualOnly
@@ -605,7 +652,7 @@ fn mutable_ref_pin_diagnostics(
                 MutableRefPin::Ref {
                     subject,
                     name: &gha_dep.name,
-                    anchor: gha_dep.version_range?,
+                    anchor,
                     ref_text,
                     fix,
                 }
@@ -697,6 +744,8 @@ fn probe_plan(
     plan
 }
 
+#[cfg(test)]
+mod path_tests;
 #[cfg(test)]
 mod probe_tests;
 
@@ -902,6 +951,7 @@ mod tests {
                 is_plain_scalar: true,
                 is_last_on_line: true,
                 target: UsesTarget::Action,
+                called_path: None,
             }],
             uri: deps_core::test_util::test_uri("/repo/.github/workflows/ci.yml"),
             dependency_truncation: None,
@@ -1293,12 +1343,8 @@ mod tests {
     #[tokio::test]
     async fn test_reusable_workflow_mutable_ref_is_reported_on_the_ref() {
         const MANUAL: &str = " (manual edit — no automated fix available for this ref)";
-        for (ref_text, suffix) in [
-            ("main", MANUAL),
-            ("v1", ""),
-            ("v1.2.3", ""),
-            ("abc1234", MANUAL),
-        ] {
+        // Without a tag index no ref has a quick fix, tag-shaped or not (#2409).
+        for ref_text in ["main", "v1", "v1.2.3", "abc1234"] {
             let diagnostics = mutable_ref_diagnostics_for(&reusable_call(ref_text)).await;
             let [found] = diagnostics.as_slice() else {
                 panic!("expected one diagnostic for `{ref_text}`: {diagnostics:?}");
@@ -1307,7 +1353,7 @@ mod tests {
                 found.message(),
                 format!(
                     "org/repo reusable workflow is pinned to the mutable ref `{ref_text}`; pin \
-                     to a full commit SHA to guard against ref mutation{suffix}"
+                     to a full commit SHA to guard against ref mutation{MANUAL}"
                 )
             );
             assert_eq!(found.range.start.line, 2);
