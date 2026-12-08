@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-core**: `SkipReason`, `StructuralSkipReason` and `CoverageGap` gain private-registry variants
-- **deps-cli**: `--fail-on unchecked` now fails on dependencies bound to a private registry, including Go private modules and Composer VCS-only packages
+- **deps-core**: `SkipReason`, `StructuralSkipReason` and `CoverageGap` gain private-registry variants (#2437)
+- **deps-cli**: `--fail-on unchecked` now fails on dependencies bound to a private registry, including Go private modules and Composer VCS-only packages (#2437)
 - **deps-core**: `StructuralSkipReason` gains `UnresolvedRepositorySource` (#2427)
 - **deps-cli**: `--fail-on unchecked` now fails when a Gradle repository cannot be resolved (computed URL, `mavenLocal()` exclusive group, unreadable file or filter, exceeded limit) (#2427)
 - **deps-core**: `UnplannableReason`, `ReportOnlyReason` and `VulnFixSkip` gain `CalledPathMissing` (#2427)
@@ -49,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
-- **deps-core, deps-engine**: `ProbeTarget`, `ProbeTargets`, `ParsedManifest::target_probes`, `probe::run_target_probes` and `MAX_COMPLETION_VERSIONS`
+- **deps-core, deps-engine**: `ProbeTarget`, `ProbeTargets`, `ParsedManifest::target_probes`, `probe::run_target_probes` and `MAX_COMPLETION_VERSIONS` (#2437)
 - **deps-core**: `DependencySource::UnresolvedRepository`, `github::RepoPath`, `GithubTagsClient::fetch_path_at_ref` and `run_bounded` (#2427)
 - **deps-github-actions**: reusable-workflow refs get version lookup, SHA-pin quick fix, SHA comment verification and `update` edits (#2420)
 - **deps-github-actions**: `mutable-ref` diagnostic for reusable-workflow `uses:` refs (#2382)
@@ -68,11 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
-- **deps-gradle**: an unclosed `(` in a `dependencies` block no longer hides the declarations after it
-- **deps-gradle**: content filters in applied scripts, build logic, renamed and parent build scripts and settings declaring out-of-root catalogs keep private coordinates off public registries
-- **deps-github-actions**: older update targets lacking the called path are not written by `update`, and not offered once the latest release lacks it
-- **deps-core**: hover reports that vulnerability data was not checked for private-registry dependencies
-- **deps-cli** (tests): process tests no longer fail at high test thread counts
+- **deps-gradle**: an unclosed `(` in a `dependencies` block no longer hides the declarations after it (#2437)
+- **deps-gradle**: content filters in applied scripts, build logic, renamed and parent build scripts and settings declaring out-of-root catalogs keep private coordinates off public registries (#2437)
+- **deps-github-actions**: older update targets lacking the called path are not written by `update`, and not offered once the latest release lacks it (#2437)
+- **deps-core**: hover reports that vulnerability data was not checked for private-registry dependencies (#2437)
+- **deps-cli** (tests): process tests no longer fail at high test thread counts (#2437)
 - **deps-gradle**: filter regexes are capped per file; slashy strings, unterminated templates and nested comments in settings scripts are read correctly (#2427)
 - **deps-github-actions**: no SHA pin for the SLSA generator, no update to a latest release lacking the called path, and `manual edit` wording when no fix exists (#2427)
 - **deps-pypi**: HTML-only indexes list one entry per PEP 440 version (#2427)
