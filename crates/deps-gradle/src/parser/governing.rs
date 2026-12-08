@@ -1210,7 +1210,13 @@ mod tests {
                 .clone()
         };
         assert_eq!(parse(), DependencySource::UnresolvedRepository);
-        let first = root.join("b0/src/main/kotlin/F0.kt");
+        // Spelled as the parser sees it: `root` is a `\\?\` path on Windows, the URI is not.
+        let first = uri.to_file_path().unwrap();
+        let first = first
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("b0/src/main/kotlin/F0.kt");
         let cached = cache.governance(&first, |_| panic!("read again")).unwrap();
         assert_eq!(parse(), DependencySource::UnresolvedRepository);
         let again = cache.governance(&first, |_| panic!("read again")).unwrap();
