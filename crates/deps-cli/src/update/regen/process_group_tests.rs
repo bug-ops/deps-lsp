@@ -27,6 +27,9 @@ use super::RegenerationError;
 use super::command::Invocation;
 use super::run::{ProcessGroup, SearchPath, TERMINATION_GRACE, ToolRunner};
 
+/// Run deadline for timeout tests: long enough for a shim to write its pid files under load.
+const SHIM_DEADLINE: Duration = Duration::from_secs(3);
+
 /// A `npm` shim that records its own pid and a `sleep` grandchild's pid, then blocks.
 struct SleepingTool {
     dir: tempfile::TempDir,
@@ -62,12 +65,14 @@ impl SleepingTool {
         }
     }
 
-    fn pid(&self, file: &str) -> u32 {
+    fn recorded_pid(&self, file: &str) -> Option<u32> {
         let path: PathBuf = self.dir.path().join(file);
-        for _ in 0..100 {
-            if let Ok(text) = std::fs::read_to_string(&path)
-                && let Ok(pid) = text.trim().parse()
-            {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn pid(&self, file: &str) -> u32 {
+        for _ in 0..250 {
+            if let Some(pid) = self.recorded_pid(file) {
                 return pid;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -103,14 +108,11 @@ fn invocation(cwd: &Path) -> Invocation {
 #[tokio::test]
 async fn test_run_timeout_with_own_group_kills_leader_and_grandchild() {
     let tool = SleepingTool::new();
-    let runner = tool.runner(Duration::from_millis(300), ProcessGroup::Own);
+    let runner = tool.runner(SHIM_DEADLINE, ProcessGroup::Own);
     let cwd = tempfile::tempdir().expect("cwd");
 
     let result = runner
-        .run(
-            &invocation(cwd.path()),
-            TokioInstant::now() + Duration::from_millis(300),
-        )
+        .run(&invocation(cwd.path()), TokioInstant::now() + SHIM_DEADLINE)
         .await;
 
     assert_matches!(
@@ -137,16 +139,22 @@ async fn test_run_dropped_future_with_own_group_kills_the_whole_tree() {
     let cwd = tempfile::tempdir().expect("cwd");
     let invocation = invocation(cwd.path());
 
-    let outcome = tokio::time::timeout(
-        Duration::from_millis(400),
-        runner.run(&invocation, TokioInstant::now() + Duration::from_secs(60)),
-    )
-    .await;
+    let tree_started = async {
+        while ["leader.pid", "grandchild.pid"]
+            .iter()
+            .any(|file| tool.recorded_pid(file).is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
 
-    assert!(
-        outcome.is_err(),
-        "the shim blocks, so the outer timeout drops the future"
-    );
+    // `select!` drops the run future as soon as the whole tree is up.
+    tokio::select! {
+        result = runner.run(&invocation, TokioInstant::now() + Duration::from_secs(60)) => {
+            panic!("the shim blocks, so the run cannot finish: {result:?}")
+        }
+        () = tree_started => {}
+    }
     let leader = tool.pid("leader.pid");
     let grandchild = tool.pid("grandchild.pid");
     assert!(
@@ -162,14 +170,11 @@ async fn test_run_dropped_future_with_own_group_kills_the_whole_tree() {
 #[tokio::test]
 async fn test_run_timeout_with_inherit_group_kills_at_least_the_leader() {
     let tool = SleepingTool::new();
-    let runner = tool.runner(Duration::from_millis(300), ProcessGroup::Inherit);
+    let runner = tool.runner(SHIM_DEADLINE, ProcessGroup::Inherit);
     let cwd = tempfile::tempdir().expect("cwd");
 
     let result = runner
-        .run(
-            &invocation(cwd.path()),
-            TokioInstant::now() + Duration::from_millis(300),
-        )
+        .run(&invocation(cwd.path()), TokioInstant::now() + SHIM_DEADLINE)
         .await;
 
     assert_matches!(
@@ -231,9 +236,9 @@ async fn run_to_timeout(
     tool: &SleepingTool,
     group: ProcessGroup,
 ) -> (TokioInstant, Result<(), RegenerationError>) {
-    let runner = tool.runner(Duration::from_millis(500), group);
+    let runner = tool.runner(SHIM_DEADLINE, group);
     let cwd = tempfile::tempdir().expect("cwd");
-    let deadline = TokioInstant::now() + Duration::from_millis(500);
+    let deadline = TokioInstant::now() + SHIM_DEADLINE;
     let result = runner.run(&invocation(cwd.path()), deadline).await;
     (deadline, result)
 }

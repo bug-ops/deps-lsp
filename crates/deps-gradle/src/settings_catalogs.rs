@@ -13,14 +13,20 @@
 //!    the nearest `.git` ancestor and the caller's [`ClaimBound`]; with neither there is no
 //!    forward lookup, and nothing above that limit is ever listed.
 //!
+//! [`SettingsCatalogCache::declaring_settings`], which finds the settings governing a catalog's
+//! repositories, searches further: children and grandchildren of up to
+//! [`MAX_SETTINGS_ANCESTORS`] directories, also without a limit (stopping below a root or the
+//! home directory), and it reports whether some settings file may have gone unseen. Routing runs
+//! for any `.toml` path, so it keeps the narrower search (see [`ForwardScope`]).
+//!
 //! Both read settings through an mtime-gated cache. A settings file contributes at most
 //! [`MAX_DECLARED_CATALOGS`] declarations; later ones are ignored (those catalogs stay
 //! unrecognized) and the cap is logged once per settings change. Settings text is tokenized with
 //! the shared Groovy/Kotlin code scanner, so comments and string literals never count as code.
 //!
-//! The forward lookup is further bounded per directory listing ([`MAX_FORWARD_ENTRIES`] entries,
-//! [`MAX_FORWARD_CHILDREN`] child directories, hidden and symlinked directories skipped), and by
-//! a parse budget of [`MAX_RUN_PARSES`] cache-miss parses per cache instance. Cached settings
+//! A forward listing is bounded by its [`ForwardScope`] (hidden and symlinked directories
+//! skipped), and by
+//! a parse budget of [`MAX_RUN_PARSES`] cache-miss parses per cache instance and scope. Cached settings
 //! files are always consulted; only a file that would need parsing after the budget is spent is
 //! skipped (so its declarations do not claim). Listing results are memoized per ancestor (at most
 //! [`MAX_FORWARD_MEMO`], evicting one entry when full);
@@ -29,7 +35,8 @@
 //! Limitations:
 //! - a catalog outside both the git project and the caller's bound is not recognized by the
 //!   forward lookup;
-//! - forward settings files two or more levels below an ancestor are not found;
+//! - routing does not find forward settings files two or more levels below an ancestor,
+//!   governance three or more;
 //! - only the nearest [`MAX_SETTINGS_ANCESTORS`] (4) settings-bearing ancestor directories are
 //!   consulted backward, so a declaration in a settings file further up is not seen;
 //! - a settings file created in an already listed child directory is seen after
@@ -56,14 +63,30 @@ pub(crate) const MAX_DECLARED_CATALOGS: usize = 256;
 /// with nested composite builds.
 pub(crate) const MAX_SETTINGS_ANCESTORS: usize = 4;
 
-/// Candidate ancestors whose child directories a forward probe lists.
+/// Candidate ancestors whose child directories a routing probe lists.
 pub(crate) const MAX_FORWARD_ANCESTORS: usize = 2;
 
-/// Most directory entries one forward listing reads.
+/// Most directory entries one routing listing reads.
 pub(crate) const MAX_FORWARD_ENTRIES: usize = 256;
 
-/// Most child directories one forward listing consults.
+/// Most child directories one routing listing consults.
 pub(crate) const MAX_FORWARD_CHILDREN: usize = 64;
+
+/// Most entries read from one directory of a governance listing.
+pub(crate) const MAX_GOVERNANCE_ENTRIES: usize = 4096;
+
+/// Most directories one governance listing probes for settings files.
+pub(crate) const MAX_GOVERNANCE_DIRS: usize = 8192;
+
+/// How far a forward listing looks below an ancestor; each scope is memoized apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ForwardScope {
+    /// Children only, within [`MAX_FORWARD_ENTRIES`] and [`MAX_FORWARD_CHILDREN`].
+    Routing,
+    /// Children and grandchildren, within [`MAX_GOVERNANCE_ENTRIES`] per directory and
+    /// [`MAX_GOVERNANCE_DIRS`] in all.
+    Governance,
+}
 
 /// Most cache-miss settings parses one cache instance performs for forward probes.
 pub(crate) const MAX_RUN_PARSES: usize = 256;
@@ -182,8 +205,74 @@ fn settings_files(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .filter(|path| fs_probe::is_file(path))
 }
 
+/// The children and then grandchildren of `ancestor`, at most [`MAX_GOVERNANCE_DIRS`]; build
+/// outputs and dependency trees are not descended into.
+fn governance_directories(ancestor: &Path, truncated: &mut bool) -> Vec<PathBuf> {
+    let mut dirs = child_directories(ancestor, MAX_GOVERNANCE_ENTRIES, truncated);
+    let children = dirs.len();
+    let mut index = 0;
+    while index < children && dirs.len() <= MAX_GOVERNANCE_DIRS {
+        let Some(child) = dirs.get(index) else {
+            break;
+        };
+        index += 1;
+        let pruned = child.file_name().is_some_and(|name| {
+            fs_probe::PRUNED_WALK_DIRECTORIES
+                .iter()
+                .any(|pruned| name == *pruned)
+        });
+        if !pruned {
+            let below = child_directories(child, MAX_GOVERNANCE_ENTRIES, truncated);
+            dirs.extend(below);
+        }
+    }
+    *truncated |= dirs.len() > MAX_GOVERNANCE_DIRS;
+    dirs.truncate(MAX_GOVERNANCE_DIRS);
+    dirs
+}
+
+/// The child directories of `dir`, hidden and symlinked ones skipped; `truncated` is set past
+/// `max_entries` entries.
+fn child_directories(dir: &Path, max_entries: usize, truncated: &mut bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= max_entries {
+            *truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && !entry.file_name().to_string_lossy().starts_with('.')
+        {
+            children.push(entry.path());
+        }
+    }
+    children
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     fs_probe::metadata(path).ok()?.modified().ok()
+}
+
+/// Whether a lookup saw every settings file it should have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    Complete,
+    /// A settings file may exist unseen: unparsed past [`MAX_RUN_PARSES`], unreadable, or beyond
+    /// a listing cap.
+    Incomplete,
+}
+
+/// The directories of the settings files declaring one catalog.
+#[derive(Debug)]
+pub(crate) struct DeclaringSettings {
+    pub(crate) dirs: Vec<PathBuf>,
+    pub(crate) lookup: Lookup,
 }
 
 /// What the child directories of one ancestor declare.
@@ -191,7 +280,10 @@ fn modified(path: &Path) -> Option<SystemTime> {
 struct ForwardDeclarations {
     dir_mtime: Option<SystemTime>,
     settings: Vec<(PathBuf, Option<FileStamp>)>,
-    declared: HashSet<PathBuf>,
+    /// Catalog to the directories declaring it.
+    declared: HashMap<PathBuf, Vec<PathBuf>>,
+    /// A listing cap was hit or a settings file could not be read.
+    truncated: bool,
 }
 
 impl ForwardDeclarations {
@@ -207,7 +299,7 @@ impl ForwardDeclarations {
 
 #[derive(Debug, Default)]
 struct ForwardState {
-    listings: HashMap<PathBuf, Arc<ForwardDeclarations>>,
+    listings: HashMap<(PathBuf, ForwardScope), Arc<ForwardDeclarations>>,
     git_dirs: HashMap<PathBuf, Option<PathBuf>>,
 }
 
@@ -218,6 +310,8 @@ pub(crate) struct SettingsCatalogCache {
     files: MtimeFileCache<DeclaredCatalogs>,
     forward: Mutex<ForwardState>,
     parses_used: AtomicUsize,
+    /// Apart from `parses_used`, so a governance search cannot stop routing.
+    governance_parses_used: AtomicUsize,
     budget_reported: AtomicBool,
 }
 
@@ -227,6 +321,7 @@ impl SettingsCatalogCache {
             files: MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "gradle settings catalogs"),
             forward: Mutex::default(),
             parses_used: AtomicUsize::new(0),
+            governance_parses_used: AtomicUsize::new(0),
             budget_reported: AtomicBool::new(false),
         }
     }
@@ -235,6 +330,7 @@ impl SettingsCatalogCache {
     pub(crate) fn reset_forward(&self) {
         *self.state() = ForwardState::default();
         self.parses_used.store(0, Ordering::Relaxed);
+        self.governance_parses_used.store(0, Ordering::Relaxed);
         self.budget_reported.store(false, Ordering::Relaxed);
     }
 
@@ -254,6 +350,72 @@ impl SettingsCatalogCache {
         };
         self.declared_by_ancestor(parent, &candidate)
             || self.declared_by_sibling(parent, &candidate, bound)
+    }
+
+    /// The settings directories declaring `candidate`, backward and forward. Without a `.git`
+    /// ancestor or `bound`, the forward lookup stops below a root or the home directory.
+    pub(crate) fn declaring_settings(
+        &self,
+        candidate: &Path,
+        bound: Option<&ClaimBound>,
+    ) -> DeclaringSettings {
+        let mut found = DeclaringSettings {
+            dirs: Vec::new(),
+            lookup: Lookup::Complete,
+        };
+        if !is_version_catalog_file(candidate) {
+            return found;
+        }
+        let Some(candidate) = fs_probe::lexically_normalize(candidate) else {
+            return found;
+        };
+        let Some(parent) = candidate.parent() else {
+            return found;
+        };
+        found.dirs = self
+            .settings_ancestors(parent)
+            .filter(|(dir, settings)| self.any_declares(dir, settings, &candidate))
+            .map(|(dir, _)| dir.to_path_buf())
+            .collect();
+        let limit = self.forward_limit(parent, bound);
+        let ancestors = fs_probe::config_ancestors(parent)
+            .take_while(|ancestor| match &limit {
+                Some(limit) => ancestor.starts_with(limit),
+                None => ClaimBound::new(ancestor).is_some(),
+            })
+            .take(MAX_SETTINGS_ANCESTORS);
+        for ancestor in ancestors {
+            let (listing, complete) = self.forward_declarations(ancestor, ForwardScope::Governance);
+            if !complete || listing.truncated {
+                found.lookup = Lookup::Incomplete;
+            }
+            for dir in listing.declared.get(&candidate).into_iter().flatten() {
+                if !found.dirs.contains(dir) {
+                    found.dirs.push(dir.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// The nearest [`MAX_SETTINGS_ANCESTORS`] settings-bearing ancestors with their files.
+    fn settings_ancestors<'a>(
+        &self,
+        parent: &'a Path,
+    ) -> impl Iterator<Item = (&'a Path, Vec<PathBuf>)> {
+        fs_probe::config_ancestors(parent)
+            .filter_map(|dir| {
+                let settings: Vec<PathBuf> = settings_files(dir).collect();
+                (!settings.is_empty()).then_some((dir, settings))
+            })
+            .take(MAX_SETTINGS_ANCESTORS)
+    }
+
+    fn any_declares(&self, dir: &Path, settings: &[PathBuf], candidate: &Path) -> bool {
+        settings.iter().any(|path| {
+            self.parsed(path)
+                .is_some_and(|declared| declared.declares_file(dir, candidate))
+        })
     }
 
     /// The catalogs the settings file at `manifest` declares, as absolute lexical paths (at most
@@ -290,18 +452,8 @@ impl SettingsCatalogCache {
     }
 
     fn declared_by_ancestor(&self, parent: &Path, candidate: &Path) -> bool {
-        fs_probe::config_ancestors(parent)
-            .filter_map(|dir| {
-                let settings: Vec<PathBuf> = settings_files(dir).collect();
-                (!settings.is_empty()).then_some((dir, settings))
-            })
-            .take(MAX_SETTINGS_ANCESTORS)
-            .any(|(dir, settings)| {
-                settings.iter().any(|path| {
-                    self.parsed(path)
-                        .is_some_and(|declared| declared.declares_file(dir, candidate))
-                })
-            })
+        self.settings_ancestors(parent)
+            .any(|(dir, settings)| self.any_declares(dir, &settings, candidate))
     }
 
     fn declared_by_sibling(
@@ -317,9 +469,10 @@ impl SettingsCatalogCache {
             .take_while(|ancestor| ancestor.starts_with(&limit))
             .take(MAX_FORWARD_ANCESTORS)
             .any(|ancestor| {
-                self.forward_declarations(ancestor)
+                self.forward_declarations(ancestor, ForwardScope::Routing)
+                    .0
                     .declared
-                    .contains(candidate)
+                    .contains_key(candidate)
             })
     }
 
@@ -353,71 +506,109 @@ impl SettingsCatalogCache {
         found
     }
 
-    fn forward_declarations(&self, ancestor: &Path) -> Arc<ForwardDeclarations> {
-        let known = self.state().listings.get(ancestor).map(Arc::clone);
+    /// The flag is `false` when the parse budget skipped a settings file.
+    fn forward_declarations(
+        &self,
+        ancestor: &Path,
+        scope: ForwardScope,
+    ) -> (Arc<ForwardDeclarations>, bool) {
+        let key = (ancestor.to_path_buf(), scope);
+        let known = self.state().listings.get(&key).map(Arc::clone);
         if let Some(known) = known
             && known.is_current(ancestor)
         {
-            return known;
+            let complete = !known.truncated || scope == ForwardScope::Routing;
+            return (known, complete);
         }
-        let (listing, complete) = self.list_children(ancestor);
+        let (mut listing, complete) = self.list_children(ancestor, scope);
+        // A governance search is kept even when incomplete, so that it is not repeated on every
+        // parse until `reset_forward`.
+        let keep = complete || scope == ForwardScope::Governance;
+        listing.truncated |= !complete;
         let listing = Arc::new(listing);
-        if complete {
+        if keep {
             let mut state = self.state();
             evict_arbitrary_from_hash_map_if_full(&mut state.listings, MAX_FORWARD_MEMO);
-            state
-                .listings
-                .insert(ancestor.to_path_buf(), Arc::clone(&listing));
+            state.listings.insert(key, Arc::clone(&listing));
         }
-        listing
+        (listing, complete)
     }
 
-    /// Reads `ancestor`'s child directories for settings files; the flag is `false` when the
-    /// parse budget skipped a file, so the result must not be memoized.
-    fn list_children(&self, ancestor: &Path) -> (ForwardDeclarations, bool) {
+    /// Reads the settings files below `ancestor` as far as `scope` says; the flag is `false`
+    /// when the parse budget skipped a file, so the result must not be memoized.
+    fn list_children(&self, ancestor: &Path, scope: ForwardScope) -> (ForwardDeclarations, bool) {
         let mut listing = ForwardDeclarations {
             dir_mtime: modified(ancestor),
             settings: Vec::new(),
-            declared: HashSet::new(),
+            declared: HashMap::new(),
+            truncated: false,
+        };
+        let dirs = match scope {
+            ForwardScope::Routing => {
+                let mut children =
+                    child_directories(ancestor, MAX_FORWARD_ENTRIES, &mut listing.truncated);
+                listing.truncated |= children.len() > MAX_FORWARD_CHILDREN;
+                children.truncate(MAX_FORWARD_CHILDREN);
+                children
+            }
+            ForwardScope::Governance => governance_directories(ancestor, &mut listing.truncated),
         };
         let mut complete = true;
-        let Ok(entries) = std::fs::read_dir(ancestor) else {
-            return (listing, complete);
+        for dir in &dirs {
+            complete &= self.read_settings_of(dir, scope, &mut listing);
+        }
+        (listing, complete)
+    }
+
+    /// Adds the declarations of the settings files in `dir`; `false` when the parse budget
+    /// skipped one.
+    fn read_settings_of(
+        &self,
+        dir: &Path,
+        scope: ForwardScope,
+        listing: &mut ForwardDeclarations,
+    ) -> bool {
+        let used = match scope {
+            ForwardScope::Routing => &self.parses_used,
+            ForwardScope::Governance => &self.governance_parses_used,
         };
-        let children = entries
-            .take(MAX_FORWARD_ENTRIES)
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry.file_type().is_ok_and(|kind| kind.is_dir())
-                    && !entry.file_name().to_string_lossy().starts_with('.')
-            })
-            .take(MAX_FORWARD_CHILDREN);
-        for child in children {
-            let child = child.path();
-            for settings in settings_files(&child) {
-                let stamp = FileStamp::of_path(&settings);
-                let declared = match self.files.get_if_fresh(&settings) {
-                    Some(declared) => Some(declared),
-                    None if self.parses_used.load(Ordering::Relaxed) >= MAX_RUN_PARSES => {
-                        self.report_exhausted_budget();
-                        complete = false;
-                        continue;
-                    }
-                    None => self.files.get_or_parse(&settings, |content| {
-                        self.parses_used.fetch_add(1, Ordering::Relaxed);
-                        crate::parser::settings::declared_catalog_files(
-                            content,
-                            Dsl::of_script(&settings),
-                        )
-                    }),
-                };
-                listing.settings.push((settings, stamp));
-                if let Some(declared) = declared {
-                    listing.declared.extend(declared.resolved(&child));
+        let mut complete = true;
+        for settings in settings_files(dir) {
+            let stamp = FileStamp::of_path(&settings);
+            let declared = match self.files.get_if_fresh(&settings) {
+                Some(declared) => Some(declared),
+                None if used.load(Ordering::Relaxed) >= MAX_RUN_PARSES => {
+                    self.report_exhausted_budget();
+                    complete = false;
+                    continue;
+                }
+                None => self.files.get_or_parse(&settings, |content| {
+                    used.fetch_add(1, Ordering::Relaxed);
+                    crate::parser::settings::declared_catalog_files(
+                        content,
+                        Dsl::of_script(&settings),
+                    )
+                }),
+            };
+            listing.settings.push((settings, stamp));
+            let Some(declared) = declared else {
+                listing.truncated = true;
+                continue;
+            };
+            for catalog in declared.resolved(dir) {
+                let dirs = listing.declared.entry(catalog).or_default();
+                if !dirs.iter().any(|known| known == dir) {
+                    dirs.push(dir.to_path_buf());
                 }
             }
         }
-        (listing, complete)
+        complete
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exhaust_budget(&self) {
+        self.governance_parses_used
+            .store(MAX_RUN_PARSES, Ordering::Relaxed);
     }
 
     fn report_exhausted_budget(&self) {
@@ -474,7 +665,7 @@ mod tests {
         std::fs::write(&settings, "rootProject.name = \"a\"\n").unwrap();
         let pinned = std::fs::metadata(&settings).unwrap().modified().unwrap();
         let cache = SettingsCatalogCache::new();
-        let listing = cache.forward_declarations(&ancestor);
+        let (listing, _) = cache.forward_declarations(&ancestor, ForwardScope::Routing);
         assert!(listing.is_current(&ancestor));
 
         std::fs::write(
@@ -669,6 +860,85 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_or_truncated_listing_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let catalog = root.join("shared/deps.toml");
+        write(&catalog, "");
+        let lookup = || {
+            SettingsCatalogCache::new()
+                .declaring_settings(&catalog, None)
+                .lookup
+        };
+        assert_eq!(lookup(), Lookup::Complete);
+
+        let settings = root.join("app/settings.gradle");
+        let oversized = " ".repeat(usize::try_from(deps_core::MAX_CACHED_FILE_BYTES).unwrap() + 1);
+        write(&settings, &oversized);
+        assert_eq!(lookup(), Lookup::Incomplete, "unreadable settings");
+
+        std::fs::remove_file(&settings).unwrap();
+        for index in 0..=MAX_GOVERNANCE_ENTRIES {
+            std::fs::write(root.join(format!("f{index}")), "").unwrap();
+        }
+        assert_eq!(lookup(), Lookup::Incomplete, "truncated listing");
+    }
+
+    #[test]
+    fn only_governance_sees_a_declaration_two_levels_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let catalog = root.join("shared/deps.toml");
+        write(&catalog, "");
+        write(
+            &root.join("projects/app/settings.gradle"),
+            &declaring("../../shared/deps.toml"),
+        );
+        let cache = SettingsCatalogCache::new();
+
+        assert_eq!(
+            cache.declaring_settings(&catalog, None).dirs,
+            [root.join("projects/app")]
+        );
+        assert!(!cache.declares(&catalog, None));
+    }
+
+    #[test]
+    fn governance_has_its_own_budget_and_memoizes_a_skipped_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let catalog = root.join("shared/deps.toml");
+        write(&catalog, "");
+        for index in 0..=MAX_RUN_PARSES {
+            write(
+                &root.join(format!("g{}/p{index}/settings.gradle", index % 8)),
+                "",
+            );
+        }
+        write(
+            &root.join("sibling/settings.gradle"),
+            &declaring("../shared/deps.toml"),
+        );
+        let cache = SettingsCatalogCache::new();
+
+        assert_eq!(
+            cache.declaring_settings(&catalog, None).lookup,
+            Lookup::Incomplete
+        );
+        assert!(cache.declares(&catalog, None), "routing keeps its budget");
+        let key = (root, ForwardScope::Governance);
+        assert!(cache.state().listings.contains_key(&key));
+        assert_eq!(
+            cache.declaring_settings(&catalog, None).lookup,
+            Lookup::Incomplete,
+            "memoized as incomplete"
+        );
+    }
+
+    #[test]
     fn a_declared_path_that_is_not_toml_is_dropped() {
         for raw in [".env", "gradle/x.gradle", "../shared", "gradle"] {
             assert!(DeclaredCatalogFile::parse(raw).is_none(), "{raw}");
@@ -693,7 +963,11 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                !cache.list_children(&root).0.declared.is_empty(),
+                !cache
+                    .list_children(&root, ForwardScope::Routing)
+                    .0
+                    .declared
+                    .is_empty(),
                 declared,
                 "{name} forward"
             );

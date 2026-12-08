@@ -16,6 +16,7 @@
 //! machinery via [`crate::TypedEcosystem::complete_package_name`],
 //! [`crate::TypedEcosystem::complete_version`], [`crate::TypedEcosystem::complete_feature`].
 
+use crate::lsp_helpers::MAX_COMPLETION_VERSIONS;
 use crate::lsp_helpers::{
     CooldownPrecedence, MAX_VERSION_DIAGNOSTIC_CHARS, escape_markdown, is_safe_registry_url,
     is_safe_version_string, local_cooldown_precedence, replace_markdown_unsafe_chars,
@@ -1502,9 +1503,6 @@ pub fn build_feature_completion(
         ..Default::default()
     })
 }
-
-/// Maximum number of version completions to show (matches Code Actions limit).
-const MAX_COMPLETION_VERSIONS: usize = 5;
 
 /// Checks whether `prefix` has an acceptable length (2 to 200 characters, inclusive) for
 /// triggering a package-name completion search.

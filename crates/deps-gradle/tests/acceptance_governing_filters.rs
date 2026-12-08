@@ -64,8 +64,9 @@ impl Project {
 
     fn assert_acme_private(&self, rel: &str) {
         let acme = self.source_of(rel, "com.acme:secret");
-        assert!(
-            matches!(&acme, DependencySource::CustomRegistry { url } if url.contains("p.example")),
+        std::assert_matches!(
+            &acme,
+            DependencySource::CustomRegistry { url } if url.contains("p.example"),
             "{acme:?}"
         );
     }

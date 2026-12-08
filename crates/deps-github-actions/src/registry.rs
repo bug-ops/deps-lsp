@@ -439,6 +439,10 @@ impl GithubActionsRegistry {
         let versions = tags_to_versions(tags.items);
         self.probe_stores
             .record_latest_from(&package_name, &versions);
+        self.path_evidence.record_releases(
+            LowercaseNaming.normalize_package_name(&package_name),
+            &versions,
+        );
         Ok(versions)
     }
 

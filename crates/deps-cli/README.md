@@ -212,7 +212,7 @@ elsewhere in the run — one malformed manifest in a large workspace never hides
 `vulnerable,yanked,unsatisfiable` when the flag is omitted. With `vulnerable` selected (including
 the default), a failed or timed-out OSV query exits `1` instead of passing silently.
 `unchecked` is a strict, additive gate: it exits `1` when vulnerability data was not checked for
-any dependency, including an at-least-N lock-alternative overflow or disabled scanning, and exits `2`
+any dependency, including one bound to a private registry, an at-least-N lock-alternative overflow or disabled scanning, and exits `2`
 with `--offline`. `sha-comment-mismatch` selects SHA pins whose trailing version comment
 is not confirmed by the repository's tag index; `unknown-ref` selects tag pins whose ref is a
 full release, or a partial ref such as `@v40`, that is neither a published tag nor a branch (branch
@@ -226,6 +226,9 @@ notice, the skipped-lookup notice for any manifest without a lock file, an unres
 self-hosted GitLab host, the dependency-ceiling notice, and collapsed registry-fetch failures.
 It therefore fails the run on any manifest without a lock file and on every `--offline` run,
 and cannot target one of these findings alone.
+
+In CI, use a short-lived `GITHUB_TOKEN` (the GitHub Actions job token, or a fine-grained personal
+access token with an expiry date): `api.github.com` does not yet negotiate post-quantum TLS.
 
 ### `update` subcommand
 

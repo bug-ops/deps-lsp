@@ -284,7 +284,12 @@ impl TypedEcosystem for GradleEcosystem {
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<GradleParseResult>> {
         Box::pin(async move {
-            crate::parser::parse_gradle_with_cache(content, uri, &self.properties_cache)
+            crate::parser::parse_gradle_with_caches(
+                content,
+                uri,
+                &self.properties_cache,
+                &self.settings_catalogs,
+            )
         })
     }
 

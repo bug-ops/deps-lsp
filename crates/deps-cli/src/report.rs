@@ -607,7 +607,7 @@ pub fn probe_notes(
 }
 
 /// How much of a run's vulnerability scan was skipped for a reason that leaves the dependency
-/// unchecked (#1917, #1946): an unverified registry mirror, or a scan that could not complete.
+/// unchecked (#1917, #1946): an unverified or private registry, or a scan that could not complete.
 ///
 /// A skip is silent in the findings: without this, "no vulnerable findings" reads as "no known
 /// vulnerabilities" when nothing was checked. Summed per run and reported once on stderr;
@@ -640,6 +640,7 @@ pub struct OsvCoverage {
     lock_alternatives_unchecked: usize,
     unreadable_declarations: usize,
     unqueryable_repository: usize,
+    private_registry: usize,
 }
 
 impl OsvCoverage {
@@ -654,6 +655,7 @@ impl OsvCoverage {
             lock_alternatives_unchecked: 0,
             unreadable_declarations: 0,
             unqueryable_repository: 0,
+            private_registry: 0,
         }
     }
 
@@ -727,6 +729,7 @@ impl OsvCoverage {
                     };
                     match reason.coverage_gap(reason_lock) {
                         Some(CoverageGap::UnverifiedRegistry) => coverage.unverified_registry += 1,
+                        Some(CoverageGap::PrivateRegistry) => coverage.private_registry += 1,
                         Some(CoverageGap::ScanIncomplete) => coverage.scan_incomplete += 1,
                         Some(CoverageGap::QueryFailed) => coverage.query_failed += 1,
                         None => {}
@@ -768,6 +771,7 @@ impl OsvCoverage {
         self.lock_alternatives_unchecked += other.lock_alternatives_unchecked;
         self.unreadable_declarations += other.unreadable_declarations;
         self.unqueryable_repository += other.unqueryable_repository;
+        self.private_registry += other.private_registry;
     }
 
     /// Dependencies whose vulnerability data was not checked, across all gap classes.
@@ -779,6 +783,7 @@ impl OsvCoverage {
             + self.lock_alternatives_unchecked
             + self.unreadable_declarations
             + self.unqueryable_repository
+            + self.private_registry
     }
 
     /// The stderr note for this run, or `None` when every dependency was either checked or
@@ -806,6 +811,12 @@ impl OsvCoverage {
                 dependency_count(self.unqueryable_repository)
             )
         });
+        let private = (self.private_registry > 0).then(|| {
+            format!(
+                "vulnerability data not checked for {} (bound to a private registry)",
+                dependency_count(self.private_registry)
+            )
+        });
         let failed = (self.query_failed > 0).then(|| {
             format!(
                 "vulnerability data unavailable for {} (OSV query failed)",
@@ -819,10 +830,17 @@ impl OsvCoverage {
             };
             format!("vulnerability data not checked for {declarations} could not be read")
         });
-        let notes: Vec<String> = [unverified, incomplete, unqueryable, failed, unreadable]
-            .into_iter()
-            .flatten()
-            .collect();
+        let notes: Vec<String> = [
+            unverified,
+            private,
+            incomplete,
+            unqueryable,
+            failed,
+            unreadable,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         (!notes.is_empty()).then(|| notes.join("; "))
     }
 
@@ -2089,6 +2107,25 @@ mod tests {
             Some(
                 "vulnerability data not checked for 1 dependency (bound to a repository that cannot be queried)"
             )
+        );
+    }
+
+    #[test]
+    fn private_registry_skip_is_counted_and_noted() {
+        let map: VulnerabilityMap = HashMap::from([(
+            deps_core::test_util::vuln_key("a"),
+            ScanOutcome::Skipped(SkipReason::PrivateRegistrySource),
+        )]);
+        let coverage = OsvCoverage::from_vulnerabilities(
+            Some(&map),
+            deps_core::osv::LockPresence::Absent,
+            &HashSet::new(),
+        );
+
+        assert_eq!(coverage.unchecked(), 1);
+        assert_eq!(
+            coverage.note().as_deref(),
+            Some("vulnerability data not checked for 1 dependency (bound to a private registry)")
         );
     }
 

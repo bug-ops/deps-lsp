@@ -1483,7 +1483,7 @@ fn offline_notice<D: Dependency>(
 /// resolved. [`SkipReason::UnverifiedRegistrySource`] is hover-only for the same reason: it holds
 /// for as long as the registry override is configured. [`SkipReason::LockAlternativesUnchecked`]
 /// is hover-only too: it follows from the lock file's shape, which a user cannot change per
-/// dependency.
+/// dependency. [`SkipReason::PrivateRegistrySource`] is hover-only like the unverified mirror.
 const fn should_notify_in_diagnostics(reason: SkipReason) -> bool {
     match reason {
         SkipReason::NoConcreteVersion
@@ -1495,6 +1495,7 @@ const fn should_notify_in_diagnostics(reason: SkipReason) -> bool {
         SkipReason::NonRegistrySource
         | SkipReason::UnverifiedRegistrySource
         | SkipReason::UnresolvedRepositorySource
+        | SkipReason::PrivateRegistrySource
         | SkipReason::UnmappableName
         | SkipReason::TemplatedName
         | SkipReason::UnmappableEcosystem

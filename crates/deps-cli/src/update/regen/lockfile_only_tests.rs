@@ -1866,6 +1866,8 @@ mod shim_tools {
 #[cfg(feature = "cargo")]
 mod cargo_real {
     use super::*;
+    // Unlistened: the interrupt tests signal this whole process (#2425).
+    use crate::update::regen::regenerate_lockfile_unlistened;
 
     fn registry_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cargo-local-registry")
@@ -1923,7 +1925,7 @@ mod cargo_real {
             items: vec![lockfile_only("stuba", "1.0.0", "1.0.1")],
         };
 
-        let run = regenerate_lockfile(plan, &target, run_gate()).await;
+        let run = regenerate_lockfile_unlistened(plan, &target, run_gate(), &project.root).await;
 
         assert_matches!(
             run.lockfile,
@@ -1967,7 +1969,7 @@ mod cargo_real {
             ],
         };
 
-        let run = regenerate_lockfile(plan, &target, run_gate()).await;
+        let run = regenerate_lockfile_unlistened(plan, &target, run_gate(), &project.root).await;
 
         assert_matches!(run.plan.items[0].outcome, Outcome::Applied { .. });
         assert_matches!(

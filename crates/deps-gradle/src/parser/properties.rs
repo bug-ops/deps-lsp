@@ -2,7 +2,7 @@
 //!
 //! Provides key-value parsing and directory-walking lookup.
 
-use crate::parser::{RepositoryContentRestriction, SeenFilters};
+use crate::parser::{BuildLogicListing, ScriptGovernance, SeenFilters};
 use deps_core::cache_policy::evict_arbitrary_from_hash_map_if_full;
 use deps_core::interpolation::PropertyValue;
 use deps_core::{DEFAULT_MAX_CACHED_FILES, MtimeFileCache};
@@ -43,16 +43,26 @@ pub fn parse_properties(content: &str) -> HashMap<String, PropertyValue> {
 #[derive(Debug)]
 pub struct GradlePropertiesCache {
     properties: MtimeFileCache<HashMap<String, PropertyValue>>,
-    /// Repository filters of the settings and root build scripts governing other files (#2405).
-    repositories: MtimeFileCache<Vec<RepositoryContentRestriction>>,
+    /// Declarations of the files governing other files (#2405, #2421).
+    governance: MtimeFileCache<ScriptGovernance>,
+    build_logic: Mutex<HashMap<PathBuf, Arc<BuildLogicListing>>>,
     governing: Mutex<GoverningState>,
 }
 
 #[derive(Debug, Default)]
 struct GoverningState {
     seen: HashMap<PathBuf, SeenFilters>,
-    unreadable: HashSet<PathBuf>,
+    warned: HashSet<(PathBuf, &'static str)>,
 }
+
+/// The warning about a governing file that cannot be read.
+pub(super) const UNREADABLE_WARNING: &str = "repository declarations cannot be read";
+
+/// Most governing files cached: one build alone can have about 300, which would thrash 256.
+const MAX_GOVERNING_FILES: usize = 4 * DEFAULT_MAX_CACHED_FILES;
+
+/// Most build-logic listings kept.
+const MAX_BUILD_LOGIC_LISTINGS: usize = 64;
 
 impl Default for GradlePropertiesCache {
     fn default() -> Self {
@@ -66,7 +76,8 @@ impl GradlePropertiesCache {
     pub fn new() -> Self {
         Self {
             properties: MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "gradle properties"),
-            repositories: MtimeFileCache::new(DEFAULT_MAX_CACHED_FILES, "gradle repositories"),
+            governance: MtimeFileCache::new(MAX_GOVERNING_FILES, "gradle governing files"),
+            build_logic: Mutex::default(),
             governing: Mutex::default(),
         }
     }
@@ -80,7 +91,9 @@ impl GradlePropertiesCache {
     /// Remembers what `path` declared the first time it governed a parse.
     pub(super) fn record_seen(&self, path: &Path, seen: SeenFilters) {
         let mut state = self.governing();
-        state.unreadable.remove(path);
+        state
+            .warned
+            .remove(&(path.to_path_buf(), UNREADABLE_WARNING));
         if !state.seen.contains_key(path) {
             evict_arbitrary_from_hash_map_if_full(&mut state.seen, DEFAULT_MAX_CACHED_FILES);
             state.seen.insert(path.to_path_buf(), seen);
@@ -96,22 +109,44 @@ impl GradlePropertiesCache {
         state.seen.insert(path.to_path_buf(), seen)
     }
 
-    /// Whether `path` has not been reported as unreadable since it was last read.
-    pub(super) fn first_unreadable(&self, path: &Path) -> bool {
+    /// Whether `reason` was not yet reported about `path`; a readable file clears
+    /// [`UNREADABLE_WARNING`].
+    pub(super) fn first_warning(&self, path: &Path, reason: &'static str) -> bool {
         let mut state = self.governing();
-        if state.unreadable.len() >= DEFAULT_MAX_CACHED_FILES {
-            state.unreadable.clear();
+        if state.warned.len() >= DEFAULT_MAX_CACHED_FILES {
+            state.warned.clear();
         }
-        state.unreadable.insert(path.to_path_buf())
+        state.warned.insert((path.to_path_buf(), reason))
     }
 
-    /// The repository filters of the script at `path`, cached like the properties.
-    pub(super) fn repository_restrictions(
+    /// What the governing file at `path` declares, cached like the properties.
+    pub(super) fn governance(
         &self,
         path: &Path,
-        parse: impl FnOnce(&str) -> Vec<RepositoryContentRestriction>,
-    ) -> Option<Arc<Vec<RepositoryContentRestriction>>> {
-        self.repositories.get_or_parse(path, parse)
+        parse: impl FnOnce(&str) -> ScriptGovernance,
+    ) -> Option<Arc<ScriptGovernance>> {
+        self.governance.get_or_parse(path, parse)
+    }
+
+    /// The sources of the build-logic build at `dir`, listed again only when a visited
+    /// directory changed.
+    pub(super) fn build_logic(&self, dir: &Path) -> Arc<BuildLogicListing> {
+        let lock = || {
+            self.build_logic
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let known = lock().get(dir).map(Arc::clone);
+        if let Some(known) = known
+            && known.is_current()
+        {
+            return known;
+        }
+        let listing = Arc::new(BuildLogicListing::walk(dir));
+        let mut listings = lock();
+        evict_arbitrary_from_hash_map_if_full(&mut listings, MAX_BUILD_LOGIC_LISTINGS);
+        listings.insert(dir.to_path_buf(), Arc::clone(&listing));
+        listing
     }
 
     /// Returns `path`'s parsed properties, from cache if `path`'s mtime is unchanged.

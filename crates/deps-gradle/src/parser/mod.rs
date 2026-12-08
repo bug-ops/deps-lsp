@@ -3,6 +3,7 @@
 //! Routes parsing to the appropriate module based on file extension/name.
 
 pub mod catalog;
+mod governing;
 pub mod groovy;
 pub mod kotlin;
 mod mask;
@@ -12,6 +13,7 @@ pub mod settings;
 
 use crate::parser::mask::{Masked, MaskedSource};
 use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
+use crate::settings_catalogs::SettingsCatalogCache;
 use crate::types::GradleDependency;
 use deps_core::DependencyKind;
 use deps_core::Result;
@@ -21,12 +23,14 @@ use deps_core::parser::DependencySource;
 use deps_core::position::{Position, Range};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use url::Url;
 
 pub use deps_core::lsp_helpers::LineOffsetTable;
+pub(crate) use governing::BuildLogicListing;
+pub(crate) use governing::{ScriptGovernance, SeenFilters, governing_filters_changed};
 
 /// Configuration words that follow neither the suffix convention
 /// ([`CONFIGURATION_SUFFIXES`]) nor the prefix convention
@@ -281,6 +285,16 @@ pub fn parse_gradle_with_cache(
     uri: &Url,
     cache: &properties::GradlePropertiesCache,
 ) -> Result<GradleParseResult> {
+    parse_gradle_with_caches(content, uri, cache, &SettingsCatalogCache::new())
+}
+
+/// [`parse_gradle_with_cache`], also reusing the settings catalog declarations.
+pub(crate) fn parse_gradle_with_caches(
+    content: &str,
+    uri: &Url,
+    cache: &properties::GradlePropertiesCache,
+    catalogs: &SettingsCatalogCache,
+) -> Result<GradleParseResult> {
     let kind = GradleManifestKind::from_uri(uri);
     let mut result = match kind {
         GradleManifestKind::Catalog => catalog::parse_version_catalog(content, uri)?,
@@ -336,7 +350,12 @@ pub fn parse_gradle_with_cache(
             | GradleManifestKind::GroovyBuild
     ) && let Some(path) = deps_core::lockfile::resolve_manifest_file_path(uri)
     {
-        restrictions.extend(governing_restrictions(&path, cache));
+        restrictions.extend(governing::governing_restrictions(
+            &path,
+            dsl.map(|dsl| (content, dsl)),
+            cache,
+            catalogs,
+        ));
     }
     if !restrictions.is_empty() {
         apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
@@ -369,102 +388,6 @@ fn has_settings_file(dir: &Path) -> bool {
     GradleSettingsFile::ALL
         .iter()
         .any(|settings| deps_core::fs_probe::is_file(&dir.join(settings.file_name())))
-}
-
-/// Whether a change of the script at `path` can change how other files are routed (#2405): it
-/// is a settings file or the build script next to one, and its repository filters differ from
-/// the ones last seen.
-pub(crate) fn governing_filters_changed(
-    path: &Path,
-    cache: &properties::GradlePropertiesCache,
-) -> bool {
-    let is_settings = is_settings_file(path);
-    if !is_settings && !path.parent().is_some_and(has_settings_file) {
-        return false;
-    }
-    let current = deps_core::fs_probe::is_file(path).then(|| {
-        cache.repository_restrictions(path, |content| {
-            repository_restrictions(content, Dsl::of_script(path), skipped_blocks(path))
-        })
-    });
-    let seen = match &current {
-        Some(Some(restrictions)) => SeenFilters::of(restrictions),
-        Some(None) => SeenFilters::Unreadable,
-        None => SeenFilters::Missing,
-    };
-    // A settings file never seen may have moved the build root; a build script never seen
-    // matters only if it declares filters.
-    cache.replace_seen(path, seen).map_or_else(
-        || is_settings || seen != SeenFilters::of(&[]),
-        |previous| previous != seen,
-    )
-}
-
-/// What a governing script declared when last looked at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SeenFilters {
-    Missing,
-    Unreadable,
-    /// Hash of the declared filters.
-    Declared(u64),
-}
-
-impl SeenFilters {
-    fn of(restrictions: &[RepositoryContentRestriction]) -> Self {
-        let mut hasher = DefaultHasher::new();
-        restrictions.hash(&mut hasher);
-        Self::Declared(hasher.finish())
-    }
-}
-
-/// Repository filters declared outside `manifest` that govern it (#2405): those of the nearest
-/// settings file and of the build script next to it.
-fn governing_restrictions(
-    manifest: &Path,
-    cache: &properties::GradlePropertiesCache,
-) -> Vec<RepositoryContentRestriction> {
-    let Some(start) = manifest.parent() else {
-        return Vec::new();
-    };
-    let Some(root) =
-        deps_core::fs_probe::config_ancestors(start).find(|dir| has_settings_file(dir))
-    else {
-        return Vec::new();
-    };
-
-    let settings = GradleSettingsFile::ALL.map(|file| root.join(file.file_name()));
-    // ASSUMPTION: every filter of the root build script is applied to the whole build, not only
-    // the `allprojects`/`subprojects` ones: over-claiming never leaks a private coordinate.
-    let root_builds = BUILD_SCRIPT_NAMES.map(|name| root.join(name));
-
-    let mut restrictions = Vec::new();
-    for path in settings.into_iter().chain(root_builds) {
-        if path == manifest || !deps_core::fs_probe::is_file(&path) {
-            continue;
-        }
-        let dsl = Dsl::of_script(&path);
-        let skipped = skipped_blocks(&path);
-        match cache.repository_restrictions(&path, |content| {
-            repository_restrictions(content, dsl, skipped)
-        }) {
-            Some(parsed) => {
-                cache.record_seen(&path, SeenFilters::of(&parsed));
-                restrictions.extend(parsed.iter().cloned());
-            }
-            None => {
-                // Seen as unreadable, so that a later fix counts as a change.
-                cache.replace_seen(&path, SeenFilters::Unreadable);
-                if cache.first_unreadable(&path) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "repository declarations cannot be read; no dependency is looked up publicly"
-                    );
-                }
-                restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved));
-            }
-        }
-    }
-    restrictions
 }
 
 deps_core::impl_parse_result!(
@@ -798,18 +721,40 @@ pub(crate) fn parse_repository_content_restrictions(
     content: &str,
     dsl: Dsl,
 ) -> Vec<RepositoryContentRestriction> {
-    repository_restrictions(content, dsl, &[BlockKeyword::Buildscript])
+    let restrictions = scan_repositories(content, dsl, &[BlockKeyword::Buildscript]).restrictions;
+    warn_unevaluated(&restrictions);
+    restrictions
+}
+
+/// What [`scan_repositories`] read from one file.
+struct RepositoryScan {
+    restrictions: Vec<RepositoryContentRestriction>,
+    /// A content-filter call sits outside every `repositories` declaration recognized.
+    unbound_filter: bool,
+}
+
+/// Offsets of the content-filter method names in `structure`.
+fn filter_names(structure: &str) -> impl Iterator<Item = usize> + '_ {
+    INCLUDE_METHODS
+        .iter()
+        .map(|&(name, _)| name)
+        .chain([EXCLUSIVE_CONTENT])
+        .flat_map(move |name| {
+            structure.match_indices(name).filter_map(move |(at, _)| {
+                let ends_inside = structure
+                    .as_bytes()
+                    .get(at + name.len())
+                    .is_some_and(|&b| is_name_byte(b));
+                (!ends_inside && !starts_inside_word(structure, at)).then_some(at)
+            })
+        })
 }
 
 /// [`parse_repository_content_restrictions`], ignoring declarations inside any `skipped` block.
 // Every slice bound here comes from `str::find` of an ASCII literal ("repositories", "{") or
 // from `find_matching_brace`'s brace byte position — always a char boundary.
 #[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
-fn repository_restrictions(
-    content: &str,
-    dsl: Dsl,
-    skipped: &[BlockKeyword],
-) -> Vec<RepositoryContentRestriction> {
+fn scan_repositories(content: &str, dsl: Dsl, skipped: &[BlockKeyword]) -> RepositoryScan {
     let mut scan = FilterScan::default();
     let masked = MaskedSource::new(content, dsl).for_repository_filters(content);
     if masked.templates_skipped() {
@@ -822,6 +767,8 @@ fn repository_restrictions(
         .map(|&keyword| find_block_spans(content, keyword))
         .collect();
     let mut search_from = 0usize;
+    // Where a filter call is accounted for: recognized bodies and the skipped blocks.
+    let mut accounted: Vec<(usize, usize)> = skipped_spans.iter().flatten().copied().collect();
 
     while let Some(rel) = content[search_from..].find("repositories") {
         let kw_start = search_from + rel;
@@ -858,12 +805,25 @@ fn repository_restrictions(
             continue;
         };
 
+        accounted.push((body.start, body.end));
         extract_repository_entries(source.slice(body), MAX_REPOSITORY_NESTING, &mut scan);
         search_from = next;
     }
 
-    scan.warn_once();
-    scan.restrictions
+    accounted.sort_unstable();
+    // Spans may nest; merged, they are disjoint as `enclosing_span` needs.
+    accounted.dedup_by(|next, kept| {
+        let overlaps = next.0 <= kept.1;
+        if overlaps {
+            kept.1 = kept.1.max(next.1);
+        }
+        overlaps
+    });
+    let unbound_filter = filter_names(content).any(|at| enclosing_span(&accounted, at).is_none());
+    RepositoryScan {
+        restrictions: scan.restrictions,
+        unbound_filter,
+    }
 }
 
 /// Offset just past the statement starting at `from`: a line break or `;` outside brackets ends
@@ -897,6 +857,39 @@ fn statement_end(structure: &str, from: usize) -> usize {
     at
 }
 
+/// Warns once per file, not per occurrence, so a crafted file cannot flood the log.
+fn warn_unevaluated(restrictions: &[RepositoryContentRestriction]) {
+    if restrictions
+        .iter()
+        .any(|restriction| matches!(restriction.filter, ContentFilter::Unreadable))
+    {
+        tracing::warn!(
+            "a repository content filter cannot be read; the repository is assumed to serve every dependency"
+        );
+    }
+    let unevaluable = restrictions.iter().find(|restriction| {
+        matches!(
+            &restriction.filter,
+            ContentFilter::GroupRegex(GroupRegex::Unevaluable)
+                | ContentFilter::ModuleRegex {
+                    group: GroupRegex::Unevaluable,
+                    ..
+                }
+                | ContentFilter::ModuleRegex {
+                    module: GroupRegex::Unevaluable,
+                    ..
+                }
+        )
+    });
+    if let Some(restriction) = unevaluable {
+        let host = restriction.repository.log_host();
+        tracing::warn!(
+            repository_host = host.as_deref().unwrap_or("unknown"),
+            "a repository filter pattern cannot be evaluated; the repository is assumed to serve every dependency"
+        );
+    }
+}
+
 /// The restrictions found so far in one file, and what is left of its regex budget.
 #[derive(Default)]
 struct FilterScan {
@@ -925,40 +918,6 @@ impl FilterScan {
         }
         self.regexes_compiled += 1;
         GroupRegex::new(source)
-    }
-
-    // Warned once per file, not per occurrence, so a crafted file cannot flood the log.
-    fn warn_once(&self) {
-        if self
-            .restrictions
-            .iter()
-            .any(|restriction| matches!(restriction.filter, ContentFilter::Unreadable))
-        {
-            tracing::warn!(
-                "a repository content filter cannot be read; the repository is assumed to serve every dependency"
-            );
-        }
-        let unevaluable = self.restrictions.iter().find(|restriction| {
-            matches!(
-                &restriction.filter,
-                ContentFilter::GroupRegex(GroupRegex::Unevaluable)
-                    | ContentFilter::ModuleRegex {
-                        group: GroupRegex::Unevaluable,
-                        ..
-                    }
-                    | ContentFilter::ModuleRegex {
-                        module: GroupRegex::Unevaluable,
-                        ..
-                    }
-            )
-        });
-        if let Some(restriction) = unevaluable {
-            let host = restriction.repository.log_host();
-            tracing::warn!(
-                repository_host = host.as_deref().unwrap_or("unknown"),
-                "a repository filter pattern cannot be evaluated; the repository is assumed to serve every dependency"
-            );
-        }
     }
 }
 
@@ -1062,7 +1021,7 @@ fn extract_repository_entries(body: Masked<'_>, nesting_left: u8, scan: &mut Fil
         let entry = body.slice(open..close + 1);
         let head = body.structure.get(..open).unwrap_or_default().trim_end();
 
-        if head.ends_with("exclusiveContent") {
+        if head.ends_with(EXCLUSIVE_CONTENT) {
             push_exclusive_content(entry, scan);
             continue;
         }
@@ -1099,8 +1058,7 @@ fn extract_repository_entries(body: Masked<'_>, nesting_left: u8, scan: &mut Fil
         let inner = body.slice(open + 1..close);
         if let Some(remaining) = nesting_left.checked_sub(1) {
             extract_repository_entries(inner, remaining, scan);
-        } else if inner.structure.contains("include")
-            || inner.structure.contains("exclusiveContent")
+        } else if inner.structure.contains("include") || inner.structure.contains(EXCLUSIVE_CONTENT)
         {
             scan.push(unreadable_restriction(&ClaimingRepository::Unresolved));
         }
@@ -1254,18 +1212,25 @@ enum IncludeMethod {
     VersionByRegex,
 }
 
+/// Every content-filter method name.
+const INCLUDE_METHODS: [(&str, IncludeMethod); 7] = [
+    ("includeGroup", IncludeMethod::Group),
+    ("includeGroupAndSubgroups", IncludeMethod::GroupAndSubgroups),
+    ("includeGroupByRegex", IncludeMethod::GroupByRegex),
+    ("includeModule", IncludeMethod::Module),
+    ("includeModuleByRegex", IncludeMethod::ModuleByRegex),
+    ("includeVersion", IncludeMethod::Version),
+    ("includeVersionByRegex", IncludeMethod::VersionByRegex),
+];
+
+/// The wrapper binding a filter to one repository.
+const EXCLUSIVE_CONTENT: &str = "exclusiveContent";
+
 impl IncludeMethod {
     fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "includeGroup" => Self::Group,
-            "includeGroupAndSubgroups" => Self::GroupAndSubgroups,
-            "includeGroupByRegex" => Self::GroupByRegex,
-            "includeModule" => Self::Module,
-            "includeModuleByRegex" => Self::ModuleByRegex,
-            "includeVersion" => Self::Version,
-            "includeVersionByRegex" => Self::VersionByRegex,
-            _ => return None,
-        })
+        INCLUDE_METHODS
+            .iter()
+            .find_map(|&(known, method)| (known == name).then_some(method))
     }
 
     /// The filter this call declares; `None` when the argument count does not fit.
@@ -3185,7 +3150,9 @@ repositories {
         std::fs::write(&app, filtered).unwrap();
         parse_gradle_with_cache("", &Url::from_file_path(&app).unwrap(), &cache).unwrap();
 
-        assert!(!governing_filters_changed(&app, &cache), "governs nothing");
+        // A build script below a settings root may govern subprojects (#2421).
+        assert!(governing_filters_changed(&app, &cache));
+        assert!(!governing_filters_changed(&app, &cache));
         assert!(!governing_filters_changed(&root, &cache));
         assert!(!governing_filters_changed(&settings, &cache));
 

@@ -83,7 +83,7 @@ the registry cannot be verified as a mirror of npmjs. The skip is reported, not 
 prints one stderr note with the count, and hover shows "Vulnerability data not checked". An invalid
 top-level `registry=` entry is counted in the note too, but hover shows no footer for it because its
 registry cannot be resolved. Dependencies routed by an `@scope:registry=` entry are treated as private
-and are skipped silently. An explicit `registry=https://registry.npmjs.org/` is the public
+and are not sent to OSV: hover says so and `--fail-on unchecked` fails on them. An explicit `registry=https://registry.npmjs.org/` is the public
 registry itself: it is scanned like a dependency with no `.npmrc` at all and produces no note.
 
 **Proxies.** A registry your user `~/.npmrc` declares (and a project `.npmrc` URL equal to one)
@@ -114,7 +114,7 @@ it lives.
   string being searched is a prefix the user typed into the name field, not a
   resolved private dependency name, so this is safe but not registry-aware.
 - A dependency resolved to a private registry drops out of OSV vulnerability
-  scanning and loses its npmjs.com hover link (an advisory or link keyed to the
+  scanning (reported as unchecked) and loses its npmjs.com hover link (an advisory or link keyed to the
   public package name does not apply to a same-named private package) and its
   relative-age ("published N days ago") hover suffix.
 - `.yarnrc`/`.yarnrc.yml` (Yarn Berry's own config format) are not read for registry routing,

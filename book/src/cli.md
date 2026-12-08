@@ -168,17 +168,17 @@ unaffected:
 N ref probes skipped (rate budget/inconclusive); set GITHUB_TOKEN/GITLAB_TOKEN in CI
 ```
 
-In CI, set the token so a mistyped ref cannot slip through unchecked. `--offline` skips every
+In CI, set a [short-lived token](#github-token-in-ci) so a mistyped ref cannot slip through unchecked. `--offline` skips every
 check, and the same checks also decide whether a commit-pinned action ahead of its latest release is
 up to date (see [GitHub Actions](ecosystems/github-actions.md#commits-ahead-of-the-latest-release-issue-1725)).
 
 **Vulnerability data not checked.** A dependency whose registry cannot be verified as a public
 mirror is never sent to OSV: an npm dependency routed by the top-level `registry=` entry in `.npmrc`
 (valid or not; an explicit `registry=https://registry.npmjs.org/` is the public registry and is scanned),
-a Deno `deno.json` `npm:` import routed by that same top-level `registry=` to a non-public registry (an `@scope:registry=` entry stays private and silent),
+a Deno `deno.json` `npm:` import routed by that same top-level `registry=` to a non-public registry (an `@scope:registry=` entry is a [private registry](#private-registry-dependencies)),
 a PyPI dependency routed through any declared index (a primary `--index-url` or uv `default = true` index that replaces public PyPI, an extra or supplemental index, or a named source; an invalid or
 blocked `default = true` index counts, with or without extra indexes; it fails closed to an unverifiable custom registry), a NuGet
-dependency on a plain feed chain (a `<clear/>`-replaced chain with no public feed, or an additive chain that still reaches `nuget.org`; a `<packageSourceMapping>` group stays silent), a Bundler gem served by a top-level or per-gem `source` mirror (a `source ... do` block, `git:` and `path:` stay silent), a Composer dependency when `{"packagist.org": false}` leaves a `composer`-type repository (`vcs`, `path`, `artifact` and `package` repositories stay silent), a Go module whose every `GOPROXY` hop was rejected (including one that also
+dependency on a plain feed chain (a `<clear/>`-replaced chain with no public feed, or an additive chain that still reaches `nuget.org`; a `<packageSourceMapping>` group is a private registry), a Bundler gem served by a top-level or per-gem `source` mirror (a `source ... do` block is a private registry; `git:` and `path:` stay silent), a Composer dependency when `{"packagist.org": false}` leaves a `composer`-type repository (with only `vcs`, `path`, `artifact` and `package` repositories left, see below), a Go module whose every `GOPROXY` hop was rejected (including one that also
 matches `GONOSUMDB`), or a Go module matched only by a `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` pattern of a `go.env` found through `PATH`
 (not `GOROOT`): that file is not operator-trusted, so the module counts as reaching a registry not verified as a public mirror. Such a dependency produces no finding, so `--fail-on vulnerable` cannot see it.
 When the run skipped any, `deps-cli` prints exactly one line on stderr and the exit code is
@@ -188,12 +188,30 @@ unaffected:
 deps-cli: note: vulnerability data not checked for N dependencies (registry not verified as a public mirror)
 ```
 
-Scoped npm registries (`@scope:registry=`), modules excluded by `GOPRIVATE`, `GONOSUMDB` or
-`GOSUMDB=off` while a usable `GOPROXY` route exists, and VCS or path dependencies are private by
-declaration and stay silent. In the editor, hover shows a "Vulnerability data not checked" footer
-only for dependencies whose registry it can resolve (an npm dependency routed by a valid top-level
-`registry=`); an invalid npm entry and a Go module with every hop rejected get no footer, only the
-CLI note.
+<a id="private-registry-dependencies"></a>**Private registries.** A dependency bound to a private
+registry is not sent to OSV either, and has its own note:
+
+```text
+deps-cli: note: vulnerability data not checked for N dependencies (bound to a private registry)
+```
+
+This covers, for example, a Cargo alternate registry, an npm or Deno `@scope:registry=` entry, a
+Bundler `source ... do` block, a NuGet `<packageSourceMapping>` group, a Gradle repository with a
+literal URL, a Go private module (`GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` or `GOSUMDB=off`), and a
+Composer package that can only come from your own repositories because Packagist is disabled. VCS
+and path dependencies stay silent, and so do GitLab CI/CD and pre-commit, which have no OSV data for
+any source.
+
+In the editor, hover shows a "Vulnerability data not checked" footer for private-registry
+dependencies and for an npm dependency routed by a valid top-level `registry=`. An invalid npm entry
+and a Go module with every hop rejected get no footer, only the CLI note.
+
+### GitHub token in CI
+
+Use a short-lived `GITHUB_TOKEN`: the token GitHub Actions issues to each job, or a fine-grained
+personal access token with an expiry date. `api.github.com` does not yet negotiate post-quantum TLS,
+so traffic recorded today could be decrypted later. A token that has expired by then is of no use to
+whoever recorded it.
 
 ### Exempting advisories
 
@@ -221,7 +239,7 @@ deps-cli check --advisory-exemptions ~/.config/deps-lsp/advisory-exemptions.toml
 
 `--fail-on vulnerable` only sees dependencies that OSV actually scanned. `--fail-on unchecked`
 closes that blind spot: the run exits `1` when vulnerability data was not checked for at least one
-dependency. Dependencies that are private by declaration are not counted (see below).
+dependency, including every dependency bound to a private registry.
 
 ```bash
 # Default categories (vulnerable,yanked,unsatisfiable,quarantined) plus the coverage gate
@@ -235,7 +253,8 @@ The gate is additive: `--fail-on unchecked` alone keeps `vulnerable,yanked,unsat
 `--fail-on outdated,unchecked` fails on `outdated` plus the gate. A dependency counts as unchecked
 when:
 
-- its registry cannot be verified as a public mirror (the case in the note above);
+- its registry cannot be verified as a public mirror, or is a
+  [private registry](#private-registry-dependencies);
 - its Gradle repository cannot be determined, or it is bound to the local Maven cache (see
   [Maven & Gradle](ecosystems/maven-gradle.md#non-registry-dependency-sources-maven));
 - its OSV query failed or timed out (see below), which also fails `--fail-on vulnerable`;
@@ -250,8 +269,9 @@ when:
   [Skipped Invalid Declarations](cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)).
   The stderr note reads `vulnerability data not checked for 1 declaration that could not be read`.
 
-These are not gaps: Gradle dependencies bound to a private repository with a literal URL, `peerDependencies` entries (never written to a lock file), dependencies that
-are unlocked by design, VCS and path dependencies, and a project with no lock file at all. The
+These are not gaps: `peerDependencies` entries (never written to a lock file), dependencies that
+are unlocked by design, VCS and path dependencies, a project with no lock file at all, and GitLab CI/CD or pre-commit
+entries from private hosts. The
 gate also fails when vulnerability scanning is switched off with
 `diagnostics.vulnerabilities_enabled = false`, because then nothing was checked; `deps-cli` prints a
 stderr note naming the setting. When dependencies are unchecked, the stderr note lists each gap

@@ -230,10 +230,13 @@ Some ecosystems (Swift, GitHub Actions) resolve versions via the GitHub API, whi
 requests/hour**:
 
 ```bash
-export GITHUB_TOKEN=$(gh auth token)   # or a PAT from https://github.com/settings/tokens — no scopes required
+export GITHUB_TOKEN=$(gh auth token)   # or an expiring fine-grained PAT, no extra permissions required
 ```
 
 The token also raises the allowance for GitHub Actions branch checks and commit-lineage checks (`unknown-ref` for refs like `@v40`, SHA pins ahead of the latest release); set it in CI for `deps-cli check --fail-on unknown-ref`.
+
+Prefer a short-lived token (the GitHub Actions job token, or a fine-grained personal access token
+with an expiry date): `api.github.com` does not yet negotiate post-quantum TLS.
 
 ### GitLab API token
 

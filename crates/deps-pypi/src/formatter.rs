@@ -326,7 +326,8 @@ impl DependencyFormatter for PypiFormatter {
 
     /// A dependency routed through any configured index (a replacing `index-url`, uv `default`,
     /// an extra or supplemental index, a named source) is an unverified mirror whose skipped
-    /// OSV scan is reported (#1947, #2372); a dependency with no index route stays silent.
+    /// OSV scan is reported (#1947, #2372); a dependency with no index route is
+    /// private, reported only when its source is a registry (#2423).
     fn non_public_route(&self, dep: &PypiDependency) -> NonPublicRoute {
         match dep.index_route() {
             Some(

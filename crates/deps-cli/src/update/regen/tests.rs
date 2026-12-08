@@ -2879,14 +2879,20 @@ mod interrupted {
             uri: &uri,
             original: crate::update::regen::OriginalManifest::new(&original_text),
         };
-        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
-        let interrupt = async move {
-            fired.await.expect("sender alive");
+        // Interrupt only once the whole tree is up, however slowly a loaded machine starts it.
+        let interrupt = async {
+            let written = |path: &Path| {
+                std::fs::read_to_string(path).is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+            };
+            let tree_started = async {
+                while !(written(&leader) && written(&grandchild)) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), tree_started)
+                .await
+                .expect("the shim never wrote its pid files");
         };
-        let signaller = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            fire.send(()).expect("receiver alive");
-        });
 
         let outcome = regenerate_until(
             &plan,
@@ -2898,7 +2904,6 @@ mod interrupted {
         )
         .await
         .lockfile;
-        signaller.await.expect("signaller");
 
         assert_matches!(
             outcome,

@@ -299,8 +299,9 @@ impl DependencyFormatter for BundlerFormatter {
     type Dep = BundlerDependency;
 
     /// A gem routed through a non-rubygems.org top-level or per-gem `source` is an unverified
-    /// mirror of rubygems.org, so the skipped OSV scan is reported (#2377). Git, path and
-    /// `source ... do` block gems stay silent.
+    /// mirror of rubygems.org, so the skipped OSV scan is reported (#2377).
+    /// `source ... do` block gems are reported as a private registry (#2423); git and path gems
+    /// stay silent.
     fn non_public_route(&self, dep: &BundlerDependency) -> NonPublicRoute {
         let is_mirror = matches!(dep.source, DependencySource::CustomRegistry { .. })
             && dep.source_scope == SourceScope::File;

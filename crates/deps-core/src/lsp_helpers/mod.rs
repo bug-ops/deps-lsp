@@ -119,8 +119,8 @@ pub use git_pin::{
 pub use git_probe::{
     AheadProof, BranchEvidence, BranchEvidenceStore, COMPARE_BODY_LIMIT, CommitEvidence,
     CommitEvidenceStore, CommitLineage, CompareStatus, CompareSummary, DefaultBranchMembership,
-    EVIDENCE_STORE_CAPACITY, EvidenceStore, HoverProvenance, PercentEncoded, ProbeEffect,
-    ProbePhase, ProbeRef, ProbeReport,
+    EVIDENCE_STORE_CAPACITY, EvidenceStore, HoverProvenance, MAX_COMPLETION_VERSIONS,
+    PercentEncoded, ProbeEffect, ProbePhase, ProbeRef, ProbeReport, ProbeTarget, ProbeTargets,
 };
 pub use git_ref::{
     CommitRewrite, CommitSha, CoreSchemaType, MAX_FALLBACK_SCAN_BYTES, MarkedScalar,

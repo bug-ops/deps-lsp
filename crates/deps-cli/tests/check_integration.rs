@@ -1894,24 +1894,36 @@ mod unverified_registry_note {
     }
 
     #[tokio::test]
-    async fn unmatched_scoped_names_count_too_but_a_scope_entry_stays_silent() {
+    async fn unmatched_scoped_names_and_scope_entries_are_both_counted() {
         let coverage = coverage_for(
             "registry=http://HOST/\n@myorg:registry=http://HOST/\n",
             r#"{"dependencies":{"lodash":"4.17.15","@types/node":"20.0.0","@myorg/lib":"1.0.0"}}"#,
         )
         .await;
-        assert_eq!(coverage, OsvCoverage::new(2, 0));
+        assert_eq!(coverage.unchecked(), 3);
+        let note = coverage.note().expect("note");
+        assert!(
+            note.contains("2 dependencies (registry not verified"),
+            "{note}"
+        );
+        assert!(
+            note.contains("1 dependency (bound to a private registry)"),
+            "{note}"
+        );
     }
 
     #[tokio::test]
-    async fn scope_only_registry_reports_nothing() {
+    async fn scope_only_registry_reports_a_private_registry() {
         let coverage = coverage_for(
             "@myorg:registry=http://HOST/\n",
             r#"{"dependencies":{"@myorg/lib":"1.0.0"}}"#,
         )
         .await;
-        assert_eq!(coverage, OsvCoverage::default());
-        assert!(coverage.note().is_none());
+        assert_eq!(coverage.unchecked(), 1);
+        assert_eq!(
+            coverage.note().as_deref(),
+            Some("vulnerability data not checked for 1 dependency (bound to a private registry)")
+        );
     }
 }
 
@@ -1972,12 +1984,12 @@ mod go_env_subprocess {
     }
 
     #[test]
-    fn private_module_prints_no_unchecked_note() {
+    fn private_module_prints_a_private_registry_note() {
         let output = run_check(&[("GOPROXY", "direct"), ("GOPRIVATE", "github.com/gin-gonic")]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !stderr.contains("vulnerability data not checked"),
-            "a GOPRIVATE module is private by declaration — stderr: {stderr}"
+            stderr.contains("(bound to a private registry)"),
+            "a GOPRIVATE module is never scanned (#2423) — stderr: {stderr}"
         );
     }
 }
@@ -2035,14 +2047,14 @@ mod fail_on_unchecked_subprocess {
     }
 
     #[test]
-    fn unchecked_gate_passes_when_the_only_dependency_is_private_by_declaration() {
+    fn unchecked_gate_fails_when_the_only_dependency_is_private_by_declaration() {
         let output = run(
             &["--fail-on", "unchecked"],
             &[("GOPROXY", "direct"), ("GOPRIVATE", "github.com/gin-gonic")],
         );
         assert_eq!(
             output.status.code(),
-            Some(0),
+            Some(1),
             "stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );

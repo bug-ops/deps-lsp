@@ -246,6 +246,27 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
         ))
     }
 
+    /// Checks the exact versions an update is about to write, which [`Self::probes`] cannot
+    /// know: it runs before a plan exists.
+    ///
+    /// `targets` come from a plan over the same document; one that matches no dependency is
+    /// ignored. An implementor sends at most one request per distinct question without a fresh
+    /// answer, draws each from its rate budget, stores only authoritative answers and reports
+    /// [`ProbeEffect::Republish`](crate::lsp_helpers::ProbeEffect::Republish) only when the
+    /// answers can change a plan, so the caller plans once more.
+    ///
+    /// The default sends nothing.
+    fn target_probes<'a>(
+        &'a self,
+        parsed: ParsedView<'a, Self::Parsed>,
+        targets: &'a crate::lsp_helpers::ProbeTargets,
+    ) -> BoxFuture<'a, crate::lsp_helpers::ProbeReport> {
+        let _ = (parsed, targets);
+        Box::pin(std::future::ready(
+            crate::lsp_helpers::ProbeReport::default(),
+        ))
+    }
+
     /// Generate inlay hints for the document.
     ///
     /// Default implementation delegates to `lsp_helpers::generate_inlay_hints`

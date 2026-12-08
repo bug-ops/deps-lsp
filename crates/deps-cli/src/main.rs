@@ -24,6 +24,7 @@ use deps_cli::update::regen::{LockfileMode, LockfileOutcome};
 use deps_cli::{format, walk};
 use deps_core::cache::{CacheMode, PersistenceTarget};
 use deps_core::ecosystem::ClaimBound;
+use deps_core::lsp_helpers::{NormalizeName, ProbeEffect, ProbeTarget, ProbeTargets};
 use deps_core::net_policy::{EnvSource, ProcessEnv, RegistryEnvironment};
 use deps_core::osv::{OSV_BASE_URL_ENV, OsvClient, OsvEndpoint};
 use deps_core::policy_config::{PolicyConfig, WorkspaceRegistriesEffect};
@@ -990,6 +991,138 @@ fn read_update_manifest(manifest: &walk::DiscoveredManifest) -> Result<String, S
     }
 }
 
+/// What one planning pass of `update` reads.
+#[derive(Clone, Copy)]
+struct PlanInputs<'a> {
+    args: &'a UpdateArgs,
+    ecosystem: &'a Arc<dyn deps_core::Ecosystem>,
+    analysis: &'a deps_cli::analyze::ManifestAnalysis,
+    content: &'a str,
+    ctx: &'a CheckContext,
+    ignore_rules: &'a IgnoreRules,
+    group: Option<&'a UpdateGroup>,
+}
+
+/// Plans, then dedups and demotes, leaving `Applied` exactly what would be written.
+async fn plan_once(inputs: PlanInputs<'_>) -> update::UpdatePlan {
+    let PlanInputs {
+        args,
+        ecosystem,
+        analysis,
+        content,
+        ctx,
+        ignore_rules,
+        group,
+    } = inputs;
+    let mut plan = if args.security_only {
+        update::security::plan_security_updates(
+            analysis,
+            ecosystem.as_ref(),
+            &ctx.osv,
+            &args.package,
+            ignore_rules,
+            ctx.policy.freshness.to_freshness(),
+            ctx.policy.cache.fetch_timeout,
+        )
+        .await
+    } else {
+        // Spec 076 FR-024/T004: production `ManifestReparse`, driving the fallback-edit guard's
+        // re-parse through the same resolved ecosystem/URI this analysis already used.
+        let reparse = deps_core::edit::EcosystemReparse {
+            ecosystem,
+            uri: &analysis.uri,
+        };
+        update::plan_updates(
+            analysis,
+            content,
+            &reparse,
+            &args.package,
+            ignore_rules,
+            ctx.policy.freshness.to_freshness(),
+            // Fix-cycle item 9/security L3: reuses the SAME `now` `analyze_manifest`'s own
+            // fallback-OSV-round gate evaluated against — never a second, independent
+            // `PublishTime::now()` call that backward clock skew could desync from it.
+            analysis.now,
+        )
+    };
+    // M2: must run before the plan is reported/rendered — `plan_security_updates` does not
+    // dedup its own `Applied` items, so this demotes any edit that would be dropped by
+    // `apply_plan`'s own dedup pass to `Skipped(OverlapsAnotherEdit)` first, so a reported
+    // `applied` outcome always matches what actually gets written.
+    update::dedup_applied_items(&mut plan.items);
+    // Spec 104 FR-017: demote after dedup and before anything is written or branched on.
+    if let Some(group) = group {
+        update::group::demote_outside_group(&mut plan.items, group, ecosystem.formatter());
+    }
+    if let Some(only) = args.only {
+        update::scope::demote_outside_scope(&mut plan.items, only.scope());
+    }
+    plan
+}
+
+/// The versions the `Applied` items of `items` would write.
+fn write_targets(
+    items: &[update::PlannedUpdateItem],
+    manifest: &dyn deps_core::ParsedManifest,
+) -> ProbeTargets {
+    let formatter = manifest.formatter();
+    let dependencies = manifest.dependencies();
+    let mut targets = ProbeTargets::default();
+    for item in items {
+        let update::Outcome::Applied { edit, target } = &item.outcome else {
+            continue;
+        };
+        let Some(dep) = dependencies.iter().find(|dep| {
+            dep.version_range()
+                .is_some_and(|range| range.start == edit.range.start)
+        }) else {
+            continue;
+        };
+        targets.insert(ProbeTarget {
+            package: formatter.normalize_package_name(dep.name()),
+            name_range: dep.name_range(),
+            version: target.clone(),
+        });
+    }
+    targets
+}
+
+/// [`plan_once`], planned a second time when probing the exact write targets proved one of them
+/// unusable (#2422). The second pass probes nothing.
+async fn plan_with_target_probes(
+    inputs: PlanInputs<'_>,
+    display_path: &Path,
+) -> update::UpdatePlan {
+    let plan = plan_once(inputs).await;
+    let manifest = inputs.analysis.parse_result.as_ref();
+    let targets = write_targets(&plan.items, manifest);
+    if targets.is_empty() {
+        return plan;
+    }
+    let report =
+        deps_engine::probe::run_target_probes(manifest, &targets, inputs.ctx.policy.network.mode())
+            .await;
+    if report.unanswered() > 0 {
+        let names: std::collections::BTreeSet<String> = plan
+            .items
+            .iter()
+            .filter(|item| matches!(item.outcome, update::Outcome::Applied { .. }))
+            .map(|item| item.name.escape_default().to_string())
+            .collect();
+        eprintln!(
+            "deps-cli: warning: {} called-path check(s) in {} went unanswered (rate budget or API \
+             error), so a target may be written unchecked among: {}; set GITHUB_TOKEN",
+            report.unanswered(),
+            display_path.display(),
+            Vec::from_iter(names).join(", ")
+        );
+    }
+    match report.effect {
+        ProbeEffect::Republish => plan_once(inputs).await,
+        ProbeEffect::Unchanged | ProbeEffect::Reparse => plan,
+    }
+}
+
 /// Walks (single-path routing, FR-002), analyzes, plans, and applies one `update` run.
 ///
 /// `ignore_config` is `Some(rules)` only when an explicit `--config` supplied `[update].ignore`
@@ -1140,50 +1273,17 @@ async fn plan_and_apply_update<'a>(
         ));
     }
 
-    let mut plan = if args.security_only {
-        update::security::plan_security_updates(
-            &analysis,
-            manifest.ecosystem.as_ref(),
-            &ctx.osv,
-            &args.package,
-            &ignore_rules,
-            ctx.policy.freshness.to_freshness(),
-            ctx.policy.cache.fetch_timeout,
-        )
-        .await
-    } else {
-        // Spec 076 FR-024/T004: production `ManifestReparse`, driving the fallback-edit guard's
-        // re-parse through the same resolved ecosystem/URI this analysis already used.
-        let reparse = deps_core::edit::EcosystemReparse {
-            ecosystem: &manifest.ecosystem,
-            uri: &analysis.uri,
-        };
-        update::plan_updates(
-            &analysis,
-            &content,
-            &reparse,
-            &args.package,
-            &ignore_rules,
-            ctx.policy.freshness.to_freshness(),
-            // Fix-cycle item 9/security L3: reuses the SAME `now` `analyze_manifest`'s own
-            // fallback-OSV-round gate evaluated against — never a second, independent
-            // `PublishTime::now()` call that backward clock skew could desync from it.
-            analysis.now,
-        )
-    };
-    // M2: must run before the plan is reported/rendered — `plan_security_updates` does not
-    // dedup its own `Applied` items, so this demotes any edit that would be dropped by
-    // `apply_plan`'s own dedup pass to `Skipped(OverlapsAnotherEdit)` first, so a reported
-    // `applied` outcome always matches what actually gets written.
-    update::dedup_applied_items(&mut plan.items);
-    // Spec 104 FR-017: demote after dedup and before anything is written or branched on.
     let group = group_rule.map(|(name, rule)| UpdateGroup::new(name, rule, formatter));
-    if let Some(group) = &group {
-        update::group::demote_outside_group(&mut plan.items, group, formatter);
-    }
-    if let Some(only) = args.only {
-        update::scope::demote_outside_scope(&mut plan.items, only.scope());
-    }
+    let inputs = PlanInputs {
+        args,
+        ecosystem: &manifest.ecosystem,
+        analysis: &analysis,
+        content: &content,
+        ctx: &ctx,
+        ignore_rules: &ignore_rules,
+        group: group.as_ref(),
+    };
+    let plan = plan_with_target_probes(inputs, &manifest.display_path).await;
     let publish = decide_publish(
         repo,
         ecosystem_id,
@@ -1434,6 +1534,229 @@ mod sanitizing_field_format_tests {
             log.lines().count(),
             1,
             "a crafted span field must not forge an extra log line: {log:?}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "github-actions"))]
+mod target_probe_replan_tests {
+    use super::*;
+    use deps_core::edit::UnplannableReason;
+
+    const ADVISORY: &str = "GHSA-2222-2222-2222";
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+
+    /// The security plan of a workflow calling `old.yml` at `uses_ref`, where the latest
+    /// release has the file and the fix target `v2.0.0` does not (#2422).
+    #[expect(clippy::unwrap_used, reason = "test fixture")]
+    async fn plan_for(uses_ref: &str) -> update::UpdatePlan {
+        let mut github = mockito::Server::new_async().await;
+        let tags: Vec<String> = [("v1.0.0", 'a'), ("v2.0.0", 'b'), ("v3.0.0", 'c')]
+            .iter()
+            .map(|(name, c)| {
+                // The commit URL confirms the repository's canonical name for the OSV check.
+                format!(
+                    r#"{{"name":"{name}","commit":{{"sha":"{0}","url":"https://api.github.com/repos/actions/checkout/commits/{0}"}}}}"#,
+                    sha(*c)
+                )
+            })
+            .collect();
+        let _tags = github
+            .mock("GET", "/repos/actions/checkout/tags")
+            .match_query(mockito::Matcher::Any)
+            .with_body(format!("[{}]", tags.join(",")))
+            .create_async()
+            .await;
+        let mut contents = Vec::new();
+        for (git_ref, status) in [("v3.0.0", 200), ("v2.0.0", 404)] {
+            contents.push(
+                github
+                    .mock(
+                        "GET",
+                        "/repos/actions/checkout/contents/.github/workflows/old.yml",
+                    )
+                    .match_query(mockito::Matcher::UrlEncoded("ref".into(), git_ref.into()))
+                    .with_status(status)
+                    .with_body("{}")
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let mut osv = mockito::Server::new_async().await;
+        let _batch = osv
+            .mock("POST", "/v1/querybatch")
+            .with_body(format!(
+                r#"{{"results":[{{"vulns":[{{"id":"{ADVISORY}","modified":"2023-01-01T00:00:00Z"}}]}}]}}"#
+            ))
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let _record = osv
+            .mock("GET", format!("/v1/vulns/{ADVISORY}").as_str())
+            .with_body(format!(
+                r#"{{"id":"{ADVISORY}","modified":"2023-01-01T00:00:00Z","summary":"s",
+                "affected":[{{"package":{{"name":"actions/checkout","ecosystem":"GitHub Actions"}},
+                "ranges":[{{"type":"SEMVER","events":[{{"introduced":"1.0.0"}},{{"fixed":"2.0.0"}}]}}]}}]}}"#
+            ))
+            .create_async()
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let path = workflows.join("ci.yml");
+        let content = format!(
+            "jobs:\n  b:\n    uses: actions/checkout/.github/workflows/old.yml@{uses_ref}\n"
+        );
+        std::fs::write(&path, &content).unwrap();
+
+        let cache = Arc::new(HttpCache::new());
+        let ctx = CheckContext {
+            cache: Arc::clone(&cache),
+            osv: Arc::new(OsvClient::for_test(Arc::clone(&cache), osv.url())),
+            deps_dev: Arc::new(deps_core::DepsDevClient::new(Arc::clone(&cache))),
+            lockfile_cache: Arc::new(deps_core::lockfile::LockFileCache::new()),
+            policy: PolicyConfig::default(),
+            advisory_exemptions: Arc::new(
+                deps_core::lsp_helpers::exemption::OperatorExemptions::none(),
+            ),
+        };
+        let ecosystem: Arc<dyn deps_core::Ecosystem> = Arc::new(
+            deps_github_actions::GithubActionsEcosystem::for_test(cache, github.url()),
+        );
+        let analysis = analyze_manifest(
+            &ecosystem,
+            &path,
+            &content,
+            &ctx,
+            deps_cli::analyze::AnalysisScope::vulnerabilities_only(),
+        )
+        .await
+        .unwrap();
+        let cli = Cli::try_parse_from(["deps-cli", "update", "--security-only", "ci.yml"]).unwrap();
+        let Command::Update(args) = cli.command else {
+            panic!("an update command");
+        };
+        let ignore_rules = IgnoreRules::empty();
+
+        let plan = plan_with_target_probes(
+            PlanInputs {
+                args: &args,
+                ecosystem: &ecosystem,
+                analysis: &analysis,
+                content: &content,
+                ctx: &ctx,
+                ignore_rules: &ignore_rules,
+                group: None,
+            },
+            &path,
+        )
+        .await;
+
+        for mock in contents {
+            mock.assert_async().await;
+        }
+        plan
+    }
+
+    #[tokio::test]
+    async fn an_absent_write_target_is_replanned_as_withheld() {
+        let sha_pin = format!("{} # v1.0.0", sha('a'));
+        for uses_ref in ["v1.0.0", sha_pin.as_str()] {
+            let plan = plan_for(uses_ref).await;
+
+            let [item] = plan.items.as_slice() else {
+                panic!("one item expected: {:#?}", plan.items);
+            };
+            std::assert_matches!(
+                &item.outcome,
+                update::Outcome::Skipped {
+                    reason: update::SkipReason::NotSafelyEditable(
+                        UnplannableReason::CalledPathMissing
+                    ),
+                    ..
+                },
+                "{uses_ref}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "github-actions"))]
+mod write_targets_tests {
+    use super::*;
+    use deps_core::ConcreteVersion;
+
+    fn item(outcome: update::Outcome) -> update::PlannedUpdateItem {
+        update::PlannedUpdateItem::new(
+            "actions/checkout".to_string(),
+            update::CurrentVersion::Unknown,
+            outcome,
+            Vec::new(),
+            update::IgnoreRuleOverride::NotOverridden,
+            None,
+            None,
+        )
+    }
+
+    /// Only an item still `Applied` after dedup and demotion is probed (#2422).
+    #[tokio::test]
+    async fn only_applied_items_become_probe_targets() {
+        let handles = build_runtime_handles(
+            &PolicyConfig::default(),
+            &deps_core::net_policy::MapEnv::new(),
+            &OsvEndpoint::Public,
+        );
+        let path = std::env::temp_dir().join(".github/workflows/ci.yml");
+        let ecosystem = handles
+            .ecosystem_registry
+            .for_uri(&url::Url::from_file_path(&path).unwrap())
+            .unwrap();
+        let content =
+            "jobs:\n  a:\n    uses: actions/checkout@v1\n  b:\n    uses: actions/checkout@v1\n";
+        let manifest = deps_core::parse_manifest_blocking(
+            &ecosystem,
+            content,
+            &url::Url::from_file_path(&path).unwrap(),
+        )
+        .await
+        .unwrap();
+        let [first, second] = manifest.dependencies()[..] else {
+            panic!("two dependencies expected");
+        };
+        let version = ConcreteVersion::new("v2.0.0");
+        let items = [
+            item(update::Outcome::Applied {
+                edit: deps_core::edit::ManifestEdit {
+                    range: first.version_range().unwrap(),
+                    new_text: "v2".to_string(),
+                },
+                target: version.clone(),
+            }),
+            item(update::Outcome::Skipped {
+                reason: update::SkipReason::OutsideScope,
+                target: Some(version),
+            }),
+        ];
+
+        let targets = write_targets(&items, manifest.as_ref());
+
+        let package = manifest.formatter().normalize_package_name(first.name());
+        assert_eq!(
+            targets
+                .for_dependency(&package, &first.name_range())
+                .count(),
+            1
+        );
+        assert_eq!(
+            targets
+                .for_dependency(&package, &second.name_range())
+                .count(),
+            0
         );
     }
 }

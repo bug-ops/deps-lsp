@@ -49,8 +49,9 @@ pub struct NuGetDependency {
 
 /// How a `NuGet.Config` routes a dependency away from the public nuget.org feed.
 ///
-/// Only [`Self::ReplacesPublic`] makes the skipped OSV scan a reported coverage gap (#1947);
-/// a chain that still reaches nuget.org and a `<packageSourceMapping>` group stay silent.
+/// Every route makes the skipped OSV scan a reported coverage gap: a plain chain as an
+/// unverified mirror (#1947, #2372), a `<packageSourceMapping>` group as a private registry
+/// (#2423).
 ///
 /// # Examples
 ///

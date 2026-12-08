@@ -76,8 +76,8 @@ pub struct PypiDependency {
 
 /// How a PyPI index declaration routes a dependency away from the public index.
 ///
-/// Only [`Self::ReplacesPublic`] makes the skipped OSV scan a reported coverage gap (#1947);
-/// extra indexes and named sources are private by convention and stay silent.
+/// Every route makes the skipped OSV scan a reported coverage gap, as an unverified mirror of
+/// the public index (#1947, #2372).
 ///
 /// # Examples
 ///

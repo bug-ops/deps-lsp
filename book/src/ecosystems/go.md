@@ -277,6 +277,9 @@ scanned unless `GOSUMDB=off`, `GONOSUMDB` or `GOPRIVATE` excludes them. A module
 only `GONOSUMDB`, while every `GOPROXY` hop was rejected, is treated as an unverified mirror:
 nothing is scanned and the CLI counts it as not checked (hover shows no footer, because the
 module has no resolvable registry).
+A private module (excluded by `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` or `GOSUMDB=off`) is not
+scanned: hover says so and
+[`--fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails on it.
 
 **Disclosure**: with `GOPROXY` set to a chain with a URL, `direct` or `off` hop (from the process
 environment or from `go env -w`), the names of modules not matched by `GOPRIVATE` or

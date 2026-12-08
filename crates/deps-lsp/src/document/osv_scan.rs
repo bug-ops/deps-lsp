@@ -3550,11 +3550,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn scope_registry_commits_a_silent_non_registry_skip() {
+        async fn scope_registry_commits_a_private_registry_skip() {
             assert_matches!(
                 skip_outcome_for("@myorg:registry=https://npm.corp.example/\n", "@myorg/lib").await,
                 Some(deps_core::osv::ScanOutcome::Skipped(
-                    deps_core::osv::SkipReason::NonRegistrySource
+                    deps_core::osv::SkipReason::PrivateRegistrySource
                 ))
             );
         }

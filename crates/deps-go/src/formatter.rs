@@ -293,7 +293,7 @@ impl DependencyFormatter for GoFormatter {
 
     /// A fail-closed `CustomRegistry` (every `GOPROXY` hop rejected) is an unverified route
     /// to public modules and is reported; the `GOPRIVATE` bypass and `GOSUMDB=off`/`GONOSUMDB`
-    /// chains are user-declared "do not verify" routes and stay silent (#1917). A
+    /// chains are user-declared "do not verify" routes, reported as a private registry (#2423). A
     /// `GONOSUMDB`-only module with every hop rejected is still `CustomRegistry`, because
     /// routing fails closed before the checksum-database check, so it is reported too.
     fn non_public_route(&self, dep: &GoDependency) -> NonPublicRoute {
@@ -396,8 +396,9 @@ mod tests {
         }
     }
 
-    /// #1917: only a fail-closed `CustomRegistry` is reported; `GOPRIVATE`/`GONOSUMDB`-style
-    /// `AlternateRegistry { mirrors_public_registry: false }` routes stay silent.
+    /// #1917: only a fail-closed `CustomRegistry` is an unverified mirror; `GOPRIVATE`/
+    /// `GONOSUMDB`-style `AlternateRegistry { mirrors_public_registry: false }` routes are
+    /// private.
     #[test]
     fn non_public_route_flags_only_custom_registry() {
         let formatter = GoFormatter;
@@ -422,7 +423,7 @@ mod tests {
             assert_eq!(
                 formatter.non_public_route(&dep_with_source(source.clone())),
                 NonPublicRoute::Private,
-                "{source:?} must stay silent"
+                "{source:?} must be a private route"
             );
         }
     }

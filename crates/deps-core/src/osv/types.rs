@@ -2074,6 +2074,9 @@ pub enum SkipReason {
     /// to a repository that cannot be queried (unknown location, or the local Maven cache), so
     /// it was not queried. Surfaced, not silent.
     UnresolvedRepositorySource,
+    /// `dep.source()` is a registry the ecosystem marks as private (a custom or non-mirroring
+    /// alternate registry), so it was never queried. Surfaced, not silent (#2423).
+    PrivateRegistrySource,
     /// No lockfile-resolved or concrete version was available (§3 steps 1-3).
     NoConcreteVersion,
     /// A tag was resolved (e.g. a SHA pin's hover `**Resolved**` line) but it is a moving
@@ -2176,6 +2179,8 @@ pub enum LockResolution {
 pub enum CoverageGap {
     /// The route was skipped as an unverified registry mirror.
     UnverifiedRegistry,
+    /// The dependency is bound to a private registry, so it was never queried.
+    PrivateRegistry,
     /// The scan could not complete for a dependency it should have covered.
     ScanIncomplete,
     /// The OSV.dev query for the dependency failed (network error, timeout, server error).
@@ -2193,6 +2198,7 @@ impl SkipReason {
     pub const fn coverage_gap(self, lock: LockPresence) -> Option<CoverageGap> {
         match self {
             Self::UnverifiedRegistrySource => Some(CoverageGap::UnverifiedRegistry),
+            Self::PrivateRegistrySource => Some(CoverageGap::PrivateRegistry),
             Self::QueryFailed => Some(CoverageGap::QueryFailed),
             Self::Truncated
             | Self::UnresolvedRepositorySource
@@ -2220,6 +2226,7 @@ impl SkipReason {
             Self::NonRegistrySource => "non-registry-source",
             Self::UnverifiedRegistrySource => "unverified-registry-source",
             Self::UnresolvedRepositorySource => "unresolved-repository-source",
+            Self::PrivateRegistrySource => "private-registry-source",
             Self::NoConcreteVersion => "no-concrete-version",
             Self::ResolvedTagNotFullVersion => "resolved-tag-not-full-version",
             Self::UnmappableName => "unmappable-name",
@@ -2289,6 +2296,9 @@ impl SkipReason {
                 "it is bound to a repository that cannot be queried (unknown location or local \
                  cache), so it was not queried",
             ),
+            Self::PrivateRegistrySource => {
+                Some("it is bound to a private registry, so it was not queried")
+            }
             Self::NoConcreteVersion => Some("no resolved or exact version was available to query"),
             Self::ResolvedTagNotFullVersion => {
                 Some("the resolved tag is not a full version, so it was not queried")
@@ -2345,6 +2355,7 @@ impl SkipReason {
             Self::NonRegistrySource
                 | Self::UnverifiedRegistrySource
                 | Self::UnresolvedRepositorySource
+                | Self::PrivateRegistrySource
                 | Self::UnmappableName
                 | Self::TemplatedName
                 | Self::UnmappableEcosystem
@@ -2388,6 +2399,8 @@ pub enum StructuralSkipReason {
     UnverifiedRegistrySource,
     /// See [`SkipReason::UnresolvedRepositorySource`].
     UnresolvedRepositorySource,
+    /// See [`SkipReason::PrivateRegistrySource`].
+    PrivateRegistrySource,
     /// See [`SkipReason::UnmappableName`].
     UnmappableName,
     /// See [`SkipReason::TemplatedName`].
@@ -2405,6 +2418,7 @@ impl StructuralSkipReason {
             Self::NonRegistrySource => SkipReason::NonRegistrySource,
             Self::UnverifiedRegistrySource => SkipReason::UnverifiedRegistrySource,
             Self::UnresolvedRepositorySource => SkipReason::UnresolvedRepositorySource,
+            Self::PrivateRegistrySource => SkipReason::PrivateRegistrySource,
             Self::UnmappableName => SkipReason::UnmappableName,
             Self::TemplatedName => SkipReason::TemplatedName,
             Self::UnmappableEcosystem => SkipReason::UnmappableEcosystem,
@@ -2418,7 +2432,8 @@ impl StructuralSkipReason {
         match self {
             Self::NonRegistrySource
             | Self::UnverifiedRegistrySource
-            | Self::UnresolvedRepositorySource => true,
+            | Self::UnresolvedRepositorySource
+            | Self::PrivateRegistrySource => true,
             Self::UnmappableName | Self::TemplatedName | Self::UnmappableEcosystem => false,
         }
     }
@@ -2438,7 +2453,9 @@ impl StructuralSkipReason {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonPublicRoute {
-    /// A private, local or user-declared "do not verify" route: skipped silently.
+    /// A private, local or user-declared "do not verify" route: reported as
+    /// [`StructuralSkipReason::PrivateRegistrySource`] when the source is a registry, silent
+    /// otherwise (see [`crate::osv::non_public_skip_reason`]).
     Private,
     /// A route that plausibly proxies public content but cannot be verified as doing so:
     /// skipped, and reported as [`StructuralSkipReason::UnverifiedRegistrySource`].
@@ -2477,6 +2494,10 @@ mod skip_reason_unchecked_reason_tests {
             (
                 SkipReason::UnverifiedRegistrySource,
                 Some("the registry is not verified as a public mirror, so it was not queried"),
+            ),
+            (
+                SkipReason::PrivateRegistrySource,
+                Some("it is bound to a private registry, so it was not queried"),
             ),
             (
                 SkipReason::NoConcreteVersion,

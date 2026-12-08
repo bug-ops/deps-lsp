@@ -94,13 +94,13 @@ fn bundler_per_gem_mirror_source_is_reported() {
 }
 
 #[test]
-fn bundler_private_source_block_stays_silent() {
+fn bundler_private_source_block_is_reported_as_private() {
     let verdicts = gemfile_verdicts(
         "source \"https://rubygems.org\"\nsource \"https://gems.corp.example\" do\n  gem \"corp-gem\", \"1.0.0\"\nend\ngem \"rack\", \"2.0.0\"\n",
     );
     assert_eq!(
         verdicts["corp-gem"],
-        Verdict::Skipped(SkipReason::NonRegistrySource)
+        Verdict::Skipped(SkipReason::PrivateRegistrySource)
     );
     assert_eq!(verdicts["rack"], Verdict::Scanned);
 }
@@ -134,7 +134,7 @@ fn composer_disabled_packagist_mirror_is_reported() {
 }
 
 #[test]
-fn composer_disabled_packagist_with_only_vcs_repositories_stays_silent() {
+fn composer_disabled_packagist_with_only_vcs_repositories_is_reported_as_private() {
     let verdicts = composer_verdicts(
         r#"{"require": {"acme/internal": "1.0.0"},
             "repositories": [
@@ -144,7 +144,7 @@ fn composer_disabled_packagist_with_only_vcs_repositories_stays_silent() {
     );
     assert_eq!(
         verdicts["acme/internal"],
-        Verdict::Skipped(SkipReason::NonRegistrySource)
+        Verdict::Skipped(SkipReason::PrivateRegistrySource)
     );
 }
 

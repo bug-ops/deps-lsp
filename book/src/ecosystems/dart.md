@@ -40,7 +40,8 @@ does not fetch version data from a declared custom registry — it only *classif
 as `DependencySource::CustomRegistry` instead of `Registry` so it stops being queried against the
 public registry under its real name and stops rendering a misleading public-registry hover link.
 See [Bundler](bundler.md#customprivate-registries-issue-980) for the equivalent `source "..."`
-classification, which shares this same design.
+classification, which shares this same design. Such a dependency is not sent to OSV, and
+[`--fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails on it.
 
 A dependency's `hosted:` value — either the `hosted: <url>` shorthand or the
 `hosted: {name, url}` map form — classifies it as `CustomRegistry`, mirroring Bundler's

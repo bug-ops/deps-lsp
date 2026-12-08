@@ -51,9 +51,10 @@ use crate::cache::HttpCache;
 ///
 /// Returns [`StructuralSkipReason::UnverifiedRegistrySource`] only when the ecosystem marks the
 /// route a [`NonPublicRoute::UnverifiedMirror`] *and* the package name maps to an OSV name, i.e.
-/// a scan would have been possible on a public registry; otherwise the silent
-/// [`StructuralSkipReason::NonRegistrySource`] (VCS and path forks, private and unmappable
-/// routes).
+/// a scan would have been possible on a public registry. A [`NonPublicRoute::Private`] route to
+/// a custom or non-mirroring alternate registry is
+/// [`StructuralSkipReason::PrivateRegistrySource`]; every other case is the silent
+/// [`StructuralSkipReason::NonRegistrySource`] (VCS and path forks, unmappable mirrors).
 ///
 /// # Examples
 ///
@@ -75,16 +76,35 @@ pub fn non_public_skip_reason<F: crate::lsp_helpers::DependencyFormatter>(
     dep: &F::Dep,
     formatter: &F,
 ) -> StructuralSkipReason {
-    if crate::Dependency::source(dep) == crate::parser::DependencySource::UnresolvedRepository {
+    use crate::parser::DependencySource;
+
+    let source = crate::Dependency::source(dep);
+    if source == DependencySource::UnresolvedRepository {
         return StructuralSkipReason::UnresolvedRepositorySource;
     }
     match formatter.non_public_route(dep) {
         NonPublicRoute::UnverifiedMirror if formatter.osv_package_name(dep).is_some() => {
             StructuralSkipReason::UnverifiedRegistrySource
         }
-        NonPublicRoute::UnverifiedMirror | NonPublicRoute::Private => {
-            StructuralSkipReason::NonRegistrySource
-        }
+        NonPublicRoute::UnverifiedMirror => StructuralSkipReason::NonRegistrySource,
+        NonPublicRoute::Private => match source {
+            DependencySource::CustomRegistry { .. }
+            | DependencySource::AlternateRegistry {
+                mirrors_public_registry: false,
+                ..
+            } => StructuralSkipReason::PrivateRegistrySource,
+            DependencySource::AlternateRegistry {
+                mirrors_public_registry: true,
+                ..
+            }
+            | DependencySource::Registry
+            | DependencySource::Git { .. }
+            | DependencySource::Path { .. }
+            | DependencySource::Url { .. }
+            | DependencySource::Sdk { .. }
+            | DependencySource::Workspace
+            | DependencySource::UnresolvedRepository => StructuralSkipReason::NonRegistrySource,
+        },
     }
 }
 
