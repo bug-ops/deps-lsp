@@ -181,6 +181,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: acceptance criteria of shipped specs 031, 033 and 062-066 are verified and ticked (#2347)
 
 ### Changed
+- **deps**: `serde` moves back to 1.0.228 because 1.0.229 was yanked (#2527)
 - **deps-core, deps-cli**: fetch timeouts and the cooldown clamp share `Duration` constants (#2333)
 - **deps-lsp, deps-cli**: update planner readability and type-safety refactors (#2333)
 - **workspace**: bumped `jsonschema` to 0.63, refreshed `Cargo.lock` and pinned GitHub Actions (#2274)
