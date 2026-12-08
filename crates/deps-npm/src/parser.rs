@@ -11,6 +11,7 @@ use deps_core::json_helpers::{
     DependencySection, dependency_object, non_string_entry_declarations, string_valued_entries,
 };
 use deps_core::lsp_helpers::LineOffsetTable;
+use deps_core::position::Range;
 use serde_json::Value;
 use url::Url;
 
@@ -338,24 +339,88 @@ pub(crate) fn resolve_dependency_sources(
     }
 }
 
-/// Splits a written specifier into the aliased registry package, if any, and the requirement to
-/// check. Shared by `package.json` and the workspace files so both treat it alike (#2398).
-pub(crate) fn split_specifier(value: &str) -> (Option<deps_core::PackageName>, String) {
-    match parse_npm_alias(value) {
+/// A written specifier split into what is looked up and where its requirement sits.
+pub(crate) struct Specifier {
+    /// The registry package an `npm:` alias names, if any.
+    pub(crate) package: Option<deps_core::PackageName>,
+    /// The requirement to check.
+    pub(crate) version_req: String,
+    /// The span an edit replaces.
+    pub(crate) version_range: Option<Range>,
+}
+
+/// Splits a written specifier located at `range`. Shared by `package.json` and the workspace
+/// files so both treat it alike (#2398).
+pub(crate) fn split_specifier(value: &str, range: Option<Range>) -> Specifier {
+    // Yarn and pnpm `npm:<range>` (#2453): the key is the package. The span excludes the
+    // protocol so an update keeps it.
+    if let Some(requirement) = npm_protocol_range(value) {
+        return Specifier {
+            package: None,
+            version_req: requirement.to_string(),
+            version_range: range.map(|range| narrow(range, value, requirement)),
+        };
+    }
+    let (package, version_req) = match parse_npm_alias(value) {
         Some(alias) => (Some(alias.package.into()), alias.version_req),
         None if is_dist_tag(value) => (None, "*".to_string()),
         None => (None, value.to_string()),
+    };
+    Specifier {
+        package,
+        version_req,
+        version_range: range,
     }
+}
+
+/// The range of a `npm:<range>` value that names no package.
+fn npm_protocol_range(value: &str) -> Option<&str> {
+    let rest = value.trim().strip_prefix("npm:")?.trim();
+    let is_range = !rest.is_empty()
+        && !rest.contains('@')
+        && matches!(
+            crate::formatter::parse_range_safe(rest),
+            Ok(_) | Err(crate::RangeParseError::TooLong { .. })
+        );
+    is_range.then_some(rest)
+}
+
+/// Narrows the span of `value` to its substring `part`. A span whose width differs from the
+/// value's (JSON or YAML escapes) is kept whole, which makes edits refuse it.
+fn narrow(range: Range, value: &str, part: &str) -> Range {
+    let width = |text: &str| u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+    let one_line = range.start.line == range.end.line;
+    if !one_line || range.end.character.checked_sub(range.start.character) != Some(width(value)) {
+        return range;
+    }
+    let Some((before, _)) = value.rsplit_once(part) else {
+        return range;
+    };
+    let mut narrowed = range;
+    narrowed.start.character += width(before);
+    narrowed.end.character = narrowed.start.character + width(part);
+    narrowed
 }
 
 /// Whether a plain dependency specifier is an npm dist-tag (`latest`, `next`, `beta`, ...).
 ///
 /// npm treats a specifier that is not a valid range but is URL-safe as a tag; a tag floats with
-/// the registry, so the caller gives it the existence-wildcard treatment (#2373) instead of
+/// the registry, so a parser gives it the existence-wildcard treatment (#2373) instead of
 /// comparing it against the registry `latest`. Anything with a protocol, path or whitespace is
 /// excluded by the character set. A specifier starting with a digit (or `v` and a digit) is a
-/// mistyped version such as `1.2.3.4`, not a tag, and is left for the version checks.
-fn is_dist_tag(value: &str) -> bool {
+/// mistyped version such as `1.2.3.4`, not a tag, and is left for the version checks. Shared
+/// with `deps-deno`'s `npm:` specifiers.
+///
+/// # Examples
+///
+/// ```
+/// use deps_npm::parser::is_dist_tag;
+///
+/// assert!(is_dist_tag("beta"));
+/// assert!(!is_dist_tag("^1.0.0"));
+/// ```
+#[must_use]
+pub fn is_dist_tag(value: &str) -> bool {
     let bytes = value.as_bytes();
     let version_like = match bytes {
         [first, ..] if first.is_ascii_digit() => true,
@@ -401,7 +466,11 @@ fn parse_dependency_section(
             .and_then(|s| s.position(name, content, line_table))
             .unwrap_or_default();
 
-        let (package, version_req) = split_specifier(version_req);
+        let Specifier {
+            package,
+            version_req,
+            version_range,
+        } = split_specifier(version_req, version_range);
 
         result.extend(budget.admit(NpmDependency {
             name: name.into(),
@@ -432,8 +501,10 @@ fn parse_dependency_section(
 /// `.npmrc` scope/registry resolution must never run for them (see the call site in
 /// [`parse_package_json_with_context`]).
 ///
-/// Returns `None` for anything else (a plain semver range, an `npm:` alias, a dist-tag, ...),
-/// meaning the caller falls through to ordinary `.npmrc` resolution.
+/// Any other value holding `:` or `/` (`jsr:`, `ssh://`, `git@host:repo`, an unknown
+/// protocol) is also non-registry (#2452): rewriting it would swap the dependency's source.
+///
+/// Returns `None` for a range, a dist-tag, a `catalog:` reference or a typo, meaning the caller falls through to ordinary `.npmrc` resolution.
 fn classify_non_registry_specifier(value: &str) -> Option<deps_core::parser::DependencySource> {
     let value = value.trim();
 
@@ -517,8 +588,29 @@ fn classify_non_registry_specifier(value: &str) -> Option<deps_core::parser::Dep
     if is_github_shorthand(value) {
         return Some(git_shorthand("github.com", value));
     }
+    // No range, tag or typo of one holds `:` or `/`; every protocol, URL and path does.
+    if value.starts_with("catalog:") || !value.contains([':', '/']) {
+        return None;
+    }
+    if is_ssh_git(value) {
+        let (url, rev) = split_committish(value);
+        return Some(deps_core::parser::DependencySource::Git {
+            url: url.to_string(),
+            rev,
+        });
+    }
 
-    None
+    Some(deps_core::parser::DependencySource::UnresolvedRepository)
+}
+
+/// An `ssh://` URL or the scp-like `git@host:owner/repo` form.
+fn is_ssh_git(value: &str) -> bool {
+    value
+        .get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ssh://"))
+        || value
+            .split_once(':')
+            .is_some_and(|(host, _)| host.contains('@'))
 }
 
 /// Whether `value` (already known to start with `http://`/`https://`) is a bare URL to a
@@ -1059,7 +1151,7 @@ mod tests {
     "gen": "exec:./gen.js",
     "bare-patch": "patch:",
     "bare-exec": "exec:",
-    "builtin-deferred": "builtin:node-gyp"
+    "builtin": "builtin:node-gyp"
   }
 }"#;
 
@@ -1090,8 +1182,8 @@ mod tests {
             deps_core::parser::DependencySource::Workspace
         );
         assert_eq!(
-            by_name("builtin-deferred"),
-            deps_core::parser::DependencySource::Registry
+            by_name("builtin"),
+            deps_core::parser::DependencySource::UnresolvedRepository
         );
     }
 
@@ -1184,10 +1276,9 @@ mod tests {
 
     /// Code review #1202: a bare (no `git+` prefix) specifier of exactly `"github:"` (or
     /// `"gitlab:"`/`"bitbucket:"`/`"gist:"`) has no owner/repo after the colon at all — must
-    /// not build a malformed `.../.git` URL, and must fall back to ordinary registry
-    /// resolution.
+    /// not build a malformed `.../.git` URL, nor be looked up in a registry (#2452).
     #[test]
-    fn test_empty_remainder_after_git_shorthand_prefix_falls_back_to_registry() {
+    fn test_empty_remainder_after_git_shorthand_prefix_is_unsupported() {
         let json = r#"{
   "dependencies": {
     "gh-empty": "github:",
@@ -1201,8 +1292,8 @@ mod tests {
         for dep in &result.dependencies {
             assert_eq!(
                 dep.source,
-                deps_core::parser::DependencySource::Registry,
-                "{} must fall back to Registry, not build a malformed .git URL",
+                deps_core::parser::DependencySource::UnresolvedRepository,
+                "{} must not build a malformed .git URL or reach a registry",
                 dep.name.as_str()
             );
         }
@@ -2636,5 +2727,66 @@ mod tests {
         assert_eq!(result.dependencies.len(), cap);
         assert!(result.dependency_truncation.is_none());
         assert_eq!(reported(&result).len(), 1);
+    }
+
+    fn parse_one(value: &str) -> NpmDependency {
+        let json = format!("{{\"dependencies\": {{\"lodash\": \"{value}\"}}}}");
+        let mut result = parse_package_json(&json, &test_uri()).unwrap();
+        result.dependencies.remove(0)
+    }
+
+    /// #2452: only a range, a dist-tag or an `npm:` alias is a registry requirement.
+    #[test]
+    fn test_unknown_protocols_are_not_registry_requirements() {
+        for value in [
+            "jsr:@std/path@^1.0.0",
+            "git@github.com:u/r.git",
+            "SSH://git.example.invalid/r.git",
+            "virtual:abc#npm:4.0.0",
+            "runtime:20.0.0",
+            "foo:^1.0.0",
+            "npm:foo/bar",
+        ] {
+            let dep = parse_one(value);
+            assert!(
+                !matches!(dep.source, deps_core::parser::DependencySource::Registry),
+                "{value}: {:?}",
+                dep.source
+            );
+        }
+        for value in [
+            "^1.0.0",
+            ">= 1.2 < 2 || 3.x",
+            "latest",
+            "1.2.3.4",
+            "npm:react@^18",
+        ] {
+            let dep = parse_one(value);
+            assert_matches!(
+                dep.source,
+                deps_core::parser::DependencySource::Registry,
+                "{value}"
+            );
+        }
+    }
+
+    /// #2453: `npm:<range>` is the key at that range, and the span keeps the protocol.
+    #[test]
+    fn test_npm_protocol_range_names_the_key() {
+        for (value, range) in [("npm:4.17.4", "4.17.4"), ("npm:^4.0.0", "^4.0.0")] {
+            let dep = parse_one(value);
+            assert_eq!(dep.package, None, "{value}");
+            assert_eq!(dep.version_req, Some(range.into()), "{value}");
+            let span = dep.version_range.unwrap();
+            assert_eq!(
+                span.end.character - span.start.character,
+                u32::try_from(range.len()).unwrap()
+            );
+            let json = format!("{{\"dependencies\": {{\"lodash\": \"{value}\"}}}}");
+            assert_eq!(
+                json.get(span.start.character as usize..span.end.character as usize),
+                Some(range)
+            );
+        }
     }
 }

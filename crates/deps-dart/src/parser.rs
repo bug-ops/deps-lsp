@@ -461,6 +461,8 @@ impl InvalidDeclarations {
                 InvalidDeclarationReason::MalformedCoordinate => 0,
                 InvalidDeclarationReason::MissingCoordinate => 1,
                 InvalidDeclarationReason::UnsupportedValue => 2,
+                InvalidDeclarationReason::UnresolvedImport => 3,
+                InvalidDeclarationReason::ReplacedByWorkspace => 4,
             };
             if entry.is_replay {
                 let key = entry.scalar.into_text();

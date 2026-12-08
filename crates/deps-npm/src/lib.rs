@@ -17,6 +17,7 @@ pub mod ecosystem;
 /// Version formatting and comparison for npm (node-semver ranges).
 pub mod formatter;
 pub mod lockfile;
+mod manager_config;
 mod native;
 mod package_catalog;
 pub mod parser;

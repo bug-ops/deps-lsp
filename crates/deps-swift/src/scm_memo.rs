@@ -81,6 +81,11 @@ impl ScmIdentityMemo {
         self.events.subscribe()
     }
 
+    /// The sender behind [`Self::subscribe`], shared so the ecosystem has one event stream.
+    pub(crate) const fn events(&self) -> &RefreshSender {
+        &self.events
+    }
+
     /// The count of answer changes so far.
     #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {

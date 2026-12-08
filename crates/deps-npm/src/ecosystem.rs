@@ -96,14 +96,15 @@ impl NpmEcosystem {
 impl deps_core::ecosystem::private::Sealed for NpmEcosystem {}
 
 const WATCHED_CONFIGS: [WatchedConfig; 4] = [
+    // All four declare registry routes (#2451), so each change needs a re-fetch.
     WatchedConfig::new(
         "pnpm-workspace.yaml",
-        WatchedConfigEffect::RewritesRequirements,
+        WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
     WatchedConfig::new(
         NpmManifestKind::YARN_RC_FILENAME,
-        WatchedConfigEffect::RewritesRequirements,
+        WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
     WatchedConfig::new(
@@ -111,11 +112,9 @@ const WATCHED_CONFIGS: [WatchedConfig; 4] = [
         WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
-    // A Bun window that appears is covered by the demand-rise refetch; one that changes or
-    // goes away needs no refetch, the stored publish times are window-independent.
     WatchedConfig::new(
         "bunfig.toml",
-        WatchedConfigEffect::RewritesRequirements,
+        WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
 ];
@@ -595,13 +594,10 @@ mod tests {
         assert_eq!(
             configs,
             [
-                (
-                    "pnpm-workspace.yaml",
-                    WatchedConfigEffect::RewritesRequirements
-                ),
-                (".yarnrc.yml", WatchedConfigEffect::RewritesRequirements),
+                ("pnpm-workspace.yaml", WatchedConfigEffect::ChangesRouting),
+                (".yarnrc.yml", WatchedConfigEffect::ChangesRouting),
                 (".npmrc", WatchedConfigEffect::ChangesRouting),
-                ("bunfig.toml", WatchedConfigEffect::RewritesRequirements),
+                ("bunfig.toml", WatchedConfigEffect::ChangesRouting),
             ]
         );
     }

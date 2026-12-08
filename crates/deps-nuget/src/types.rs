@@ -12,6 +12,8 @@ pub(crate) enum PackageManagement {
     Direct,
     /// Version is managed centrally via `Directory.Packages.props`.
     Central,
+    /// Declared by an imported MSBuild file, so the manifest holds no text to edit.
+    Inherited,
 }
 
 /// A single `PackageReference` / `PackageVersion` / `package` entry from a manifest.

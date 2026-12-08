@@ -22,6 +22,14 @@ rubygems.org page; an outdated requirement gets an inlay hint and a diagnostic w
 `:key => value` option syntax (`group:`, `require:`, `platforms:`, `source:`, `git:`,
 `path:`) are recognized identically.
 
+Several statements on one line (`gem "a"; gem "b"`, or a one-line `group :test do ... end`) are
+each read. Text inside heredocs and `=begin`/`=end` comments is ignored. A `gem` call whose name is
+not a string literal is
+[reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations).
+
+A pre-release is offered as the latest version only when your requirement names a pre-release or
+the gem has no stable release.
+
 ## Update Edits Keep the Constraint Operator (#1933)
 
 An update edit keeps a `~>` constraint and its precision instead of collapsing it to an exact pin:

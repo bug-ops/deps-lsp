@@ -1239,7 +1239,7 @@ fn to_finding(
 /// [`DiagnosticKind::Typosquat`] maps to [`Category::Other`]: there is no dedicated
 /// category, and `Other` is the documented bucket for a finding that matches none.
 /// [`DiagnosticKind::FlaggedLatest`], [`DiagnosticKind::UnverifiedLatest`],
-/// [`DiagnosticKind::UnresolvedGitlabHost`] and [`DiagnosticKind::Notice`] are likewise `Other`;
+/// [`DiagnosticKind::UnlockedAction`], [`DiagnosticKind::UnresolvedGitlabHost`] and [`DiagnosticKind::Notice`] are likewise `Other`;
 /// so is [`DiagnosticKind::DuplicateDefaultCatalog`] (a `pnpm-workspace.yaml` defining the
 /// default catalog twice), which is therefore outside the default `--fail-on` set and gated only
 /// by `--fail-on other`. The "+N more advisories" overflow line is still a
@@ -1261,6 +1261,7 @@ const fn classify(kind: &DiagnosticKind) -> Category {
         | DiagnosticKind::Typosquat
         | DiagnosticKind::AdvisoryExempted
         | DiagnosticKind::UnresolvedGitlabHost
+        | DiagnosticKind::UnlockedAction
         | DiagnosticKind::DuplicateDefaultCatalog
         | DiagnosticKind::Notice => Category::Other,
     }

@@ -2474,6 +2474,7 @@ dependencies = []
                     native_cooldown: None,
                     uv_index: None,
                     rewrite_restriction: None,
+                    spacing: crate::types::SpecifierSpacing::default(),
                 }],
                 workspace_root: None,
                 uri: deps_core::test_util::test_uri("/test/requirements.txt"),

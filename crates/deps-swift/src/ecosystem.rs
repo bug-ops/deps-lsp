@@ -163,9 +163,10 @@ impl SwiftEcosystem {
     pub fn with_context(registry: Arc<SwiftRegistry>, ctx: SwiftParseContext) -> Self {
         let memo = Arc::clone(registry.identity_memo());
         let context = ctx.with_identity_memo(Arc::clone(&memo));
+        let formatter = SwiftFormatter::new(Arc::clone(registry.repositories()));
         Self {
             registry,
-            formatter: SwiftFormatter,
+            formatter,
             lockfile_provider: Arc::new(IdentityAwareLockParser {
                 parser: SwiftLockParser,
                 context: context.clone(),
@@ -429,7 +430,8 @@ impl EcosystemBase for SwiftEcosystem {
         self.registry.clone() as Arc<dyn Registry>
     }
 
-    /// `ReparseOpenDocuments` whenever a repository URL's identity answer changes.
+    /// `ReparseOpenDocuments` whenever a repository URL's identity answer changes, `TagIndex`
+    /// whenever a repository's canonical name is learned.
     fn refresh_events(&self) -> Option<deps_core::RefreshEvents> {
         Some(self.registry.identity_memo().subscribe())
     }
@@ -601,7 +603,7 @@ mod tests {
         let uri = deps_core::test_util::test_uri("/test/Package.swift");
         deps_core::test_util::fallback_edit_outcome(
             &ecosystem,
-            &SwiftFormatter,
+            &SwiftFormatter::default(),
             &uri,
             content,
             "acme/pkg",
@@ -695,8 +697,8 @@ mod tests {
             mirrors_public_registry: false,
         };
         let custom = DependencySource::CustomRegistry { url: "acme".into() };
-        assert!(SwiftFormatter.can_resolve_source(&alternate));
-        assert!(!SwiftFormatter.can_resolve_source(&custom));
+        assert!(SwiftFormatter::default().can_resolve_source(&alternate));
+        assert!(!SwiftFormatter::default().can_resolve_source(&custom));
     }
 
     #[cfg(feature = "lsp-responses")]

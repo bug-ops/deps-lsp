@@ -32,6 +32,16 @@ never parsed. A `.package(id: "scope.name", from: "1.0.0")` registry dependency 
 resolved through the registry its scope maps to; see
 [Package Registries (SE-0292)](#package-registries-se-0292).
 
+URLs in scp form (`git@github.com:owner/repo`) and raw string literals (`#"..."#`) are read too.
+
+**Vulnerability checks need the GitHub tags lookup.** OSV.dev names are case-sensitive, so the
+repository's canonical `owner/repo` casing is taken from GitHub. For a dependency with a version
+requirement whose casing is not known (for example after a rate limit, or for a repository without
+tags), an advisory found under the written name is reported, but an empty result is "not checked",
+never clean, and `deps-cli check --fail-on unchecked` fails on it. Set `GITHUB_TOKEN` to avoid rate
+limits. `branch:` and `revision:` pins are non-registry `Git` sources: they do not fail that gate.
+Dependencies replaced by a registry identity are still queried with the casing from the manifest.
+
 ## Package Registries (SE-0292)
 
 SwiftPM has no public default registry, so an `id:` dependency is only version-resolved when its
@@ -321,7 +331,7 @@ GitHub's API (`deps-swift` has no other registry client), so `url_to_identity`
 now parses the URL's host and produces a GitHub `owner/repo` identity **only**
 when the host is `github.com`/`www.github.com`. A dependency declared against
 any other host — GitLab, a self-hosted git server, or any private host,
-including `git@host:path` SSH-form URLs — falls back to a visible
+including their `git@host:path` SSH-form URLs — falls back to a visible
 `DependencySource::Git` with the raw URL (matching the existing
 `.branch`/`.revision` behavior) instead of vanishing from parse results or,
 worse, being silently resolved against an unrelated, attacker-nameable GitHub

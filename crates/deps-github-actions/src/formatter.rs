@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::GitTagsFlavor;
 use crate::parser::{is_full_sha, is_tag_shaped};
-use crate::types::{GithubActionsDependency, PinStyle, ShaComment};
+use crate::types::{GithubActionsDependency, LockCoverage, PinStyle, ShaComment};
 
 /// Formatter for GitHub Actions ecosystem LSP responses.
 pub struct GithubActionsFormatter {
@@ -356,6 +356,7 @@ impl PackageNaming for GithubActionsFormatter {
         (crate::is_valid_github_identity(name)
             || name.starts_with("./")
             || name.starts_with(".\\")
+            || name.starts_with("$/")
             || name.starts_with("docker://"))
         .ok_or_else(|| InvalidPackageName::new("name must be a GitHub 'owner/repo' identifier"))
     }
@@ -601,7 +602,7 @@ impl DependencyFormatter for GithubActionsFormatter {
     fn resolved_pin_version(&self, gha_dep: &GithubActionsDependency) -> PinResolution {
         let index = self.tag_index.get(&gha_dep.name);
         resolve_git_pin(
-            Self::pin_view(gha_dep),
+            Self::in_use_pin_view(gha_dep),
             index.as_deref(),
             self.flavor.ecosystem_id(),
         )
@@ -614,7 +615,7 @@ impl DependencyFormatter for GithubActionsFormatter {
             .tag_index
             .get(&gha_dep.name)
             .map(|index| Arc::clone(&index));
-        git_candidate_tag_source(Self::pin_view(gha_dep), index)
+        git_candidate_tag_source(Self::in_use_pin_view(gha_dep), index)
     }
 
     /// Awaiting until the repository's tags response confirmed its canonical casing; the
@@ -669,6 +670,24 @@ impl GithubActionsFormatter {
         }
     }
 
+    /// The commit `actions.lock` runs for a tag or branch ref; a SHA pin already names its own.
+    fn locked_commit(gha_dep: &GithubActionsDependency) -> Option<&CommitSha> {
+        match (&gha_dep.pin, &gha_dep.lock) {
+            (Some(PinStyle::Tag | PinStyle::Branch), LockCoverage::Locked { commit }) => {
+                commit.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::pin_view`] of what actually runs: the locked commit when there is one.
+    fn in_use_pin_view(gha_dep: &GithubActionsDependency) -> GitPinView<'_> {
+        Self::locked_commit(gha_dep).map_or_else(
+            || Self::pin_view(gha_dep),
+            |sha| GitPinView::Sha { sha, comment: None },
+        )
+    }
+
     /// The commit `gha_dep` is pinned to: the raw SHA of a full-SHA pin, or the commit a
     /// *floating* tag pin (`@v4`, `@v4.1` — partial-semver-shaped but not a concrete
     /// version) currently points at per the `TagIndex` (#1684).
@@ -678,6 +697,9 @@ impl GithubActionsFormatter {
     /// (`@v4.1.2`), branches and any `TagIndex` miss (cold cache, exact-text key absent)
     /// yield `None`, keeping exact tags on the text path.
     pub(crate) fn pinned_commit(&self, gha_dep: &GithubActionsDependency) -> Option<CommitSha> {
+        if let Some(sha) = Self::locked_commit(gha_dep) {
+            return Some(sha.clone());
+        }
         match &gha_dep.pin {
             Some(PinStyle::Sha { sha, .. }) => Some(sha.clone()),
             Some(PinStyle::Tag) => {
@@ -1200,6 +1222,7 @@ mod tests {
             is_last_on_line: true,
             target: UsesTarget::Action,
             called_path: None,
+            lock: LockCoverage::Unmanaged,
         }
     }
 

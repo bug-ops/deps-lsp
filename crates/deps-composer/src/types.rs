@@ -60,14 +60,37 @@ fn dependency_kind(dependency: &ComposerDependency) -> Option<deps_core::Depende
     }
 }
 
-deps_core::impl_dependency!(ComposerDependency {
-    name: name,
-    name_range: name_range,
-    version: version_req,
-    version_range: version_range,
-    source: source,
-    kind: dependency_kind,
-});
+impl deps_core::Dependency for ComposerDependency {
+    fn name(&self) -> &deps_core::PackageName {
+        &self.name
+    }
+
+    fn name_range(&self) -> deps_core::position::Range {
+        self.name_range
+    }
+
+    fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
+        self.version_req.as_ref()
+    }
+
+    fn version_range(&self) -> Option<deps_core::position::Range> {
+        self.version_range
+    }
+
+    fn source(&self) -> deps_core::parser::DependencySource {
+        self.source.clone()
+    }
+
+    fn kind(&self) -> Option<deps_core::DependencyKind> {
+        dependency_kind(self)
+    }
+
+    fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+        let requirement = self.version_req.as_ref()?.as_str();
+        crate::formatter::comparable_alias_side(requirement)
+            .map(|_| deps_core::RewriteRestriction::InlineAlias)
+    }
+}
 
 /// Section in composer.json where a dependency is declared.
 ///

@@ -22,6 +22,15 @@ impl ConfigurationName {
         })
     }
 
+    /// A name the build script declares a dependency under without it being a known
+    /// configuration: a custom one, or the quoted or `add(...)` form.
+    pub(crate) fn declared(name: &str) -> Self {
+        Self::parse(name).unwrap_or_else(|| Self {
+            name: name.to_string(),
+            kind: crate::parser::custom_configuration_kind(name),
+        })
+    }
+
     /// The name as written in the build script.
     #[must_use]
     pub fn as_str(&self) -> &str {

@@ -198,7 +198,12 @@ impl EcosystemBase for NuGetEcosystem {
     }
 
     fn manifest_filenames(&self) -> &[&'static str] {
-        &["Directory.Packages.props", "packages.config"]
+        &[
+            "Directory.Packages.props",
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "packages.config",
+        ]
     }
 
     fn manifest_extensions(&self) -> &[&'static str] {
@@ -294,8 +299,10 @@ impl TypedEcosystem for NuGetEcosystem {
             // (#1090) so a non-`file:` scheme or remote-host URI falls back the same way,
             // instead of silently walking a real ancestor directory derived from an
             // unguarded `to_file_path`.
-            let project_dir = deps_core::lockfile::resolve_manifest_file_path(uri)
-                .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+            let manifest_path = deps_core::lockfile::resolve_manifest_file_path(uri);
+            crate::imports::follow_imports(&mut result, manifest_path.as_deref());
+            let project_dir =
+                manifest_path.and_then(|path| path.parent().map(std::path::Path::to_path_buf));
             let management = self.resolve_management(
                 NuGetManifestKind::from_uri(uri),
                 result.manage_package_versions_centrally,
@@ -312,7 +319,9 @@ impl TypedEcosystem for NuGetEcosystem {
             });
 
             for dep in &mut result.dependencies {
-                dep.management = management;
+                if dep.management != PackageManagement::Inherited {
+                    dep.management = management;
+                }
                 (dep.source, dep.feed_route) = config.resolve_for(&dep.name);
                 // #965: a plain chain can carry more than one independently blocked source, so
                 // every classification `blocked_class_for` finds becomes its own diagnostic.
@@ -337,6 +346,34 @@ impl TypedEcosystem for NuGetEcosystem {
             }
 
             Ok(result)
+        })
+    }
+
+    /// An imported dependency is anchored on its `<Import>` element, which a package name must
+    /// never replace.
+    #[cfg(feature = "lsp-responses")]
+    fn complete_package_name<'a>(
+        &'a self,
+        request: deps_core::completion::CompletionRequest<'a, NuGetParseResult>,
+        prefix: String,
+        range: tower_lsp_server::ls_types::Range,
+    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions> {
+        let on_import = request.parsed.typed().dependencies.iter().any(|dep| {
+            dep.management == PackageManagement::Inherited
+                && tower_lsp_server::ls_types::Range::from(dep.name_range) == range
+        });
+        Box::pin(async move {
+            if on_import {
+                return deps_core::completion::Completions::default();
+            }
+            deps_core::completion::complete_package_names_generic(
+                self.registry.as_ref(),
+                &prefix,
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+                range,
+            )
+            .await
+            .into()
         })
     }
 
@@ -439,7 +476,13 @@ impl TypedEcosystem for NuGetEcosystem {
 /// Element/attribute names carrying a NuGet dependency name across its three manifest
 /// schemas: `PackageReference`/`PackageVersion`'s `Include="..."` (csproj/fsproj/vbproj,
 /// `Directory.Packages.props`) and `packages.config`'s `<package id="..."/>`.
-const PACKAGE_ELEMENTS: &[&str] = &["PackageReference", "PackageVersion", "package"];
+const PACKAGE_ELEMENTS: &[&str] = &[
+    "PackageReference",
+    "PackageVersion",
+    "GlobalPackageReference",
+    "PackageDownload",
+    "package",
+];
 const PACKAGE_NAME_ATTRS: &[&str] = &["Include", "id"];
 
 /// Checks if `line_number` of `content` is inside one of NuGet's three manifest
@@ -481,7 +524,12 @@ mod tests {
         ty: NuGetEcosystem;
         id: "nuget";
         display_name: "NuGet (.NET)";
-        manifest_filenames: &["Directory.Packages.props", "packages.config"];
+        manifest_filenames: &[
+            "Directory.Packages.props",
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "packages.config",
+        ];
         lockfile_filenames: &["packages.lock.json", "packages.*.lock.json"];
         no_non_registry_fixture: "NuGet's non-Registry classification (AlternateRegistry/CustomRegistry via NuGet.Config) only fires once a real NuGet.Config file resolves from disk (issue #523) — the shared macro's fixture has no filesystem backing to supply one. Covered instead by test_private_feed_clear_resolves_zero_requests_to_public_registry below, which builds a real NuGet.Config end-to-end and asserts the same zero-public-request property.";
     }
@@ -1027,6 +1075,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             let results = eco
@@ -1086,6 +1135,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             let results = eco
@@ -1115,6 +1165,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             let results = eco
@@ -1164,6 +1215,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             let results = eco
@@ -1217,6 +1269,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             let results = eco
@@ -1313,6 +1366,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             let results = eco
@@ -1368,6 +1422,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
 
             // The alternate occurrence resolves deterministically without network: its index was
@@ -2533,6 +2588,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
             let position = Position::new(0, 1);
             let freshness = deps_core::FreshnessSettings::default();
@@ -2592,6 +2648,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                imports: Vec::new(),
             };
             // #919: `detect_completion_context`'s literal-span guard requires `version_range`'s
             // slice of `content` to actually match `dep_with_source`'s declared

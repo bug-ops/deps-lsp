@@ -303,10 +303,8 @@ fn classify_vulnerable_dependency(
     let ignore_rule_overridden = ignore_override(ignore_rules, key.normalized());
 
     // Before any verdict on the fix target: nothing here would ever be written.
-    if dep
-        .rewrite_restriction()
-        .is_some_and(deps_core::RewriteRestriction::forbids_picked_rewrite)
-    {
+    // A hash pin goes on: its row names the verified fix version.
+    if dep.rewrite_restriction() == Some(deps_core::RewriteRestriction::VersionSelector) {
         let advisory_ids: Vec<_> = dv
             .advisories
             .items()
@@ -551,6 +549,26 @@ fn classify_vulnerable_dependency(
             current,
             crate::update::SkipReason::NotSafelyEditable(
                 deps_core::edit::UnplannableReason::CalledPathMissing,
+            ),
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
+        Err(VulnFixSkip::HashPinned) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::NotSafelyEditable(
+                deps_core::edit::UnplannableReason::HashPinned,
+            ),
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
+        Err(VulnFixSkip::InlineAlias) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::NotSafelyEditable(
+                deps_core::edit::UnplannableReason::InlineAlias,
             ),
             &version_native,
             fix.advisory_ids,

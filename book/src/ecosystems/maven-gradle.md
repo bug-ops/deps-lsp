@@ -89,6 +89,38 @@ a commented-out dependency, repository or plugin never shows up in hover or diag
 `platform(...)` wrapper is looked through, and a call that cannot be read is reported as an invalid
 declaration instead of being dropped silently.
 
+These forms are read as well:
+
+```groovy
+dependencies {
+    'implementation' 'com.google.guava:guava:33.0.0-jre'          // quoted configuration name
+    add('implementation', 'junit:junit:4.13.2')                   // add(...)
+    myCustomConf 'org.slf4j:slf4j-api:2.0.9'                      // any configuration
+    implementation('org.apache.commons:commons-lang3') {
+        version { strictly '3.14.0' }                             // rich version
+    }
+}
+dependencies.implementation 'org.apache.commons:commons-text:1.11.0'
+```
+
+`create(...)`, `testFixtures(...)` and `kotlin(...)` arguments are read too. An argument that might
+hold a coordinate but cannot be read (`ext.x`, `Deps.junit`, a bare variable) is reported as not
+checked. Local references such as `project(":core")` or a `libs.*` catalog accessor stay silent.
+
+A variable in a group or artifact name is resolved from the script's string variables and
+`gradle.properties` in Gradle, and from `<properties>` in Maven. A name that cannot be resolved is
+reported as not checked instead of being looked up.
+
+A custom configuration nested in another closure inside `dependencies` (such as an `if` block) is
+not read.
+
+A property chain such as `deps.log4j` is treated as a version catalog accessor, and is not
+reported, when `deps` is not declared in the same script. This includes values defined in a parent
+or applied script (`apply from:`), in `buildSrc`, or through `extra["deps"]`/`ext.set(...)`. Chains
+rooted at `libs`, `projects`, `*Libs`, `sourceSets`, `configurations`, `layout` or `android` are
+not reported either, unless the same script fills that name with its own values (a list, map or
+string literal, such as `ext.libs = [...]`).
+
 ```toml
 # gradle/libs.versions.toml
 [versions]
@@ -291,6 +323,8 @@ repositories {
   on directories walked and filters kept.
 - A catalog whose declaring settings files could not all be searched or read claims every
   dependency, unless it is the root build's `gradle/libs.versions.toml` or that build declares it.
+- A symlinked or unreadable directory in the area searched for those settings files counts as not
+  searched. Without a `.git` directory, that area can include sibling projects.
 - Past a per-file limit (64 filter regexes or 512 filters, 1 KiB per regex, 1 MiB compiled, 2 KiB
   per repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
 
@@ -355,7 +389,7 @@ A requirement that couldn't be resolved to a concrete version (Maven's `${proper
   guard (the tracked span covers a placeholder/variable, not a version literal), so the two
   mechanisms agree independently rather than one depending on the other.
 
-A dependency whose *name* is an unexpanded template placeholder (Maven `${grp}`, Gradle `$grp:x` or `${grp}`) is never looked up: it gets no registry link, no registry request and no OSV vulnerability claim, because the placeholder is not a real coordinate.
+A dependency whose *name* still holds a placeholder after variables are resolved (Maven `${grp}`, Gradle `$grp:x`) is never looked up. It is reported as an invalid declaration, with no hover, registry request or OSV claim.
 
 ## Release-Freshness Coverage
 
@@ -382,7 +416,7 @@ Gradle dependencies get the same deps.dev signals as Maven, through deps.dev's `
 OpenSSF Scorecard and build provenance on hover, plus deprecation, the opt-in typosquat
 similarity check, and the opt-in GOSSIP cooldown/low-usage signals. Library coordinates,
 version-catalog `libraries`, and `pluginManagement` plugin markers
-(`<id>:<id>.gradle.plugin`) are looked up; dependencies whose name contains an unexpanded
+(`<id>:<id>.gradle.plugin`) are looked up; dependencies whose name contains an unresolved
 `$variable` placeholder are skipped, and a plugin deps.dev does not index shows nothing (no
 warning).
 

@@ -13,7 +13,9 @@
 //! the rest of this module's lack of a scan-position bound accepts.
 
 use crate::types::{MavenDependency, MavenScope};
-use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
+use deps_core::interpolation::{
+    MAX_INTERPOLATED_VALUE_BYTES, PropertyValue, package_name_is_unexpanded_template,
+};
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
 use deps_core::xml_text::{ElementText, FieldText, UndecodableText};
 use deps_core::{DepsError, Result};
@@ -427,6 +429,14 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
         }
     }
 
+    // After the whole document: `<properties>` may follow the dependencies using them.
+    resolve_name_properties(
+        &mut dependencies,
+        &properties,
+        &mut invalid_budget,
+        &mut invalid_declarations,
+    );
+
     // #1503: Maven's `<repository>` element has no per-package binding to exploit
     // heuristically — every declared repository is tried, in order, for any dependency — so
     // rather than a coarse "any file:// repository present -> every dependency is Path"
@@ -558,6 +568,39 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
         dependency_truncation: budget.truncation(),
         invalid_declarations,
     })
+}
+
+/// Substitutes `${...}` in `groupId`/`artifactId`. A coordinate that stays unresolved is
+/// dropped and reported, so it is never looked up unexpanded and does not pass as checked
+/// (#2440).
+fn resolve_name_properties(
+    dependencies: &mut Vec<AccumulatedDep>,
+    properties: &HashMap<String, PropertyValue>,
+    invalid_budget: &mut deps_core::InvalidDeclarationBudget,
+    invalid_declarations: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
+) {
+    dependencies.retain_mut(|AccumulatedDep { dep, .. }| {
+        if !package_name_is_unexpanded_template(dep.name.as_str()) {
+            return true;
+        }
+        let group_id = resolve_properties(&dep.group_id, properties);
+        let artifact_id = resolve_properties(&dep.artifact_id, properties);
+        let name = format!("{group_id}:{artifact_id}");
+        if package_name_is_unexpanded_template(&name) {
+            invalid_budget.record_with(invalid_declarations, || {
+                deps_core::InvalidDeclarationOccurrence {
+                    range: dep.name_range,
+                    key: dep.artifact_id.clone(),
+                    reason: deps_core::InvalidDeclarationReason::UnsupportedValue,
+                }
+            });
+            return false;
+        }
+        dep.group_id = group_id;
+        dep.artifact_id = artifact_id;
+        dep.name = name.into();
+        true
+    });
 }
 
 impl DepAccum {
@@ -771,6 +814,28 @@ deps_core::impl_parse_result!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2440: names resolve from `<properties>`, declared before or after their use.
+    #[test]
+    fn properties_in_coordinates_are_substituted_or_reported() {
+        let xml = r"<project>
+<dependencies>
+<dependency><groupId>${log.group}</groupId><artifactId>${log.art}</artifactId><version>2.14.1</version></dependency>
+<dependency><groupId>${nope}</groupId><artifactId>other</artifactId><version>1</version></dependency>
+</dependencies>
+<properties><log.group>org.apache.logging.log4j</log.group><log.art>log4j-core</log.art></properties>
+</project>";
+
+        let result = parse_pom_xml(xml, &test_uri()).unwrap();
+
+        assert_eq!(result.dependencies.len(), 1);
+        assert_eq!(
+            result.dependencies[0].name,
+            "org.apache.logging.log4j:log4j-core"
+        );
+        assert_eq!(result.invalid_declarations.len(), 1);
+        assert_eq!(result.invalid_declarations[0].key, "other");
+    }
 
     use std::assert_matches;
     use std::fmt::Write as _;

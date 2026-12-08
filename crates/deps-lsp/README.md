@@ -73,7 +73,7 @@ deps-lsp = { version = "7.0", default-features = false, features = ["cargo", "np
 | `gradle` | Java / Version Catalog + DSL | Yes |
 | `swift` | Swift / Package.swift | Yes |
 | `composer` | PHP / composer.json | Yes |
-| `nuget` | C# / .csproj, Directory.Packages.props, packages.config | Yes |
+| `nuget` | C# / .csproj, Directory.Packages.props, Directory.Build.props/.targets, packages.config | Yes |
 | `deno` | Deno (JSR/npm) / deno.json, deno.jsonc | Yes |
 | `github-actions` | YAML / .github/workflows/*.yml, *.yaml | Yes |
 | `gitlab-ci` | YAML / .gitlab-ci.yml, .gitlab/ci/*.yml | Yes |

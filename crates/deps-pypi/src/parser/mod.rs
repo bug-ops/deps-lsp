@@ -14,7 +14,7 @@
 //! dependency.
 
 use crate::error::{PypiError, Result};
-use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource};
+use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource, SpecifierSpacing};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::position::{Position, Range};
 use pep508_rs::{MarkerTree, Requirement, VersionOrUrl};
@@ -24,6 +24,55 @@ use url::Url;
 pub mod pipfile;
 pub mod pyproject;
 pub mod requirements;
+
+/// A run of requirement-string bytes that is contiguous in the document.
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    logical: usize,
+    physical: usize,
+}
+
+/// Maps byte offsets of a requirement string back to the document. The string is not
+/// contiguous there when `requirements.txt` joins `\`-continued lines.
+#[derive(Clone, Copy)]
+struct SourceMap<'a> {
+    segments: &'a [Segment],
+    base: usize,
+}
+
+impl<'a> SourceMap<'a> {
+    const fn new(segments: &'a [Segment]) -> Self {
+        Self { segments, base: 0 }
+    }
+
+    /// The map of the requirement string's suffix starting at `offset`.
+    const fn shifted(self, offset: usize) -> Self {
+        Self {
+            segments: self.segments,
+            base: self.base + offset,
+        }
+    }
+
+    fn offset(self, logical: usize) -> usize {
+        let at = self.base + logical;
+        let index = self.segments.partition_point(|s| s.logical <= at);
+        index
+            .checked_sub(1)
+            .and_then(|i| self.segments.get(i))
+            .map_or(at, |s| s.physical + (at - s.logical))
+    }
+
+    /// The document range of `start..end`; `end` stays on the line of the last byte.
+    fn range(self, content: &str, line_table: &LineOffsetTable, start: usize, end: usize) -> Range {
+        let from = self.offset(start);
+        let to = if end > start {
+            self.offset(end - 1) + 1
+        } else {
+            from
+        };
+        deps_core::lsp_helpers::byte_span_to_range(content, line_table, from, to)
+    }
+}
 
 /// Marker expressions longer than this are not handed to `pep508_rs`'s
 /// recursive-descent parser, which has no depth limit and can overflow the
@@ -520,11 +569,8 @@ impl PypiParser {
     ///
     /// Example: `requests[security,socks]>=2.28.0,<3.0; python_version>='3.8'`
     ///
-    /// `span` is the requirement string's source byte range (used for both
-    /// `Position` tracking and, via [`span_to_range`], UTF-16-correct
-    /// `markers_range` computation). TOML callers pass `value.span.start..value.span.end`;
-    /// the requirements.txt line parser passes the requirement text's absolute
-    /// byte offsets directly, with no TOML dependency.
+    /// `source_map` places the requirement string in the document; every range is derived
+    /// from it.
     // Every slice of `requirement_str` below is bounded by `semicolon_idx`/`idx`/`version_end`
     // (from `.find(';')`, an ASCII byte) or `requirement_str.len()`, so all bounds are always
     // char boundaries.
@@ -535,14 +581,10 @@ impl PypiParser {
     fn parse_pep508_requirement(
         &self,
         requirement_str: &str,
-        span: Option<std::ops::Range<usize>>,
+        source_map: Option<SourceMap<'_>>,
         content: &str,
         line_table: &LineOffsetTable,
     ) -> Result<PypiDependency> {
-        let base_position = span
-            .clone()
-            .map(|r| span_start(content, line_table, toml_span::Span::new(r.start, r.end)));
-
         // `;` never appears inside a version/extras clause, so the first
         // occurrence unambiguously anchors the marker section (direct-reference
         // URLs containing `;` are a known, documented edge case - see #<follow-up>).
@@ -634,16 +676,13 @@ impl PypiParser {
         };
 
         let name = requirement.name.to_string();
-        let name_range = base_position.map_or_default(|pos| {
-            Range::new(
-                pos,
-                Position::new(pos.line, pos.character + name.len() as u32),
-            )
-        });
+        let name_range =
+            source_map.map_or_default(|map| map.range(content, line_table, 0, name.len()));
 
         // Version/extras text never extends past the marker section.
         let version_end = semicolon_idx.unwrap_or(requirement_str.len());
 
+        let mut spacing = SpecifierSpacing::default();
         let (version_req, version_range, source) = match requirement.version_or_url {
             Some(VersionOrUrl::VersionSpecifier(specs)) => {
                 let version_str = specs.to_string();
@@ -688,25 +727,31 @@ impl PypiParser {
                     name.len() + extras_str_len
                 });
 
-                // Bounded at the marker section so the range never overlaps markers_range
-                // (the sole TextEdit target for the "update version" code action, so
-                // overlap would delete the marker on accept) — pep508 normalizes version
-                // specifiers (e.g. ">=1.7,<2.0" -> ">=1.7, <2.0"), so the original length
-                // must be computed here rather than taken from the parsed requirement.
-                let original_version_len = version_end.saturating_sub(start_offset);
+                // Bounded at the marker section so the range never overlaps markers_range,
+                // and short of trailing whitespace and a closing parenthesis so a rewrite
+                // keeps both. pep508 normalizes specifiers, so the original length must be
+                // measured on the source text.
+                #[expect(
+                    clippy::string_slice,
+                    reason = "`idx` and `version_end` are ASCII delimiter offsets into `requirement_str`"
+                )]
+                let (head, tail) = (
+                    &requirement_str[..start_offset],
+                    requirement_str[start_offset..version_end].trim_end(),
+                );
+                let specifier = if head.contains('(') {
+                    tail.strip_suffix(')').unwrap_or(tail).trim_end()
+                } else {
+                    tail
+                };
+                spacing = SpecifierSpacing::of(specifier);
 
-                // `start_offset` is a byte index added directly to `pos.character`,
-                // an LSP UTF-16 code-unit count. Safe only because every character
-                // that can precede a PEP 508 specifier (name, `[`, extras, `]`,
-                // whitespace) is guaranteed ASCII by the PEP 508 grammar — do not
-                // generalize this arithmetic to a context where that isn't true.
-                let version_range = base_position.map(|pos| {
-                    Range::new(
-                        Position::new(pos.line, pos.character + start_offset as u32),
-                        Position::new(
-                            pos.line,
-                            pos.character + start_offset as u32 + original_version_len as u32,
-                        ),
+                let version_range = source_map.map(|map| {
+                    map.range(
+                        content,
+                        line_table,
+                        start_offset,
+                        start_offset + specifier.len(),
                     )
                 });
                 (
@@ -771,13 +816,7 @@ impl PypiParser {
         // requirement string; `pep508_rs` doesn't expose a source span for it.
         let markers_range = markers.as_ref().and_then(|_| {
             let idx = semicolon_idx?;
-            span.map(|r| {
-                span_to_range(
-                    content,
-                    line_table,
-                    toml_span::Span::new(r.start + idx + 1, r.end),
-                )
-            })
+            source_map.map(|map| map.range(content, line_table, idx + 1, requirement_str.len()))
         });
 
         Ok(PypiDependency {
@@ -795,6 +834,7 @@ impl PypiParser {
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
+            spacing,
         })
     }
 }

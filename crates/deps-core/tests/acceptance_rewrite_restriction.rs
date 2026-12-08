@@ -13,6 +13,8 @@ fn rewrite_restriction_predicates_for_every_variant() {
         (RewriteRestriction::VersionSelector, (true, false, false)),
         (RewriteRestriction::ReplacementPin, (false, true, false)),
         (RewriteRestriction::PeerRange, (false, true, true)),
+        (RewriteRestriction::HashPinned, (true, true, true)),
+        (RewriteRestriction::InlineAlias, (true, true, true)),
     ] {
         assert_eq!(
             (

@@ -7,14 +7,48 @@
 use super::state::{ServerState, spawn_supervised};
 use crate::config::DepsConfig;
 use crate::handlers::diagnostics;
+use deps_core::lsp_helpers::EcosystemFormatter;
 use deps_core::policy_config::FetchTimeout;
-use deps_core::{Ecosystem, GossipFindings, NormalizeName, NormalizedName, PackageKey};
-use std::collections::HashMap;
+use deps_core::{Ecosystem, GossipFindings, NormalizedName, PackageKey, ParseResult};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
 use tracing::Instrument;
+
+/// The dependencies that may receive deps.dev findings: only those whose *current* declared
+/// source is public registry content (#2502).
+fn public_registry_keys(
+    parse_result: &dyn ParseResult,
+    formatter: &dyn EcosystemFormatter,
+) -> Vec<PackageKey> {
+    parse_result
+        .dependencies()
+        .into_iter()
+        .filter(|dep| formatter.source_is_public_registry_content(&dep.source()))
+        .map(|dep| PackageKey::new(dep.name(), formatter))
+        .collect()
+}
+
+/// Restricts `findings` to the names `parse_result` declares from a public registry.
+fn findings_for_document(
+    findings: &HashMap<NormalizedName, GossipFindings>,
+    parse_result: Option<&dyn ParseResult>,
+    formatter: &dyn EcosystemFormatter,
+) -> HashMap<NormalizedName, GossipFindings> {
+    parse_result.map_or_default(|parse_result| {
+        let public: HashSet<NormalizedName> = public_registry_keys(parse_result, formatter)
+            .iter()
+            .map(|key| key.normalized().clone())
+            .collect();
+        findings
+            .iter()
+            .filter(|(name, _)| public.contains(*name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    })
+}
 
 /// Background pre-fetch of GOSSIP cooldown/low-usage findings for a document's declared
 /// dependencies (issue #1456, spec 072), gated on [`ServerState::gossip_checks`]
@@ -98,19 +132,8 @@ pub(crate) async fn run_gossip_prefetch(
             // open-triggered prefetch claims all names, a change-triggered prefetch racing
             // it skips those already-claimed names and merges nothing, and the original
             // prefetch then finishes only to drop its own (otherwise-good) result here.
-            let formatter = ecosystem.formatter();
-            let current_names: std::collections::HashSet<NormalizedName> =
-                doc.parse_result().map_or_default(|parse_result| {
-                    parse_result
-                        .dependencies()
-                        .into_iter()
-                        .map(|dep| formatter.normalize_package_name(dep.name()))
-                        .collect()
-                });
-            let filtered: HashMap<NormalizedName, GossipFindings> = findings
-                .into_iter()
-                .filter(|(name, _)| current_names.contains(name))
-                .collect();
+            let filtered =
+                findings_for_document(&findings, doc.parse_result(), ecosystem.formatter());
             if filtered.is_empty() {
                 tracing::debug!(
                     "dropping stale GOSSIP pre-fetch result: no still-declared names survive \
@@ -173,17 +196,11 @@ pub(crate) fn spawn_gossip_mismatch_refetch_if_needed(
             let Some(parse_result) = doc.parse_result() else {
                 return Vec::new();
             };
-            let mut seen = std::collections::HashSet::new();
-            // Code-review finding #2: a name's *current* declared source, not whatever it
-            // was when `gossip_findings` was last populated — a dependency edited to point
-            // at a private/scoped source under the same name must not be force-refreshed
-            // (the normal prefetch path, `fetch_gossip_findings_batch`, already applies
-            // this same `source_is_public_registry_content` gate per-dependency).
-            parse_result
-                .dependencies()
+            let mut seen = HashSet::new();
+            // A name's *current* declared source, not the one it had when `gossip_findings`
+            // was last populated.
+            public_registry_keys(parse_result, formatter)
                 .into_iter()
-                .filter(|dep| formatter.source_is_public_registry_content(&dep.source()))
-                .map(|dep| PackageKey::new(dep.name(), formatter))
                 .filter(|key| {
                     let Some(findings) = doc.signals.gossip_findings.get(key.normalized()) else {
                         return false;
@@ -206,7 +223,7 @@ pub(crate) fn spawn_gossip_mismatch_refetch_if_needed(
         run_gossip_mismatch_refetch(
             Arc::clone(state),
             client.clone(),
-            ecosystem.ecosystem_id(),
+            Arc::clone(ecosystem),
             Arc::clone(config),
             mismatched,
         )
@@ -222,7 +239,7 @@ pub(crate) fn spawn_gossip_mismatch_refetch_if_needed(
 async fn run_gossip_mismatch_refetch(
     state: Arc<ServerState>,
     client: Client,
-    ecosystem_id: deps_core::EcosystemId,
+    ecosystem: Arc<dyn Ecosystem>,
     config: Arc<RwLock<DepsConfig>>,
     mismatched: Vec<PackageKey>,
 ) {
@@ -235,6 +252,7 @@ async fn run_gossip_mismatch_refetch(
         return;
     }
 
+    let ecosystem_id = ecosystem.ecosystem_id();
     let keyed: HashMap<NormalizedName, GossipFindings> =
         deps_core::lsp_helpers::force_refresh_gossip_findings(
             ecosystem_id,
@@ -254,29 +272,18 @@ async fn run_gossip_mismatch_refetch(
         .map(|entry| entry.key().clone())
         .collect();
     for doc_uri in uris {
-        // Code-review finding #1: filter `keyed` down to this specific document's own
-        // declared packages, and skip documents on a different ecosystem entirely — package
-        // names are not globally unique across ecosystems (e.g. npm "vite" vs a same-named
-        // Cargo crate), so a blanket `keyed.clone()` merge could otherwise attribute one
-        // ecosystem's GOSSIP data to an unrelated document that merely happens to cache a
-        // same-named package on a different registry.
-        let filtered = state.with_document(&doc_uri, |doc| {
+        // Package names are unique neither across ecosystems (npm vs Cargo "vite") nor across
+        // sources (a private "vite"), so each document takes only its own public names.
+        let merged = state.documents.get_mut(&doc_uri).is_some_and(|mut doc| {
             if doc.ecosystem != ecosystem_id {
-                return HashMap::new();
+                return false;
             }
-            keyed
-                .iter()
-                .filter(|(name, _)| doc.signals.cached_versions.contains_key(*name))
-                .map(|(name, findings)| (name.clone(), findings.clone()))
-                .collect::<HashMap<_, _>>()
-        });
-        let Some(filtered) = filtered.filter(|filtered| !filtered.is_empty()) else {
-            continue;
-        };
-
-        if let Some(mut doc) = state.documents.get_mut(&doc_uri) {
+            let filtered = findings_for_document(&keyed, doc.parse_result(), ecosystem.formatter());
+            let any = !filtered.is_empty();
             doc.merge_gossip_findings(filtered);
-        } else {
+            any
+        });
+        if !merged {
             continue;
         }
 
@@ -296,6 +303,41 @@ mod tests {
     use deps_core::EcosystemId;
     use deps_core::policy_config::FetchTimeout;
     use deps_core::test_util::{package_key, test_uri};
+
+    #[expect(clippy::expect_used, reason = "test fixture")]
+    fn npm_ecosystem(state: &ServerState) -> Arc<dyn Ecosystem> {
+        state
+            .ecosystem_registry
+            .get(EcosystemId::Npm)
+            .expect("npm ecosystem not found")
+    }
+
+    /// A parsed document of `ecosystem_id` with a cached version for `name`.
+    #[expect(clippy::expect_used, reason = "test fixture")]
+    async fn declaring_document(
+        state: &ServerState,
+        ecosystem_id: EcosystemId,
+        uri: &Uri,
+        content: &str,
+        name: &str,
+    ) -> DocumentState {
+        let ecosystem = state
+            .ecosystem_registry
+            .get(ecosystem_id)
+            .expect("ecosystem not found");
+        let domain_uri = crate::lsp_types_interop::from_lsp_uri(uri).expect("valid uri");
+        let parse_result = ecosystem
+            .parse_manifest(content, &domain_uri)
+            .await
+            .expect("manifest must parse");
+        let mut doc =
+            DocumentState::new_from_parse_result(ecosystem_id, content.to_string(), parse_result);
+        doc.update_cached_versions(HashMap::from([(
+            NormalizedName::for_test(name),
+            deps_core::PackageVersions::latest_only("8.4.0"),
+        )]));
+        doc
+    }
 
     /// Default `ServerState` starts with `policy.gossip.enabled == false` — no document
     /// inserted for `uri` at all, so if the enabled-gate didn't short-circuit first,
@@ -382,11 +424,8 @@ mod tests {
         let uri_a = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/a/package.json"));
         let uri_b = crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/b/package.json"));
         for uri in [&uri_a, &uri_b] {
-            let mut doc = DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-            doc.update_cached_versions(HashMap::from([(
-                NormalizedName::for_test("vite"),
-                deps_core::PackageVersions::latest_only("8.4.0"),
-            )]));
+            let content = r#"{"dependencies":{"vite":"^8.0.0"}}"#;
+            let doc = declaring_document(&state, EcosystemId::Npm, uri, content, "vite").await;
             state.documents.insert(uri.clone(), doc);
         }
 
@@ -395,7 +434,7 @@ mod tests {
         run_gossip_mismatch_refetch(
             Arc::clone(&state),
             client,
-            EcosystemId::Npm,
+            npm_ecosystem(&state),
             config,
             vec![package_key("vite")],
         )
@@ -422,6 +461,7 @@ mod tests {
     /// Cargo document that happens to cache a same-named "vite" package must not receive
     /// npm's GOSSIP data, and an npm document that never declared "vite" at all must not
     /// either.
+    #[cfg(feature = "cargo")]
     #[tokio::test]
     async fn run_gossip_mismatch_refetch_filters_per_document_and_skips_other_ecosystems() {
         let mut server = mockito::Server::new_async().await;
@@ -453,36 +493,42 @@ mod tests {
 
         let uri_declares_vite =
             crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/a/package.json"));
-        let mut doc_declares_vite =
-            DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-        doc_declares_vite.update_cached_versions(HashMap::from([(
-            NormalizedName::for_test("vite"),
-            deps_core::PackageVersions::latest_only("8.4.0"),
-        )]));
+        let doc_declares_vite = declaring_document(
+            &state,
+            EcosystemId::Npm,
+            &uri_declares_vite,
+            r#"{"dependencies":{"vite":"^8.0.0"}}"#,
+            "vite",
+        )
+        .await;
         state
             .documents
             .insert(uri_declares_vite.clone(), doc_declares_vite);
 
         let uri_other_npm_package =
             crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/b/package.json"));
-        let mut doc_other_npm_package =
-            DocumentState::new_without_parse_result(EcosystemId::Npm, String::new());
-        doc_other_npm_package.update_cached_versions(HashMap::from([(
-            NormalizedName::for_test("left-pad"),
-            deps_core::PackageVersions::latest_only("1.3.0"),
-        )]));
+        let doc_other_npm_package = declaring_document(
+            &state,
+            EcosystemId::Npm,
+            &uri_other_npm_package,
+            r#"{"dependencies":{"left-pad":"^1.0.0"}}"#,
+            "left-pad",
+        )
+        .await;
         state
             .documents
             .insert(uri_other_npm_package.clone(), doc_other_npm_package);
 
         let uri_cargo_same_name =
             crate::lsp_types_interop::to_lsp_uri(&test_uri("/test/c/Cargo.toml"));
-        let mut doc_cargo_same_name =
-            DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new());
-        doc_cargo_same_name.update_cached_versions(HashMap::from([(
-            NormalizedName::for_test("vite"),
-            deps_core::PackageVersions::latest_only("1.0.0"),
-        )]));
+        let doc_cargo_same_name = declaring_document(
+            &state,
+            EcosystemId::Cargo,
+            &uri_cargo_same_name,
+            "[dependencies]\nvite = \"1.0\"\n",
+            "vite",
+        )
+        .await;
         state
             .documents
             .insert(uri_cargo_same_name.clone(), doc_cargo_same_name);
@@ -492,7 +538,7 @@ mod tests {
         run_gossip_mismatch_refetch(
             Arc::clone(&state),
             client,
-            EcosystemId::Npm,
+            npm_ecosystem(&state),
             config,
             vec![package_key("vite")],
         )
@@ -530,6 +576,71 @@ mod tests {
             "a Cargo document caching a same-named \"vite\" package must not receive npm's \
              GOSSIP finding"
         );
+    }
+
+    /// #2502: the fan-out must not attribute a public package's findings to a same-named
+    /// dependency that another document takes from somewhere else.
+    #[tokio::test]
+    async fn run_gossip_mismatch_refetch_skips_a_document_with_a_non_public_source() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
+            .mock("POST", "/v3alpha/findingsbatch")
+            .with_status(200)
+            .with_body(
+                r#"{"responses":[{"request":{"packageKey":{"system":"NPM","name":"vite"}},
+                    "findings":{"packageKey":{"system":"NPM","name":"vite"},
+                        "recommendedVersions":[],
+                        "defaultVersion":{"versionKey":{"system":"NPM","name":"vite","version":"8.4.0"},
+                            "isDefault":true,
+                            "findings":[{"type":"COOLDOWN","risk":"RISK_HIGH",
+                                "cooldownContext":{"end":"2026-10-09T12:26:19Z"}}]},
+                        "packageFindings":[]}}],
+                    "nextPageToken":""}"#,
+            )
+            .create_async()
+            .await;
+
+        let mut state = ServerState::new();
+        state.deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+        ));
+        state.set_gossip_enabled(true);
+        let state = Arc::new(state);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for sub in ["public", "private"] {
+            std::fs::create_dir(dir.path().join(sub)).expect("create dir");
+        }
+        std::fs::write(
+            dir.path().join("private/.npmrc"),
+            "registry=https://npm.internal.example/\n",
+        )
+        .expect("write .npmrc");
+        let uri_in = |sub: &str| {
+            Uri::from_file_path(dir.path().join(sub).join("package.json")).expect("file uri")
+        };
+        let (uri_public, uri_private) = (uri_in("public"), uri_in("private"));
+        for uri in [&uri_public, &uri_private] {
+            let content = r#"{"dependencies":{"vite":"^8.0.0"}}"#;
+            let doc = declaring_document(&state, EcosystemId::Npm, uri, content, "vite").await;
+            state.documents.insert(uri.clone(), doc);
+        }
+
+        let (client, config) = crate::test_utils::test_helpers::create_test_client_and_config();
+        run_gossip_mismatch_refetch(
+            Arc::clone(&state),
+            client,
+            npm_ecosystem(&state),
+            config,
+            vec![package_key("vite")],
+        )
+        .await;
+
+        let has_findings =
+            |uri: &Uri| state.with_document(uri, |doc| !doc.signals.gossip_findings.is_empty());
+        assert_eq!(has_findings(&uri_public), Some(true));
+        assert_eq!(has_findings(&uri_private), Some(false));
     }
 
     /// Code-review finding #5 regression: the spawned body must re-check
@@ -579,7 +690,7 @@ mod tests {
         run_gossip_mismatch_refetch(
             Arc::clone(&state),
             client,
-            EcosystemId::Npm,
+            npm_ecosystem(&state),
             config,
             vec![package_key("vite")],
         )

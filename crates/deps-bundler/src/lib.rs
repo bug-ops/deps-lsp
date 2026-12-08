@@ -29,6 +29,7 @@
 
 pub mod ecosystem;
 pub mod formatter;
+mod lexer;
 pub mod lockfile;
 pub mod parser;
 pub mod registry;

@@ -80,9 +80,8 @@ guarantee for a misconfigured registry alias.
 **Vulnerability scanning.** A dependency routed by a top-level `registry=` entry (an Artifactory,
 Nexus or Verdaccio proxy, or a mirror such as `registry.npmmirror.com`) is not sent to OSV, because
 the registry cannot be verified as a mirror of npmjs. The skip is reported, not silent: `deps-cli check`
-prints one stderr note with the count, and hover shows "Vulnerability data not checked". An invalid
-top-level `registry=` entry is counted in the note too, but hover shows no footer for it because its
-registry cannot be resolved. Dependencies routed by an `@scope:registry=` entry are treated as private
+prints one stderr note with the count, and hover shows "Vulnerability data not checked". The same
+applies to an invalid top-level `registry=` entry. Dependencies routed by an `@scope:registry=` entry are treated as private
 and are not sent to OSV: hover says so and `--fail-on unchecked` fails on them. An explicit `registry=https://registry.npmjs.org/` is the public
 registry itself: it is scanned like a dependency with no `.npmrc` at all and produces no note.
 
@@ -117,10 +116,41 @@ it lives.
   scanning (reported as unchecked) and loses its npmjs.com hover link (an advisory or link keyed to the
   public package name does not apply to a same-named private package) and its
   relative-age ("published N days ago") hover suffix.
-- `.yarnrc`/`.yarnrc.yml` (Yarn Berry's own config format) are not read for registry routing,
-  only for Yarn's release-age gate (see below); a
-  standard `.npmrc` present in the workspace is still honored either way.
-  pnpm's own `pnpm-workspace.yaml` catalog extension *is* read — see below.
+- The Yarn v1 `.yarnrc` file is not read.
+- Registry routing set through environment variables, such as `YARN_NPM_REGISTRY_SERVER`, is not
+  read, so a scope routed only that way is still looked up on npmjs.
+
+## Registry Routes from Yarn, pnpm and Bun Config
+
+You do not need to repeat your registry setup in `.npmrc`. These files are read beside it:
+
+| File | Keys read |
+|---|---|
+| `.yarnrc.yml` | `npmRegistryServer`, `npmScopes.<scope>.npmRegistryServer` |
+| `pnpm-workspace.yaml` | `registry`, `registries` (scope or `default` to URL, or URL with a `scopes` list) |
+| `bunfig.toml` | `[install] registry`, `[install.scopes]` |
+
+```yaml
+# .yarnrc.yml
+npmScopes:
+  acme:
+    npmRegistryServer: "https://npm.acme.example"
+```
+
+`@acme/*` dependencies are now resolved against that registry instead of npmjs, including Deno
+`npm:` imports.
+
+- Only registry URLs are read, never tokens or passwords.
+- In a project, these files count as project configuration, so a URL containing `${VAR}` is
+  rejected.
+- When the files in one directory disagree, a private registry wins over the public one.
+- `~/.yarnrc.yml` and `~/.bunfig.toml` are your user configuration. Project settings override them,
+  and `~/.npmrc` comes first among them. A private route in one of them still wins over a public
+  npmjs entry in `~/.npmrc`.
+- Among the files in your home directory, only `~/.npmrc`, `~/.yarnrc.yml` and `~/.bunfig.toml` are
+  trusted as user configuration. Routes in `~/bunfig.toml` and `~/pnpm-workspace.yaml` still count,
+  but with project trust: no `${VAR}` expansion, and the reachability policy applies.
+- `https://registry.yarnpkg.com` counts as the public registry.
 
 ## Lock Files
 
@@ -234,6 +264,13 @@ or per-line update actions), drops its public-registry hover link, and is exclud
 vulnerability scanning against the public package name — matching the treatment Cargo already gives
 a `git =`/`path =` dependency (resolves #1202, #2329).
 
+`ssh://` URLs and the `git@host:owner/repo` form count as git sources too. Any other value that
+contains `:` or `/` and matches no known protocol (a `jsr:` specifier or a malformed `npm:` alias,
+for example) is never looked up or rewritten, and is reported as not checked.
+
+An `npm:` prefix followed by a bare range, such as `"react": "npm:^18.0.0"`, is checked as the
+package named by the key. An update changes the range and keeps the `npm:` prefix.
+
 ## `npm:` Alias Resolution
 
 npm/pnpm/yarn let a `package.json` dependency install under a different local
@@ -324,9 +361,9 @@ never per-key-merges the two sections.
 
 **Known limitations**:
 - The `npm:<pkg>@catalog:<name>` combination form (an `npm:` alias whose
-  version is itself a catalog reference) is not detected — the base `npm:`
-  alias form (no catalog combination) *is* resolved, see `npm:` Alias
-  Resolution above.
+  version is itself a catalog reference) is not resolved and is reported as not
+  checked — the base `npm:` alias form (no catalog combination) *is* resolved,
+  see `npm:` Alias Resolution above.
 - A catalog entry whose value isn't a scalar string (e.g. a nested mapping)
   gets its own distinct "not a version string" message rather than being
   validated against pnpm's own schema further.

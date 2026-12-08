@@ -598,6 +598,12 @@ impl SkipReason {
                 Self::NotSafelyEditable(UnplannableReason::MultipleConstraints)
             }
             deps_core::edit::ReportOnlyReason::PeerRange => Self::PeerRange,
+            deps_core::edit::ReportOnlyReason::HashPinned => {
+                Self::NotSafelyEditable(UnplannableReason::HashPinned)
+            }
+            deps_core::edit::ReportOnlyReason::InlineAlias => {
+                Self::NotSafelyEditable(UnplannableReason::InlineAlias)
+            }
             deps_core::edit::ReportOnlyReason::CalledPathMissing => {
                 Self::NotSafelyEditable(UnplannableReason::CalledPathMissing)
             }
@@ -887,8 +893,14 @@ impl PlannedUpdateItem {
             UnplannableReason::CalledPathMissing => {
                 "the called file or path does not exist at the target tag"
             }
+            UnplannableReason::InlineAlias => {
+                "the requirement is an inline alias (`A as B`) and is not rewritten: edit it by hand"
+            }
+            UnplannableReason::HashPinned => {
+                "the requirement is pinned with --hash and the hashes would have to be regenerated: update it by hand or with the tool that generated the file"
+            }
             UnplannableReason::MultipleConstraints => {
-                "one of several per-environment constraints; rewriting it would collapse the split"
+                "one of several version constraints of this package; rewriting it would collapse them"
             }
             UnplannableReason::LatestFlaggedByOsv if fallback_blocked => {
                 "the cooldown fallback candidate is flagged by OSV.dev — refusing to write it"
@@ -2374,6 +2386,25 @@ pub fn dedup_applied_items(items: &mut [PlannedUpdateItem]) {
             };
         }
     }
+}
+
+/// The externally maintained lock files that `plan`'s applied edits leave stale, because they
+/// record a ref the edit rewrites and deps-cli never writes them.
+#[must_use]
+pub fn stale_external_locks(
+    plan: &UpdatePlan,
+    parsed: &dyn deps_core::ParseResult,
+) -> std::collections::HashSet<deps_core::ExternalLock> {
+    let edits = plan.applied_edits();
+    parsed
+        .dependencies()
+        .into_iter()
+        .filter(|dep| {
+            dep.version_range()
+                .is_some_and(|range| edits.iter().any(|edit| edit.range.start == range.start))
+        })
+        .filter_map(deps_core::Dependency::external_lock)
+        .collect()
 }
 
 /// `original_content` with the edits of every `Applied` item of `plan`.

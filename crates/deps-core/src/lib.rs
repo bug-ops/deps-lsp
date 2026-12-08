@@ -267,11 +267,11 @@ pub use detached_flight::{FlightEnd, FlightHandle, SingleFlight};
 pub use diagnostic::QUARANTINED_DIAGNOSTIC_CODE;
 pub use ecosystem::{
     BlockedRegistryOccurrence, BlockedSourceClass, ConfigOwner, ConfigReach, Dependency,
-    DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId, IndirectVersion,
-    InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource, OwnerReach, ParseResult,
-    ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass,
-    RewriteRestriction, TypedEcosystem, UserHome, VersionOverride, WatchedConfig,
-    WatchedConfigEffect, normal_kind, parse_manifest_blocking, parse_manifest_now,
+    DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId, ExternalLock,
+    IndirectVersion, InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource,
+    OwnerReach, ParseResult, ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence,
+    RejectedSourceClass, RewriteRestriction, TypedEcosystem, UserHome, VersionOverride,
+    WatchedConfig, WatchedConfigEffect, normal_kind, parse_manifest_blocking, parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{

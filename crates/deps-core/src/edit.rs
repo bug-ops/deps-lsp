@@ -726,6 +726,10 @@ pub enum UnplannableReason {
     /// The file or directory the dependency calls inside its repository does not exist at the
     /// target tag ([`ReportOnlyReason::CalledPathMissing`]).
     CalledPathMissing,
+    /// The requirement is hash-pinned ([`ReportOnlyReason::HashPinned`]).
+    HashPinned,
+    /// The requirement is an inline alias ([`ReportOnlyReason::InlineAlias`]).
+    InlineAlias,
 }
 
 impl UnplannableReason {
@@ -752,7 +756,9 @@ impl UnplannableReason {
             | Self::LatestFlaggedByOsv
             | Self::LatestUnverified
             | Self::MultipleConstraints
-            | Self::CalledPathMissing => false,
+            | Self::CalledPathMissing
+            | Self::HashPinned
+            | Self::InlineAlias => false,
         }
     }
 }
@@ -779,6 +785,10 @@ pub enum ReportOnlyReason {
     /// The called path is gone at the target
     /// ([`DependencyFormatter::target_lacks_called_path`]).
     CalledPathMissing,
+    /// A hash-pinned requirement ([`RewriteRestriction::HashPinned`]).
+    HashPinned,
+    /// An inline alias ([`RewriteRestriction::InlineAlias`]).
+    InlineAlias,
 }
 
 impl ReportOnlyReason {
@@ -802,6 +812,8 @@ impl ReportOnlyReason {
         match restriction {
             RewriteRestriction::OneOfMultipleConstraints => Some(Self::MultipleConstraints),
             RewriteRestriction::PeerRange => Some(Self::PeerRange),
+            RewriteRestriction::HashPinned => Some(Self::HashPinned),
+            RewriteRestriction::InlineAlias => Some(Self::InlineAlias),
             RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin => None,
         }
     }
@@ -1134,7 +1146,10 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         // own classification — a placeholder is never a rewrite candidate regardless of what
         // status an ecosystem's own (possibly still-buggy) classification logic reports for it,
         // the same defense-in-depth reasoning as the other three central edit-planning gates.
-        if requirement_is_placeholder_for(formatter, dep, version_req.as_str()) {
+        // An inline alias is also a placeholder, but an outdated one still gets a report-only row.
+        if requirement_is_placeholder_for(formatter, dep, version_req.as_str())
+            && dep.rewrite_restriction() != Some(RewriteRestriction::InlineAlias)
+        {
             return None;
         }
         // Versions are cached by name, so another declaration of it may have filled `cached`.
@@ -1794,6 +1809,11 @@ pub enum VulnFixSkip {
     /// [`plan_vulnerability_fix`] never return this: a per-position code action may still
     /// apply the fix.
     PeerRange,
+    /// The declaration is a [`RewriteRestriction::HashPinned`]: no writer can compute the new
+    /// hashes.
+    HashPinned,
+    /// The declaration is a [`RewriteRestriction::InlineAlias`], which no writer rewrites.
+    InlineAlias,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -2312,11 +2332,16 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
     version_native: &str,
     formatter: &F,
 ) -> Result<PlannedUpdate, VulnFixSkip> {
-    if dep
-        .rewrite_restriction()
-        .is_some_and(RewriteRestriction::forbids_picked_rewrite)
-    {
-        return Err(VulnFixSkip::VersionSelector);
+    match dep.rewrite_restriction() {
+        Some(RewriteRestriction::VersionSelector) => return Err(VulnFixSkip::VersionSelector),
+        Some(RewriteRestriction::HashPinned) => return Err(VulnFixSkip::HashPinned),
+        Some(RewriteRestriction::InlineAlias) => return Err(VulnFixSkip::InlineAlias),
+        Some(
+            RewriteRestriction::OneOfMultipleConstraints
+            | RewriteRestriction::ReplacementPin
+            | RewriteRestriction::PeerRange,
+        )
+        | None => {}
     }
 
     // Checked before the placeholder gate: that gate reports oversized text as a placeholder,

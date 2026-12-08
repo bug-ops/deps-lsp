@@ -72,6 +72,70 @@ pub struct PypiDependency {
     /// Set for each element of Poetry's multiple-constraints form, which bulk writers must not
     /// rewrite.
     pub(crate) rewrite_restriction: Option<deps_core::RewriteRestriction>,
+    /// The whitespace written inside the specifier, which a rewrite keeps.
+    pub(crate) spacing: SpecifierSpacing,
+}
+
+/// Whitespace inside a PEP 508 specifier: after each clause's operator and after a comma.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SpecifierSpacing {
+    after_operator: Vec<(String, String)>,
+    after_comma: String,
+}
+
+const fn is_operator(c: char) -> bool {
+    matches!(c, '=' | '<' | '>' | '!' | '~')
+}
+
+fn leading_blanks(text: &str) -> String {
+    text.chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .collect()
+}
+
+/// Splits a clause into its operator and the rest.
+fn split_operator(clause: &str) -> (&str, &str) {
+    let end = clause.find(|c| !is_operator(c)).unwrap_or(clause.len());
+    clause.split_at(end)
+}
+
+impl SpecifierSpacing {
+    /// Reads the spacing of `specifier` as written.
+    pub(crate) fn of(specifier: &str) -> Self {
+        Self {
+            after_operator: specifier
+                .split(',')
+                .map(|clause| {
+                    let (operator, rest) = split_operator(clause.trim_start());
+                    (operator.to_owned(), leading_blanks(rest))
+                })
+                .collect(),
+            after_comma: specifier
+                .split_once(',')
+                .map_or_default(|(_, rest)| leading_blanks(rest)),
+        }
+    }
+
+    /// The gap written after `operator`, or after the first operator when it is new.
+    fn gap(&self, operator: &str) -> &str {
+        self.after_operator
+            .iter()
+            .find(|(written, _)| written == operator)
+            .or_else(|| self.after_operator.first())
+            .map_or("", |(_, gap)| gap)
+    }
+
+    /// Respaces a rendered specifier, which carries no whitespace of its own.
+    pub(crate) fn apply(&self, rendered: &str) -> String {
+        rendered
+            .split(',')
+            .map(|clause| match split_operator(clause) {
+                ("", _) => clause.to_owned(),
+                (operator, version) => format!("{operator}{}{version}", self.gap(operator)),
+            })
+            .collect::<Vec<_>>()
+            .join(&format!(",{}", self.after_comma))
+    }
 }
 
 /// How a PyPI index declaration routes a dependency away from the public index.
@@ -547,6 +611,7 @@ impl deps_core::lsp_helpers::ProbeDependency for PypiDependency {
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
+            spacing: crate::types::SpecifierSpacing::default(),
         }
     }
 
@@ -589,6 +654,7 @@ mod tests {
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
+            spacing: crate::types::SpecifierSpacing::default(),
         };
 
         assert_eq!(

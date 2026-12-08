@@ -6,13 +6,17 @@ use deps_core::PackageName;
 use deps_core::is_dot_segment;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    HoverProvenance, OsvNaming, PackageNaming, PackageRendering, PublicContent, RequirementMatcher,
-    RequirementResolution, SemverGrammar, SourcePolicy, VersionGrammar, grammar_candidates,
-    grammar_matcher, requirement_contains_template_placeholder, warn_rejected_value,
+    HoverProvenance, NormalizeName, OsvNameAvailability, OsvNaming, PackageNaming,
+    PackageRendering, PublicContent, RequirementMatcher, RequirementResolution, SemverGrammar,
+    SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
+    requirement_contains_template_placeholder, warn_rejected_value,
 };
 use deps_core::osv::OsvPackageName;
 use deps_core::redact::RedactedUrl;
 use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::registry::RepositoryIndexes;
 
 use crate::scm::SwiftOrigin;
 use crate::types::SwiftDependency;
@@ -57,8 +61,45 @@ fn is_non_github_registry_url(name: &str) -> bool {
     })
 }
 
+/// Whether `requirement` is a template or interpolation placeholder rather than a version.
+fn is_placeholder(requirement: &str) -> bool {
+    requirement_contains_template_placeholder(requirement)
+        || requirement_contains_unresolved_interpolation(requirement)
+}
+
 /// Formatter for Swift/SPM ecosystem LSP responses.
-pub struct SwiftFormatter;
+///
+/// Holds the canonical repository names [`crate::SwiftRegistry`] learned from GitHub, which
+/// OSV queries need because they are case-sensitive. [`Default`] holds none, so every GitHub
+/// dependency is reported as unconfirmed rather than clean.
+#[derive(Debug, Clone, Default)]
+pub struct SwiftFormatter {
+    repositories: Arc<RepositoryIndexes>,
+}
+
+impl SwiftFormatter {
+    /// A formatter reading the canonical names `registry` records.
+    pub(crate) const fn new(repositories: Arc<RepositoryIndexes>) -> Self {
+        Self { repositories }
+    }
+
+    fn canonical_name(&self, name: &PackageName) -> Option<String> {
+        let index = self.repositories.get(&self.normalize_package_name(name))?;
+        Some(index.canonical_repo_name()?.as_str().to_string())
+    }
+}
+
+/// Whether `dep`'s source URL (HTTPS or scp form) points at GitHub.
+fn is_github_url_dependency(dep: &SwiftDependency) -> bool {
+    dep.url
+        .as_ref()
+        .and_then(|url| crate::parser::parse_git_url(url.expose_secret()))
+        .is_some_and(|url| url.host_str().is_some_and(crate::is_github_host))
+}
+
+fn github_osv_name(repository: &str) -> Option<OsvPackageName> {
+    OsvPackageName::new_or_skip(format!("github.com/{repository}"))
+}
 
 /// Swift's version grammar: [`SemverGrammar`] minus requirements with an unresolved string
 /// interpolation.
@@ -74,7 +115,7 @@ impl VersionGrammar for SwiftGrammar {
     }
 
     fn compile(&self, requirement: BoundedVersionReq<'_>) -> Option<semver::VersionReq> {
-        if SwiftFormatter.bounded_requirement_is_unresolved(requirement) {
+        if is_placeholder(requirement.as_str()) {
             return None;
         }
         SemverGrammar.compile(requirement)
@@ -236,9 +277,12 @@ impl RequirementResolution for SwiftFormatter {
     /// #1391: `shared || native` — `\(...)` has no overlap with the shared
     /// [`requirement_contains_template_placeholder`] detector's forms, so both are checked.
     fn bounded_requirement_is_placeholder(&self, requirement: BoundedVersionReq<'_>) -> bool {
-        let requirement = requirement.as_str();
-        requirement_contains_template_placeholder(requirement)
-            || requirement_contains_unresolved_interpolation(requirement)
+        is_placeholder(requirement.as_str())
+    }
+
+    /// The OSV name comes from the tags response, so the scan is re-run after the fetch.
+    fn resolved_pin_version_depends_on_registry_fetch(&self) -> bool {
+        true
     }
 }
 
@@ -282,29 +326,39 @@ impl DependencyFormatter for SwiftFormatter {
         }
     }
 
-    /// Raw `dep.name()`, NOT [`deps_core::lsp_helpers::NormalizeName::normalize_package_name`]: that
-    /// lowercases, and OSV's `SwiftURL` matching is case-sensitive, so
-    /// lowercasing would mangle mixed-case repos. Gated on the dependency's
-    /// source host being `github.com`: only that host is populated in OSV's
-    /// `SwiftURL` ecosystem, and `dep.name()`'s `owner/repo` shape alone
-    /// cannot distinguish a GitHub coordinate from a same-shaped GitLab/self-hosted
-    /// one — attributing a GitHub project's advisories to an unrelated
-    /// same-named repo elsewhere would be a false positive, not just a miss.
+    /// Awaiting until the repository's tags response confirmed its canonical casing; the
+    /// written name is offered meanwhile as a provisional query name.
+    fn osv_name_availability(&self, dep: &SwiftDependency) -> OsvNameAvailability {
+        match dep.origin {
+            SwiftOrigin::Declared
+                if is_github_url_dependency(dep) && self.canonical_name(&dep.name).is_none() =>
+            {
+                OsvNameAvailability::AwaitingRegistryData {
+                    written_fallback: github_osv_name(dep.name.as_str()),
+                }
+            }
+            SwiftOrigin::Declared | SwiftOrigin::Swizzled { .. } => OsvNameAvailability::Ready,
+        }
+    }
+
+    /// OSV's `SwiftURL` matching is case-sensitive while GitHub identities are not, so only the
+    /// canonical casing confirmed by the repository's tags response is queried. Gated on the
+    /// source host being `github.com`: a same-shaped GitLab/self-hosted `owner/repo` must not
+    /// receive a GitHub project's advisories.
     ///
     /// A swizzled dependency (spec 088) is described by its source repository instead:
     /// `dep.name()` is then the registry identity, which OSV has never heard of.
     fn osv_package_name(&self, dep: &SwiftDependency) -> Option<OsvPackageName> {
         match &dep.origin {
-            SwiftOrigin::Swizzled { .. } => self
-                .public_content(dep)
-                .map(|content| format!("github.com/{}", content.name.as_str()))
-                .and_then(OsvPackageName::new_or_skip),
+            // TODO(#2517): a swizzled repository's casing is still taken from the manifest.
+            SwiftOrigin::Swizzled { .. } => {
+                github_osv_name(self.public_content(dep)?.name.as_str())
+            }
             SwiftOrigin::Declared => {
-                let host = reqwest::Url::parse(dep.url.as_ref()?.expose_secret()).ok()?;
-                host.host_str()
-                    .is_some_and(crate::is_github_host)
-                    .then(|| format!("github.com/{}", dep.name.as_str()))
-                    .and_then(OsvPackageName::new_or_skip)
+                if !is_github_url_dependency(dep) {
+                    return None;
+                }
+                github_osv_name(&self.canonical_name(&dep.name)?)
             }
         }
     }
@@ -376,7 +430,7 @@ mod tests {
     #[test]
     fn candidate_set_agrees_with_the_matcher() {
         deps_core::test_util::assert_candidate_set_consistent(
-            &SwiftFormatter,
+            &SwiftFormatter::default(),
             REQUIREMENTS,
             VERSIONS,
         );
@@ -391,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_format_version() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert_eq!(
             fmt.format_version_for_text_edit(&ConcreteVersion::new("2.40.0")),
             "2.40.0"
@@ -408,7 +462,7 @@ mod tests {
     fn test_suppress_package_url_true_for_git_source() {
         use deps_core::parser::DependencySource;
 
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(fmt.suppress_package_url(&DependencySource::Git {
             url: "https://github.com/dev/tool".into(),
             rev: Some("main".into()),
@@ -428,7 +482,7 @@ mod tests {
     // roundtrips.
     deps_core::formatter_conformance! {
         mod swift_formatter_conformance;
-        build: SwiftFormatter;
+        build: SwiftFormatter::default();
         package_url: {
             "apple/swift-nio" => "https://github.com/apple/swift-nio",
             "../../etc/passwd" => "",
@@ -462,7 +516,7 @@ mod tests {
     fn test_package_url_rejection_logs_warn_rejected_value() {
         // #380 B3: the fallback-return-value tests above don't prove `warn_rejected_value`
         // actually fires — a refactor could delete the warn call and they would stay green.
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let output = capture_tracing_output(|| {
             let _ = fmt.package_url(&PackageName::new("../../etc/passwd"));
         });
@@ -487,7 +541,7 @@ mod tests {
         // registry-form dependency's raw URL must return `Ok(())` — no diagnostic at all —
         // rather than a differently-worded `Err`, which would still misleadingly imply the
         // URL itself is malformed.
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(
             fmt.validate_package_name("https://gitlab.com/myorg/myrepo")
                 .is_ok()
@@ -500,7 +554,7 @@ mod tests {
         // recognized too — `parser::parse_git_url` normalizes it before parsing, shared
         // with `url_to_identity`, so this can't silently regress to the malformed-name
         // branch the way a from-scratch `reqwest::Url::parse(name)` would.
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(
             fmt.validate_package_name("git@gitlab.com:myorg/myrepo.git")
                 .is_ok()
@@ -511,7 +565,7 @@ mod tests {
     fn test_validate_package_name_malformed_name_keeps_owner_repo_message() {
         // A genuinely malformed name (not a URL at all) must keep the original wording —
         // the #983 fix only changes behavior for the non-GitHub-host-URL case.
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let err = fmt
             .validate_package_name("owner/repo/extra")
             .expect_err("multi-segment name must still be rejected");
@@ -523,7 +577,7 @@ mod tests {
 
     #[test]
     fn test_package_url_accepted_logs_no_warn() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let output = capture_tracing_output(|| {
             let _ = fmt.package_url(&PackageName::new("apple/swift-nio"));
         });
@@ -532,7 +586,7 @@ mod tests {
 
     #[test]
     fn test_normalize_package_name() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert_eq!(
             fmt.normalize_package_name(&PackageName::new("Apple/Swift-NIO")),
             deps_core::NormalizedName::for_test("apple/swift-nio")
@@ -541,14 +595,14 @@ mod tests {
 
     #[test]
     fn test_yanked_labels() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert_eq!(fmt.yanked_message(), "This version has been yanked");
         assert_eq!(fmt.yanked_label(), "*(yanked)*");
     }
 
     #[test]
     fn test_version_satisfies_up_to_next_major_range() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         // upToNextMajor(from: "1.5.0") → ">=1.5.0, <2.0.0"
         assert!(fmt.version_satisfies_requirement(
             &ConcreteVersion::new("1.9.9"),
@@ -566,7 +620,7 @@ mod tests {
 
     #[test]
     fn test_version_satisfies_up_to_next_minor_range() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         // upToNextMinor(from: "2.3.0") → ">=2.3.0, <2.4.0"
         assert!(fmt.version_satisfies_requirement(
             &ConcreteVersion::new("2.3.5"),
@@ -584,7 +638,7 @@ mod tests {
 
     #[test]
     fn test_version_satisfies_closed_range() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         // "1.0.0"..."1.9.9" → ">=1.0.0, <=1.9.9"
         assert!(fmt.version_satisfies_requirement(
             &ConcreteVersion::new("1.9.9"),
@@ -617,9 +671,51 @@ mod tests {
         }
     }
 
+    /// A formatter that learned `canonical` from a tags response.
+    fn confirmed_formatter(canonical: &str) -> SwiftFormatter {
+        let formatter = SwiftFormatter::default();
+        let name = deps_core::github::CanonicalRepoName::from_commit_url(&format!(
+            "https://api.github.com/repos/{canonical}/commits/abc"
+        ));
+        formatter.repositories.insert(
+            formatter.normalize_package_name(&PackageName::new(canonical)),
+            Arc::new(deps_core::lsp_helpers::TagIndex::default().with_canonical_repo_name(name)),
+        );
+        formatter
+    }
+
+    #[test]
+    fn test_osv_name_uses_the_canonical_casing_for_mixed_case_and_scp_urls() {
+        let fmt = confirmed_formatter("vapor/vapor");
+        for (name, url) in [
+            ("Vapor/vapor", "https://github.com/Vapor/vapor.git"),
+            ("vapor/vapor", "git@github.com:vapor/vapor.git"),
+        ] {
+            let dep = dep_with_url(name, url);
+            assert_eq!(fmt.osv_name_availability(&dep), OsvNameAvailability::Ready);
+            assert_eq!(
+                fmt.osv_package_name(&dep),
+                Some(OsvPackageName::new("github.com/vapor/vapor").unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn test_osv_name_is_awaiting_until_the_canonical_name_is_confirmed() {
+        let fmt = SwiftFormatter::default();
+        let dep = dep_with_url("Vapor/vapor", "git@github.com:Vapor/vapor.git");
+        assert_eq!(
+            fmt.osv_name_availability(&dep),
+            OsvNameAvailability::AwaitingRegistryData {
+                written_fallback: OsvPackageName::new("github.com/Vapor/vapor").ok()
+            }
+        );
+        assert_eq!(fmt.osv_package_name(&dep), None);
+    }
+
     #[test]
     fn test_osv_package_name_github_host_prefixes_and_preserves_case() {
-        let fmt = SwiftFormatter;
+        let fmt = confirmed_formatter("apple/swift-nio");
         let dep = dep_with_url("apple/swift-nio", "https://github.com/apple/swift-nio.git");
         assert_eq!(
             fmt.osv_package_name(&dep),
@@ -651,7 +747,7 @@ mod tests {
 
     #[test]
     fn test_swizzled_public_content_is_the_repository_with_its_case_preserved() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = swizzled_dep("https://GitHub.com/Apple/Swift-NIO.git");
 
         let content = fmt.public_content(&dep).unwrap();
@@ -664,7 +760,7 @@ mod tests {
 
     #[test]
     fn test_swizzled_dependency_never_uses_the_registry_identity_for_osv() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = swizzled_dep("https://github.com/apple/swift-nio");
         let osv = fmt.osv_package_name(&dep).unwrap();
         assert!(!osv.as_str().contains("apple.swift-nio"));
@@ -672,7 +768,7 @@ mod tests {
 
     #[test]
     fn test_swizzled_dependency_on_another_host_has_no_public_content() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = swizzled_dep("https://gitlab.example.com/group/repo");
         assert!(fmt.public_content(&dep).is_none());
         assert!(fmt.osv_package_name(&dep).is_none());
@@ -680,7 +776,7 @@ mod tests {
 
     #[test]
     fn test_declared_public_content_follows_the_source_gate() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let registry = dep_with_url("apple/swift-nio", "https://github.com/apple/swift-nio");
         assert_eq!(
             fmt.public_content(&registry).map(|c| c.name.into_owned()),
@@ -701,7 +797,7 @@ mod tests {
 
     #[test]
     fn test_hover_provenance_names_the_identity_and_the_redacted_repository() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = swizzled_dep("https://oauth2:TOKEN@github.com/apple/swift-nio?x=1");
         assert_eq!(
             fmt.hover_provenance(&dep),
@@ -716,7 +812,7 @@ mod tests {
 
     #[test]
     fn test_osv_package_name_www_github_host_accepted() {
-        let fmt = SwiftFormatter;
+        let fmt = confirmed_formatter("apple/swift-nio");
         let dep = dep_with_url(
             "apple/swift-nio",
             "https://www.github.com/apple/swift-nio.git",
@@ -729,14 +825,14 @@ mod tests {
 
     #[test]
     fn test_osv_package_name_non_github_host_returns_none() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = dep_with_url("foo/bar", "https://gitlab.com/foo/bar.git");
         assert_eq!(fmt.osv_package_name(&dep), None);
     }
 
     #[test]
     fn test_osv_package_name_self_hosted_host_returns_none() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = dep_with_url("foo/bar", "https://git.corp.internal/foo/bar.git");
         assert_eq!(fmt.osv_package_name(&dep), None);
     }
@@ -751,14 +847,14 @@ mod tests {
         );
         assert!(parsed.dependencies[0].url.is_none());
         assert_eq!(
-            SwiftFormatter.osv_package_name(&parsed.dependencies[0]),
+            SwiftFormatter::default().osv_package_name(&parsed.dependencies[0]),
             None
         );
     }
 
     #[test]
     fn test_osv_package_name_unparseable_url_returns_none() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = dep_with_url("foo/bar", "not a url");
         assert_eq!(fmt.osv_package_name(&dep), None);
     }
@@ -768,7 +864,7 @@ mod tests {
         // Regression guard: normalize_package_name lowercases (this project's
         // internal lookup key), while osv_package_name must NOT lowercase the
         // owner/repo segment (OSV's SwiftURL matching is case-sensitive).
-        let fmt = SwiftFormatter;
+        let fmt = confirmed_formatter("Apple/Swift-NIO");
         let dep = dep_with_url("Apple/Swift-NIO", "https://github.com/Apple/Swift-NIO.git");
         assert_eq!(
             fmt.osv_package_name(&dep),
@@ -782,7 +878,7 @@ mod tests {
 
     #[test]
     fn test_version_satisfies_prerelease() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         // Pre-release versions should not satisfy ranges by default (semver crate behavior)
         assert!(!fmt.version_satisfies_requirement(
             &ConcreteVersion::new("2.0.0-beta.1"),
@@ -796,7 +892,7 @@ mod tests {
         // SwiftURL records use plain semver), so the version it hands to
         // `format_version_for_text_edit` must itself satisfy the
         // requirement text that edit produces.
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let osv_version = deps_core::osv::OsvVersion::new("1.2.3");
         let native = fmt.osv_version_to_native(&osv_version);
         assert_eq!(native, osv_version.as_str());
@@ -806,7 +902,7 @@ mod tests {
 
     #[test]
     fn test_compile_requirement_satisfiable() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let matcher = fmt
             .compile_requirement(&VersionReq::new(">=1.5.0, <2.0.0"))
             .expect("valid semver requirement must compile");
@@ -817,7 +913,7 @@ mod tests {
     /// The compiled matcher itself carries `strict_prerelease_exclusion` (#1478).
     #[test]
     fn test_compile_requirement_matcher_opts_into_strict_prerelease_exclusion() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let matcher = fmt
             .compile_requirement(&VersionReq::new(">=1.5.0, <2.0.0"))
             .expect("valid semver requirement must compile");
@@ -826,7 +922,7 @@ mod tests {
 
     #[test]
     fn test_compile_requirement_unparseable_requirement_returns_none() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(
             fmt.compile_requirement(&VersionReq::new("not-a-req"))
                 .is_none()
@@ -835,7 +931,7 @@ mod tests {
 
     #[test]
     fn test_compile_requirement_unparseable_candidate_is_skipped() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let matcher = fmt
             .compile_requirement(&VersionReq::new(">=1.0.0"))
             .unwrap();
@@ -849,14 +945,14 @@ mod tests {
 
     #[test]
     fn test_requirement_is_unresolved_swift_interpolation() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(fmt.requirement_is_unresolved(&VersionReq::new(">=\\(v), <1.0.0")));
         assert!(!fmt.requirement_is_unresolved(&VersionReq::new(">=1.5.0, <2.0.0")));
     }
 
     #[test]
     fn test_compile_requirement_none_for_unresolved_interpolation() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(
             fmt.compile_requirement(&VersionReq::new(">=\\(v), <1.0.0"))
                 .is_none()
@@ -865,7 +961,7 @@ mod tests {
 
     #[test]
     fn test_version_satisfies_requirement_unresolved_interpolation_returns_true() {
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         assert!(fmt.version_satisfies_requirement(
             &ConcreteVersion::new("1.2.3"),
             &VersionReq::new(">=\\(v), <1.0.0")
@@ -878,7 +974,7 @@ mod tests {
         use deps_core::parser::DependencySource;
         use deps_core::position::Range;
 
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = SwiftDependency {
             name: "apple/swift-nio".into(),
             name_range: Range::default(),
@@ -913,7 +1009,7 @@ mod tests {
         use deps_core::parser::DependencySource;
         use deps_core::position::{Position, Range};
 
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = SwiftDependency {
             name: "apple/swift-nio".into(),
             name_range: Range::new(Position::new(0, 0), Position::new(0, 1)),
@@ -940,7 +1036,7 @@ mod tests {
         use deps_core::parser::DependencySource;
         use deps_core::position::{Position, Range};
 
-        let fmt = SwiftFormatter;
+        let fmt = SwiftFormatter::default();
         let dep = SwiftDependency {
             name: "apple/swift-nio".into(),
             name_range: Range::new(Position::new(0, 0), Position::new(0, 1)),
@@ -1014,7 +1110,7 @@ mod tests {
             current,
             &dv,
             FixTargetContext::default(),
-            &SwiftFormatter,
+            &SwiftFormatter::default(),
         );
 
         // #1370/#1391: `plan_verified_fix`'s central placeholder gate
@@ -1074,7 +1170,7 @@ mod tests {
             current,
             &dv,
             FixTargetContext::default(),
-            &SwiftFormatter,
+            &SwiftFormatter::default(),
         );
 
         assert_eq!(
@@ -1089,7 +1185,8 @@ mod tests {
     fn test_compare_versions_orders_semver_and_ignores_build_metadata() {
         use std::cmp::Ordering;
         let order = |a: &str, b: &str| {
-            SwiftFormatter.compare_versions(&ConcreteVersion::new(a), &ConcreteVersion::new(b))
+            SwiftFormatter::default()
+                .compare_versions(&ConcreteVersion::new(a), &ConcreteVersion::new(b))
         };
         assert_eq!(order("1.10.0", "1.9.0"), Some(Ordering::Greater));
         assert_eq!(order("v1.0.0-rc.1", "1.0.0"), Some(Ordering::Less));

@@ -233,12 +233,14 @@ The diagnostic is cleared as soon as the document parses again or is closed.
 A declaration the parser cannot turn into a dependency is reported instead of silently dropped.
 It gets a Warning at its own position, for example
 `declaration "guava" is not a well-formed coordinate and is not checked`. The other reasons are
-`declares no coordinate` and `has an unsupported value`. A declaration with an empty name
+`declares no coordinate`, `has an unsupported value`,
+`imports a file that could not be followed` ([NuGet](../ecosystems/nuget.md#imports-and-shared-build-files))
+and `is replaced by go.work` ([Go](../ecosystems/go.md#gowork-replacements)). A declaration with an empty name
 reads `unnamed declaration ...`. A credential token with a known prefix (such as `ghp_`,
 `github_pat_` or `glpat-`) is masked as `***` in these messages.
 
-This applies to Cargo, npm, Composer, Deno, PyPI, NuGet, Maven, Go, Swift, Gradle version
-catalogs, [GitHub Actions](../ecosystems/github-actions.md#malformed-entries),
+This applies to Cargo, npm, Composer, Deno, PyPI, Bundler (a `gem` call whose name is not a
+literal), NuGet, Maven, Go, Swift, Gradle, [GitHub Actions](../ecosystems/github-actions.md#malformed-entries),
 [pre-commit](../ecosystems/pre-commit.md#what-is-parsed) and
 [GitLab CI/CD](../ecosystems/gitlab-ci.md#malformed-includes). A whole dependency section of the
 wrong type is reported too, once, at its key, because nothing inside it is checked. For Dart, only

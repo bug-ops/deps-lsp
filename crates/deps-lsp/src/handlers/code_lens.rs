@@ -227,7 +227,19 @@ pub async fn handle_code_lens(
         )
     });
 
-    assemble_lenses(outdated, &scoped, pin_all, &domain_uri)
+    let mut lenses = assemble_lenses(outdated, &scoped, pin_all, &domain_uri);
+    append_relock_note(&mut lenses, &input.manifest.dependencies());
+    lenses
+}
+
+/// Tells that the lens's rewrite leaves an externally maintained lock file stale.
+fn append_relock_note(lenses: &mut [CodeLens], dependencies: &[&dyn deps_core::Dependency]) {
+    let Some(lock) = dependencies.iter().find_map(|dep| dep.external_lock()) else {
+        return;
+    };
+    for command in lenses.iter_mut().filter_map(|lens| lens.command.as_mut()) {
+        command.title = format!("{} (then run `{}`)", command.title, lock.relock_command());
+    }
 }
 
 /// The lenses of one document. A failed update plan (`outdated` is `None`) drops only the
@@ -283,6 +295,48 @@ mod tests {
             text_document: TextDocumentIdentifier { uri },
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "github-actions")]
+    #[tokio::test]
+    async fn relock_note_is_added_only_for_a_lock_managed_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("actions.lock"),
+            "version: v0.0.3\nworkflows:\n  .github/workflows/ci.yml:\n    - actions/checkout@v4\n",
+        )
+        .unwrap();
+        let ecosystem = ServerState::new()
+            .ecosystem_registry
+            .get(EcosystemId::GithubActions)
+            .unwrap();
+
+        for (workflow, expected) in [
+            (
+                "ci.yml",
+                "Update 1 outdated dependency (then run `gh actions-lock`)",
+            ),
+            ("other.yml", "Update 1 outdated dependency"),
+        ] {
+            let uri = url::Url::from_file_path(workflows.join(workflow)).unwrap();
+            let manifest = deps_core::parse_manifest_now(
+                &ecosystem,
+                "steps:\n  - uses: actions/checkout@v4\n",
+                &uri,
+            )
+            .unwrap();
+            let mut lenses = assemble_lenses(Some(1), &[], None, &uri);
+
+            append_relock_note(&mut lenses, &manifest.dependencies());
+
+            assert_eq!(
+                lenses[0].command.as_ref().unwrap().title,
+                expected,
+                "{workflow}"
+            );
         }
     }
 

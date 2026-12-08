@@ -111,10 +111,9 @@ impl RubyGemsRegistry {
         name: &str,
         req_str: &str,
     ) -> Result<Option<BundlerVersion>> {
-        let versions = self.get_versions(name).await?;
-        Ok(versions
-            .into_iter()
-            .find(|v| version_matches_requirement(v.number.as_str(), req_str)))
+        let mut versions = self.get_versions(name).await?;
+        let index = latest_matching_index(&versions, req_str, |v| v);
+        Ok(index.map(|index| versions.swap_remove(index)))
     }
 
     /// Searches for gems by name/keywords.
@@ -146,6 +145,28 @@ struct VersionEntry {
     created_at: Option<String>,
     #[serde(default = "default_platform")]
     platform: String,
+}
+
+/// Index of the newest of `versions` (sorted newest first) that `req` selects.
+///
+/// A pre-release is selected only when `req` names one (an operand with a letter) or the gem has
+/// no stable release at all (#2456).
+fn latest_matching_index<T>(
+    versions: &[T],
+    req: &str,
+    as_version: impl Fn(&T) -> &dyn deps_core::Version,
+) -> Option<usize> {
+    if deps_core::registry::is_existence_wildcard_str(req) {
+        return deps_core::select_latest_for_existence(versions, as_version);
+    }
+    let names_prerelease = req.chars().any(|c| c.is_ascii_alphabetic());
+    let has_stable = versions.iter().any(|v| !as_version(v).is_prerelease());
+    versions.iter().position(|v| {
+        let v = as_version(v);
+        (names_prerelease || !has_stable || !v.is_prerelease())
+            && version_matches_requirement(v.version_string().as_str(), req)
+            && !v.removal_status().blocks_resolution()
+    })
 }
 
 fn default_platform() -> String {
@@ -332,10 +353,7 @@ impl deps_core::Registry for RubyGemsRegistry {
         req: &deps_core::VersionReq,
         _selection_context: &deps_core::SelectionContext,
     ) -> Option<usize> {
-        versions.iter().position(|v| {
-            version_matches_requirement(v.version_string().as_str(), req.as_str())
-                && !v.removal_status().blocks_resolution()
-        })
+        latest_matching_index(versions, req.as_str(), |v| v.as_ref())
     }
 
     // RubyGems' `versions.json` (the sole data source here) omits yanked
@@ -828,6 +846,42 @@ mod tests {
     #[test]
     fn test_default_platform_function() {
         assert_eq!(default_platform(), "ruby");
+    }
+
+    fn selected(numbers: &[&str], req: &str) -> Option<String> {
+        let versions: Vec<Box<dyn deps_core::Version>> = numbers
+            .iter()
+            .map(|&number| {
+                Box::new(BundlerVersion {
+                    number: number.into(),
+                    prerelease: number.contains(char::is_alphabetic),
+                    published_at: None,
+                }) as Box<dyn deps_core::Version>
+            })
+            .collect();
+        latest_matching_index(&versions, req, |v| v.as_ref()).map(|i| numbers[i].to_owned())
+    }
+
+    #[test]
+    fn a_newer_prerelease_is_not_latest() {
+        let versions = ["8.2.0.pre1", "8.1.4", "3.0.0"];
+        for req in ["*", "", ">= 3.0"] {
+            assert_eq!(selected(&versions, req).as_deref(), Some("8.1.4"), "{req}");
+        }
+        assert_eq!(
+            selected(&versions, ">= 8.2.0.pre1").as_deref(),
+            Some("8.2.0.pre1")
+        );
+    }
+
+    #[test]
+    fn a_gem_with_only_prereleases_still_has_a_latest() {
+        for req in ["*", ">= 0"] {
+            assert_eq!(
+                selected(&["1.0.0.rc1", "1.0.0.beta1"], req).as_deref(),
+                Some("1.0.0.rc1")
+            );
+        }
     }
 
     deps_core::registry_conformance! {

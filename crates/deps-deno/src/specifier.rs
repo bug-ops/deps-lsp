@@ -117,7 +117,7 @@ pub struct ParsedSpecifier {
     /// Which registry this specifier routes to.
     pub scheme: Scheme,
     /// The scheme-qualified name, e.g. `"jsr:@std/fs"` or `"npm:react"` — identical to
-    /// `value[name_range]`.
+    /// `value[name_range]` except for the `scheme:/` directory form.
     pub name: String,
     /// Byte range of `name` within the value, including the `scheme:` prefix (so it spans
     /// the exact same text as [`deps_core::PackageName`] holds, per the architecture's D2
@@ -145,6 +145,9 @@ pub struct ParsedSpecifier {
 /// than swallowed into it — a version requirement, once found, then runs only to the next
 /// `/` or end of string, so a versioned subpath (`"jsr:@std/fs@1/base64"`) is handled the
 /// same way.
+///
+/// The directory form `scheme:/name@version-req/` (a subpath-prefix import) names the same
+/// package; its `name_range` spans the `/` too.
 ///
 /// Returns `None` for anything else: a missing/unrecognized scheme (`http://`, `file:`, a
 /// bare alias, a relative path, ...), a malformed scoped name (`"jsr:@std"` — missing
@@ -179,6 +182,7 @@ pub struct ParsedSpecifier {
 #[must_use]
 pub fn parse_specifier(value: &str) -> Option<ParsedSpecifier> {
     let (scheme, rest) = split_scheme(value)?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
     let prefix_len = value.len() - rest.len();
 
     // Scope-aware name/version(/subpath) boundary, shared with `deps-npm`'s `npm:` alias
@@ -190,7 +194,7 @@ pub fn parse_specifier(value: &str) -> Option<ParsedSpecifier> {
         clippy::string_slice,
         reason = "name and version bounds are ASCII delimiter offsets"
     )]
-    let name = value[name_range.clone()].to_string();
+    let name = format!("{}:{}", scheme.as_str(), &rest[..name_end_in_rest]);
 
     #[expect(
         clippy::string_slice,
@@ -348,13 +352,25 @@ mod tests {
 
     #[test]
     fn npm_dist_tag_parses_but_later_fails_to_compile_as_a_range() {
-        // M6: `npm:react@latest` parses fine at the specifier-grammar level; it is
-        // `compile_bounded_requirement` (node_semver::Range::parse) that correctly rejects it —
-        // the same as a dist-tag in package.json.
+        // The grammar keeps the tag; the manifest parser maps it to a wildcard (#2461).
         let parsed = parse_specifier("npm:react@latest").unwrap();
         assert_eq!(parsed.name, "npm:react");
         assert_eq!(parsed.version_req.as_deref(), Some("latest"));
         assert!(node_semver::Range::parse("latest").is_err());
+    }
+
+    #[test]
+    fn directory_form_names_the_package() {
+        let parsed = parse_specifier("npm:/express@4.0.0/").unwrap();
+        assert_eq!(parsed.name, "npm:express");
+        assert_eq!(parsed.version_req.as_deref(), Some("4.0.0"));
+        assert_eq!(
+            &"npm:/express@4.0.0/"[parsed.version_range.unwrap()],
+            "4.0.0"
+        );
+        let parsed = parse_specifier("jsr:/@std/path/").unwrap();
+        assert_eq!(parsed.name, "jsr:@std/path");
+        assert!(parse_specifier("npm:/").is_none());
     }
 
     #[test]

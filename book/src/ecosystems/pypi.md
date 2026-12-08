@@ -148,7 +148,7 @@ because writing the same latest version into each would collapse the split:
 
 - the "Update N outdated dependencies" lens leaves them out;
 - `deps-cli update`, with or without `--security-only`, does not write an outdated or vulnerable
-  one, reports `one of several per-environment constraints; rewriting it would collapse the split`
+  one, reports `one of several version constraints of this package; rewriting it would collapse them`
   with each constraint's own current value and the target, and exits `1`. If the latest version is
   flagged by OSV.dev, unverified or fails a safety check, that reason is reported instead.
 
@@ -384,7 +384,22 @@ This helps you understand when conditional dependencies apply. Markers are shown
 
 ## `requirements.txt` / `constraints.txt`
 
-Files matching `requirements*.txt`, `*-requirements.txt`, `*.requirements.txt`, or `constraints*.txt` — or any `.txt` file directly inside a directory literally named `requirements/` (e.g. `requirements/base.txt`, `requirements/dev.txt`) — are routed to the PyPI ecosystem and parsed line-by-line (pip's requirements file format), reusing the same PEP 508 machinery as `pyproject.toml` — hover, diagnostics, markers and extras render identically across both. Comments, blank lines, `\`-continuations, per-requirement options (`--hash=...`), and recognized pip options (`-r`, `-c`, `-e`, `--index-url`, `--pre`, etc.) are handled; a `-r`/`-c`/`--requirement`/`--constraint` target is surfaced as a clickable `documentLink` resolved relative to the containing file's directory (ctrl/cmd-click to open it — its own dependencies are still checked only once it's open, not transitively from the referencing file). A pinned dependency (`django==5.0.1`) keeps its `==` pin on "update version" instead of widening to a range. Because neither the filename-pattern routing nor the `requirements/` directory convention is a fixed name, a non-manifest file that happens to match (e.g. a `product-requirements.txt` prose document, or a requirements-engineering docs file under an unrelated `requirements/` folder) is detected via a content heuristic and produces no hover/diagnostics/network requests — a file matched only via the `requirements/` directory convention requires a stronger signal (a recognized pip option, or a dependency with a version/URL) than a basename match does, since directory-name routing alone is weaker evidence that the file is really a Python manifest.
+Files matching `requirements*.txt`, `*-requirements.txt`, `*.requirements.txt`, or `constraints*.txt` — or any `.txt` file directly inside a directory literally named `requirements/` (e.g. `requirements/base.txt`, `requirements/dev.txt`) — are routed to the PyPI ecosystem and parsed line-by-line (pip's requirements file format), reusing the same PEP 508 machinery as `pyproject.toml` — hover, diagnostics, markers and extras render identically across both. Comments, blank lines, `\`-continuations (joined as pip joins them, wherever the line is split), per-requirement options (`--hash=...`), and recognized pip options (`-r`, `-c`, `-e`, `--index-url`, `--pre`, etc.) are handled; a `-r`/`-c`/`--requirement`/`--constraint` target is surfaced as a clickable `documentLink` resolved relative to the containing file's directory (ctrl/cmd-click to open it — its own dependencies are still checked only once it's open, not transitively from the referencing file). A pinned dependency (`django==5.0.1`) keeps its `==` pin on "update version" instead of widening to a range. Because neither the filename-pattern routing nor the `requirements/` directory convention is a fixed name, a non-manifest file that happens to match (e.g. a `product-requirements.txt` prose document, or a requirements-engineering docs file under an unrelated `requirements/` folder) is detected via a content heuristic and produces no hover/diagnostics/network requests — a file matched only via the `requirements/` directory convention requires a stronger signal (a recognized pip option, or a dependency with a version/URL) than a basename match does, since directory-name routing alone is weaker evidence that the file is really a Python manifest.
+
+### Hash-pinned requirements
+
+```text
+requests==2.31.0 \
+    --hash=sha256:<digest>
+```
+
+A requirement with `--hash` is checked and reported as outdated or vulnerable like any other, but
+it is never rewritten: new hashes cannot be computed. Code actions leave it alone, and
+`deps-cli update` (also with `--security-only`) lists it as `skipped`.
+Update it by hand or with the tool that generated the file.
+
+Updates to other requirements keep your spacing and parentheses: `requests (>= 2.0)` stays in that
+shape.
 
 ## Package-Name Completion
 

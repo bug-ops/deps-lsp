@@ -76,12 +76,31 @@ Which directive is in effect follows the `go` command:
 
 A `replace` that is in effect for no `require` (a dead one) has no findings on either side.
 
-**Known limitations.** Only `go.mod` itself is read:
+**Known limitations.** Apart from the `go.work` check below, only `go.mod` itself is read:
 
 - in a `go < 1.17` file that omits transitive requirements, a `replace` of such a module has no
   findings;
 - an excluded `require` with a `replace` without a version still has its target checked, even if
   nothing else keeps the module in the build.
+
+### `go.work` replacements
+
+If a `go.work` that `use`s your module replaces a required module, the `require` line is reported as
+`is replaced by go.work` and counts as not checked. That requirement is neither scanned nor
+rewritten, and the replacing version is not scanned either. A `go.work` replacement takes
+precedence over a `replace` in `go.mod`.
+
+```text
+replace example.com/lib v1.2.0 => ../lib              // only when go.mod requires v1.2.0
+replace example.com/other => example.com/fork v1.0.0  // every required version
+```
+
+A directive that names a version matches only that version, and wins over one that names none.
+
+The nearest `go.work` above the module is used; the `GOWORK`
+variable of the server or CLI process selects another file or turns the lookup `off`.
+
+Quoted module paths and versions in `go.mod` are read like unquoted ones.
 
 ### Updating a replacement target
 
@@ -275,8 +294,7 @@ about public content. A chain made only of `off`/`direct` is treated the same wa
 command still verifies origin fetches against the checksum database, so those modules are
 scanned unless `GOSUMDB=off`, `GONOSUMDB` or `GOPRIVATE` excludes them. A module matching
 only `GONOSUMDB`, while every `GOPROXY` hop was rejected, is treated as an unverified mirror:
-nothing is scanned and the CLI counts it as not checked (hover shows no footer, because the
-module has no resolvable registry).
+nothing is scanned, hover says so and the CLI counts it as not checked.
 A private module (excluded by `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` or `GOSUMDB=off`) is not
 scanned: hover says so and
 [`--fail-on unchecked`](../cli.md#failing-on-unchecked-vulnerability-coverage) fails on it.

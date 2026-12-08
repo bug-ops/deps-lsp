@@ -5,7 +5,8 @@
 //! dependency's own scope — by reading the same two-tier `.npmrc` hierarchy npm consults:
 //! the project tier (walked from the opened `package.json`'s directory up to the filesystem
 //! root, mirroring `deps-cargo`'s `.cargo/config.toml` ancestor walk) and the user tier
-//! (`~/.npmrc`). The global tier (`$PREFIX/etc/npmrc`) is out of scope (spec FR-002/FR-014).
+//! (`~/.npmrc`). The project tier also reads the routes of `.yarnrc.yml`, `pnpm-workspace.yaml`
+//! and `bunfig.toml` (see `manager_config`). The global tier (`$PREFIX/etc/npmrc`) is out of scope (spec FR-002/FR-014).
 //!
 //! # Security model (read before touching this module)
 //!
@@ -462,6 +463,54 @@ struct TieredRawValue {
     tier: ConfigTier,
 }
 
+/// The user-tier files, in precedence order. Bun's global file is `.bunfig.toml`.
+const USER_CONFIG_FILES: [&str; 3] = [".npmrc", ".yarnrc.yml", ".bunfig.toml"];
+
+/// Files in the home directory that no manager treats as user configuration.
+const HOME_PROJECT_FILES: [&str; 2] = ["bunfig.toml", "pnpm-workspace.yaml"];
+
+/// A parsed config file and the tier its values are trusted at.
+type TieredFile = (Arc<RawNpmrc>, ConfigTier);
+
+fn tiered(files: &[Arc<RawNpmrc>], tier: ConfigTier) -> Vec<TieredFile> {
+    files.iter().map(|file| (Arc::clone(file), tier)).collect()
+}
+
+fn default_routes(files: &[TieredFile]) -> impl Iterator<Item = (&String, ConfigTier)> + Clone {
+    files
+        .iter()
+        .filter_map(|(file, tier)| Some((file.registry.as_ref()?, *tier)))
+}
+
+/// The first value naming something other than the public registry, else the first.
+fn preferred<'a>(
+    values: impl Iterator<Item = (&'a String, ConfigTier)> + Clone,
+) -> Option<TieredRawValue> {
+    let is_public = |raw: &str| raw.trim_end_matches('/') == "https://registry.npmjs.org";
+    values
+        .clone()
+        .find(|(raw, _)| !is_public(raw))
+        .or_else(|| values.clone().next())
+        .map(|(raw, tier)| TieredRawValue {
+            raw: raw.clone(),
+            tier,
+        })
+}
+
+/// Adds the scopes `files` declare that no earlier directory did.
+fn merge_scopes(scoped: &mut HashMap<String, TieredRawValue>, files: &[TieredFile]) {
+    for scope in files.iter().flat_map(|(file, _)| file.scoped.keys()) {
+        let values = files
+            .iter()
+            .filter_map(|(file, tier)| Some((file.scoped.get(scope)?, *tier)));
+        if !scoped.contains_key(scope)
+            && let Some(value) = preferred(values)
+        {
+            scoped.insert(scope.clone(), value);
+        }
+    }
+}
+
 /// Expands and validates one raw `.npmrc` value, producing the [`NpmConfig`] entry FR-006's
 /// fail-closed state needs on failure — a `tracing::warn!` naming the **raw**, unexpanded
 /// value either way (an expanded-but-rejected value must never leak an environment
@@ -561,8 +610,22 @@ impl NpmConfigCache {
     /// re-reading and re-parsing. `None` if `path` does not exist, is not a regular file, or
     /// cannot be read.
     fn get_or_parse(&self, path: &Path) -> Option<Arc<RawNpmrc>> {
-        self.0
-            .get_or_parse(path, |content| parse_npmrc_raw(path, content))
+        self.0.get_or_parse(path, |content| {
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some(name)
+                    if name == ".bunfig.toml"
+                        || crate::manager_config::FILE_NAMES.contains(&name) =>
+                {
+                    let routes = crate::manager_config::parse(name, content);
+                    RawNpmrc {
+                        registry: routes.registry,
+                        scoped: routes.scoped,
+                        native: None,
+                    }
+                }
+                _ => parse_npmrc_raw(path, content),
+            }
+        })
     }
 
     /// The release-age entries of the `.npmrc` at `path`, through the same cached parse as the
@@ -701,7 +764,10 @@ pub fn resolve_with_home(
     policy: &RegistryAccessPolicy,
     home: Option<OperatorPath>,
 ) -> NpmConfig {
-    let user_npmrc_path = home.map(|h| h.join(".npmrc"));
+    let user_npmrc_path = home.as_ref().map(|h| h.join(".npmrc"));
+    let home_canonical = home
+        .as_ref()
+        .and_then(|h| std::fs::canonicalize(h.as_path()).ok());
     // M9: a project under `$HOME` would otherwise find `~/.npmrc` twice via the ancestor
     // walk. Deduped by canonicalized path (catches symlinked homes too), mirroring
     // `deps-cargo::config::load_tiers`.
@@ -715,51 +781,52 @@ pub fn resolve_with_home(
     // FR-002: deliberate superset of npm's own behavior (project-root `.npmrc` only) —
     // chosen for monorepo ergonomics, mirroring `deps-cargo`'s config.toml discovery.
     for dir in deps_core::fs_probe::config_ancestors(manifest_dir) {
+        // The home directory's files rank with the user tier, read below.
+        if home_canonical.is_some() && std::fs::canonicalize(dir).ok() == home_canonical {
+            continue;
+        }
         let candidate = dir.join(".npmrc");
         let is_user_tier_duplicate =
             std::fs::canonicalize(&candidate).ok().as_deref() == user_canonical.as_deref();
-        if !is_user_tier_duplicate && let Some(parsed) = config_cache.get_or_parse(&candidate) {
-            if registry_raw.is_none()
-                && let Some(raw) = &parsed.registry
-            {
-                registry_raw = Some(TieredRawValue {
-                    raw: raw.clone(),
-                    tier: ConfigTier::Project,
-                });
-            }
-            for (scope, raw) in &parsed.scoped {
-                scoped_raw
-                    .entry(scope.clone())
-                    .or_insert_with(|| TieredRawValue {
-                        raw: raw.clone(),
-                        tier: ConfigTier::Project,
-                    });
-            }
+        let npmrc = (!is_user_tier_duplicate).then_some(candidate);
+        // The manager's own files are read beside `.npmrc` (#2451). Within one directory a
+        // private route beats a public one, so no name leaks when the files disagree.
+        let declared: Vec<Arc<RawNpmrc>> = crate::manager_config::FILE_NAMES
+            .iter()
+            .map(|name| dir.join(name))
+            .chain(npmrc)
+            .filter_map(|path| config_cache.get_or_parse(&path))
+            .collect();
+        let declared = tiered(&declared, ConfigTier::Project);
+        if registry_raw.is_none() {
+            registry_raw = preferred(default_routes(&declared));
         }
+        merge_scopes(&mut scoped_raw, &declared);
     }
 
+    // `~/.npmrc` first, then the managers' own user files: skipping them would send a name
+    // they route privately to the public registry.
     let mut operator = OperatorRegistries::default();
-    if let Some(user_path) = user_npmrc_path.as_ref()
-        && let Some(parsed) = config_cache.get_or_parse(user_path.as_path())
-    {
-        operator = user_tier_registries(user_path, &parsed);
-        if registry_raw.is_none()
-            && let Some(raw) = &parsed.registry
-        {
-            registry_raw = Some(TieredRawValue {
-                raw: raw.clone(),
-                tier: ConfigTier::User,
-            });
+    let mut home_files = Vec::new();
+    if let Some(home) = &home {
+        for name in USER_CONFIG_FILES {
+            let path = home.join(name);
+            if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
+                operator.extend(user_tier_registries(&path, &parsed));
+                home_files.push((parsed, ConfigTier::User));
+            }
         }
-        for (scope, raw) in &parsed.scoped {
-            scoped_raw
-                .entry(scope.clone())
-                .or_insert_with(|| TieredRawValue {
-                    raw: raw.clone(),
-                    tier: ConfigTier::User,
-                });
+        // Not user files to Bun or pnpm: their routes still count, with project-tier trust.
+        for name in HOME_PROJECT_FILES {
+            if let Some(parsed) = config_cache.get_or_parse(home.join(name).as_path()) {
+                home_files.push((parsed, ConfigTier::Project));
+            }
         }
     }
+    if registry_raw.is_none() {
+        registry_raw = preferred(default_routes(&home_files));
+    }
+    merge_scopes(&mut scoped_raw, &home_files);
 
     NpmConfig {
         registry: registry_raw.map(|v| resolve_entry(&v.raw, v.tier, &operator, policy)),
@@ -770,7 +837,7 @@ pub fn resolve_with_home(
     }
 }
 
-/// The registries `~/.npmrc` declares, as the post-`${VAR}`-expansion URLs the classification
+/// The registries one user-tier file declares, as the post-`${VAR}`-expansion URLs the classification
 /// compares against. An entry that cannot be expanded is skipped: it could never be fetched.
 fn user_tier_registries(file: &OperatorPath, parsed: &RawNpmrc) -> OperatorRegistries {
     let expanded = parsed
@@ -2065,9 +2132,11 @@ mod tests {
         assert!(config.resolved_registries().is_empty());
         assert_eq!(
             probes.stats,
-            MAX_CONFIG_ANCESTOR_DEPTH + 1,
-            "expected one stat per ancestor (capped at MAX_CONFIG_ANCESTOR_DEPTH) plus one \
-             for the user-tier `.npmrc`"
+            MAX_CONFIG_ANCESTOR_DEPTH * (crate::manager_config::FILE_NAMES.len() + 1)
+                + USER_CONFIG_FILES.len()
+                + HOME_PROJECT_FILES.len(),
+            "expected one stat per config file per ancestor (capped at \
+             MAX_CONFIG_ANCESTOR_DEPTH) plus one per user-tier file"
         );
     }
 
@@ -2180,6 +2249,143 @@ mod tests {
             let (source, entry) = config.resolve_for(&pkg("lodash"));
             assert_ne!(source, DependencySource::Registry, "{raw}");
             assert_eq!(entry, Some(NpmRegistryEntry::TopLevel), "{raw}");
+        }
+    }
+
+    /// #2451: a scope routed by a manager's own file is never looked up publicly.
+    #[test]
+    fn test_manager_config_files_route_scopes() {
+        let files = [
+            (
+                ".yarnrc.yml",
+                "npmScopes:\n  corp:\n    npmRegistryServer: https://npm.corp.invalid\n",
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "registries:\n  '@corp': https://npm.corp.invalid\n",
+            ),
+            (
+                "bunfig.toml",
+                "[install.scopes]\ncorp = \"https://npm.corp.invalid\"\n",
+            ),
+        ];
+        for (name, content) in files {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), content).unwrap();
+            // A public `.npmrc` entry beside it must not win.
+            std::fs::write(
+                dir.path().join(".npmrc"),
+                "@corp:registry=https://registry.npmjs.org/\n",
+            )
+            .unwrap();
+            let config = resolve_with_home(dir.path(), &NpmConfigCache::new(), &all_policy(), None);
+            assert_matches!(
+                config.resolve_source_for(&pkg("@corp/lib")),
+                DependencySource::AlternateRegistry { index, .. }
+                    if index == "https://npm.corp.invalid",
+                "{name}"
+            );
+            assert_eq!(
+                config.resolve_source_for(&pkg("other")),
+                DependencySource::Registry
+            );
+        }
+    }
+
+    #[test]
+    fn test_manager_config_env_placeholder_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".yarnrc.yml"),
+            "npmRegistryServer: \"https://${HOST}\"\n",
+        )
+        .unwrap();
+        let config = resolve_with_home(dir.path(), &NpmConfigCache::new(), &all_policy(), None);
+        assert_matches!(
+            config.resolve_source_for(&pkg("lib")),
+            DependencySource::CustomRegistry { .. }
+        );
+    }
+
+    /// A project under `$HOME` must not read the user's own manager files as project tier.
+    #[test]
+    fn test_home_manager_files_are_user_tier_below_npmrc() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("code/app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            home.path().join(".yarnrc.yml"),
+            "npmRegistryServer: https://10.0.0.1\nnpmScopes:\n  corp:\n    npmRegistryServer: https://10.0.0.2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join(".bunfig.toml"),
+            "[install.scopes]\nbun = \"https://10.0.0.3\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.path().join(".npmrc"), "registry=https://10.0.0.9\n").unwrap();
+
+        let config = resolve_with_home(
+            &project,
+            &NpmConfigCache::new(),
+            &public_only_policy(),
+            Some(OperatorPath::for_test(home.path())),
+        );
+
+        for (name, expected) in [
+            ("left-pad", "https://10.0.0.9"),
+            ("@corp/lib", "https://10.0.0.2"),
+            ("@bun/lib", "https://10.0.0.3"),
+        ] {
+            assert_matches!(
+                config.resolve_source_for(&pkg(name)),
+                DependencySource::AlternateRegistry { index, .. } if index == expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// `~/bunfig.toml` and `~/pnpm-workspace.yaml` are not user files: they keep routing, but
+    /// with project-tier trust and below `~/.npmrc`.
+    #[test]
+    fn test_home_non_user_files_are_project_trust() {
+        for (name, content) in [
+            (
+                "bunfig.toml",
+                "[install.scopes]\ncorp = \"https://10.0.0.1\"\nother = \"https://10.0.0.2\"\n",
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "registries:\n  '@corp': https://10.0.0.1\n  '@other': https://10.0.0.2\n",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let project = home.path().join("app");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(home.path().join(name), content).unwrap();
+            std::fs::write(
+                home.path().join(".npmrc"),
+                "@other:registry=https://10.0.0.9\n",
+            )
+            .unwrap();
+
+            let config = resolve_with_home(
+                &project,
+                &NpmConfigCache::new(),
+                &public_only_policy(),
+                Some(OperatorPath::for_test(home.path())),
+            );
+
+            assert_matches!(
+                config.resolve_source_for(&pkg("@corp/lib")),
+                DependencySource::CustomRegistry { .. },
+                "{name}"
+            );
+            assert_matches!(
+                config.resolve_source_for(&pkg("@other/lib")),
+                DependencySource::AlternateRegistry { index, .. } if index == "https://10.0.0.9",
+                "{name}"
+            );
         }
     }
 }

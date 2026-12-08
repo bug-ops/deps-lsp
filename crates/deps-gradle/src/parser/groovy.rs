@@ -93,11 +93,37 @@ mod tests {
         assert_eq!(result.dependencies[2].configuration.as_str(), "provided");
     }
 
+    /// #2439: war/ear, legacy, plugin and user-declared configurations are scanned.
     #[test]
-    fn test_ignore_unknown_configurations() {
-        let content = "dependencies {\n    implementation 'a:b:1.0'\n    unknown 'c:d:2.0'\n}\n";
+    fn test_any_configuration_directly_in_the_block_is_read() {
+        for configuration in [
+            "providedCompile",
+            "providedRuntime",
+            "earlib",
+            "deploy",
+            "runtime",
+            "testRuntime",
+            "integTestCompile",
+            "developmentOnly",
+            "coreLibraryDesugaring",
+            "shadow",
+            "include",
+            "myConf",
+        ] {
+            let content = format!("dependencies {{\n    {configuration} 'c:d:2.0'\n}}\n");
+            let result = parse_groovy_dsl(&content, &make_uri());
+            assert_eq!(result.dependencies.len(), 1, "{configuration}");
+            assert_eq!(result.dependencies[0].configuration.as_str(), configuration);
+        }
+    }
+
+    /// #2439: statements that merely look like calls declare nothing.
+    #[test]
+    fn test_non_declaration_statements_are_not_dependencies() {
+        let content = "dependencies {\n    def dep = 'a:b:1'\n    println 'Loading: all'\n    modules {\n        module('c:d') { replacedBy('e:f') }\n    }\n}\n";
         let result = parse_groovy_dsl(content, &make_uri());
-        assert_eq!(result.dependencies.len(), 1);
+        assert!(result.dependencies.is_empty());
+        assert!(result.invalid_declarations.is_empty());
     }
 
     #[test]

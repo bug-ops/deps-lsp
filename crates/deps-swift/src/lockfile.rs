@@ -324,10 +324,11 @@ mod tests {
         )
         .await;
 
-        let (versions, candidates) = resolved.split_normalized(&crate::formatter::SwiftFormatter);
+        let (versions, candidates) =
+            resolved.split_normalized(&crate::formatter::SwiftFormatter::default());
         let manifest_key = deps_core::PackageKey::new(
             &deps_core::PackageName::new("apple/swift-nio"),
-            &crate::formatter::SwiftFormatter,
+            &crate::formatter::SwiftFormatter::default(),
         );
         assert_eq!(
             versions.get(manifest_key.normalized()).map(|v| v.as_str()),
@@ -536,8 +537,8 @@ mod tests {
             r#".package(id: "mona.LinkedList", from: "1.0.0")"#,
             &deps_core::test_util::test_uri("/test/Package.swift"),
         );
-        let key =
-            crate::formatter::SwiftFormatter.normalize_package_name(&manifest.dependencies[0].name);
+        let key = crate::formatter::SwiftFormatter::default()
+            .normalize_package_name(&manifest.dependencies[0].name);
         assert_eq!(resolved.version(key.as_str()), Some("1.2.0"));
     }
 

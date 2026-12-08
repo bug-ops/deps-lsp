@@ -203,8 +203,8 @@ and path dependencies stay silent, and so do GitLab CI/CD and pre-commit, which 
 any source.
 
 In the editor, hover shows a "Vulnerability data not checked" footer for private-registry
-dependencies and for an npm dependency routed by a valid top-level `registry=`. An invalid npm entry
-and a Go module with every hop rejected get no footer, only the CLI note.
+dependencies, for unverified mirrors (such as an npm dependency routed by a top-level `registry=`)
+and for dependencies bound to a repository that cannot be queried.
 
 ### GitHub token in CI
 
@@ -1004,6 +1004,7 @@ current, and one of these reasons:
 | `the declared version is written with XML character references and cannot be safely rewritten: edit it by hand` |
 | `the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand` |
 | `the called file or path does not exist at the target tag` |
+| `the requirement is pinned with --hash and the hashes would have to be regenerated: update it by hand or with the tool that generated the file` |
 
 Each of these rows exits `1`, also while a release-age window holds the latest version, because
 waiting does not help. With XML character references, the current version is the decoded text

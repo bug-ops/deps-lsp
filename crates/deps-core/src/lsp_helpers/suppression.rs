@@ -166,6 +166,7 @@ impl SuppressedKinds {
             | DiagnosticKind::MutableRefPin(_)
             | DiagnosticKind::ShaCommentMismatch
             | DiagnosticKind::UnknownRef
+            | DiagnosticKind::UnlockedAction
             | DiagnosticKind::UnresolvedGitlabHost
             | DiagnosticKind::DuplicateDefaultCatalog
             | DiagnosticKind::Notice => false,
