@@ -1,8 +1,13 @@
 //! Gradle ecosystem implementation for deps-lsp.
 
+use crate::parser::BUILD_SCRIPT_NAMES;
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
-use deps_core::{EcosystemBase, Registry, Result, TypedEcosystem};
+use deps_core::gradle_layout::GradleSettingsFile;
+use deps_core::{
+    ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
+    WatchedConfigEffect,
+};
 #[cfg(feature = "lsp-responses")]
 use deps_core::{ParseResult as ParseResultTrait, ParsedView};
 use deps_maven::MavenCentralRegistry;
@@ -153,6 +158,30 @@ impl GradleEcosystem {
 
 impl deps_core::ecosystem::private::Sealed for GradleEcosystem {}
 
+/// Scripts whose repository content filters route the dependencies of other files (#2405).
+const WATCHED_CONFIGS: [WatchedConfig; 4] = [
+    WatchedConfig::new(
+        GradleSettingsFile::Groovy.file_name(),
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+    WatchedConfig::new(
+        GradleSettingsFile::Kotlin.file_name(),
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+    WatchedConfig::new(
+        BUILD_SCRIPT_NAMES[0],
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+    WatchedConfig::new(
+        BUILD_SCRIPT_NAMES[1],
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+];
+
 impl EcosystemBase for GradleEcosystem {
     fn ecosystem_id(&self) -> deps_core::EcosystemId {
         deps_core::EcosystemId::Gradle
@@ -194,6 +223,14 @@ impl EcosystemBase for GradleEcosystem {
 
     fn lockfile_filenames(&self) -> &[&'static str] {
         &["*.lockfile"]
+    }
+
+    fn watched_configs(&self) -> &[WatchedConfig] {
+        &WATCHED_CONFIGS
+    }
+
+    fn watched_config_changed(&self, path: &std::path::Path) -> bool {
+        crate::parser::governing_filters_changed(path, &self.properties_cache)
     }
 
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
@@ -423,6 +460,24 @@ dependencies {
             req: "*";
             expected_index: 0;
         };
+    }
+
+    /// #2405: editing a settings or root build script reparses the files it governs.
+    #[test]
+    fn governing_scripts_are_watched() {
+        let ecosystem = GradleEcosystem::new(make_cache());
+        for name in [
+            "settings.gradle",
+            "settings.gradle.kts",
+            "build.gradle",
+            "build.gradle.kts",
+        ] {
+            let path = std::path::Path::new("/work").join(name);
+            assert!(
+                ecosystem.watched_configs().iter().any(|c| c.matches(&path)),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

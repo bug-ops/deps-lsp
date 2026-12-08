@@ -723,6 +723,9 @@ pub enum UnplannableReason {
     /// [`UpdateCandidate::ReportOnly`] row with [`ReportOnlyReason::MultipleConstraints`]; a flagged, unverified or unsafe
     /// `latest` is reported under its own reason instead.
     MultipleConstraints,
+    /// The file or directory the dependency calls inside its repository does not exist at the
+    /// target tag ([`ReportOnlyReason::CalledPathMissing`]).
+    CalledPathMissing,
 }
 
 impl UnplannableReason {
@@ -748,7 +751,8 @@ impl UnplannableReason {
             | Self::NoOpRewrite
             | Self::LatestFlaggedByOsv
             | Self::LatestUnverified
-            | Self::MultipleConstraints => false,
+            | Self::MultipleConstraints
+            | Self::CalledPathMissing => false,
         }
     }
 }
@@ -772,6 +776,9 @@ pub enum ReportOnlyReason {
     /// A peer requirement ([`RewriteRestriction::PeerRange`]): the host versions a library
     /// supports, not a version it installs.
     PeerRange,
+    /// The called path is gone at the target
+    /// ([`DependencyFormatter::target_lacks_called_path`]).
+    CalledPathMissing,
 }
 
 impl ReportOnlyReason {
@@ -1242,6 +1249,19 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 target: latest.clone(),
                 name_range,
                 hold,
+                key,
+            });
+        }
+
+        if formatter.target_lacks_called_path(dep, latest) {
+            return Some(UpdateCandidate::ReportOnly {
+                reason: ReportOnlyReason::CalledPathMissing,
+                current: match planned_current(dep, &key, &versions, version_req, formatter) {
+                    PlannedCurrent::Unresolved => PlannedCurrent::Declared(version_req.clone()),
+                    known @ (PlannedCurrent::Resolved(_) | PlannedCurrent::Declared(_)) => known,
+                },
+                target: latest.clone(),
+                name_range,
                 key,
             });
         }
@@ -1739,6 +1759,9 @@ pub enum VulnFixSkip {
     /// ([`crate::lsp_helpers::CommitRewrite::NoReleaseTag`], #1779). The requirement does not
     /// already admit the fix, so this is never a lockfile-only update.
     NoReleaseTagForFix,
+    /// The called file or directory is proven absent at the fix target
+    /// ([`DependencyFormatter::target_lacks_called_path`]), so the rewrite is withheld.
+    CalledPathMissing,
     /// The dependency's declared requirement, left unedited, already resolves forward to the
     /// fix target under this ecosystem's own resolution rules — nothing to rewrite (#1344).
     RequirementAlreadyResolves,
@@ -2278,6 +2301,7 @@ pub fn plan_vulnerability_fix<F: DependencyFormatter>(
 /// Returns [`VulnFixSkip::VersionSelector`] for a declaration no writer may touch, else
 /// [`VulnFixSkip::OversizedRequirement`], [`VulnFixSkip::UnresolvedPlaceholder`],
 /// [`VulnFixSkip::RequirementAlreadyResolves`], [`VulnFixSkip::NoReleaseTagForFix`],
+/// [`VulnFixSkip::CalledPathMissing`],
 /// [`VulnFixSkip::UnverifiedTarget`] (a commit pin whose tag list is unavailable), or
 /// [`VulnFixSkip::NoOpRewrite`] — the causes that can still make an edit unnecessary or
 /// impossible once the fix is already known resolved and verified.
@@ -2336,6 +2360,11 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
         }
         crate::lsp_helpers::CommitRewrite::NotACommitPin
         | crate::lsp_helpers::CommitRewrite::Resolved => {}
+    }
+
+    // Ahead of the no-op check, which would read the withheld rewrite as a lock-file update.
+    if formatter.target_lacks_called_path(dep, &fix_concrete) {
+        return Err(VulnFixSkip::CalledPathMissing);
     }
 
     // Unreachable after the gate above; fails closed rather than unwrapping.

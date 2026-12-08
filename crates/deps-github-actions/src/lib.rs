@@ -39,6 +39,7 @@ pub mod ecosystem;
 pub mod flavor;
 pub mod formatter;
 pub mod parser;
+mod path_probe;
 pub mod precommit;
 pub mod registry;
 pub mod types;

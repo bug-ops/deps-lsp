@@ -22,6 +22,17 @@ pub(crate) enum Dsl {
     Kotlin,
 }
 
+impl Dsl {
+    /// The dialect of the build or settings script at `path`.
+    pub(crate) fn of_script(path: &std::path::Path) -> Self {
+        if path.extension().is_some_and(|ext| ext == "kts") {
+            Self::Kotlin
+        } else {
+            Self::Groovy
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Ident,
@@ -68,37 +79,83 @@ const MAX_ARGUMENT_NESTING: u8 = 16;
 /// on its line. A `"` string skips `${ ... }` interpolations, whose nested strings may reuse
 /// the same quote.
 pub(super) fn string_end(bytes: &[u8], open: usize, end: usize) -> Option<usize> {
-    string_end_within(bytes, open, end, MAX_INTERPOLATION_NESTING)
+    string_end_within(
+        bytes,
+        open,
+        end,
+        MAX_INTERPOLATION_NESTING,
+        Interpolation::OneLine,
+    )
+    .ok()
 }
 
-fn string_end_within(bytes: &[u8], open: usize, end: usize, nesting: u8) -> Option<usize> {
-    let quote = *bytes.get(open)?;
+/// [`string_end`] for a `"` template whose `${ ... }` spans lines, looking no further than
+/// `end`. The error is the offset where the scan gave up, so a caller can bound its total work.
+pub(super) fn multiline_template_end(
+    bytes: &[u8],
+    open: usize,
+    end: usize,
+) -> Result<usize, usize> {
+    string_end_within(
+        bytes,
+        open,
+        end,
+        MAX_INTERPOLATION_NESTING,
+        Interpolation::AcrossLines,
+    )
+}
+
+/// Whether a `${ ... }` body may contain line breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interpolation {
+    OneLine,
+    AcrossLines,
+}
+
+fn string_end_within(
+    bytes: &[u8],
+    open: usize,
+    end: usize,
+    nesting: u8,
+    lines: Interpolation,
+) -> Result<usize, usize> {
+    let quote = *bytes.get(open).ok_or(open)?;
     let mut i = open + 1;
     while i < end {
-        match *bytes.get(i)? {
+        match *bytes.get(i).ok_or(i)? {
             // Intended: Groovy allows this continuation, given up to keep every scan line-bound.
-            b'\\' if matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) => return None,
+            b'\\' if matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) => return Err(i),
             b'\\' => i += 2,
-            b'\n' => return None,
+            b'\n' => return Err(i),
             b'$' if quote == b'"' && bytes.get(i + 1) == Some(&b'{') => {
-                i = interpolation_end(bytes, i + 2, end, nesting.checked_sub(1)?)?;
+                let nesting = nesting.checked_sub(1).ok_or(i)?;
+                i = interpolation_end(bytes, i + 2, end, nesting, lines)?;
             }
-            b if b == quote => return Some(i),
+            b if b == quote => return Ok(i),
             _ => i += 1,
         }
     }
-    None
+    Err(i)
 }
 
 /// Index just past the `}` closing an interpolation whose body starts at `start`, on the same
-/// line (so that an unterminated one is not searched for to the end of the file).
-fn interpolation_end(bytes: &[u8], start: usize, end: usize, nesting: u8) -> Option<usize> {
+/// line unless `lines` allows more (so that an unterminated one is not searched for to the end
+/// of the file). Nested strings are always line-bound.
+fn interpolation_end(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    nesting: u8,
+    lines: Interpolation,
+) -> Result<usize, usize> {
     let mut depth = 1usize;
     let mut i = start;
     while i < end {
-        match *bytes.get(i)? {
-            b'\n' => return None,
-            b'"' | b'\'' => i = string_end_within(bytes, i, end, nesting)? + 1,
+        match *bytes.get(i).ok_or(i)? {
+            b'\n' if lines == Interpolation::OneLine => return Err(i),
+            b'"' | b'\'' => {
+                i = string_end_within(bytes, i, end, nesting, Interpolation::OneLine)? + 1;
+            }
             b'{' => {
                 depth += 1;
                 i += 1;
@@ -107,13 +164,13 @@ fn interpolation_end(bytes: &[u8], start: usize, end: usize, nesting: u8) -> Opt
                 depth -= 1;
                 i += 1;
                 if depth == 0 {
-                    return Some(i);
+                    return Ok(i);
                 }
             }
             _ => i += 1,
         }
     }
-    None
+    Err(i)
 }
 
 #[derive(Clone)]

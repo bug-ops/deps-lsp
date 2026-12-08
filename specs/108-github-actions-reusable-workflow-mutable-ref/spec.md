@@ -14,6 +14,9 @@ related:
 issue:
   - 2382
   - 2400
+  - 2409
+  - 2410
+  - 2411
 ---
 
 # Feature: Mutable-ref diagnostic for reusable-workflow calls
@@ -35,7 +38,8 @@ LSP server and in `deps-cli check`.
 
 - Step-level branch pins (`owner/repo@main`), which still get no finding
   ([[031-github-actions-sha-pin-diagnostic/spec]], branch pins deferred).
-- Checking that the called workflow file exists at the tag `update` or a quick fix moves to.
+- Checking the called path at a target other than the latest release (cooldown-fallback or security-fix
+  target older than latest); such a target is rewritten without the FR-008 check.
 
 Version lookup, SHA pinning and SHA-comment verification, first excluded here, are covered by FR-006
 (issue #2400).
@@ -54,6 +58,12 @@ WHEN  diagnostics are generated or `deps-cli check` runs
 THEN  one `mutable-ref` finding points at `main` and says the fix is a manual edit
 ```
 
+```
+GIVEN a job calling a `slsa-framework/slsa-github-generator` reusable workflow by `@v2.0.0`
+WHEN  diagnostics are generated
+THEN  the finding says a release tag ref is required and does not advise SHA pinning
+```
+
 ### US-002: Keep reusable-workflow refs up to date
 
 AS A maintainer of CI workflows
@@ -64,6 +74,12 @@ SO THAT I do not maintain them by hand
 GIVEN a job calling `org/repo/.github/workflows/ci.yml@v1` and a newer tag `v2` in `org/repo`
 WHEN  `deps-cli check` or `deps-cli update` runs
 THEN  the call is reported outdated and `update` rewrites its ref
+```
+
+```
+GIVEN the latest release of `org/repo` no longer contains `.github/workflows/ci.yml`
+WHEN  `deps-cli update` runs
+THEN  the ref is not rewritten and the call is reported as skipped with that reason
 ```
 
 ## 3. Functional Requirements
@@ -96,13 +112,13 @@ this diagnostic.
 
 ### FR-004
 
-THE SYSTEM SHALL mark the finding as a manual edit only when the ref is not a SHA-pinnable tag
-(for example a branch, an abbreviated SHA, or a quoted or flow scalar), and SHALL NOT call a branch
-ref a tag in its message.
+THE SYSTEM SHALL mark the finding as a manual edit when the ref is not a SHA-pinnable tag (for example
+a branch, an abbreviated SHA, or a quoted or flow scalar) or when the host repository's tag index does
+not hold the ref, and SHALL NOT call a branch ref a tag in its message. FR-007 findings are exempt.
 
 > [!note]
-> Tag shape is judged syntactically. Without a tag index (offline, or an inaccessible private host)
-> the message does not say "manual edit" although no quick fix can be offered.
+> A quick fix is promised only when the tag index can supply the commit (issue #2409). Without an index
+> (offline, or an inaccessible private host) every reusable-workflow finding says "manual edit".
 
 **Priority**: must
 
@@ -115,7 +131,31 @@ Superseded by FR-006 (#2400). The number is not reused.
 THE SYSTEM SHALL resolve a remote reusable-workflow call against the tags of its host repository
 exactly as a step action: registry and OSV lookups, outdated and unknown-ref findings, hover,
 completion, inlay hints, code lens, `update` edits, the "Pin to commit SHA" quick fix, "pin all"
-edits and SHA-comment verification. FR-001 and its wording stay specific to reusable workflows.
+edits and SHA-comment verification, except as FR-007 and FR-008 state. FR-001 and its wording stay
+specific to reusable workflows.
+
+**Priority**: must
+
+### FR-007
+
+WHEN a reusable-workflow call targets a repository whose workflows require a release tag ref
+(`slsa-framework/slsa-github-generator`, matched case-insensitively) THE SYSTEM SHALL offer no SHA pin
+(quick fix, code lens, "pin all", hover footer) and SHALL keep the mutable-ref finding with a message
+that a release tag ref (`@vX.Y.Z`) is required, so SHA pinning is not applicable.
+
+**Priority**: must
+
+### FR-008
+
+WHEN the GitHub contents API answers `404` for the path a reusable-workflow call or subdirectory action
+names at the tag an update to the latest release would write THE SYSTEM SHALL NOT rewrite the tag or SHA
+pin, and `deps-cli update` SHALL report the call as skipped (`NotSafelyEditable`, called path missing at
+the target tag) with its current and target versions.
+
+> [!note]
+> Only an authoritative `404` withholds the edit. Offline, rate-limited, over-budget or otherwise
+> inconclusive probes update as before. A path with characters outside `[A-Za-z0-9._-/]`, a `.` or `..`
+> segment, or more than 512 bytes is never sent to the API and is not checked.
 
 **Priority**: must
 
@@ -123,8 +163,9 @@ edits and SHA-comment verification. FR-001 and its wording stay specific to reus
 
 ### NFR-PERF-001
 
-No request type beyond those of step actions; lookups for the same host repository share the tag
-index.
+Lookups for the same host repository share the tag index. The only request type added for called paths
+is the FR-008 contents request: at most one per repository, path and target tag in a probe pass, drawn
+from the shared probe budget, with the answer reused for 15 minutes.
 
 ### NFR-SEC-001
 
@@ -140,7 +181,10 @@ Ref text and name in the message are sanitized, truncated and redacted as for st
 | `--offline` | Mutable-ref finding still emitted (it needs no lookup) |
 | `uses:` without `@`, or with an empty ref | Existing behaviour, unchanged |
 | Escaped value that cannot be located | Reported as unsupported |
-| Latest tag no longer contains the called file | Not checked; `update` still rewrites the ref |
+| Latest tag no longer contains the called file | Ref not rewritten; `update` reports a skip (FR-008) |
+| Path probe offline, rate-limited or over budget | Ref rewritten as before (FR-008) |
+| Cooldown-fallback or security-fix target older than latest | Called path not checked |
+| `slsa-github-generator` workflow | Finding without SHA advice; tag updates still apply (FR-007) |
 
 ## 6. Success Criteria
 

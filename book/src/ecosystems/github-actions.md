@@ -282,8 +282,8 @@ GitLab CI/CD and [pre-commit](pre-commit.md) — see [CI/CD Pinning](../cross-ec
 
 A job-level call to a remote reusable workflow (`org/repo/.github/workflows/ci.yml@main`) is also
 flagged unless it is pinned to a full commit SHA. It is also version-checked, SHA-pinnable and
-updated like a step, but the new tag is not checked to contain the workflow file. See
-[Reusable workflows](../cross-ecosystem/ci-pinning.md) for details.
+updated like a step. See [Reusable workflows](../cross-ecosystem/ci-pinning.md) for details,
+including the missing-path check and the tag-only SLSA generator.
 
 pre-commit is the `PreCommit` flavor of this ecosystem type: both share one GitHub tags registry,
 tag index and rate budget when enabled together.

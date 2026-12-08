@@ -1206,6 +1206,12 @@ pub enum DependencySource {
         url: String,
     },
 
+    /// Claimed by a repository other than the default registry whose location is unknown: a
+    /// Gradle content filter on a repository with a computed URL, or the local Maven cache.
+    ///
+    /// Like [`CustomRegistry`](Self::CustomRegistry) it is never looked up publicly.
+    UnresolvedRepository,
+
     /// A custom/alternative registry resolved to a concrete, fetchable index URL.
     ///
     /// Distinct from [`CustomRegistry`](Self::CustomRegistry) so "resolved" is a type-level
@@ -1265,6 +1271,7 @@ impl fmt::Debug for DependencySource {
                 .finish(),
             Self::Sdk { sdk } => f.debug_struct("Sdk").field("sdk", sdk).finish(),
             Self::Workspace => f.write_str("Workspace"),
+            Self::UnresolvedRepository => f.write_str("UnresolvedRepository"),
             Self::CustomRegistry { url } => f
                 .debug_struct("CustomRegistry")
                 .field("url", &RedactedUrl::new(url))
@@ -1289,7 +1296,10 @@ impl DependencySource {
     pub fn is_registry(&self) -> bool {
         matches!(
             self,
-            Self::Registry | Self::CustomRegistry { .. } | Self::AlternateRegistry { .. }
+            Self::Registry
+                | Self::CustomRegistry { .. }
+                | Self::UnresolvedRepository
+                | Self::AlternateRegistry { .. }
         )
     }
 

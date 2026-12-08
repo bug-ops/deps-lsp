@@ -395,6 +395,7 @@ fn non_resolvable(
         is_plain_scalar,
         is_last_on_line: true,
         target: UsesTarget::Action,
+        called_path: None,
     }
 }
 

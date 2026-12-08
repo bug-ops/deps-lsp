@@ -398,3 +398,59 @@ async fn security_update_proposes_the_cross_major_fix_target() {
         .collect();
     assert!(written.contains(&"v5.0.1"), "{:#?}", plan.items);
 }
+
+/// #2410: a fix tag that lacks the called workflow is a skip naming that cause, never
+/// "update the lock file".
+#[tokio::test]
+async fn security_update_reports_a_fix_tag_without_the_called_path() {
+    let tags = vec![("v5.0.0", sha('a')), ("v5.0.1", sha('c'))];
+    let mut f = fixture("v5.0.0", &tags, VULN_5).await;
+    f.content =
+        "jobs:\n  b:\n    uses: actions/checkout/.github/workflows/old.yml@v5.0.0\n".to_string();
+    std::fs::write(&f.manifest, &f.content).expect("write workflow");
+    let _gone = f
+        ._github
+        .mock(
+            "GET",
+            "/repos/actions/checkout/contents/.github/workflows/old.yml",
+        )
+        .match_query(mockito::Matcher::Any)
+        .with_status(404)
+        .create_async()
+        .await;
+    let analysis = analyze_manifest(
+        &f.ecosystem,
+        &f.manifest,
+        &f.content,
+        &f.ctx,
+        AnalysisScope::vulnerabilities_only(),
+    )
+    .await
+    .expect("analyze_manifest");
+
+    let plan = deps_cli::update::security::plan_security_updates(
+        &analysis,
+        f.ecosystem.as_ref(),
+        &f.ctx.osv,
+        &[],
+        &IgnoreRules::empty(),
+        f.ctx.policy.freshness.to_freshness(),
+        f.ctx.policy.cache.fetch_timeout,
+    )
+    .await;
+
+    let [item] = plan.items.as_slice() else {
+        panic!("one item expected: {:#?}", plan.items);
+    };
+    let Outcome::Skipped { reason, target } = &item.outcome else {
+        panic!("expected a skip: {item:#?}");
+    };
+    assert_eq!(
+        format!("{reason:?}"),
+        "NotSafelyEditable(CalledPathMissing)"
+    );
+    assert_eq!(
+        target.as_ref().map(deps_core::ConcreteVersion::as_str),
+        Some("5.0.1")
+    );
+}

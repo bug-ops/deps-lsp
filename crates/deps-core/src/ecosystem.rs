@@ -1783,6 +1783,27 @@ pub trait EcosystemBase: Send + Sync + private::Sealed {
         &[]
     }
 
+    /// Whether a change of the watched config at `path` can alter any parse result, so a
+    /// caller reparses only then. May read the filesystem; each call may update what the
+    /// ecosystem remembers about `path`, so call it once per change event.
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `true`: every change of a watched config matters.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use deps_core::test_util::{StubEcosystem, StubParseResult};
+    /// use deps_core::EcosystemBase;
+    ///
+    /// assert!(StubEcosystem::<StubParseResult>::new().watched_config_changed(Path::new("/work/.npmrc")));
+    /// ```
+    fn watched_config_changed(&self, _path: &Path) -> bool {
+        true
+    }
+
     /// Get the registry client for this ecosystem
     ///
     /// The registry provides version lookup and package search capabilities.

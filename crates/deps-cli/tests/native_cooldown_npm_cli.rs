@@ -31,8 +31,11 @@ use deps_core::policy_config::{
 use deps_core::{Ecosystem, EcosystemId, EcosystemRegistry, HttpCache};
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use native_advisory::{ADVISORY, AdvisoryFixture, DAY, now_secs, osv_with_advisory, rfc3339};
+use server_gate::build_together;
 
 mod native_advisory;
+#[path = "common/server_gate.rs"]
+mod server_gate;
 
 const MANIFEST: &str = r#"{"dependencies": {"widget": "1.0.0"}}"#;
 const WINDOW_7D: &str = "min-release-age=7\n";
@@ -54,6 +57,18 @@ async fn fixture(npmrc_extra: &str, latest_age: i64) -> Fixture {
 
 /// [`fixture`] with an extra `(version, age)` between the in-use version and `latest`.
 async fn fixture_listing(
+    npmrc_extra: &str,
+    latest_age: i64,
+    between: Option<(&str, i64)>,
+) -> Fixture {
+    let [fixture] = build_together([npmrc_extra], async |npmrc_extra| {
+        build_listing(npmrc_extra, latest_age, between).await
+    })
+    .await;
+    fixture
+}
+
+async fn build_listing(
     npmrc_extra: &str,
     latest_age: i64,
     between: Option<(&str, i64)>,
@@ -259,6 +274,17 @@ async fn without_a_window_nothing_is_held() {
 /// `(version, age in seconds, deprecated)`, oldest first; the newest entry is `latest`.
 type PublicVersions<'a> = &'a [(&'a str, i64, bool)];
 
+async fn public_fixtures<const N: usize>(
+    npmrcs: [&str; N],
+    versions: PublicVersions<'_>,
+    fixed: &str,
+) -> [Fixture; N] {
+    build_together(npmrcs, async |npmrc| {
+        public_fixture(npmrc, versions, fixed).await
+    })
+    .await
+}
+
 async fn public_fixture(npmrc: &str, versions: PublicVersions<'_>, fixed: &str) -> Fixture {
     let mut registry = mockito::Server::new_async().await;
     let latest = versions.last().expect("a version").0;
@@ -370,8 +396,7 @@ const FIXABLE: PublicVersions<'static> = &[("1.0.0", 100 * DAY, false), ("1.0.1"
 
 #[tokio::test]
 async fn security_fix_inside_the_window_is_applied_and_annotated() {
-    let held = public_fixture(WINDOW_7D, FIXABLE, "1.0.1").await;
-    let plain = public_fixture("", FIXABLE, "1.0.1").await;
+    let [held, plain] = public_fixtures([WINDOW_7D, ""], FIXABLE, "1.0.1").await;
     let (h, p) = (held.security_plan().await, plain.security_plan().await);
     assert_eq!(applied(&p), ["1.0.1"], "control: {:#?}", p.items);
     assert_eq!(applied(&h), ["1.0.1"], "{:#?}", h.items);
@@ -391,8 +416,7 @@ async fn security_fix_inside_the_window_is_applied_and_annotated() {
 
 #[tokio::test]
 async fn check_reports_the_advisory_identically_with_and_without_a_window() {
-    let held = public_fixture(WINDOW_7D, FIXABLE, "1.0.1").await;
-    let none = public_fixture("", FIXABLE, "1.0.1").await;
+    let [held, none] = public_fixtures([WINDOW_7D, ""], FIXABLE, "1.0.1").await;
     let pick = |messages: Vec<String>| {
         messages
             .into_iter()
@@ -416,8 +440,7 @@ const DEPRECATED_FIX: PublicVersions<'static> = &[
 
 #[tokio::test]
 async fn deprecated_fix_steers_past_a_fresh_latest_only_when_publish_times_are_known() {
-    let unknown = public_fixture("", DEPRECATED_FIX, "1.0.1").await;
-    let known = public_fixture(WINDOW_7D, DEPRECATED_FIX, "1.0.1").await;
+    let [unknown, known] = public_fixtures(["", WINDOW_7D], DEPRECATED_FIX, "1.0.1").await;
     assert_eq!(
         applied(&unknown.security_plan().await),
         ["1.0.2"],

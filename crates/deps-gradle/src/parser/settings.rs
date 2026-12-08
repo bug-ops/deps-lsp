@@ -165,8 +165,11 @@ fn parse_from_files<'a>(cursor: &mut SettingsCursor<'a>, from: usize) -> Option<
 ///
 /// Comments and string literals are not code, so a declaration inside one is ignored; a `from(`
 /// call may span lines; coordinate sources (`from("g:a:v")`) and unsafe paths are ignored.
-pub(crate) fn declared_catalog_files(content: &str) -> DeclaredCatalogs {
+pub(crate) fn declared_catalog_files(content: &str, dsl: Dsl) -> DeclaredCatalogs {
     const KEYWORD: &str = "from";
+    // Kotlin block comments nest (#2413): comments are blanked per DSL before scanning.
+    let masked = MaskedSource::new(content, dsl);
+    let content = masked.view().code;
     let mut declared = DeclaredCatalogs::default();
     let mut cursor = SettingsCursor::new(content);
     'scan: for block in version_catalog_blocks(content) {
@@ -303,7 +306,7 @@ mod tests {
     }
 
     fn declares(settings: &str, path: &str) -> bool {
-        declared_catalog_files(settings).contains(std::path::Path::new(path))
+        declared_catalog_files(settings, Dsl::Kotlin).contains(std::path::Path::new(path))
     }
 
     #[test]
@@ -319,6 +322,15 @@ mod tests {
 
         assert!(declares(settings, "gradle/a.toml"));
         assert!(declares(settings, "gradle/b.toml"));
+    }
+
+    /// #2413: a catalog inside a nested Kotlin block comment is not declared.
+    #[test]
+    fn nested_kotlin_block_comment_declares_nothing() {
+        let settings =
+            "/* /* */\nversionCatalogs { create(\"x\") { from(files(\"ghost.toml\")) } }\n*/\n";
+
+        assert!(!declares(settings, "ghost.toml"));
     }
 
     #[test]

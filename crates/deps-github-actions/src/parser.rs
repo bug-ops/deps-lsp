@@ -14,6 +14,8 @@
 //! for a step (#2400). [`UsesTarget::ReusableWorkflow`](crate::UsesTarget) records the call
 //! form, recognized by path segments after `owner/repo` starting with `.github/workflows/`.
 
+use deps_core::github::RepoPath;
+
 use crate::types::{
     GithubActionsDependency, GithubActionsParseResult, PinStyle, ShaComment, UsesTarget,
 };
@@ -46,6 +48,7 @@ enum ParsedUses {
     Ref {
         name: String,
         target: UsesTarget,
+        called_path: Option<RepoPath>,
         /// Byte length of the value's full pre-`@` path (`owner/repo[/sub/path]`), NOT
         /// `name.len()` — for a subdirectory action or reusable-workflow call, `name` is
         /// truncated at the second `/` while the `@` sits after the untruncated path.
@@ -89,10 +92,8 @@ fn classify_uses_value(value: &str) -> ParsedUses {
     if !crate::is_valid_github_identity(&name) {
         return ParsedUses::Malformed;
     }
-    let target = if segments
-        .next()
-        .is_some_and(|rest| rest.starts_with(".github/workflows/"))
-    {
+    let rest = segments.next();
+    let target = if rest.is_some_and(|rest| rest.starts_with(".github/workflows/")) {
         UsesTarget::ReusableWorkflow
     } else {
         UsesTarget::Action
@@ -104,6 +105,7 @@ fn classify_uses_value(value: &str) -> ParsedUses {
         Some(r) => ParsedUses::Ref {
             name,
             target,
+            called_path: rest.and_then(RepoPath::parse),
             before_at_len: before_at.len(),
             ref_text: r.to_string(),
         },
@@ -376,6 +378,7 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
             is_plain_scalar: site.is_plain_scalar,
             is_last_on_line,
             target: UsesTarget::Action,
+            called_path: None,
         };
 
     if let Some(sha) = CommitSha::parse(&site.ref_text) {
@@ -485,6 +488,7 @@ fn build_dependency(
             is_plain_scalar,
             is_last_on_line: true,
             target: UsesTarget::Action,
+            called_path: None,
         })),
         ParsedUses::Docker => Some(Ok(GithubActionsDependency {
             name: trimmed_value.clone().into(),
@@ -496,6 +500,7 @@ fn build_dependency(
             is_plain_scalar,
             is_last_on_line: true,
             target: UsesTarget::Action,
+            called_path: None,
         })),
         ParsedUses::NoAt { name } => {
             let name_end = span_start + name.len();
@@ -509,11 +514,13 @@ fn build_dependency(
                 is_plain_scalar,
                 is_last_on_line: true,
                 target: UsesTarget::Action,
+                called_path: None,
             }))
         }
         ParsedUses::Ref {
             name,
             target,
+            called_path,
             before_at_len,
             ref_text,
         } => {
@@ -537,6 +544,7 @@ fn build_dependency(
             });
             Some(Ok(GithubActionsDependency {
                 target,
+                called_path,
                 ..dependency
             }))
         }

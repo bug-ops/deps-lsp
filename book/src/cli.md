@@ -221,7 +221,7 @@ deps-cli check --advisory-exemptions ~/.config/deps-lsp/advisory-exemptions.toml
 
 `--fail-on vulnerable` only sees dependencies that OSV actually scanned. `--fail-on unchecked`
 closes that blind spot: the run exits `1` when vulnerability data was not checked for at least one
-dependency, so a green CI result means every dependency was covered.
+dependency. Dependencies that are private by declaration are not counted (see below).
 
 ```bash
 # Default categories (vulnerable,yanked,unsatisfiable,quarantined) plus the coverage gate
@@ -236,6 +236,8 @@ The gate is additive: `--fail-on unchecked` alone keeps `vulnerable,yanked,unsat
 when:
 
 - its registry cannot be verified as a public mirror (the case in the note above);
+- its Gradle repository cannot be determined, or it is bound to the local Maven cache (see
+  [Maven & Gradle](ecosystems/maven-gradle.md#non-registry-dependency-sources-maven));
 - its OSV query failed or timed out (see below), which also fails `--fail-on vulnerable`;
 - its scan did not complete: the OSV result was truncated, or a version or tag lookup stayed
   unresolved;
@@ -248,7 +250,7 @@ when:
   [Skipped Invalid Declarations](cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)).
   The stderr note reads `vulnerability data not checked for 1 declaration that could not be read`.
 
-These are not gaps: `peerDependencies` entries (never written to a lock file), dependencies that
+These are not gaps: Gradle dependencies bound to a private repository with a literal URL, `peerDependencies` entries (never written to a lock file), dependencies that
 are unlocked by design, VCS and path dependencies, and a project with no lock file at all. The
 gate also fails when vulnerability scanning is switched off with
 `diagnostics.vulnerabilities_enabled = false`, because then nothing was checked; `deps-cli` prints a
@@ -530,6 +532,11 @@ explicit choice.
     no-release-tag or withheld-by-cooldown fix target), the table's target column and JSON `target` field report
     that rejected version instead of staying empty, so the operator can see what was ruled out
     even though nothing was written.
+
+  A GitHub Actions fix whose called workflow or action path is known to be missing at the target tag
+  is instead listed as `skipped` (`the called file or path does not exist at the target tag`), with
+  that version as target, and exits `1`. Only the latest release is
+  [checked](cross-ecosystem/ci-pinning.md).
 
   A `go.mod`
   [`exclude` or replaced version](ecosystems/go.md#versions-that-are-never-rewritten) is not a
@@ -976,6 +983,7 @@ current, and one of these reasons:
 | `the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten` |
 | `the declared version is written with XML character references and cannot be safely rewritten: edit it by hand` |
 | `the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand` |
+| `the called file or path does not exist at the target tag` |
 
 Each of these rows exits `1`, also while a release-age window holds the latest version, because
 waiting does not help. With XML character references, the current version is the decoded text

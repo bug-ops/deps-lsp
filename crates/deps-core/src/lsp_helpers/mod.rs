@@ -159,7 +159,7 @@ pub use interactive_fetch::{
 pub use probe_pass::{
     BranchProbe, CommitProbe, EVIDENCE_TTL, GitTagVersion, LatestRelease, PROBE_CONCURRENCY,
     ProbeAnswer, ProbeBackend, ProbeKind, ProbeOutcome, ProbePlan, ProbeQuestion, ProbeStores,
-    branch_answer, parsed_answer, run_probe_pass,
+    branch_answer, parsed_answer, run_bounded, run_probe_pass,
 };
 #[cfg(feature = "lsp-responses")]
 pub use sha_comment::build_sha_comment_fix_action;

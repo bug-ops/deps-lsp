@@ -1494,6 +1494,7 @@ const fn should_notify_in_diagnostics(reason: SkipReason) -> bool {
         | SkipReason::UnevaluableAdvisoryRange => true,
         SkipReason::NonRegistrySource
         | SkipReason::UnverifiedRegistrySource
+        | SkipReason::UnresolvedRepositorySource
         | SkipReason::UnmappableName
         | SkipReason::TemplatedName
         | SkipReason::UnmappableEcosystem

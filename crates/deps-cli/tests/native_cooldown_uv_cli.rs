@@ -26,8 +26,11 @@ use deps_core::policy_config::{
 use deps_core::{Ecosystem, EcosystemId, EcosystemRegistry, HttpCache};
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use native_advisory::{ADVISORY, AdvisoryFixture, DAY, now_secs, osv_with_advisory, rfc3339};
+use server_gate::build_together;
 
 mod native_advisory;
+#[path = "common/server_gate.rs"]
+mod server_gate;
 
 const NOTE: &str = "excluded by uv exclude-newer = 7 days";
 
@@ -48,6 +51,14 @@ async fn fixture(tool_uv: &str) -> Fixture {
 
 /// [`fixture`], optionally listing an eligible `2.31.5` between the locked version and `latest`.
 async fn fixture_listing(tool_uv: &str, with_eligible: bool) -> Fixture {
+    let [fixture] = build_together([tool_uv], async |tool_uv| {
+        build_listing(tool_uv, with_eligible).await
+    })
+    .await;
+    fixture
+}
+
+async fn build_listing(tool_uv: &str, with_eligible: bool) -> Fixture {
     let (listed, file) = if with_eligible {
         (
             r#""2.31.5","#,
@@ -245,6 +256,10 @@ async fn without_uv_config_the_latest_is_applied_and_check_has_no_note() {
 
 // ---- advisories: the index is the public tier, so OSV is asked ------------------------------
 
+async fn public_fixtures<const N: usize>(tool_uvs: [&str; N]) -> [Fixture; N] {
+    build_together(tool_uvs, public_fixture).await
+}
+
 async fn public_fixture(tool_uv: &str) -> Fixture {
     let mut index = mockito::Server::new_async().await;
     let body = format!(
@@ -340,8 +355,8 @@ impl Fixture {
 
 #[tokio::test]
 async fn security_fix_inside_the_window_is_applied_and_annotated() {
-    let held = public_fixture("exclude-newer = \"7 days\"").await;
-    let plain = public_fixture("# nothing configured").await;
+    let [held, plain] =
+        public_fixtures(["exclude-newer = \"7 days\"", "# nothing configured"]).await;
     let (h, p) = (held.security_plan().await, plain.security_plan().await);
     assert_eq!(applied(&p), ["2.32.0"], "control: {:#?}", p.items);
     assert_eq!(applied(&h), ["2.32.0"], "{:#?}", h.items);
@@ -361,8 +376,8 @@ async fn security_fix_inside_the_window_is_applied_and_annotated() {
 
 #[tokio::test]
 async fn check_reports_the_advisory_identically_with_and_without_a_window() {
-    let held = public_fixture("exclude-newer = \"7 days\"").await;
-    let none = public_fixture("# nothing configured").await;
+    let [held, none] =
+        public_fixtures(["exclude-newer = \"7 days\"", "# nothing configured"]).await;
     let pick = |messages: Vec<String>| {
         messages
             .into_iter()

@@ -546,6 +546,16 @@ fn classify_vulnerable_dependency(
             fix.advisory_ids,
             ignore_rule_overridden,
         ),
+        Err(VulnFixSkip::CalledPathMissing) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::NotSafelyEditable(
+                deps_core::edit::UnplannableReason::CalledPathMissing,
+            ),
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
         Err(VulnFixSkip::PeerRange) => declined_fix_item(
             dep,
             current,

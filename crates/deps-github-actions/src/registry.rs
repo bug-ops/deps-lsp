@@ -11,8 +11,8 @@ use deps_core::github::{
 use deps_core::lsp_helpers::{
     BranchEvidence, CommitLineage, CommitSha, CompareSummary, DefaultBranchMembership,
     GitTagVersion, LowercaseNaming, NormalizeName, ProbeAnswer, ProbeBackend, ProbeKind,
-    ProbeOutcome, ProbePlan, ProbeRef, ProbeStores, TagIndex, branch_answer, parsed_answer,
-    run_probe_pass,
+    ProbeOutcome, ProbePlan, ProbeRef, ProbeReport, ProbeStores, TagIndex, branch_answer,
+    parsed_answer, run_probe_pass,
 };
 use deps_core::pagination::ListCoverage;
 use deps_core::rate_limit::{DEFAULT_COOLDOWN_SECS, ProbeAllowance, RateLimitGate};
@@ -23,6 +23,7 @@ use deps_core::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::path_probe::{PathEvidence, PathQuestion};
 use crate::types::GithubActionsVersion;
 
 /// The tag index of every fetched repository, keyed by the repository's normalized spelling.
@@ -155,6 +156,7 @@ pub struct GithubActionsRegistry {
     /// Branch and commit evidence gathered by background probes, and the latest release each
     /// tags fetch saw. Shared with the formatter, which reads it synchronously.
     probe_stores: Arc<ProbeStores>,
+    path_evidence: Arc<PathEvidence>,
     /// The budget of optional probes against the GitHub API, beside `rate_limit`.
     probe_allowance: Arc<ProbeAllowance>,
 }
@@ -179,6 +181,7 @@ impl GithubActionsRegistry {
             release_dates: Arc::new(ReleaseDatesCache::new()),
             tag_refreshes: RefreshSender::new(),
             probe_stores: Arc::new(ProbeStores::default()),
+            path_evidence: Arc::new(PathEvidence::default()),
             probe_allowance,
         }
     }
@@ -207,6 +210,7 @@ impl GithubActionsRegistry {
             release_dates: Arc::new(ReleaseDatesCache::new()),
             tag_refreshes: RefreshSender::new(),
             probe_stores: Arc::new(ProbeStores::default()),
+            path_evidence: Arc::new(PathEvidence::default()),
             probe_allowance,
         }
     }
@@ -228,6 +232,23 @@ impl GithubActionsRegistry {
     #[must_use]
     pub fn probe_stores(&self) -> Arc<ProbeStores> {
         Arc::clone(&self.probe_stores)
+    }
+
+    /// The path evidence this registry fills, shared with its formatter.
+    pub(crate) fn path_evidence(&self) -> Arc<PathEvidence> {
+        Arc::clone(&self.path_evidence)
+    }
+
+    /// Asks whether the called paths exist, within the same budget as the other probes.
+    pub(crate) async fn run_path_probes(&self, questions: &[PathQuestion]) -> ProbeReport {
+        self.path_evidence
+            .probe(
+                questions,
+                &self.github,
+                &self.probe_allowance,
+                &self.tag_refreshes,
+            )
+            .await
     }
 
     /// Runs `plan` against the GitHub API within the probe budget and announces every
