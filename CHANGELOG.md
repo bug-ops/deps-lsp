@@ -90,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Gradle: property chains that name no declared catalog are reported instead of skipped (#2542)
 - Gradle: custom configurations nested in control flow and `constraints` are read (#2542)
-- Gradle: without `.git`, symlinked or unreadable sibling directories are no longer ignored when locating catalog settings (#2542)
+- Gradle: without `.git`, symlinked sibling directories are read through when locating catalog settings (#2542)
 - Maven: `<parent>` coordinates are read separately; `${project.parent.*}` and `${pom.*}` resolve (#2542)
 - NuGet: packages from `Include` lists and imported files are reported outdated (#2542)
 - NuGet: `$(MSBuildThisFileDirectory)` imports are followed (#2542)

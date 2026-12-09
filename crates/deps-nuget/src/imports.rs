@@ -508,7 +508,8 @@ mod tests {
 
     #[test]
     fn over_cap_locked_packages_are_reported_as_truncated() {
-        let mut result = follow(Path::new("/p"), "<Project></Project>");
+        let dir = tempfile::tempdir().unwrap();
+        let mut result = follow(dir.path(), "<Project></Project>");
         let locked: Vec<_> = (0..deps_core::MAX_DEPENDENCIES_PER_DOCUMENT + 3)
             .map(|index| DirectPackage {
                 name: format!("P{index}"),
@@ -523,11 +524,12 @@ mod tests {
 
     #[test]
     fn imports_past_the_cap_still_count_as_imported() {
+        let dir = tempfile::tempdir().unwrap();
         let cache = ImportCache::new();
         for index in 0..=deps_core::DEFAULT_MAX_CACHED_FILES {
-            cache.remember(Path::new(&format!("/p/{index}.props")));
+            cache.remember(&dir.path().join(format!("{index}.props")));
         }
-        assert!(cache.was_imported(Path::new("/p/later.props")));
+        assert!(cache.was_imported(&dir.path().join("later.props")));
     }
 
     #[test]

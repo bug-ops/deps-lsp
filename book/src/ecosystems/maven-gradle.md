@@ -357,7 +357,9 @@ repositories {
   dependency, unless it is the root build's `gradle/libs.versions.toml` or that build declares it.
 - A symlinked or unreadable directory in the area searched for those settings files counts as not
   searched. Without a `.git` directory, a symlinked direct sibling of the catalog's project is
-  read through the link, and an unreadable one counts as not searched.
+  read through the link, and the lookup is incomplete if its settings cannot be read. A sibling
+  directory that is merely unreadable is ignored, so an unrelated neighbour does not block every
+  lookup. This is a known gap, tracked in #2543.
 - Past a per-file limit (64 filter regexes or 512 filters, 1 KiB per regex, 1 MiB compiled, 2 KiB
   per repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
 

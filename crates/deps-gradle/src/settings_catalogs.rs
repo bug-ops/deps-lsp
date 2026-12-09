@@ -499,8 +499,9 @@ impl SettingsCatalogCache {
     }
 
     /// Without a limit, an unseen neighbor of the catalog's project still counts when it can
-    /// declare the catalog (#2508): a symlinked sibling is read through the link, and one that
-    /// cannot be read makes the lookup incomplete.
+    /// declare the catalog (#2508): a symlinked sibling is read through the link, and one whose
+    /// settings cannot be read makes the lookup incomplete. A merely unreadable sibling is
+    /// skipped (#2463), so a settings file inside it stays an unseen gap.
     fn consult_unseen_neighbors(
         &self,
         project: &Path,
@@ -519,10 +520,10 @@ impl SettingsCatalogCache {
                 continue;
             }
             // ASSUMPTION: only direct siblings: a deeper unseen directory is not followed.
-            let readable = match why {
-                Unseen::Unreadable => false,
-                Unseen::Symlink => fs_probe::read_dir_bounded(dir, 0).unreadable.is_none(),
-            };
+            if *why == Unseen::Unreadable {
+                continue;
+            }
+            let readable = fs_probe::read_dir_bounded(dir, 0).unreadable.is_none();
             let settings: Vec<PathBuf> = settings_files(dir).collect();
             let declared: Vec<_> = settings.iter().map(|path| self.parsed(path)).collect();
             if !readable || declared.iter().any(Option::is_none) {
@@ -1189,8 +1190,8 @@ mod tests {
         assert_eq!(lookup(), Lookup::Incomplete);
     }
 
-    /// #2508: without `.git`, a symlinked or unreadable sibling that can declare the catalog
-    /// is consulted or fails the lookup.
+    /// #2508: without `.git`, a symlinked sibling that can declare the catalog is consulted;
+    /// an unreadable unrelated sibling does not block the lookup (#2463).
     #[cfg(unix)]
     #[test]
     fn unbounded_search_consults_unseen_siblings() {
@@ -1219,7 +1220,47 @@ mod tests {
         let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
         std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
         if unreadable {
-            assert_eq!(found.lookup, Lookup::Incomplete);
+            assert_eq!(found.lookup, Lookup::Complete);
+            assert!(found.dirs.is_empty());
+        }
+    }
+
+    /// A symlinked sibling whose settings cannot be read still fails closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_sibling_with_unreadable_settings_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        let oversized = " ".repeat(usize::try_from(deps_core::MAX_CACHED_FILE_BYTES).unwrap() + 1);
+        write(&elsewhere.path().join("settings.gradle"), &oversized);
+        std::os::unix::fs::symlink(elsewhere.path(), root.join("sibling")).unwrap();
+
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+
+        assert_eq!(found.lookup, Lookup::Incomplete);
+    }
+
+    /// Regression: an unreadable unrelated sibling (e.g. under `/tmp`) must not block lookups.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_unrelated_sibling_does_not_block_the_lookup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&other).is_err();
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            assert_eq!(found.lookup, Lookup::Complete);
         }
     }
 
