@@ -1017,23 +1017,40 @@ struct ProjectStatus {
     reason: Option<String>,
 }
 
-/// Wire representation of PEP 792 `project-status.status`; unknown server strings map to `Unknown`.
-#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum WireProjectStatus {
+/// Wire representation of PEP 792 `project-status.status`, shared by the JSON and HTML
+/// paths; unknown or non-string values map to `Unknown`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireProjectStatus {
     Active,
     Archived,
     Quarantined,
     Deprecated,
     #[default]
-    #[serde(other)]
     Unknown,
 }
 
+impl<'de> Deserialize<'de> for WireProjectStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Other(serde::de::IgnoredAny),
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Text(token) => Self::from_token(&token),
+            Raw::Other(_) => Self::Unknown,
+        })
+    }
+}
+
 impl WireProjectStatus {
-    /// Reads a lowercase PEP 792 status token; anything else is `Unknown`.
-    fn from_token(token: &str) -> Self {
-        match token {
+    /// Reads a PEP 792 status token, ignoring surrounding whitespace and case; anything else
+    /// is `Unknown`. The single token table for both the JSON and HTML paths.
+    pub(crate) fn from_token(token: &str) -> Self {
+        match token.trim().to_ascii_lowercase().as_str() {
             "active" => Self::Active,
             "archived" => Self::Archived,
             "quarantined" => Self::Quarantined,
@@ -1356,7 +1373,7 @@ fn parse_simple_html_catalog(package_name: &str, data: &[u8]) -> Option<ParsedSi
             versions,
             files,
             project_status: simple_html::project_status(data).map(|declared| ProjectStatus {
-                status: WireProjectStatus::from_token(&declared.status),
+                status: declared.status,
                 reason: declared.reason,
             }),
         },
@@ -1510,6 +1527,19 @@ mod tests {
             replacement: None,
         };
         vec![Some(found); 2]
+    }
+
+    /// #2490: the JSON path reads status tokens like the HTML path, ignoring case and padding.
+    #[test]
+    fn json_status_token_is_case_and_whitespace_insensitive() {
+        assert_eq!(
+            project_status_deprecation(r#""project-status": {"status": " Deprecated "},"#),
+            reasoned(None)
+        );
+        assert_eq!(
+            WireProjectStatus::from_token("Quarantined"),
+            WireProjectStatus::Quarantined
+        );
     }
 
     /// #2308: a deprecated project marks every version, without a replacement.

@@ -38,7 +38,7 @@ use std::sync::{Arc, OnceLock};
 
 use deps_core::EcosystemId;
 use deps_core::config_trust::{
-    EnvPath, OperatorEnvName, OperatorEnvValue, OperatorEnvVar, OperatorPath,
+    EnvPath, OperatorEnvName, OperatorEnvValue, OperatorEnvVar, OperatorPath, PathExecutable,
 };
 use deps_core::net_policy::{
     BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, OperatorRegistries, ProcessEnv,
@@ -1465,14 +1465,8 @@ pub fn goroot_env_file_with_env(env: &impl EnvSource) -> Option<GorootEnvFile> {
 }
 
 fn go_env_beside_path_binary(env: &impl EnvSource) -> Option<GorootEnvFile> {
-    let binary = if cfg!(windows) { "go.exe" } else { "go" };
-    let path = env.var_os("PATH")?;
-    let go = std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())?;
-    let resolved = go.canonicalize().ok()?;
-    let bin = resolved.parent()?;
+    let go = PathExecutable::find(env, "go")?;
+    let bin = go.as_path().parent()?;
     if bin.file_name()? != "bin" {
         return None;
     }

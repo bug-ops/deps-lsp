@@ -43,7 +43,7 @@ fn deprecation_outcomes() -> DependencyOutcomes {
         NormalizedName::for_test(PKG.to_lowercase()),
         Deprecation {
             reason: Some("Legacy package".to_owned()),
-            replacement: Some(REPLACEMENT.to_owned()),
+            replacement: deps_core::ReplacementName::parse(REPLACEMENT),
         },
     )
 }

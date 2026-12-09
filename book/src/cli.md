@@ -265,9 +265,11 @@ when:
 - not every lock-file entry satisfying its requirement was scanned (more than the 16 nearest, or an
   entry's version could not be matched), even when the scanned entries already carry advisories;
 - it falls beyond the per-document dependency ceiling (5000), so it was never scanned;
-- its declaration cannot be read, so it never becomes a dependency (see
+- its declaration never becomes a dependency (see
   [Skipped Invalid Declarations](cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)).
-  The stderr note reads `vulnerability data not checked for 1 declaration that could not be read`.
+  The stderr note has one line per cause, each reading `vulnerability data not checked for N
+  declaration(s)` followed by the cause: `that could not be read`, `whose imported file could not be
+  checked`, or `replaced by a workspace file`.
 
 These are not gaps: `peerDependencies` entries (never written to a lock file), dependencies that
 are unlocked by design, VCS and path dependencies, a project with no lock file at all, and GitLab CI/CD or pre-commit
@@ -1003,8 +1005,12 @@ current, and one of these reasons:
 | `the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten` |
 | `the declared version is written with XML character references and cannot be safely rewritten: edit it by hand` |
 | `the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand` |
+| `the requirement spans several lines and is not rewritten: edit it by hand` |
 | `the called file or path does not exist at the target tag` |
 | `the requirement is pinned with --hash and the hashes would have to be regenerated: update it by hand or with the tool that generated the file` |
+
+The multi-line reason applies in any ecosystem to a requirement that spans lines and is not a plain
+literal: a backslash continuation, a wrapped XML element or a multi-line scalar.
 
 Each of these rows exits `1`, also while a release-age window holds the latest version, because
 waiting does not help. With XML character references, the current version is the decoded text

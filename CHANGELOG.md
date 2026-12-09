@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- `OperatorEnvVar` drops the `*Lower` variants and gains `Prefix`; `npm_config_*` names match case-insensitively (#PR)
+- `DiagnosticMessages::newer_version_notice` takes the newer version; `DependencyFormatter` gains `newer_version_finding` and `NewerVersionFinding` (#PR)
+- `osv::non_public_skip_reason` and `FormattedDependency::non_public_skip_reason` take an `EcosystemId` (#PR)
+- `UnplannableReason` gains `SplitAcrossLines`; `OsvCoverage::with_unreadable_declarations` is replaced by `with_invalid_declarations` (#PR)
+- `PathEvidence::is_absent` takes a `&ProbeRef`; `DepsError` gains `InvalidOwnerRepo` and `InvalidUriTarget::OwnerRepo` is removed (#PR)
+- `Deprecation.replacement` is `Option<ReplacementName>`; a Composer `abandoned` text with spaces no longer yields a replacement (#PR)
+- npm: a private registry declared in the global npmrc found through `PATH` now withholds or reroutes lookups; the PATH-derived file is read at project tier (#PR)
+- npm: under an npm/pnpm/bun script, files named by `npm_config_userconfig|globalconfig|prefix` are read at project tier, so a private-IP registry there is withheld instead of fetched (#PR)
+- Gradle: an included build with an unknown layout is walked as build logic, which can block public lookups for the whole document (#PR)
 - `RewriteRestriction`, `VulnFixSkip` and `deps_cli::update::SkipReason` gain a `WorkspaceReplacement` variant; a vulnerable `go.work` replacement reports JSON outcome `skipped` instead of `requires-lockfile-update` (exit code unchanged) (#2548)
 - `deps_core::fs_probe::DirListing` fields are private; directory listings are read through `split` or `BoundedWalk` (#2548)
 - deps-maven/deps-gradle: the Gradle Plugin Portal is queried only for Gradle plugin markers; `MavenCentralRegistry::new` no longer contacts it (#2542)
@@ -63,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
+- deps-core: public `config_trust::{ScriptContext, env_lookup, PathExecutable}`, `OperatorEnvName::{matching_ignore_ascii_case, discovered_ignore_ascii_case}`, `OperatorPath::{from_env_ignore_ascii_case, declared_in}` and `github::is_github_host` (#PR)
+- PyPI JSON `project-status` tokens match case- and whitespace-insensitively like HTML; a Dart `replacedBy` containing a space no longer yields a replacement (#PR)
 - Gradle: versions in `plugins {}` blocks and catalog `[plugins]` are checked (#2542)
 - npm: literal `overrides` and `resolutions` entries are checked (#2542)
 - npm/Deno: registry environment variables are honored (#2542)
@@ -90,6 +101,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- npm: `prefix=`, `globalconfig=`, `PREFIX`, `%APPDATA%` and the global npmrc found through `node`/`npm` on `PATH` route private registries (#2545, #PR)
+- npm: `npm_config_*` variables match in any case, and an empty specifier is treated as `*` (#2547, #2454, #PR)
+- NuGet: inherited lock-file entries add no second outdated hint, and an open-ended interval no longer reports a newer version as outside the range (#2546, #2539, #PR)
+- Gradle: helper calls in `dependencies` are not unchecked; script `def`/`val` versions resolve (#2541, #2514, #PR)
+- Gradle: included-build scans are bounded, convention-plugin builds are detected, relocated projects follow logical parents, and applied scripts and catalogs are watched (#2436, #2430, #2431, #2432, #2534, #2429, #PR)
+- PyPI, pre-commit, deps-cli: split specifiers are reported as unplannable, GitHub hosts match case-insensitively, and unchecked notes name their cause (#2516, #2495, #2524, #PR)
+- deps-lsp, deps-engine: cold-start cleanup stops on shutdown and the limiter is atomic; the private-registry skip remap is shared by all classifiers (#2482, #2483, #PR)
 - Gradle: libraries stay off Maven Central when every declared repository is private, and plugin repositories declared in applied settings scripts are read (#2548)
 - Gradle: an unreadable directory of the same owner or an unseen directory at any depth makes the catalog lookup incomplete without `.git` (#2548)
 - npm: Yarn classic `.yarnrc`, `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `NPM_CONFIG_PREFIX/etc/npmrc` route private registries, and `pnpm.overrides` is checked (#2548)
@@ -219,6 +237,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: acceptance criteria of shipped specs 031, 033 and 062-066 are verified and ticked (#2347)
 
 ### Changed
+- deps-core: `PathExecutable` is the shared `PATH` lookup for npm and Go; `ReplacementName`, `WireProjectStatus` and `comment_slot` replace stringly or duplicated forms (#2490, #2484, #2477, #PR)
 - deps-core: shared bounded directory walk with a symlink policy and a `#[must_use]` gap type; Gradle and `deps-cli` directory scans no longer drop unreadable or truncated listings (#2548)
 - deps-gradle: one Groovy/Kotlin lexer, exact settings file names, one masking pass per parse (#2542)
 - deps-lsp: per-document cleanup, staleness guards, publish ceiling and refresh coalescing consolidated (#2542)

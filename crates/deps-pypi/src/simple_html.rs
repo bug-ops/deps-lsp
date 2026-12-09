@@ -7,6 +7,7 @@
 //! `data-requires-python` is tolerated but not surfaced, since the JSON path does not
 //! surface it either.
 
+use crate::registry::WireProjectStatus;
 use deps_core::xml_text::decode_reference;
 use std::borrow::Cow;
 
@@ -81,7 +82,7 @@ pub(crate) fn declares_repository_version(html: &[u8]) -> bool {
 /// the optional `pypi:project-status-reason`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HtmlProjectStatus {
-    pub(crate) status: String,
+    pub(crate) status: WireProjectStatus,
     pub(crate) reason: Option<String>,
 }
 
@@ -89,7 +90,7 @@ pub(crate) struct HtmlProjectStatus {
 pub(crate) fn project_status(html: &[u8]) -> Option<HtmlProjectStatus> {
     let status = meta_content(html, "pypi:project-status")?;
     Some(HtmlProjectStatus {
-        status: status.trim().to_ascii_lowercase(),
+        status: WireProjectStatus::from_token(&status),
         reason: meta_content(html, "pypi:project-status-reason"),
     })
 }
@@ -352,7 +353,7 @@ mod tests {
         assert_eq!(
             project_status(page),
             Some(HtmlProjectStatus {
-                status: "quarantined".to_owned(),
+                status: WireProjectStatus::Quarantined,
                 reason: Some("bad & worse".to_owned()),
             })
         );

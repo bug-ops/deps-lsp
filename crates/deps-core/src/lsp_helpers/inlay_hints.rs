@@ -12,9 +12,9 @@ use super::exemption::ExemptionCheck;
 use super::formatter::pinned_ahead_of_latest;
 use super::{
     CooldownBlocker, CooldownDisposition, DependencyFormatter, DependencyGate, EcosystemFormatter,
-    HeldOutcome, LatestVerdict, LookupMiss, PackageSuppression, RequirementStatus,
-    SiblingMatchNote, VersionData, cooldown_disposition, in_use_version, judge_held_latest,
-    latest_verdict, resolve_scan_outcome, sanitize_and_truncate_for_diagnostic,
+    HeldOutcome, LatestVerdict, LookupMiss, NewerVersionFinding, PackageSuppression,
+    RequirementStatus, SiblingMatchNote, VersionData, cooldown_disposition, in_use_version,
+    judge_held_latest, latest_verdict, resolve_scan_outcome, sanitize_and_truncate_for_diagnostic,
 };
 
 /// Sanitizes and caps a version-shaped string (`latest` or `resolved_version`) for
@@ -326,8 +326,9 @@ fn inlay_hint_for<F: DependencyFormatter>(
     let advisory_state = in_use_advisory_state(dep, &key, ctx);
     // A flagged latest is not a suppressible kind (#1526): suppression only drops the plain
     // version label, never an OSV warning.
-    let flagged_latest = latest_is_flagged(dep, &key, ctx);
-    if suppression == PackageSuppression::Ignored
+    let newer_omitted = ctx.formatter.newer_version_finding(dep) == NewerVersionFinding::Omitted;
+    let flagged_latest = !newer_omitted && latest_is_flagged(dep, &key, ctx);
+    if (suppression == PackageSuppression::Ignored || newer_omitted)
         && !flagged_latest
         && matches!(
             advisory_state,
@@ -336,7 +337,7 @@ fn inlay_hint_for<F: DependencyFormatter>(
     {
         return None;
     }
-    let outdated = if suppression.hides_outdated() && !flagged_latest {
+    let outdated = if (suppression.hides_outdated() || newer_omitted) && !flagged_latest {
         OutdatedRendering::AsUpToDate
     } else {
         OutdatedRendering::AsOutdated
@@ -1096,6 +1097,62 @@ mod tests {
     fn test_inlay_hint_ignored_build_metadata_resolved_build_difference_is_up_to_date() {
         let label = resolved_vs_latest_label(&MOCK_FORMATTER, "1.2.3+1", "1.2.3+23");
         assert!(label.starts_with("✅"), "got: {label}");
+    }
+
+    /// #2546: an `Omitted` entry shows neither the outdated nor the flagged-latest hint.
+    #[test]
+    fn test_inlay_hint_omitted_newer_version_shows_no_outdated_or_flagged_latest_hint() {
+        use crate::osv::{Capped, LatestStatusMap, UpgradeStatus, VulnSeverity};
+        use std::collections::HashMap;
+        use tower_lsp_server::ls_types::{Position, Range};
+
+        const OMITTED: crate::test_util::StubFormatter<MockDep> =
+            crate::test_util::StubFormatter::new()
+                .with_omitted_newer_version_finding()
+                .for_dependency();
+        let config = EcosystemConfig {
+            show_up_to_date_hints: true,
+            up_to_date_text: "✅".to_string(),
+            needs_update_text: "❌ {}".to_string(),
+            loading_text: "⏳".to_string(),
+            show_loading_hints: true,
+            network: crate::NetworkMode::Online,
+        };
+        let parse_result = MockParseResult {
+            deps: vec![MockDep {
+                name: "pkg".into(),
+                version_req: "1.0.4".into(),
+                version_range: Range::new(Position::new(0, 10), Position::new(0, 20)).into(),
+                name_range: Range::new(Position::new(0, 0), Position::new(0, 5)).into(),
+            }],
+            uri: crate::test_util::test_uri("/test/package.json"),
+        };
+        let cached_versions = HashMap::from([(
+            NormalizedName::for_test("pkg"),
+            PackageVersions::latest_only("1.0.8"),
+        )]);
+        let resolved_versions = HashMap::new();
+        let mut latest_status = LatestStatusMap::new();
+        latest_status.insert(
+            crate::test_util::vuln_key("pkg"),
+            UpgradeStatus::CandidateVulnerable {
+                version: ConcreteVersion::new("1.0.8"),
+                advisory_ids: Capped::new(vec![crate::test_util::osv_id("GHSA-xxxx")], 1),
+                worst_severity: Some(VulnSeverity::High),
+                via_sibling_tags: None,
+            },
+        );
+
+        let hints = generate_inlay_hints(
+            &parse_result,
+            VersionData::new(&cached_versions, &resolved_versions)
+                .with_latest_status(&latest_status),
+            crate::FreshnessSettings::Disabled,
+            crate::LoadingState::Loaded,
+            &config,
+            &OMITTED,
+        );
+        assert!(hints.is_empty(), "{hints:?}");
     }
 
     /// Issue #1517 (the P0 this fix addresses): an OSV-flagged/malicious latest must render

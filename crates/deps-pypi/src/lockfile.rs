@@ -147,8 +147,7 @@ impl LockFileProvider for PypiLockParser {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<ResolvedPackages>> {
         Box::pin(async move {
             // An unrecognised file name keeps the historical Poetry/uv TOML behaviour.
             let parse = PypiLockFormat::of_path(lockfile_path).map_or(

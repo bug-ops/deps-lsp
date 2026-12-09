@@ -15,6 +15,7 @@ use super::osv_scan::{
     OsvScanResult, osv_scan_plan_is_stale, rescan_osv_if_tag_index_now_warm, run_license_prefetch,
     run_osv_phase_b_and_commit, run_osv_scan_phase_a,
 };
+use super::prefetch_support::PrefetchOutcome;
 use super::probes::spawn_background_probes;
 use super::resolved::RefetchPolicy;
 use super::state::{
@@ -2231,13 +2232,12 @@ fn spawn_prefetch_and_republish<Fut>(
     prefetch: Fut,
 ) -> tokio::task::AbortHandle
 where
-    Fut: std::future::Future<Output = bool> + Send + 'static,
+    Fut: std::future::Future<Output = PrefetchOutcome> + Send + 'static,
 {
     let log_uri = uri.clone();
     spawn_supervised(
         async move {
-            let changed = prefetch.await;
-            if changed {
+            if prefetch.await == PrefetchOutcome::Merged {
                 diagnostics::publish_document_diagnostics(
                     &state,
                     &client,

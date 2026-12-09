@@ -146,7 +146,7 @@ mod tests {
     fn deprecation(replacement: &str) -> Deprecation {
         Deprecation {
             reason: None,
-            replacement: Some(replacement.to_string()),
+            replacement: deps_core::ReplacementName::parse(replacement),
         }
     }
 

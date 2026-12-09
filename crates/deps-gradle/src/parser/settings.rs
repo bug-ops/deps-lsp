@@ -9,6 +9,8 @@ use crate::parser::{
     BlockKeyword, GradleParseResult, find_blocks, find_matching_brace, statement_end, word_ends,
 };
 use crate::settings_catalogs::{DeclaredCatalogFile, DeclaredCatalogs, MAX_DECLARED_CATALOGS};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use url::Url;
 
 /// Catalog files a settings file declares inside its `versionCatalogs { }` blocks, capped at
@@ -124,6 +126,313 @@ fn quoted(value: &str) -> Option<&str> {
     value.get(1..)?.split_once(quote).map(|(text, _)| text)
 }
 
+/// Most projects a settings file may declare before its layout counts as unknown.
+const MAX_SETTINGS_PROJECTS: usize = 256;
+/// Most segments of one project path; a longer one leaves the layout unknown.
+const MAX_PROJECT_SEGMENTS: usize = 32;
+/// Most distinct project directories of one build before its layout counts as unknown.
+const MAX_PROJECT_DIRS: usize = 512;
+/// Bytes before a `projectDir` that are searched for its receiver.
+const RECEIVER_LOOKBEHIND: usize = 512;
+
+/// The path of a Gradle project, such as `:app:ui`, as plain directory names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ProjectName(Vec<String>);
+
+impl ProjectName {
+    /// `None` when a segment is not a plain directory name (empty path, `.`, `..`, a separator
+    /// or an interpolation).
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split(':').filter(|segment| !segment.is_empty());
+        let segments: Vec<String> = parts
+            .by_ref()
+            .take(MAX_PROJECT_SEGMENTS)
+            .map(str::to_owned)
+            .collect();
+        if parts.next().is_some() {
+            return None;
+        }
+        let plain = |segment: &String| {
+            !matches!(segment.as_str(), "." | "..")
+                && !segment.contains(['/', '\\', '$', '*'])
+                && !segment.chars().any(char::is_control)
+        };
+        (!segments.is_empty() && segments.iter().all(plain)).then_some(Self(segments))
+    }
+
+    /// The enclosing projects, nearest first, without the root project.
+    fn parents(&self) -> impl Iterator<Item = Self> + '_ {
+        (1..self.0.len())
+            .rev()
+            .filter_map(|len| Some(Self(self.0.get(..len)?.to_vec())))
+    }
+
+    fn relative_dir(&self) -> PathBuf {
+        self.0.iter().collect()
+    }
+}
+
+/// How a project's default directory is derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Placement {
+    /// `include`: below the root project directory.
+    Nested,
+    /// `includeFlat`: next to the root project directory.
+    Flat,
+}
+
+/// A directory named in a settings file, as written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ProjectPath {
+    Literal(PathBuf),
+    /// Computed, so unknown.
+    Dynamic,
+}
+
+/// The projects a settings file declares by literal `include`, `includeFlat` and
+/// `project(':x').projectDir = ...` statements.
+#[derive(Debug, Default, Hash)]
+pub(crate) struct SettingsProjects {
+    includes: Vec<(ProjectName, Placement)>,
+    remaps: Vec<(ProjectName, ProjectPath)>,
+    /// Some declaration is computed or past a limit: the layout is unknown.
+    dynamic: bool,
+    /// A declaration went past [`MAX_SETTINGS_PROJECTS`], [`MAX_PROJECT_SEGMENTS`] or
+    /// [`MAX_PROJECT_DIRS`], which was reported.
+    over_limit: bool,
+}
+
+impl SettingsProjects {
+    /// The directory of `name` in the build rooted at `root`; `None` when a remap computes it.
+    fn dir_of(&self, root: &Path, name: &ProjectName, placement: Placement) -> Option<PathBuf> {
+        let remap = self
+            .remaps
+            .iter()
+            .rev()
+            .find(|(remapped, _)| remapped == name);
+        let relative = match remap {
+            Some((_, ProjectPath::Literal(path))) => path.clone(),
+            Some((_, ProjectPath::Dynamic)) => return None,
+            None => match placement {
+                Placement::Nested => name.relative_dir(),
+                Placement::Flat => Path::new("..").join(name.relative_dir()),
+            },
+        };
+        deps_core::fs_probe::lexically_normalize(&root.join(relative))
+    }
+
+    /// Every project directory of the build rooted at `root`, the root first, with the implicit
+    /// parents of nested paths; `None` when the layout is unknown.
+    pub(crate) fn project_dirs(&self, root: &Path) -> Option<Vec<PathBuf>> {
+        if self.dynamic {
+            return None;
+        }
+        let mut dirs = vec![root.to_path_buf()];
+        let mut known: HashSet<PathBuf> = dirs.iter().cloned().collect();
+        for (name, placement) in &self.includes {
+            let parents = name.parents().map(|parent| (parent, Placement::Nested));
+            for (project, placement) in std::iter::once((name.clone(), *placement)).chain(parents) {
+                let dir = self.dir_of(root, &project, placement)?;
+                if known.insert(dir.clone()) {
+                    if dirs.len() >= MAX_PROJECT_DIRS {
+                        tracing::warn!(
+                            cap = MAX_PROJECT_DIRS,
+                            "settings file declares more project directories than the cap; its layout is treated as unknown"
+                        );
+                        return None;
+                    }
+                    dirs.push(dir);
+                }
+            }
+        }
+        Some(dirs)
+    }
+
+    /// The directories of the logical parents of a project relocated to a directory containing
+    /// or equal to `dir` (#2431), nearest first.
+    pub(crate) fn logical_parent_dirs(&self, root: &Path, dir: &Path) -> Vec<PathBuf> {
+        let mut parents = Vec::new();
+        let mut known = HashSet::new();
+        for (name, path) in &self.remaps {
+            let ProjectPath::Literal(path) = path else {
+                continue;
+            };
+            let relocated = deps_core::fs_probe::lexically_normalize(&root.join(path));
+            if relocated.is_none_or(|relocated| !dir.starts_with(relocated)) {
+                continue;
+            }
+            for parent in name.parents() {
+                let parent_dir = self.dir_of(root, &parent, Placement::Nested);
+                if let Some(parent_dir) = parent_dir
+                    && known.insert(parent_dir.clone())
+                {
+                    parents.push(parent_dir);
+                }
+            }
+        }
+        parents
+    }
+
+    fn exceed_limit(&mut self) {
+        self.dynamic = true;
+        self.over_limit = true;
+    }
+
+    fn declare(&mut self, names: Option<Vec<&str>>, placement: Placement) {
+        let Some(names) = names else {
+            self.dynamic = true;
+            return;
+        };
+        for text in names {
+            let name = ProjectName::parse(text)
+                .filter(|name| placement == Placement::Nested || name.0.len() == 1);
+            match name {
+                Some(name) if self.includes.len() < MAX_SETTINGS_PROJECTS => {
+                    self.includes.push((name, placement));
+                }
+                Some(_) => self.exceed_limit(),
+                None => self.dynamic = true,
+            }
+        }
+    }
+}
+
+/// Reads the projects a settings file declares.
+pub(crate) fn settings_projects(source: Masked<'_>) -> SettingsProjects {
+    let mut projects = SettingsProjects::default();
+    for (word, placement) in [
+        ("include", Placement::Nested),
+        ("includeFlat", Placement::Flat),
+    ] {
+        for end in word_ends(source.structure, word) {
+            let names = literal_arguments(source.code, end).map(|spans| {
+                spans
+                    .into_iter()
+                    .filter_map(|span| source.code.get(span))
+                    .collect()
+            });
+            projects.declare(names, placement);
+        }
+    }
+    for end in word_ends(source.structure, "projectDir") {
+        match project_dir_assignment(source.code, end) {
+            ProjectDirStatement::Remap(name, path) => {
+                if projects.remaps.len() < MAX_SETTINGS_PROJECTS {
+                    projects.remaps.push((name, path));
+                } else {
+                    projects.exceed_limit();
+                }
+            }
+            ProjectDirStatement::Unknown => projects.dynamic = true,
+            ProjectDirStatement::NotAnAssignment | ProjectDirStatement::Root => {}
+        }
+    }
+    if projects.over_limit {
+        tracing::warn!(
+            cap = MAX_SETTINGS_PROJECTS,
+            "settings file declares more projects or relocations than the cap; its layout is treated as unknown"
+        );
+    }
+    projects
+}
+
+enum ProjectDirStatement {
+    Remap(ProjectName, ProjectPath),
+    /// An assignment to the directory of a project that cannot be named.
+    Unknown,
+    /// `rootProject.projectDir = ...`, which moves no declared project.
+    Root,
+    NotAnAssignment,
+}
+
+/// Reads `<receiver>.projectDir = <value>` where `after_word` ends the word `projectDir`.
+fn project_dir_assignment(code: &str, after_word: usize) -> ProjectDirStatement {
+    let value = code.get(after_word..).unwrap_or_default().trim_start();
+    let Some(value) = value
+        .strip_prefix('=')
+        .filter(|rest| !rest.starts_with('='))
+    else {
+        return ProjectDirStatement::NotAnAssignment;
+    };
+    // Only a bounded window is read back, so many `projectDir` words stay linear.
+    let word_start = after_word - "projectDir".len();
+    let head = code
+        .get(code.floor_char_boundary(word_start.saturating_sub(RECEIVER_LOOKBEHIND))..word_start)
+        .unwrap_or_default()
+        .trim_end();
+    let Some(receiver) = head
+        .strip_suffix('.')
+        .map(|receiver| receiver.strip_suffix('?').unwrap_or(receiver))
+    else {
+        return ProjectDirStatement::NotAnAssignment;
+    };
+    if receiver.ends_with("rootProject") {
+        return ProjectDirStatement::Root;
+    }
+    let named = receiver.strip_suffix(')').and_then(|call| {
+        let (callee, argument) = call.rsplit_once('(')?;
+        let callee = callee.trim_end();
+        let is_project = ["project", "findProject"].iter().any(|name| {
+            callee
+                .strip_suffix(name)
+                .is_some_and(|head| !head.bytes().next_back().is_some_and(is_name_byte))
+        });
+        let argument = argument.trim();
+        let text = quoted(argument).filter(|text| argument.len() == text.len() + 2)?;
+        is_project.then(|| ProjectName::parse(text)).flatten()
+    });
+    match named {
+        Some(name) => ProjectDirStatement::Remap(name, directory_value(value.trim_start())),
+        None => ProjectDirStatement::Unknown,
+    }
+}
+
+/// The directory a `file("x")`, `File(settingsDir, "x")` or `new File(rootDir, "x")` value
+/// names; anything computed is [`ProjectPath::Dynamic`].
+fn directory_value(value: &str) -> ProjectPath {
+    let value = value
+        .strip_prefix("new")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(value, str::trim_start);
+    let Some(arguments) = ["file", "File"]
+        .iter()
+        .find_map(|call| value.strip_prefix(call))
+        .and_then(|rest| rest.trim_start().strip_prefix('('))
+    else {
+        return ProjectPath::Dynamic;
+    };
+    let arguments = arguments.trim_start();
+    let literal = if arguments.starts_with(['"', '\'']) {
+        arguments
+    } else {
+        let Some((base, rest)) = arguments.split_once(',') else {
+            return ProjectPath::Dynamic;
+        };
+        let known_base = matches!(
+            base.trim(),
+            "settingsDir"
+                | "rootDir"
+                | "settings.settingsDir"
+                | "settings.rootDir"
+                | "rootProject.projectDir"
+        );
+        if !known_base {
+            return ProjectPath::Dynamic;
+        }
+        rest.trim_start()
+    };
+    let Some(mut text) = super::governing::leading_literal(literal) else {
+        return ProjectPath::Dynamic;
+    };
+    if let Some((rest, _)) = super::governing::directory_prefix(text) {
+        text = rest;
+    }
+    if text.is_empty() || text.contains('$') || text.contains("://") {
+        return ProjectPath::Dynamic;
+    }
+    ProjectPath::Literal(PathBuf::from(text))
+}
+
 /// The path of `files("path")` following a `from` that ends at `after_from`, as in
 /// `from(files("path"))` or `from files('path')`.
 fn files_argument(code: &str, after_from: usize) -> Option<&str> {
@@ -195,6 +504,122 @@ mod tests {
         );
 
         assert_eq!(result.dependencies[0].name, "a.b:a.b.gradle.plugin");
+    }
+
+    fn project_dirs(settings: &str) -> Option<Vec<std::path::PathBuf>> {
+        let root = std::env::temp_dir().join("settings-projects-root");
+        let masked = MaskedSource::new(settings, Dsl::Kotlin);
+        let dirs = settings_projects(masked.view()).project_dirs(&root)?;
+        Some(
+            dirs.iter()
+                .map(|dir| dir.strip_prefix(&root).unwrap().to_path_buf())
+                .collect(),
+        )
+    }
+
+    fn relative(paths: &[&str]) -> Option<Vec<std::path::PathBuf>> {
+        Some(paths.iter().map(std::path::PathBuf::from).collect())
+    }
+
+    /// #2436: literal includes, implicit parents, flat includes and remaps give the project
+    /// directories; computed ones leave the layout unknown.
+    #[test]
+    fn declared_projects_give_their_directories() {
+        assert_eq!(project_dirs(""), relative(&[""]));
+        assert_eq!(
+            project_dirs("include(\":app\", \":libs:core\")\ninclude 'tools'\n"),
+            relative(&["", "app", "libs/core", "libs", "tools"])
+        );
+        assert_eq!(
+            project_dirs(
+                "include(\":a\")\nproject(\":a\").projectDir = file(\"modules/a\")\nrootProject.projectDir = file(\"x\")\n"
+            ),
+            relative(&["", "modules/a"])
+        );
+    }
+
+    /// Settings files built to be expensive finish in bounded time and leave the layout unknown.
+    #[test]
+    fn adversarial_settings_files_are_read_in_bounded_time() {
+        let deep = format!("include(\"{}\")\n", ":a".repeat(2000));
+        let repeated = |count: usize, line: &dyn Fn(usize) -> String| {
+            (0..count).fold(String::new(), |mut all, i| {
+                all.push_str(&line(i));
+                all
+            })
+        };
+        let wide = repeated(200, &|i| format!("include(\":p{i}:q:r\")\n"));
+        let remaps = repeated(300, &|i| {
+            format!("project(\":p{i}\").projectDir = file(\"m{i}\")\n")
+        });
+        let lookbehind = ").projectDir = 1\n".repeat(50_000);
+        for (name, settings) in [
+            ("deep", deep),
+            ("wide", wide),
+            ("remaps", remaps),
+            ("lookbehind", lookbehind),
+        ] {
+            // Without the segment, directory and remap caps these are slow or unbounded; no
+            // wall-clock bound is asserted. The lookbehind has its own test below.
+            assert_eq!(project_dirs(&settings), None, "{name}");
+        }
+    }
+
+    /// The receiver of `projectDir` is searched for in a bounded window only: a project path
+    /// that starts further back than the window leaves the layout unknown.
+    #[test]
+    fn the_projectdir_receiver_is_read_within_its_window_only() {
+        let layout = |name_len: usize| {
+            let name = "a".repeat(name_len);
+            project_dirs(&format!(
+                "include(\":{name}\")\nproject(\":{name}\").projectDir = file(\"m\")\n"
+            ))
+        };
+
+        assert_eq!(layout(RECEIVER_LOOKBEHIND / 2), relative(&["", "m"]));
+        assert_eq!(layout(RECEIVER_LOOKBEHIND + 100), None);
+    }
+
+    #[test]
+    fn a_flat_include_lives_next_to_the_root() {
+        let root = std::env::temp_dir().join("settings-projects-root");
+        let masked = MaskedSource::new("includeFlat(\"sibling\")\n", Dsl::Kotlin);
+
+        assert_eq!(
+            settings_projects(masked.view()).project_dirs(&root),
+            Some(vec![root.clone(), root.with_file_name("sibling")])
+        );
+    }
+
+    #[test]
+    fn computed_declarations_leave_the_layout_unknown() {
+        for settings in [
+            "include(*names)\n",
+            "include(\":a$suffix\")\n",
+            "include(\":..\")\n",
+            "project(\":a\").projectDir = File(base, \"a\")\ninclude(\":a\")\n",
+            "include(\":a\")\nrootProject.children.forEach { it.projectDir = file(it.name) }\n",
+        ] {
+            assert_eq!(project_dirs(settings), None, "{settings}");
+        }
+    }
+
+    #[test]
+    fn the_logical_parents_of_a_relocated_project_are_found() {
+        let root = std::env::temp_dir().join("settings-projects-root");
+        let settings = "include(\":parent:child\")\nproject(\":parent:child\").projectDir = file(\"modules/child\")\n";
+        let masked = MaskedSource::new(settings, Dsl::Kotlin);
+        let projects = settings_projects(masked.view());
+
+        assert_eq!(
+            projects.logical_parent_dirs(&root, &root.join("modules/child")),
+            [root.join("parent")]
+        );
+        assert!(
+            projects
+                .logical_parent_dirs(&root, &root.join("other"))
+                .is_empty()
+        );
     }
 
     #[test]

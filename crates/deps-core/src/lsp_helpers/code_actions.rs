@@ -479,8 +479,8 @@ fn offered_replacement_name<'a>(
     let replacement = versions
         .outcomes
         .and_then(|o| o.deprecation(key.normalized()))
-        .and_then(|dep_info| dep_info.replacement.as_deref())
-        .filter(|r| !r.is_empty())?;
+        .and_then(|dep_info| dep_info.replacement.as_ref())
+        .map(crate::ReplacementName::as_str)?;
     formatter
         .validate_package_name(replacement)
         .ok()

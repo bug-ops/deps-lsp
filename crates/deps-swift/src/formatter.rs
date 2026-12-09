@@ -50,14 +50,14 @@ fn is_valid_owner_repo(name: &str) -> bool {
 /// `DependencySource::Git` instead of `Registry`. `validate_package_name` sees only that
 /// raw string, so this reuses [`crate::parser::parse_git_url`] — the same URL
 /// normalization+parse step [`crate::parser::url_to_identity`] uses — and
-/// [`crate::is_github_host`], the same host predicate #982 uses to decide the `Git`
+/// [`deps_core::github::is_github_host`], the same host predicate #982 uses to decide the `Git`
 /// tagging, rather than re-deriving either from scratch here and drifting out of sync
 /// (#983 critic S2: a from-scratch `reqwest::Url::parse` on the raw string would miss the
 /// SSH form, since it has no URL scheme).
 fn is_non_github_registry_url(name: &str) -> bool {
     crate::parser::parse_git_url(name).is_some_and(|url| {
         url.host_str()
-            .is_some_and(|host| !crate::is_github_host(host))
+            .is_some_and(|host| !deps_core::github::is_github_host(host))
     })
 }
 
@@ -106,8 +106,10 @@ impl SwiftFormatter {
     fn osv_repository<'d>(&self, dep: &'d SwiftDependency) -> Option<Cow<'d, PackageName>> {
         match &dep.origin {
             SwiftOrigin::Swizzled { scm, .. } => {
-                crate::parser::parse_git_url(scm.wire())
-                    .filter(|url| url.host_str().is_some_and(crate::is_github_host))?;
+                crate::parser::parse_git_url(scm.wire()).filter(|url| {
+                    url.host_str()
+                        .is_some_and(deps_core::github::is_github_host)
+                })?;
                 self.public_content(dep).map(|content| content.name)
             }
             SwiftOrigin::Declared => {
@@ -122,7 +124,10 @@ fn is_github_url_dependency(dep: &SwiftDependency) -> bool {
     dep.url
         .as_ref()
         .and_then(|url| crate::parser::parse_git_url(url.expose_secret()))
-        .is_some_and(|url| url.host_str().is_some_and(crate::is_github_host))
+        .is_some_and(|url| {
+            url.host_str()
+                .is_some_and(deps_core::github::is_github_host)
+        })
 }
 
 fn github_osv_name(repository: &str) -> Option<OsvPackageName> {

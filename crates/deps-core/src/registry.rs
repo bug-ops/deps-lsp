@@ -1156,15 +1156,18 @@ impl From<Option<crate::freshness::PublishTime>> for ReleaseAge {
 /// # Examples
 ///
 /// ```
-/// use deps_core::Deprecation;
+/// use deps_core::{Deprecation, ReplacementName};
 ///
 /// let deprecation = Deprecation {
 ///     reason: Some("no longer maintained".into()),
-///     replacement: Some("some-other/package".into()),
+///     replacement: ReplacementName::parse("some-other/package"),
 /// };
 ///
 /// assert_eq!(deprecation.reason.as_deref(), Some("no longer maintained"));
-/// assert_eq!(deprecation.replacement.as_deref(), Some("some-other/package"));
+/// assert_eq!(
+///     deprecation.replacement.as_ref().map(ReplacementName::as_str),
+///     Some("some-other/package")
+/// );
 /// ```
 // Exhaustive, not `#[non_exhaustive]`: 25+ existing struct-literal sites across `deps-npm`,
 // `deps-composer`, and `deps-lsp` already build this by field, not worth migrating for a
@@ -1176,7 +1179,50 @@ pub struct Deprecation {
     /// Registry-supplied replacement package name, if any. Only ever populated from a
     /// structured registry field (never regex-extracted from free text — see #205's
     /// typosquatting rationale), so it is safe to offer as a rename target.
-    pub replacement: Option<String>,
+    pub replacement: Option<ReplacementName>,
+}
+
+/// A registry-supplied replacement package name, validated once at the producer boundary.
+///
+/// Non-empty, trimmed, and free of whitespace and control characters, so consumers render or
+/// offer it without re-filtering.
+///
+/// Ecosystem-specific name rules (for example NuGet's id grammar) still apply on top of this
+/// before a rename is offered.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::ReplacementName;
+///
+/// assert_eq!(ReplacementName::parse("  left-pad ").unwrap().as_str(), "left-pad");
+/// assert!(ReplacementName::parse("   ").is_none());
+/// assert!(ReplacementName::parse("two words").is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplacementName(String);
+
+impl ReplacementName {
+    /// The name in `text` with surrounding whitespace removed, or `None` when it is empty
+    /// or contains inner whitespace or control characters.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let name = text.trim();
+        (!name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .then(|| Self(name.to_owned()))
+    }
+
+    /// The validated name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ReplacementName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Project-level quarantine status reported by a registry (e.g. PEP 792 `quarantined`).
@@ -1734,6 +1780,17 @@ mod tests {
     use super::*;
 
     use crate::test_util::MockVersion;
+
+    #[test]
+    fn replacement_name_rejects_blank_and_unsafe_text() {
+        assert_eq!(
+            ReplacementName::parse("\tvendor/pkg\n").map(|n| n.to_string()),
+            Some("vendor/pkg".to_owned())
+        );
+        for rejected in ["", "  ", "a b", "a\u{0}b", "a\nb"] {
+            assert_eq!(ReplacementName::parse(rejected), None, "{rejected:?}");
+        }
+    }
 
     fn http_404() -> DepsError {
         DepsError::HttpStatus {

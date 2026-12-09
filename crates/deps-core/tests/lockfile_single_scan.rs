@@ -8,17 +8,14 @@
 #![expect(clippy::unwrap_used, reason = "test code")]
 
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use deps_core::ResolvedPackages;
+use deps_core::ecosystem::BoxFuture;
 use deps_core::lockfile::{LockFileCache, LockFileProvider};
 use url::Url;
-
-type ParseFuture<'a> =
-    Pin<Box<dyn std::future::Future<Output = deps_core::Result<ResolvedPackages>> + Send + 'a>>;
 
 fn set_dir_modified(dir: &Path, time: SystemTime) {
     #[cfg(windows)]
@@ -83,7 +80,10 @@ impl LockFileProvider for ListingProvider {
         located.parent().map(Path::to_path_buf)
     }
 
-    fn parse_lockfile<'a>(&'a self, _lockfile_path: &'a Path) -> ParseFuture<'a> {
+    fn parse_lockfile<'a>(
+        &'a self,
+        _lockfile_path: &'a Path,
+    ) -> BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
         self.single_parses.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(ResolvedPackages::new()) })
     }
@@ -92,7 +92,7 @@ impl LockFileProvider for ListingProvider {
         &'a self,
         _located: &'a Path,
         companions: &'a [PathBuf],
-    ) -> ParseFuture<'a> {
+    ) -> BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
         self.set_parses.fetch_add(1, Ordering::SeqCst);
         self.received.lock().unwrap().push(companions.to_vec());
         Box::pin(async { Ok(ResolvedPackages::new()) })
@@ -110,7 +110,10 @@ impl LockFileProvider for PlainProvider {
         None
     }
 
-    fn parse_lockfile<'a>(&'a self, _lockfile_path: &'a Path) -> ParseFuture<'a> {
+    fn parse_lockfile<'a>(
+        &'a self,
+        _lockfile_path: &'a Path,
+    ) -> BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
         self.single_parses.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(ResolvedPackages::new()) })
     }

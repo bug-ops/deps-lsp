@@ -4283,7 +4283,7 @@ mod tests {
             deps_core::NormalizedName::for_test("vendor/package"),
             deps_core::Deprecation {
                 reason: None,
-                replacement: Some("other/package".to_string()),
+                replacement: deps_core::ReplacementName::parse("other/package"),
             },
         );
         let cached = HashMap::new();
@@ -4363,7 +4363,7 @@ mod tests {
             deps_core::NormalizedName::for_test("vendor/package"),
             deps_core::Deprecation {
                 reason: None,
-                replacement: Some("other/package".to_string()),
+                replacement: deps_core::ReplacementName::parse("other/package"),
             },
         );
         let cached = HashMap::new();

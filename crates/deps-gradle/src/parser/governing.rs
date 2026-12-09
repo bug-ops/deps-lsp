@@ -8,16 +8,22 @@
 
 use crate::parser::mask::{Masked, MaskedSource};
 use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
-use crate::parser::properties::{GradlePropertiesCache, UNREADABLE_WARNING};
+use crate::parser::properties::{
+    GradlePropertiesCache, UNREADABLE_WARNING, load_gradle_properties,
+};
+use crate::parser::settings::{SettingsProjects, settings_projects};
 use crate::parser::{
-    BlockKeyword, ClaimingRepository, RepositoryContentRestriction, RepositoryListing,
-    filter_names, find_blocks, find_matching_brace, has_settings_file, is_settings_file,
-    scan_repositories, skipped_blocks, unreadable_restriction, warn_unevaluated, word_ends,
+    BlockKeyword, ClaimingRepository, RE_NAME_VARIABLE, RepositoryContentRestriction,
+    RepositoryListing, enclosing_span, filter_names, find_blocks, find_matching_brace,
+    has_settings_file, is_settings_file, local_variables, scan_repositories, skipped_blocks,
+    substitute_variables, unreadable_restriction, warn_unevaluated, word_ends,
 };
 use crate::settings_catalogs::{Lookup, SettingsCatalogCache, modified};
 use deps_core::fs_probe::{self, EntryKind};
 use deps_core::gradle_layout::{GradleBuildFile, GradleSettingsFile};
-use std::collections::{HashSet, VecDeque};
+use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -28,6 +34,10 @@ const MAX_APPLY_DEPTH: u8 = 4;
 const MAX_APPLIED_SCRIPTS: usize = 32;
 /// Most `includeBuild` paths of one `pluginManagement` walked.
 const MAX_PLUGIN_BUILDS: usize = 8;
+/// Most build-logic builds entered for one parse, nested includes counted.
+const MAX_WALKED_BUILDS: usize = 32;
+/// Most projects of an included build whose scripts are looked at for a plugin development plugin.
+const MAX_CHECKED_PROJECTS: usize = 64;
 /// Most directories visited in one build-logic build.
 const MAX_WALK_DIRECTORIES: usize = 512;
 /// Most build-logic source files read for one parse, over all builds.
@@ -50,6 +60,12 @@ pub(crate) struct ScriptGovernance {
     build_file_name: Option<BuildFileName>,
     /// `includeBuild` paths of a settings file's `pluginManagement`.
     plugin_builds: Vec<PathBuf>,
+    /// Literal `includeBuild` paths of a settings file outside `pluginManagement` (#2430).
+    included_builds: Vec<PathBuf>,
+    /// The projects a settings file declares (#2436, #2431).
+    projects: SettingsProjects,
+    /// The script applies a Gradle plugin development plugin or declares `gradlePlugin { }`.
+    plugin_development: bool,
     /// A content-filter call outside every recognized `repositories` body.
     unbound_filter: bool,
     /// Whether its `repositories` declarations list a public repository.
@@ -88,13 +104,19 @@ enum AppliedScript {
         anchor: ScriptAnchor,
         path: PathBuf,
     },
+    /// A path that names project properties as `${name}`, which are read when the script is
+    /// followed (#2429).
+    Templated {
+        anchor: ScriptAnchor,
+        template: String,
+    },
     /// A URL or a computed expression, which is not followed.
     Dynamic,
 }
 
 /// What a relative applied path is resolved against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ScriptAnchor {
+pub(super) enum ScriptAnchor {
     ProjectDir,
     RootDir,
 }
@@ -337,6 +359,17 @@ fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
         } else {
             Vec::new()
         },
+        included_builds: if is_settings {
+            included_builds(view)
+        } else {
+            Vec::new()
+        },
+        projects: if is_settings {
+            settings_projects(view)
+        } else {
+            SettingsProjects::default()
+        },
+        plugin_development: !is_settings && declares_plugin_development(view),
         unbound_filter: scan.unbound_filter,
         listing,
     }
@@ -345,6 +378,7 @@ fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
 /// The scripts applied by `apply from:`, `apply(from = ...)` or `apply { from(...) }`.
 fn applied_scripts(source: Masked<'_>) -> AppliedScripts {
     let mut applied = AppliedScripts::default();
+    let locals = ScriptLocals::new(source);
     // Matches inside a block already read are skipped, so nesting costs one pass.
     let mut resume = 0;
     for end in word_ends(source.structure, "apply") {
@@ -366,7 +400,7 @@ fn applied_scripts(source: Masked<'_>) -> AppliedScripts {
                     .strip_prefix(['(', ':', '='])
                     .unwrap_or(value)
                     .trim_start();
-                applied.push(applied_target(value));
+                applied.push(applied_target(value, &locals));
             }
             let Some(close) = close else {
                 break;
@@ -381,7 +415,7 @@ fn applied_scripts(source: Masked<'_>) -> AppliedScripts {
         let Some(value) = rest.trim_start().strip_prefix([':', '=']) else {
             continue;
         };
-        applied.push(applied_target(value.trim_start()));
+        applied.push(applied_target(value.trim_start(), &locals));
     }
     applied
 }
@@ -405,7 +439,7 @@ fn applies_to_a_project(structure: &str, at: usize) -> bool {
 }
 
 /// Reads the value of `from`.
-fn applied_target(value: &str) -> AppliedScript {
+fn applied_target(value: &str, locals: &ScriptLocals<'_>) -> AppliedScript {
     for (call, anchor) in [
         ("rootProject.file", ScriptAnchor::RootDir),
         ("project.file", ScriptAnchor::ProjectDir),
@@ -415,21 +449,21 @@ fn applied_target(value: &str) -> AppliedScript {
             .strip_prefix(call)
             .and_then(|rest| rest.trim_start().strip_prefix('('))
         {
-            return literal_target(argument.trim_start(), anchor);
+            return literal_target(argument.trim_start(), anchor, locals);
         }
     }
-    literal_target(value, ScriptAnchor::ProjectDir)
+    literal_target(value, ScriptAnchor::ProjectDir, locals)
 }
 
 /// The string literal at the start of `value`, when nothing is concatenated to it.
-fn leading_literal(value: &str) -> Option<&str> {
+pub(super) fn leading_literal(value: &str) -> Option<&str> {
     let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
     let (text, rest) = value.get(1..)?.split_once(quote)?;
     (!rest.trim_start().starts_with('+') && !text.contains('\n')).then_some(text)
 }
 
 /// The path after a leading `$rootDir/`-like interpolation, braced or not.
-fn directory_prefix(text: &str) -> Option<(&str, ScriptAnchor)> {
+pub(super) fn directory_prefix(text: &str) -> Option<(&str, ScriptAnchor)> {
     let reference = text.strip_prefix('$')?;
     [
         ("rootDir", ScriptAnchor::RootDir),
@@ -451,20 +485,118 @@ fn directory_prefix(text: &str) -> Option<(&str, ScriptAnchor)> {
     })
 }
 
-fn literal_target(value: &str, anchor: ScriptAnchor) -> AppliedScript {
-    let Some(mut text) = leading_literal(value) else {
+/// What a script says about a variable name.
+enum LocalVariable<'a> {
+    Value(&'a str),
+    /// Assigned two different values.
+    Ambiguous,
+    /// Not declared by the script: a project property, if anything.
+    Undeclared,
+}
+
+/// The string variables a script declares, read on first use (#2429).
+struct ScriptLocals<'a> {
+    source: Masked<'a>,
+    variables: OnceCell<HashMap<&'a str, Option<&'a str>>>,
+}
+
+impl<'a> ScriptLocals<'a> {
+    const fn new(source: Masked<'a>) -> Self {
+        Self {
+            source,
+            variables: OnceCell::new(),
+        }
+    }
+
+    fn get(&self, name: &str) -> LocalVariable<'a> {
+        match self
+            .variables
+            .get_or_init(|| local_variables(self.source))
+            .get(name)
+        {
+            Some(Some(value)) => LocalVariable::Value(value),
+            Some(None) => LocalVariable::Ambiguous,
+            None => LocalVariable::Undeclared,
+        }
+    }
+
+    /// `text` with the variables the script declares replaced; the others stay as `${name}`
+    /// for the project properties. `None` when a variable is ambiguous or the result too long.
+    fn substitute(&self, text: &str) -> Option<String> {
+        let mut resolved = String::new();
+        let mut copied = 0;
+        for captures in RE_NAME_VARIABLE.captures_iter(text) {
+            let whole = captures.get(0)?;
+            let name = captures.get(1).or_else(|| captures.get(2))?.as_str();
+            resolved.push_str(text.get(copied..whole.start())?);
+            match self.get(name) {
+                LocalVariable::Value(value) => resolved.push_str(value),
+                LocalVariable::Ambiguous => return None,
+                LocalVariable::Undeclared => {
+                    resolved.push_str("${");
+                    resolved.push_str(name);
+                    resolved.push('}');
+                }
+            }
+            copied = whole.end();
+            if resolved.len() > MAX_INTERPOLATED_VALUE_BYTES {
+                return None;
+            }
+        }
+        resolved.push_str(text.get(copied..)?);
+        Some(resolved)
+    }
+}
+
+/// The variable name `value` starts with, when it is the whole expression: a path such as
+/// `common` in `apply from: common`, not `scripts.repos` or `common + 'x'`.
+fn leading_identifier(value: &str) -> Option<&str> {
+    let length = value.bytes().take_while(|b| is_name_byte(*b)).count();
+    let (name, rest) = value.split_at_checked(length)?;
+    let first = name.bytes().next()?;
+    let ends = rest
+        .trim_start_matches([' ', '\t'])
+        .chars()
+        .next()
+        .is_none_or(|next| matches!(next, ')' | ';' | '\n' | '\r' | ','));
+    (!first.is_ascii_digit() && ends).then_some(name)
+}
+
+fn literal_target(value: &str, anchor: ScriptAnchor, locals: &ScriptLocals<'_>) -> AppliedScript {
+    if let Some(name) = leading_identifier(value) {
+        return match locals.get(name) {
+            LocalVariable::Value(text) => applied_path(text, anchor),
+            LocalVariable::Ambiguous => AppliedScript::Dynamic,
+            LocalVariable::Undeclared => AppliedScript::Templated {
+                anchor,
+                template: format!("${{{name}}}"),
+            },
+        };
+    }
+    let Some(text) = leading_literal(value) else {
         return AppliedScript::Dynamic;
     };
-    let mut anchor = anchor;
-    if let Some((rest, prefixed)) = directory_prefix(text) {
-        (text, anchor) = (rest, prefixed);
-    }
-    if text.is_empty() || text.contains('$') || text.contains("://") {
-        return AppliedScript::Dynamic;
-    }
-    AppliedScript::Resolved {
-        anchor,
-        path: PathBuf::from(text),
+    let (text, anchor) = directory_prefix(text).unwrap_or((text, anchor));
+    locals
+        .substitute(text)
+        .map_or(AppliedScript::Dynamic, |text| applied_path(&text, anchor))
+}
+
+/// A path as written, where `$name` references that remain name project properties.
+fn applied_path(text: &str, anchor: ScriptAnchor) -> AppliedScript {
+    let (text, anchor) = directory_prefix(text).unwrap_or((text, anchor));
+    if text.is_empty() || text.contains("://") {
+        AppliedScript::Dynamic
+    } else if text.contains('$') {
+        AppliedScript::Templated {
+            anchor,
+            template: text.to_owned(),
+        }
+    } else {
+        AppliedScript::Resolved {
+            anchor,
+            path: PathBuf::from(text),
+        }
     }
 }
 
@@ -490,10 +622,7 @@ fn plugin_builds(source: Masked<'_>) -> Vec<PathBuf> {
         let body = block.open..block.close.unwrap_or(source.structure.len());
         let body = source.slice(body);
         for end in word_ends(body.structure, "includeBuild") {
-            let path = literal_arguments(body.code, end)
-                .and_then(|spans| body.code.get(spans.first()?.clone()))
-                .filter(|path| !path.is_empty() && !path.contains('$'));
-            builds.extend(path.map(PathBuf::from));
+            push_include_build(body, end, &mut builds);
             if builds.len() > MAX_PLUGIN_BUILDS {
                 return builds;
             }
@@ -502,12 +631,85 @@ fn plugin_builds(source: Masked<'_>) -> Vec<PathBuf> {
     builds
 }
 
-/// The source files of one build-logic build, valid while every visited directory is unchanged.
+/// The literal `includeBuild` paths outside every `pluginManagement` block, at most one past the
+/// cap (#2430).
+fn included_builds(source: Masked<'_>) -> Vec<PathBuf> {
+    let managed: Vec<_> = find_blocks(source.structure, BlockKeyword::PluginManagement)
+        .into_iter()
+        .map(|block| {
+            (
+                block.keyword_start,
+                block.close.unwrap_or(source.structure.len()),
+            )
+        })
+        .collect();
+    let mut builds = Vec::new();
+    for end in word_ends(source.structure, "includeBuild") {
+        if enclosing_span(&managed, end).is_some() {
+            continue;
+        }
+        push_include_build(source, end, &mut builds);
+        if builds.len() > MAX_PLUGIN_BUILDS {
+            break;
+        }
+    }
+    builds
+}
+
+fn push_include_build(source: Masked<'_>, after_name: usize, builds: &mut Vec<PathBuf>) {
+    let path = literal_arguments(source.code, after_name)
+        .and_then(|spans| source.code.get(spans.first()?.clone()))
+        .filter(|path| !path.is_empty() && !path.contains('$'));
+    builds.extend(path.map(PathBuf::from));
+}
+
+/// Plugin ids that make a build a plugin build.
+const PLUGIN_DEVELOPMENT_PLUGINS: [&str; 3] =
+    ["java-gradle-plugin", "kotlin-dsl", "groovy-gradle-plugin"];
+
+/// Whether a build script applies a Gradle plugin development plugin, in any spelling of its
+/// id, or declares `gradlePlugin { }`.
+fn declares_plugin_development(source: Masked<'_>) -> bool {
+    PLUGIN_DEVELOPMENT_PLUGINS
+        .iter()
+        .any(|id| source.code.contains(id))
+        || word_ends(source.structure, "gradlePlugin").any(|end| {
+            source
+                .structure
+                .get(end..)
+                .is_some_and(|rest| rest.trim_start().starts_with('{'))
+        })
+}
+
+/// The source files of one build-logic build, valid while every visited directory and the
+/// settings file read are unchanged.
 #[derive(Debug)]
 pub(crate) struct BuildLogicListing {
     directories: Vec<(PathBuf, Option<SystemTime>)>,
     sources: Vec<PathBuf>,
+    /// The builds its settings file includes, to be walked as build logic too.
+    nested_builds: Vec<PathBuf>,
     gap: Option<ListingGap>,
+}
+
+/// Which directories of a build-logic build are searched for sources.
+#[derive(Debug)]
+enum WalkPlan {
+    /// Every `src/main` anywhere below the root: the layout of the build is unknown.
+    Everywhere,
+    /// Only the `src/main` of these project directories (#2436).
+    Projects(Vec<PathBuf>),
+}
+
+/// What a walked directory is searched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    /// Outside `src/main`, looking for `src`.
+    Anywhere,
+    /// Inside `src/main`, where every source counts.
+    Main,
+    /// On the way to a project directory, whose `src` is the only thing entered.
+    TowardProjects,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,6 +740,61 @@ impl ListingGap {
     }
 }
 
+/// What the settings file of a build-logic build says about where its sources are.
+struct BuildLayout {
+    plan: WalkPlan,
+    nested_builds: Vec<PathBuf>,
+    /// More nested builds than [`MAX_PLUGIN_BUILDS`].
+    overflowed: bool,
+    /// The settings file read, to notice its change.
+    settings: Option<PathBuf>,
+}
+
+impl BuildLayout {
+    /// A build without a settings file has only its root project (#2436); a settings file that
+    /// cannot be read or whose projects are computed leaves the layout unknown.
+    fn of(root: &Path, cache: &GradlePropertiesCache) -> Self {
+        let settings = GradleSettingsFile::ALL
+            .map(|file| root.join(file.file_name()))
+            .into_iter()
+            .find(|path| fs_probe::is_file(path));
+        let Some(settings) = settings else {
+            return Self {
+                plan: WalkPlan::Projects(vec![root.to_path_buf()]),
+                nested_builds: Vec::new(),
+                overflowed: false,
+                settings: None,
+            };
+        };
+        let Some(parsed) =
+            cache.governance(&settings, |content| parse_governance(&settings, content))
+        else {
+            return Self {
+                plan: WalkPlan::Everywhere,
+                nested_builds: Vec::new(),
+                overflowed: false,
+                settings: Some(settings),
+            };
+        };
+        let nested: Vec<PathBuf> = parsed
+            .plugin_builds
+            .iter()
+            .chain(&parsed.included_builds)
+            .filter_map(|path| fs_probe::lexically_normalize(&root.join(path)))
+            .collect();
+        let overflowed = nested.len() > MAX_PLUGIN_BUILDS;
+        Self {
+            plan: parsed
+                .projects
+                .project_dirs(root)
+                .map_or(WalkPlan::Everywhere, WalkPlan::Projects),
+            nested_builds: nested.into_iter().take(MAX_PLUGIN_BUILDS).collect(),
+            overflowed,
+            settings: Some(settings),
+        }
+    }
+}
+
 impl BuildLogicListing {
     pub(crate) fn is_current(&self) -> bool {
         !matches!(self.gap, Some(ListingGap::Unreadable))
@@ -547,29 +804,47 @@ impl BuildLogicListing {
                 .all(|(dir, mtime)| mtime.is_some() && modified(dir) == *mtime)
     }
 
-    /// Lists the sources under every `src/main` of the build at `root`. Symlinks and hidden
-    /// directories are never followed; outside `src/main`, build outputs and the other source
-    /// sets are skipped.
-    pub(crate) fn walk(root: &Path) -> Self {
+    /// Lists the sources under the `src/main` of every project of the build at `root`, or under
+    /// every `src/main` when its projects are unknown. Symlinks and hidden directories are never
+    /// followed; outside `src/main`, build outputs and the other source sets are skipped.
+    pub(crate) fn walk(root: &Path, cache: &GradlePropertiesCache) -> Self {
+        let layout = BuildLayout::of(root, cache);
         let mut listing = Self {
-            directories: Vec::new(),
+            directories: layout
+                .settings
+                .iter()
+                .filter_map(|path| Some((path.clone(), Some(modified(path)?))))
+                .collect(),
             sources: Vec::new(),
+            nested_builds: layout.nested_builds,
             gap: None,
         };
         let limits = fs_probe::WalkLimits {
             max_directories: MAX_WALK_DIRECTORIES,
             max_entries_per_directory: MAX_WALK_ENTRIES,
         };
+        let (zone, targets) = match layout.plan {
+            WalkPlan::Everywhere => (Zone::Anywhere, Vec::new()),
+            WalkPlan::Projects(targets) => (Zone::TowardProjects, targets),
+        };
         let mut walk = fs_probe::BoundedWalk::new(
             root.to_path_buf(),
-            false,
+            zone,
             limits,
             fs_probe::SymlinkPolicy::PassThrough,
         );
+        for outside in targets.iter().filter(|dir| !dir.starts_with(root)) {
+            walk.descend(outside.clone(), Zone::TowardProjects);
+        }
         let mut entries_left = MAX_WALK_ENTRIES;
         'walk: while let Some(visit) = walk.next_directory() {
-            let (dir, in_main) = (visit.dir, visit.state);
+            let (dir, zone) = (visit.dir, visit.state);
             listing.directories.push((dir.clone(), modified(&dir)));
+            if zone == Zone::TowardProjects {
+                toward_projects(&mut walk, &dir, visit.entries, &targets);
+                continue;
+            }
+            let in_main = zone == Zone::Main;
             let in_src = !in_main && dir.file_name().is_some_and(|name| name == "src");
             for entry in visit.entries {
                 let kind = entry.kind;
@@ -602,7 +877,12 @@ impl BuildLogicListing {
                 };
                 entries_left = left;
                 if kind == EntryKind::Directory {
-                    walk.descend(entry.path, in_main || in_src);
+                    let next = if in_main || in_src {
+                        Zone::Main
+                    } else {
+                        Zone::Anywhere
+                    };
+                    walk.descend(entry.path, next);
                 } else if in_main
                     && kind == EntryKind::File
                     && SourceKind::of(&entry.path).is_some()
@@ -616,8 +896,41 @@ impl BuildLogicListing {
             }
         }
         listing.gap = ListingGap::of(walk.finish());
+        if layout.overflowed && listing.gap.is_none() {
+            listing.gap = Some(ListingGap::Budget);
+        }
         listing.sources.sort_unstable();
         listing
+    }
+}
+
+/// Queues what leads from `dir` to a project directory, and the `src` of `dir` when it is one;
+/// a link on that way is a gap, as it cannot be followed.
+fn toward_projects(
+    walk: &mut fs_probe::BoundedWalk<Zone>,
+    dir: &Path,
+    entries: Vec<fs_probe::ListedEntry>,
+    targets: &[PathBuf],
+) {
+    let is_project = targets.iter().any(|target| target == dir);
+    for entry in entries {
+        let is_src = is_project && entry.name == "src";
+        let leads_on = targets.iter().any(|target| target.starts_with(&entry.path));
+        if !is_src && !leads_on {
+            continue;
+        }
+        match entry.kind {
+            EntryKind::Symlink => walk.record_symlink(&entry.path),
+            EntryKind::Directory => {
+                if is_src {
+                    walk.descend(entry.path.clone(), Zone::Anywhere);
+                }
+                if leads_on {
+                    walk.descend(entry.path, Zone::TowardProjects);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -636,6 +949,8 @@ struct Collector<'a> {
     visited: HashSet<PathBuf>,
     applied: usize,
     sources: usize,
+    /// Build-logic builds entered, nested ones included.
+    builds: usize,
     bytes: u64,
     failed_closed: bool,
     /// Restrictions that govern libraries only, not the plugins `pluginManagement` resolves.
@@ -644,7 +959,27 @@ struct Collector<'a> {
     listing: RepositoryListing,
 }
 
-impl Collector<'_> {
+impl<'a> Collector<'a> {
+    fn new(
+        manifest: &'a Path,
+        cache: &'a GradlePropertiesCache,
+        listing: RepositoryListing,
+    ) -> Self {
+        Self {
+            manifest,
+            cache,
+            restrictions: Vec::new(),
+            visited: HashSet::new(),
+            applied: 0,
+            sources: 0,
+            builds: 0,
+            bytes: 0,
+            failed_closed: false,
+            library_only: Vec::new(),
+            listing,
+        }
+    }
+
     /// Warns once about something not followed, which alone is no reason to fail closed.
     fn note(&self, path: &Path, what: &'static str) {
         if self.cache.first_warning(path, what) {
@@ -776,6 +1111,20 @@ impl Collector<'_> {
         }
     }
 
+    /// The path `template` names once its `${name}` references are read from the
+    /// `gradle.properties` files above the manifest (#2429); `None` when a property is missing
+    /// or the result is a URL.
+    // ASSUMPTION: the properties of the manifest's directory stand for those of every script
+    // that applies the path; a property set only in another project's file is not seen.
+    fn expand_template(&self, template: &str) -> Option<PathBuf> {
+        let properties = load_gradle_properties(self.manifest.parent()?, self.cache);
+        let text = substitute_variables(template, |name| {
+            properties.get(name).map(PropertyValue::as_str)
+        })?;
+        (!text.is_empty() && !text.contains("://") && !text.contains('$'))
+            .then(|| PathBuf::from(text))
+    }
+
     /// A relative path is tried against both the declaring script's project and the manifest's,
     /// covering `subprojects { apply from: 'x' }`; every existing candidate is read.
     fn enqueue(
@@ -791,19 +1140,32 @@ impl Collector<'_> {
             self.gap(&GoverningGap::ScriptBudget(from.to_path_buf()));
         }
         for script in &applied.targets {
-            let AppliedScript::Resolved { anchor, path } = script else {
-                self.note(
-                    from,
-                    "`apply from:` with a URL or a computed path is not followed",
-                );
-                continue;
+            let (anchor, path) = match script {
+                AppliedScript::Resolved { anchor, path } => (*anchor, path.clone()),
+                AppliedScript::Templated { anchor, template } => {
+                    let Some(path) = self.expand_template(template) else {
+                        self.note(
+                            from,
+                            "`apply from:` names a project property that is not defined; the script is not followed",
+                        );
+                        continue;
+                    };
+                    (*anchor, path)
+                }
+                AppliedScript::Dynamic => {
+                    self.note(
+                        from,
+                        "`apply from:` with a URL or a computed path is not followed",
+                    );
+                    continue;
+                }
             };
             let bases = match anchor {
                 ScriptAnchor::RootDir => [Some(root), None],
                 ScriptAnchor::ProjectDir => [Some(project_dir), self.manifest.parent()],
             };
             for base in bases.into_iter().flatten() {
-                if let Some(path) = fs_probe::lexically_normalize(&base.join(path))
+                if let Some(path) = fs_probe::lexically_normalize(&base.join(&path))
                     && fs_probe::is_file(&path)
                 {
                     pending.push_back(Pending {
@@ -820,6 +1182,7 @@ impl Collector<'_> {
     fn build(&mut self, root: &Path, project_dir: &Path) {
         let mut root_scripts: Option<PathBuf> = None;
         let mut plugin_builds = vec![root.join("buildSrc")];
+        let mut logical_parents: Vec<PathBuf> = Vec::new();
         for settings in GradleSettingsFile::ALL.map(|file| root.join(file.file_name())) {
             self.script(settings.clone(), root, root);
             if !fs_probe::is_file(&settings) {
@@ -840,7 +1203,9 @@ impl Collector<'_> {
                 }
                 None => {}
             }
-            if parsed.plugin_builds.len() > MAX_PLUGIN_BUILDS {
+            if parsed.plugin_builds.len() > MAX_PLUGIN_BUILDS
+                || parsed.included_builds.len() > MAX_PLUGIN_BUILDS
+            {
                 self.gap(&GoverningGap::WalkBudget(settings));
             }
             plugin_builds.extend(
@@ -850,6 +1215,17 @@ impl Collector<'_> {
                     .take(MAX_PLUGIN_BUILDS)
                     .filter_map(|path| fs_probe::lexically_normalize(&root.join(path))),
             );
+            for build in parsed
+                .included_builds
+                .iter()
+                .take(MAX_PLUGIN_BUILDS)
+                .filter_map(|path| fs_probe::lexically_normalize(&root.join(path)))
+            {
+                if self.is_plugin_build(&build) {
+                    plugin_builds.push(build);
+                }
+            }
+            logical_parents.extend(parsed.projects.logical_parent_dirs(root, project_dir));
         }
 
         // ASSUMPTION: every filter of a root or parent build script is applied, not only the
@@ -872,9 +1248,53 @@ impl Collector<'_> {
                 }
             }
         }
+        // Projects relocated with `projectDir` are also governed by their logical parents (#2431).
+        for parent in logical_parents {
+            for name in GradleBuildFile::ALL.map(GradleBuildFile::file_name) {
+                self.script(parent.join(name), &parent, root);
+            }
+        }
         for build in plugin_builds {
             self.build_logic(&build);
         }
+    }
+
+    /// Whether the build at `build`, added by a top-level `includeBuild`, develops Gradle
+    /// plugins: its root script or the script of a project its settings include applies a plugin
+    /// development plugin (#2430). Other composite builds are libraries, whose walk could only
+    /// exhaust the budget. An unreadable script counts as no evidence and is noted.
+    fn is_plugin_build(&mut self, build: &Path) -> bool {
+        if !fs_probe::metadata(build).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let dirs = match BuildLayout::of(build, self.cache).plan {
+            WalkPlan::Projects(dirs) => dirs,
+            // Its project scripts cannot be listed, so no evidence rules it out: the build is
+            // walked, which is bounded and fails closed on its own budget.
+            WalkPlan::Everywhere => return true,
+        };
+        for script in dirs
+            .iter()
+            .take(MAX_CHECKED_PROJECTS)
+            .flat_map(|dir| GradleBuildFile::ALL.map(|file| dir.join(file.file_name())))
+            .filter(|script| fs_probe::is_file(script))
+        {
+            if !self.charge(&script, MAX_GOVERNING_FILE_BYTES) {
+                continue;
+            }
+            let parsed = self
+                .cache
+                .governance(&script, |content| parse_governance(&script, content));
+            match parsed {
+                Some(parsed) if parsed.plugin_development => return true,
+                Some(_) => {}
+                None => self.note(
+                    &script,
+                    "an included build's script cannot be read; it is not treated as a plugin build",
+                ),
+            }
+        }
+        false
     }
 
     fn build_logic(&mut self, build: &Path) {
@@ -882,7 +1302,15 @@ impl Collector<'_> {
         if !is_directory || !self.visited.insert(build.to_path_buf()) {
             return;
         }
+        self.builds += 1;
+        if self.builds > MAX_WALKED_BUILDS {
+            self.gap(&GoverningGap::WalkBudget(build.to_path_buf()));
+            return;
+        }
         let listing = self.cache.build_logic(build);
+        for nested in &listing.nested_builds {
+            self.build_logic(nested);
+        }
         match &listing.gap {
             Some(ListingGap::Symlink(link)) => {
                 self.gap(&GoverningGap::Unreadable(link.clone()));
@@ -910,6 +1338,7 @@ impl Collector<'_> {
             let Some(parsed) = self.load(source) else {
                 continue;
             };
+            self.cache.record_seen(source, SeenFilters::of(&*parsed));
             self.take(source, &parsed);
             self.follow(source, &parsed.applied, build, build);
         }
@@ -946,20 +1375,10 @@ pub(super) fn governing_restrictions(
         return GoverningRestrictions::default();
     };
     let ancestor = fs_probe::config_ancestors(project_dir).find(|dir| has_settings_file(dir));
-    let mut collector = Collector {
-        manifest,
-        cache,
-        restrictions: Vec::new(),
-        visited: HashSet::new(),
-        applied: 0,
-        sources: 0,
-        bytes: 0,
-        failed_closed: false,
-        library_only: Vec::new(),
-        listing: script
-            .as_ref()
-            .map_or(RepositoryListing::Absent, |script| script.listing),
-    };
+    let listing = script
+        .as_ref()
+        .map_or(RepositoryListing::Absent, |script| script.listing);
+    let mut collector = Collector::new(manifest, cache, listing);
 
     let mut roots: Vec<PathBuf> = ancestor.map(Path::to_path_buf).into_iter().collect();
     if script.is_none() {
@@ -1010,15 +1429,29 @@ pub(super) fn governing_restrictions(
 }
 
 /// Whether a change of the script at `path` can change how other files are routed (#2405): it
-/// is a settings file or a build script below one, and what it declares differs from what was
-/// last seen.
+/// is a settings file or a build script below one, a script or build-logic source that a parse
+/// read (#2432), and what it declares differs from what was last seen.
 pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCache) -> bool {
     let is_settings = is_settings_file(path);
     let below_settings = || {
         path.parent()
             .is_some_and(|dir| fs_probe::config_ancestors(dir).any(has_settings_file))
     };
-    if !is_settings && !below_settings() {
+    let is_build_script = path.file_name().is_some_and(|name| {
+        GradleBuildFile::ALL
+            .iter()
+            .any(|file| name == file.file_name())
+    });
+    let relevant = if is_settings {
+        true
+    } else if is_build_script {
+        below_settings()
+    } else {
+        // Any other script or source is watched by its extension, so only what a parse read
+        // can matter.
+        SourceKind::of(path).is_some() && cache.has_read(path)
+    };
+    if !relevant {
         return false;
     }
     let seen = if fs_probe::is_file(path) {
@@ -1617,7 +2050,32 @@ mod tests {
                 "apply from: 'https://h.example/a.gradle'",
                 AppliedScript::Dynamic,
             ),
-            ("apply from: \"$dir/a.gradle\"", AppliedScript::Dynamic),
+            (
+                "apply from: \"$dir/a.gradle\"",
+                AppliedScript::Templated {
+                    anchor: project,
+                    template: "${dir}/a.gradle".into(),
+                },
+            ),
+            (
+                "apply from: common",
+                AppliedScript::Templated {
+                    anchor: project,
+                    template: "${common}".into(),
+                },
+            ),
+            (
+                "def common = 'gradle/repos.gradle'\napply from: common",
+                resolved(project, "gradle/repos.gradle"),
+            ),
+            (
+                "def dir = 'gradle'\napply from: \"$rootDir/$dir/a.gradle\"",
+                resolved(root, "gradle/a.gradle"),
+            ),
+            (
+                "def dir = 'a'\ndef dir = 'b'\napply from: \"$dir/x.gradle\"",
+                AppliedScript::Dynamic,
+            ),
             ("apply from: 'a' + suffix", AppliedScript::Dynamic),
             ("apply from: scripts.repos", AppliedScript::Dynamic),
         ] {
@@ -1756,18 +2214,7 @@ mod tests {
     fn restrictions_past_the_cap_leave_exactly_one_claim_all() {
         let manifest = Path::new("/project/build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector {
-            manifest,
-            cache: &cache,
-            restrictions: Vec::new(),
-            visited: HashSet::new(),
-            applied: 0,
-            sources: 0,
-            bytes: 0,
-            failed_closed: false,
-            library_only: Vec::new(),
-            listing: RepositoryListing::Absent,
-        };
+        let mut collector = Collector::new(manifest, &cache, RepositoryListing::Absent);
         let filters =
             scan_repositories(FILTER, &MaskedSource::new(FILTER, Dsl::Groovy), &[]).restrictions;
         let many = vec![filters[0].clone(); MAX_GOVERNING_RESTRICTIONS + 1];
@@ -1869,18 +2316,8 @@ mod tests {
         let (_dir, root) = project(&[("a.gradle", "xx")]);
         let manifest = root.join("build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector {
-            manifest: &manifest,
-            cache: &cache,
-            restrictions: Vec::new(),
-            visited: HashSet::new(),
-            applied: 0,
-            sources: 0,
-            bytes: MAX_GOVERNING_BYTES - 1,
-            failed_closed: false,
-            library_only: Vec::new(),
-            listing: RepositoryListing::Absent,
-        };
+        let mut collector = Collector::new(&manifest, &cache, RepositoryListing::Absent);
+        collector.bytes = MAX_GOVERNING_BYTES - 1;
 
         assert!(!collector.charge(&root.join("a.gradle"), u64::MAX));
         assert!(collector.failed_closed);
@@ -1990,18 +2427,8 @@ mod tests {
         let (_dir, root) = project(&[("a.gradle", "x"), ("b.gradle", "x")]);
         let manifest = root.join("build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector {
-            manifest: &manifest,
-            cache: &cache,
-            restrictions: Vec::new(),
-            visited: HashSet::new(),
-            applied: 0,
-            sources: 0,
-            bytes: MAX_GOVERNING_BYTES,
-            failed_closed: false,
-            library_only: Vec::new(),
-            listing: RepositoryListing::Absent,
-        };
+        let mut collector = Collector::new(&manifest, &cache, RepositoryListing::Absent);
+        collector.bytes = MAX_GOVERNING_BYTES;
         let reason = GoverningGap::ScriptBudget(PathBuf::new()).reason();
 
         assert!(!collector.charge(&root.join("a.gradle"), u64::MAX));
@@ -2240,6 +2667,408 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(&build.join("src/main/groovy/b.gradle"), "");
         assert_eq!(cache.build_logic(&build).sources.len(), 2);
+    }
+
+    const PRIVATE_FILTER_SOURCE: &str = "fun f(p: Project) { p.repositories { maven { url = uri(\"https://p.example/m2\"); content { includeGroup(\"com.acme\") } } } }\n";
+
+    fn private_registry() -> DependencySource {
+        DependencySource::CustomRegistry {
+            url: "https://p.example/m2".into(),
+        }
+    }
+
+    /// #2436: an included parent directory is walked through its declared projects only.
+    #[test]
+    fn an_included_parent_directory_is_walked_by_its_declared_projects() {
+        let (_dir, root) = project(&[
+            ("settings.gradle", "include ':plugin'\n"),
+            ("plugin/src/main/kotlin/Repos.kt", PRIVATE_FILTER_SOURCE),
+            (
+                "samples/app/settings.gradle",
+                "pluginManagement { includeBuild('../..') }\n",
+            ),
+            ("samples/app/build.gradle", SCRIPT),
+        ]);
+        for i in 0..=MAX_WALK_DIRECTORIES {
+            write(&root.join(format!("docs/d{i}/page.md")), "");
+        }
+
+        assert_eq!(
+            source(&root.join("samples/app/build.gradle")),
+            private_registry()
+        );
+    }
+
+    /// #2436: the declared projects of an included build are all walked, with their remaps, and
+    /// sources outside them are not.
+    #[test]
+    fn an_included_builds_projects_and_remaps_are_walked() {
+        for (settings, project_dir) in [
+            ("include(':convention')\n", "convention"),
+            ("include ':a:b'\n", "a/b"),
+            (
+                "include(':convention')\nproject(':convention').projectDir = file('logic/impl')\n",
+                "logic/impl",
+            ),
+            ("includeFlat 'sibling'\n", "../sibling"),
+        ] {
+            let (_dir, root) = project(&[
+                (
+                    "settings.gradle",
+                    "pluginManagement { includeBuild('build-logic') }\n",
+                ),
+                ("app/build.gradle", SCRIPT),
+            ]);
+            let logic = root.join("build-logic");
+            write(&logic.join("settings.gradle"), settings);
+            // `includeFlat` projects live next to the build, i.e. in `root`.
+            let target = logic.join(project_dir);
+            write(
+                &fs_probe::lexically_normalize(&target)
+                    .unwrap()
+                    .join("src/main/kotlin/Repos.kt"),
+                PRIVATE_FILTER_SOURCE,
+            );
+
+            assert_eq!(
+                source(&root.join("app/build.gradle")),
+                private_registry(),
+                "{settings}"
+            );
+        }
+    }
+
+    /// #2436: a project the settings file does not declare is not part of the build.
+    #[test]
+    fn an_undeclared_directory_of_an_included_build_is_not_walked() {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\n",
+            ),
+            ("build-logic/settings.gradle", "include(':convention')\n"),
+            (
+                "build-logic/other/src/main/kotlin/Repos.kt",
+                PRIVATE_FILTER_SOURCE,
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+
+        assert_eq!(
+            source(&root.join("app/build.gradle")),
+            DependencySource::Registry
+        );
+    }
+
+    /// #2436: computed projects leave the layout unknown, so every `src/main` is walked.
+    #[test]
+    fn computed_includes_fall_back_to_the_full_walk() {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\n",
+            ),
+            ("build-logic/settings.gradle", "include(*['a', 'b'])\n"),
+            (
+                "build-logic/other/src/main/kotlin/Repos.kt",
+                PRIVATE_FILTER_SOURCE,
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+
+        assert_eq!(source(&root.join("app/build.gradle")), private_registry());
+    }
+
+    /// #2436: the includeBuilds of an included build are build logic too.
+    #[test]
+    fn builds_included_by_an_included_build_are_walked() {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\n",
+            ),
+            (
+                "build-logic/settings.gradle",
+                "includeBuild('../shared-logic')\n",
+            ),
+            (
+                "shared-logic/src/main/kotlin/Repos.kt",
+                PRIVATE_FILTER_SOURCE,
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+
+        assert_eq!(source(&root.join("app/build.gradle")), private_registry());
+    }
+
+    /// #2430: the Now in Android layout, where the convention plugins sit in a project that
+    /// the included build's settings file includes and the included build has no root script.
+    #[test]
+    fn a_convention_plugin_project_of_a_top_level_included_build_is_walked() {
+        let (_dir, root) = project(&[
+            ("settings.gradle.kts", "includeBuild(\"build-logic\")\n"),
+            (
+                "build-logic/settings.gradle.kts",
+                "rootProject.name = \"build-logic\"\ninclude(\":convention\")\n",
+            ),
+            (
+                "build-logic/convention/build.gradle.kts",
+                "plugins {\n    `kotlin-dsl`\n}\n",
+            ),
+            (
+                "build-logic/convention/src/main/kotlin/Repos.kt",
+                PRIVATE_FILTER_SOURCE,
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+
+        assert_eq!(source(&root.join("app/build.gradle")), private_registry());
+    }
+
+    /// #2430: an included build whose layout is unknown (computed or over a cap) is walked as
+    /// build logic, so its private filter is neither missed nor leaked.
+    #[test]
+    fn an_included_build_with_an_unknown_layout_is_treated_as_a_plugin_build() {
+        let extra: String = (0..300).fold(String::new(), |mut all, i| {
+            all.push_str(&format!("include(\":extra{i}\")\n"));
+            all
+        });
+        let (_dir, root) = project(&[
+            ("settings.gradle.kts", "includeBuild(\"build-logic\")\n"),
+            (
+                "build-logic/settings.gradle.kts",
+                &format!("include(\":convention\")\n{extra}"),
+            ),
+            (
+                "build-logic/convention/build.gradle.kts",
+                "plugins {\n    `kotlin-dsl`\n}\n",
+            ),
+            (
+                "build-logic/convention/src/main/kotlin/Repos.kt",
+                PRIVATE_FILTER_SOURCE,
+            ),
+            ("app/build.gradle", SCRIPT),
+        ]);
+
+        assert_eq!(source(&root.join("app/build.gradle")), private_registry());
+    }
+
+    /// An included build walked for want of a known layout that exhausts the scan budget is
+    /// reported under its own path, so a blocked document can be traced to it.
+    #[test]
+    fn a_budget_gap_of_an_included_build_names_that_build() {
+        let (_dir, root) = project(&[
+            ("settings.gradle", "includeBuild('build-logic')\n"),
+            ("build-logic/settings.gradle", "include(*names)\n"),
+            (
+                "build-logic/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ]);
+        let build = root.join("build-logic");
+        for i in 0..=MAX_WALK_DIRECTORIES {
+            std::fs::create_dir_all(build.join(format!("src/main/p{i}"))).unwrap();
+        }
+        let manifest = root.join("app/build.gradle");
+        let cache = GradlePropertiesCache::new();
+        let mut collector = Collector::new(&manifest, &cache, RepositoryListing::Absent);
+
+        collector.build(&root, &root.join("app"));
+
+        let reason = GoverningGap::WalkBudget(PathBuf::new()).reason();
+        assert!(collector.failed_closed);
+        assert!(
+            !cache.first_warning(&build, reason),
+            "the gap was not reported under the included build"
+        );
+    }
+
+    /// #2430: every spelling of a plugin development plugin marks a plugin build; a composite
+    /// library build is left alone.
+    #[test]
+    fn only_plugin_development_builds_are_walked_when_included_at_the_top_level() {
+        for (script, name, expected) in [
+            (
+                "plugins { id 'java-gradle-plugin' }\n",
+                "build.gradle",
+                private_registry(),
+            ),
+            (
+                "plugins { id(\"java-gradle-plugin\") }\n",
+                "build.gradle.kts",
+                private_registry(),
+            ),
+            (
+                "plugins { id 'groovy-gradle-plugin' }\n",
+                "build.gradle",
+                private_registry(),
+            ),
+            (
+                "gradlePlugin { plugins { } }\n",
+                "build.gradle.kts",
+                private_registry(),
+            ),
+            (
+                "plugins { id 'java-library' }\n",
+                "build.gradle",
+                DependencySource::Registry,
+            ),
+            (
+                "// kotlin-dsl\ngradlePluginPortal()\n",
+                "build.gradle",
+                DependencySource::Registry,
+            ),
+        ] {
+            let (_dir, root) = project(&[
+                ("settings.gradle", "includeBuild('build-logic')\n"),
+                (
+                    "build-logic/src/main/kotlin/Repos.kt",
+                    PRIVATE_FILTER_SOURCE,
+                ),
+                ("app/build.gradle", SCRIPT),
+            ]);
+            write(&root.join("build-logic").join(name), script);
+
+            assert_eq!(source(&root.join("app/build.gradle")), expected, "{script}");
+        }
+    }
+
+    /// #2431: a project relocated with `projectDir` is governed by its logical parents.
+    #[test]
+    fn a_relocated_project_is_governed_by_its_logical_parent_scripts() {
+        for remap in [
+            "project(':parent:child').projectDir = file('modules/child')",
+            "project(\":parent:child\").projectDir = File(settingsDir, \"modules/child\")",
+            "project(':parent:child').projectDir = new File(rootDir, 'modules/child')",
+        ] {
+            let (_dir, root) = project(&[
+                (
+                    "settings.gradle",
+                    &format!("include(':parent:child')\n{remap}\n"),
+                ),
+                (
+                    "parent/build.gradle",
+                    "subprojects { repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } } } }\n",
+                ),
+                ("modules/child/build.gradle", SCRIPT),
+            ]);
+
+            assert_eq!(
+                source(&root.join("modules/child/build.gradle")),
+                private_registry(),
+                "{remap}"
+            );
+        }
+    }
+
+    /// #2429: an applied path held in a script variable or a project property is followed.
+    #[test]
+    fn computed_apply_paths_are_resolved_from_variables_and_properties() {
+        let kotlin_script = "dependencies { implementation(\"com.acme:secret:1.0\") }\n";
+        for (name, script, properties, expected) in [
+            (
+                "build.gradle",
+                format!("def common = \"gradle/repos.gradle\"\napply from: common\n{SCRIPT}"),
+                None,
+                private_registry(),
+            ),
+            (
+                "build.gradle.kts",
+                format!(
+                    "val common = \"gradle/repos.gradle\"\napply(from = common)\n{kotlin_script}"
+                ),
+                None,
+                private_registry(),
+            ),
+            (
+                "build.gradle",
+                format!("def dir = 'gradle'\napply from: \"$rootDir/$dir/repos.gradle\"\n{SCRIPT}"),
+                None,
+                private_registry(),
+            ),
+            (
+                "build.gradle",
+                format!("apply from: reposScript\n{SCRIPT}"),
+                Some("reposScript=gradle/repos.gradle\n"),
+                private_registry(),
+            ),
+            (
+                "build.gradle",
+                format!("apply from: \"${{reposDir}}/repos.gradle\"\n{SCRIPT}"),
+                Some("reposDir=gradle\n"),
+                private_registry(),
+            ),
+            (
+                "build.gradle",
+                format!("apply from: reposScript\n{SCRIPT}"),
+                None,
+                DependencySource::Registry,
+            ),
+            (
+                "build.gradle",
+                format!("apply from: 'https://h.example/repos.gradle'\n{SCRIPT}"),
+                None,
+                DependencySource::Registry,
+            ),
+        ] {
+            let (_dir, root) = project(&[
+                ("settings.gradle", ""),
+                ("gradle/repos.gradle", FILTER),
+                (name, &script),
+            ]);
+            if let Some(properties) = properties {
+                write(&root.join("gradle.properties"), properties);
+            }
+
+            assert_eq!(source(&root.join(name)), expected, "{script}");
+        }
+    }
+
+    /// #2432: a script a parse applied, or a build-logic source it listed, reroutes the files it
+    /// governs when its filters change; an unrelated source does not.
+    #[test]
+    fn changes_to_applied_scripts_and_build_logic_sources_are_noticed() {
+        let (_dir, root) = project(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('logic') }\n",
+            ),
+            (
+                "app/build.gradle",
+                &format!("apply from: '../repos.gradle'\n{SCRIPT}"),
+            ),
+            ("repos.gradle", "// nothing yet\n"),
+            ("logic/src/main/kotlin/Repos.kt", "class Repos\n"),
+            ("app/src/main/kotlin/Unrelated.kt", "class Unrelated\n"),
+        ]);
+        let cache = GradlePropertiesCache::new();
+        let manifest = root.join("app/build.gradle");
+        let content = std::fs::read_to_string(&manifest).unwrap();
+        parse_gradle_with_caches(
+            &content,
+            &Url::from_file_path(&manifest).unwrap(),
+            &cache,
+            &SettingsCatalogCache::new(),
+        )
+        .unwrap();
+        let applied = root.join("repos.gradle");
+        let logic = root.join("logic/src/main/kotlin/Repos.kt");
+        let unrelated = root.join("app/src/main/kotlin/Unrelated.kt");
+
+        assert!(!governing_filters_changed(&applied, &cache));
+        assert!(!governing_filters_changed(&logic, &cache));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&applied, FILTER);
+        write(&logic, PRIVATE_FILTER_SOURCE);
+        write(&unrelated, PRIVATE_FILTER_SOURCE);
+
+        assert!(governing_filters_changed(&applied, &cache));
+        assert!(governing_filters_changed(&logic, &cache));
+        assert!(!governing_filters_changed(&unrelated, &cache));
+        assert!(
+            !governing_filters_changed(&applied, &cache),
+            "unchanged since last asked"
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::Marker;
 
 const MANIFEST_LABEL: &str = ".pre-commit-config.yaml";
-const GITHUB_HTTPS_PREFIX: &str = "https://github.com/";
+const HTTPS_SCHEME_PREFIX: &str = "https://";
 const SHORT_HEX_REV_LENGTHS: std::ops::Range<usize> = 7..40;
 
 /// What a YAML frame is in the pre-commit configuration's structure.
@@ -199,9 +199,20 @@ impl MarkedEventReceiver for PreCommitReceiver {
 }
 
 /// The `owner/repo` of an `https://github.com/<owner>/<repo>[.git][/]` URL, `None` for any
-/// other host, scheme, userinfo, port, query, fragment or path depth.
+/// other host, scheme, userinfo, port, query, fragment or path depth. The scheme and host are
+/// compared ignoring ASCII case and `www.github.com` is accepted, as pre-commit clones both.
 fn github_repo_name(url: &str) -> Option<String> {
-    let path = url.strip_prefix(GITHUB_HTTPS_PREFIX)?;
+    let scheme_len = HTTPS_SCHEME_PREFIX.len();
+    if !url
+        .get(..scheme_len)?
+        .eq_ignore_ascii_case(HTTPS_SCHEME_PREFIX)
+    {
+        return None;
+    }
+    let (host, path) = url.get(scheme_len..)?.split_once('/')?;
+    if host.contains(['@', ':']) || !deps_core::github::is_github_host(host) {
+        return None;
+    }
     let path = path.strip_suffix('/').unwrap_or(path);
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, repo) = path.split_once('/')?;
@@ -583,5 +594,38 @@ mod tests {
 
         assert_eq!(parsed.dependencies.len(), 1);
         assert!(parsed.dependency_truncation.is_none());
+    }
+
+    #[test]
+    fn github_repo_name_ignores_scheme_and_host_case_and_accepts_www() {
+        for url in [
+            "https://GitHub.com/asottile/pyupgrade",
+            "HTTPS://github.com/asottile/pyupgrade",
+            "https://www.github.com/asottile/pyupgrade",
+            "https://WWW.GitHub.COM/asottile/pyupgrade.git/",
+        ] {
+            assert_eq!(
+                github_repo_name(url).as_deref(),
+                Some("asottile/pyupgrade"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_repo_name_rejects_lookalike_hosts_userinfo_ports_and_depth() {
+        for url in [
+            "https://github.com.evil.com/a/b",
+            "https://evil.com@github.com/a/b",
+            "https://github.com:443/a/b",
+            "https://github.com@evil.com/a/b",
+            "http://github.com/a/b",
+            "https://github.com/a/b/c",
+            "https://github.com",
+            "https://gîthub.com/a/b",
+            "",
+        ] {
+            assert_eq!(github_repo_name(url), None, "{url}");
+        }
     }
 }

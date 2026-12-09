@@ -116,20 +116,24 @@ impl PathEvidence {
     /// ```
     /// use deps_core::PackageName;
     /// use deps_core::github::RepoPath;
-    /// use deps_core::lsp_helpers::{LowercaseNaming, NormalizeName, PathEvidence};
+    /// use deps_core::lsp_helpers::{LowercaseNaming, NormalizeName, PathEvidence, ProbeRef};
     ///
     /// let repository = LowercaseNaming.normalize_package_name(&PackageName::new("o/r"));
     /// let path = RepoPath::parse("ci.yml").unwrap();
     /// // Unasked is not absent.
-    /// assert!(!PathEvidence::default().is_absent(&repository, &path, "v1.0.0"));
+    /// let target = ProbeRef::parse("v1.0.0").unwrap();
+    /// assert!(!PathEvidence::default().is_absent(&repository, &path, &target));
     /// ```
     #[must_use]
-    pub fn is_absent(&self, repository: &NormalizedName, path: &RepoPath, target: &str) -> bool {
-        ProbeRef::parse(target).is_some_and(|target| {
-            self.answers
-                .get(&(repository.clone(), path.clone(), target))
-                == Some(PathPresence::Absent)
-        })
+    pub fn is_absent(
+        &self,
+        repository: &NormalizedName,
+        path: &RepoPath,
+        target: &ProbeRef,
+    ) -> bool {
+        self.answers
+            .get(&(repository.clone(), path.clone(), target.clone()))
+            == Some(PathPresence::Absent)
     }
 
     /// Asks every question without a fresh answer, one permit each, and announces once every

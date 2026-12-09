@@ -1350,7 +1350,7 @@ impl ResolvedPackages {
 ///         lock_path.exists().then_some(lock_path)
 ///     }
 ///
-///     fn parse_lockfile<'a>(&'a self, lockfile_path: &'a Path) -> std::pin::Pin<Box<dyn std::future::Future<Output = deps_core::error::Result<ResolvedPackages>> + Send + 'a>> {
+///     fn parse_lockfile<'a>(&'a self, lockfile_path: &'a Path) -> deps_core::ecosystem::BoxFuture<'a, deps_core::error::Result<ResolvedPackages>> {
 ///         Box::pin(async move {
 ///             // Parse lock file format and extract packages
 ///             Ok(ResolvedPackages::new())
@@ -1394,7 +1394,7 @@ pub trait LockFileProvider: Send + Sync {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>;
+    ) -> crate::ecosystem::BoxFuture<'a, Result<ResolvedPackages>>;
 
     /// Other lock files in the same logical set as `located` (the file [`Self::locate_lockfile`]
     /// returned), parsed together with it and merged into one [`ResolvedPackages`].
@@ -1436,8 +1436,7 @@ pub trait LockFileProvider: Send + Sync {
         &'a self,
         located: &'a Path,
         companions: &'a [PathBuf],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> crate::ecosystem::BoxFuture<'a, Result<ResolvedPackages>> {
         let _ = companions;
         self.parse_lockfile(located)
     }

@@ -944,9 +944,37 @@ struct Found {
 }
 
 /// Statement words that are never a configuration, whatever their arguments look like.
-const NOT_CONFIGURATIONS: [&str; 20] = [
-    "if", "for", "while", "switch", "when", "println", "print", "module", "exclude", "because",
-    "def", "val", "var", "return", "throw", "new", "assert", "check", "require", "int",
+const NOT_CONFIGURATIONS: [&str; 30] = [
+    "if",
+    "for",
+    "while",
+    "switch",
+    "when",
+    "println",
+    "print",
+    "module",
+    "exclude",
+    "because",
+    "def",
+    "val",
+    "var",
+    "return",
+    "throw",
+    "new",
+    "assert",
+    "check",
+    "require",
+    "int",
+    "requireNotNull",
+    "checkNotNull",
+    "error",
+    "TODO",
+    "evaluationDependsOn",
+    "evaluationDependsOnChildren",
+    "info",
+    "warn",
+    "debug",
+    "lifecycle",
 ];
 
 /// Statement heads whose `{ }` still declares dependencies of the enclosing block.

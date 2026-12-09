@@ -6,9 +6,16 @@
 //! the project tier (walked from the opened `package.json`'s directory up to the filesystem
 //! root, mirroring `deps-cargo`'s `.cargo/config.toml` ancestor walk) and the user tier
 //! (`~/.npmrc`). The project tier also reads the routes of `.yarnrc.yml`, `pnpm-workspace.yaml`
-//! and `bunfig.toml` (see `manager_config`). The files named by `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and
-//! `$NPM_CONFIG_PREFIX/etc/npmrc` are read as user tier; the default global prefix is not
-//! guessed (#2536).
+//! and `bunfig.toml` (see `manager_config`). The files named by `NPM_CONFIG_USERCONFIG`,
+//! `NPM_CONFIG_GLOBALCONFIG` (any letter case), `$NPM_CONFIG_PREFIX/etc/npmrc`,
+//! `$PREFIX/etc/npmrc`, the `prefix=`/`globalconfig=` keys of an operator user file and, on
+//! Windows, `%APPDATA%\npm\etc\npmrc` are read as user tier (#2536, #2545). The global file npm
+//! derives from the `node` and `npm` executables on `PATH` (the builtin npmrc and the default
+//! prefix) is read as **project tier**, because `PATH` can lead into the workspace; see
+//! `global`. While a package manager script runs (`ScriptContext`), the `npm_config_*` path
+//! variables name paths the project's own `.npmrc` chose, so their files are project tier too and
+//! nothing they name is followed. When none of these locates the global file, a warning is logged once per process
+//! and lookups continue without it.
 //!
 //! # Security model (read before touching this module)
 //!
@@ -53,6 +60,8 @@
 //! `specs/032-npm-npmrc-registry-support/plan.md` §1/§3/§6 for the design review this module
 //! implements.
 
+mod global;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -61,7 +70,7 @@ use crate::types::NpmRegistryEntry;
 use deps_core::config_dedupe::OperatorFiles;
 use deps_core::config_trust::{
     self, ConfigTier, EnvPath, EnvVarSyntax, OperatorEnvName, OperatorEnvValue, OperatorEnvVar,
-    OperatorPath,
+    OperatorPath, ScriptContext,
 };
 use deps_core::net_policy::{
     BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, IndexUrlError, OperatorRegistries,
@@ -377,6 +386,11 @@ fn scope_of(name: &str) -> Option<&str> {
 struct RawNpmrc {
     registry: Option<String>,
     scoped: HashMap<String, String>,
+    /// `prefix=`, unquoted: moves the global `etc/npmrc`. Honoured only for operator files and
+    /// the builtin npmrc, never for a project-tier file.
+    prefix: Option<String>,
+    /// `globalconfig=`, unquoted: replaces the global file. Same provenance rule as `prefix`.
+    globalconfig: Option<String>,
     /// The release-age window of this file, interpreted once per parse so a malformed value
     /// warns once per file change rather than once per `package.json` parse (spec 099).
     native: Option<crate::native::Settings>,
@@ -402,7 +416,9 @@ fn unquote(value: &str) -> &str {
 /// Parses one `.npmrc` file's content into its raw, unvalidated `registry`/
 /// `@scope:registry` entries.
 ///
-/// **Recognizes exactly five key shapes** — `registry`, `@<scope>:registry` and the three
+/// **Recognizes exactly seven key shapes** — `registry`, `@<scope>:registry`, the two
+/// path keys `prefix` and `globalconfig` (#2545, which only name an `etc/npmrc` or a global file,
+/// and are used for operator files and the builtin npmrc alone) and the three
 /// release-age keys `min-release-age`, `before` and `min-release-age-exclude` (spec 099, read
 /// only into [`crate::native::Settings`]) — and skips every other line outright, including every
 /// auth-shaped key (`_authToken`, `_auth`, `_password`, `_authIdent`, `always-auth`, any
@@ -446,6 +462,10 @@ fn parse_npmrc_raw(path: &Path, content: &str) -> RawNpmrc {
             .filter(|scope| scope.starts_with('@'))
         {
             out.scoped.insert(scope.to_string(), value.to_string());
+        } else if key == "prefix" {
+            out.prefix = Some(unquote(value).to_owned());
+        } else if key == "globalconfig" {
+            out.globalconfig = Some(unquote(value).to_owned());
         } else if key == "min-release-age" {
             native.min_release_age = Some(unquote(value).to_owned());
         } else if key == "before" {
@@ -607,7 +627,7 @@ impl NpmConfigCache {
                     RawNpmrc {
                         registry: routes.registry,
                         scoped: routes.scoped,
-                        native: None,
+                        ..RawNpmrc::default()
                     }
                 }
                 _ => parse_npmrc_raw(path, content),
@@ -745,7 +765,7 @@ pub fn resolve(
         config_cache,
         policy,
         OperatorPath::home(),
-        EnvDeclarations::from_env(&ProcessEnv),
+        EnvDeclarations::from_env(&ProcessEnv).with_path(global::process_path_resolution().clone()),
     )
 }
 
@@ -774,16 +794,98 @@ pub fn resolve_with_home(
 #[derive(Default)]
 struct EnvDeclarations {
     routes: Vec<TieredFile>,
-    files: Vec<OperatorPath>,
+    /// The user config files the environment names; their `prefix=`/`globalconfig=` are honoured.
+    user_files: Vec<OperatorPath>,
+    /// The global files the environment names (`globalconfig`, `prefix`, `PREFIX`, `APPDATA`).
+    global_files: Vec<OperatorPath>,
+    /// The files the `npm_config_*` path variables name while a package manager script runs: the
+    /// project's own `.npmrc` chose them, so they are read at project tier and never followed.
+    script_files: Vec<std::path::PathBuf>,
+    /// What `PATH` leads to; empty unless set with [`Self::with_path`].
+    path: global::PathResolution,
+    /// The environment `${VAR}` of an operator file's `prefix=`/`globalconfig=` reads.
+    expansion: ExpansionEnv,
+}
+
+/// The environment behind that expansion: the process one unless built from an injected
+/// [`EnvSource`], so a test controls it.
+#[derive(Clone)]
+struct ExpansionEnv(Arc<dyn EnvSource + Send + Sync>);
+
+impl Default for ExpansionEnv {
+    fn default() -> Self {
+        Self(Arc::new(ProcessEnv))
+    }
 }
 
 impl EnvDeclarations {
-    fn from_env(env: &impl EnvSource) -> Self {
+    fn from_env<E: EnvSource + Clone + Send + Sync + 'static>(env: &E) -> Self {
+        let user = env_user_config_files(env);
+        let npm_global = env_npm_global_files(env);
+        let default_global = env_default_global_files(env);
+        let (user_files, global_files, script_files) = match ScriptContext::detect(env) {
+            ScriptContext::Standalone => (user, [npm_global, default_global].concat(), Vec::new()),
+            ScriptContext::PackageManagerScript => {
+                let script = user
+                    .iter()
+                    .chain(&npm_global)
+                    .map(|file| file.as_path().to_path_buf())
+                    .collect();
+                (Vec::new(), default_global, script)
+            }
+        };
         Self {
             routes: env_routes(env),
-            files: env_config_files(env),
+            user_files,
+            global_files,
+            script_files,
+            path: global::PathResolution::default(),
+            expansion: ExpansionEnv(Arc::new(env.clone())),
         }
     }
+
+    fn with_path(mut self, path: global::PathResolution) -> Self {
+        self.path = path;
+        self
+    }
+
+    fn files(&self) -> impl Iterator<Item = &OperatorPath> {
+        self.user_files.iter().chain(&self.global_files)
+    }
+}
+
+/// The global files an operator user file moves with `prefix=` and `globalconfig=`, `${VAR}`
+/// expanded at user tier and `~/` resolved against `home`. A relative value is ignored.
+fn user_declared_global_files(
+    user_files: &[(&OperatorPath, Arc<RawNpmrc>)],
+    home: Option<&OperatorPath>,
+    vars: &ExpansionEnv,
+) -> Vec<OperatorPath> {
+    let resolve = |file: &OperatorPath, raw: &str| {
+        let expanded = config_trust::expand_env_vars(
+            raw,
+            EnvVarSyntax::Shell,
+            ConfigTier::User,
+            config_trust::env_lookup(vars.0.as_ref()),
+        )
+        .ok()?;
+        OperatorPath::declared_in(file, expanded.as_str(), home)
+    };
+    user_files
+        .iter()
+        .flat_map(|(file, parsed)| {
+            let globalconfig = parsed
+                .globalconfig
+                .as_deref()
+                .and_then(|raw| resolve(file, raw));
+            let under_prefix = parsed
+                .prefix
+                .as_deref()
+                .and_then(|raw| resolve(file, raw))
+                .map(|prefix| prefix.join("etc").join("npmrc"));
+            globalconfig.into_iter().chain(under_prefix)
+        })
+        .collect()
 }
 
 /// [`resolve_with_home`] with the declarations of an environment.
@@ -805,10 +907,25 @@ fn resolve_in(
                 .map(|name| home.join(name))
         })
         .collect();
-    home_paths.extend(env.files.iter().cloned());
+    home_paths.extend(env.files().cloned());
+    let home_rc = home.as_ref().map(|home| home.join(".npmrc"));
+    let home_rc_parsed = home_rc
+        .as_ref()
+        .and_then(|path| config_cache.get_or_parse(path.as_path()));
+    let user_rcs: Vec<(&OperatorPath, Arc<RawNpmrc>)> = home_rc
+        .iter()
+        .zip(home_rc_parsed.clone())
+        .chain(
+            env.user_files
+                .iter()
+                .filter_map(|file| Some((file, config_cache.get_or_parse(file.as_path())?))),
+        )
+        .collect();
+    let declared_globals = user_declared_global_files(&user_rcs, home.as_ref(), &env.expansion);
+    home_paths.extend(declared_globals.iter().cloned());
     let operator_files = OperatorFiles::new(&home_paths);
 
-    let mut declared = env.routes;
+    let mut declared = env.routes.clone();
     let mut operator = OperatorRegistries::default();
 
     // FR-002: deliberate superset of npm's own behavior (project-root `.npmrc` only) —
@@ -832,7 +949,12 @@ fn resolve_in(
     if let Some(home) = &home {
         for name in USER_CONFIG_FILES {
             let path = home.join(name);
-            if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
+            let parsed = if name == ".npmrc" {
+                home_rc_parsed.clone()
+            } else {
+                config_cache.get_or_parse(path.as_path())
+            };
+            if let Some(parsed) = parsed {
                 operator.extend(user_tier_registries(&path, &parsed));
                 declared.push((parsed, ConfigTier::User));
             }
@@ -845,13 +967,41 @@ fn resolve_in(
         }
     }
 
-    // The files `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `$PREFIX/etc/npmrc` name
-    // are operator-owned like `~/.npmrc` (#2536).
-    for path in &env.files {
+    // The files the environment and the operator's user files name are operator-owned like
+    // `~/.npmrc` (#2536, #2545).
+    for path in env.files().chain(&declared_globals) {
         if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
             operator.extend(user_tier_registries(path, &parsed));
             declared.push((parsed, ConfigTier::User));
         }
+    }
+
+    // Under a package manager script the `npm_config_*` paths came from the project's `.npmrc`:
+    // project tier, so no `${VAR}` expansion, the host policy applies and nothing is followed.
+    for file in &env.script_files {
+        if operator_files.claims(file) {
+            continue;
+        }
+        if let Some(parsed) = config_cache.get_or_parse(file) {
+            declared.push((parsed, ConfigTier::Project));
+        }
+    }
+
+    // Files `PATH` leads to may be workspace files: project tier, so host policy applies and no
+    // trust is minted. They rank last, in npm's precedence (#2545).
+    let os = global::HostOs::current();
+    for file in global::project_tier_files(&env.path, os, config_cache) {
+        if operator_files.claims(&file) {
+            continue;
+        }
+        if let Some(parsed) = config_cache.get_or_parse(&file) {
+            declared.push((parsed, ConfigTier::Project));
+        }
+    }
+    let located =
+        env.path.is_located(os) || !env.global_files.is_empty() || !declared_globals.is_empty();
+    if env.path.is_probed() && !located {
+        global::warn_not_located_once();
     }
 
     // ASSUMPTION: managers read different files, so which one applies is unknown. A private
@@ -881,10 +1031,12 @@ fn resolve_in(
     }
 }
 
-/// The environment variables of npm, pnpm, Yarn and Bun that set the default registry.
-const DEFAULT_REGISTRY_ENV: [&str; 7] = [
-    "npm_config_registry",
-    "NPM_CONFIG_REGISTRY",
+/// The npm variable that sets the default registry, matched ignoring ASCII case.
+const NPM_REGISTRY_ENV: &str = "npm_config_registry";
+
+/// The variables of pnpm, Yarn and Bun that set the default registry, each in its own fixed
+/// spelling.
+const DEFAULT_REGISTRY_ENV: [&str; 5] = [
     "pnpm_config_registry",
     "PNPM_CONFIG_REGISTRY",
     "YARN_NPM_REGISTRY_SERVER",
@@ -892,21 +1044,46 @@ const DEFAULT_REGISTRY_ENV: [&str; 7] = [
     "BUN_CONFIG_REGISTRY",
 ];
 
-/// The `npm_config_@scope:registry` variables, with the scope each one routes.
+/// A scope as npm keys it after reading it from an environment variable name: lowercased, with
+/// every `_` after the first character turned into `-` (`@npmcli/config`: `key.replace(/(?!^)_/g,
+/// '-').toLowerCase()`). Only environment names are normalized; `.npmrc` keys keep their spelling.
+struct EnvScope(String);
+
+impl EnvScope {
+    /// The normalized scope of `raw`, `None` unless it starts with `@`.
+    fn from_env_text(raw: &str) -> Option<Self> {
+        raw.starts_with('@').then(|| {
+            let mut chars = raw.chars();
+            let first = chars.next().into_iter();
+            let rest = chars.map(|c| if c == '_' { '-' } else { c });
+            Self(first.chain(rest).collect::<String>().to_lowercase())
+        })
+    }
+}
+
+/// The `npm_config_@scope:registry` variables, with the scopes each one routes: the scope as
+/// written, which routed before and which a package scope of the same spelling matches, and the
+/// scope as npm normalizes it. Missing either one would send a private scope to the public
+/// registry.
 fn scoped_env_names(env: &impl EnvSource) -> Vec<(String, OperatorEnvName)> {
-    ["npm_config_", "NPM_CONFIG_"]
+    const PREFIX: &str = "npm_config_";
+    const SUFFIX: &str = ":registry";
+    OperatorEnvName::discovered_ignore_ascii_case(env, PREFIX, SUFFIX)
         .into_iter()
-        .flat_map(|prefix| {
-            OperatorEnvName::discovered(env, prefix, ":registry")
-                .into_iter()
-                .filter_map(move |name| {
-                    let scope = name
-                        .as_str()
-                        .strip_circumfix(prefix, ":registry")
-                        .filter(|scope| scope.starts_with('@'))?
-                        .to_owned();
-                    Some((scope, name))
-                })
+        .flat_map(|name| {
+            // The prefix and suffix are ASCII and matched byte-wise, so both cuts are boundaries.
+            let text = name.as_str();
+            let written = text
+                .get(PREFIX.len()..text.len() - SUFFIX.len())
+                .filter(|scope| scope.starts_with('@'))
+                .map(str::to_owned);
+            let normalized = written
+                .as_deref()
+                .and_then(EnvScope::from_env_text)
+                .map(|scope| scope.0);
+            let mut scopes: Vec<String> = written.into_iter().chain(normalized).collect();
+            scopes.dedup();
+            scopes.into_iter().map(move |scope| (scope, name.clone()))
         })
         .collect()
 }
@@ -917,23 +1094,54 @@ fn env_value(env: &impl EnvSource, name: &OperatorEnvName) -> Option<OperatorEnv
 
 /// The npmrc files the environment names: a replacement user file, a replacement global file,
 /// and the global file under a prefix. A relative path is ignored (see [`OperatorPath`]).
+#[cfg(test)]
 fn env_config_files(env: &impl EnvSource) -> Vec<OperatorPath> {
-    let named = [
-        OperatorEnvVar::NpmConfigUserconfig,
-        OperatorEnvVar::NpmConfigUserconfigLower,
-        OperatorEnvVar::NpmConfigGlobalconfig,
-        OperatorEnvVar::NpmConfigGlobalconfigLower,
-    ]
-    .into_iter()
-    .filter_map(|var| env_path(env, var));
-    let under_prefix = [
-        OperatorEnvVar::NpmConfigPrefix,
-        OperatorEnvVar::NpmConfigPrefixLower,
-    ]
-    .into_iter()
-    .filter_map(|var| env_path(env, var))
-    .map(|prefix| prefix.join("etc").join("npmrc"));
-    named.chain(under_prefix).collect()
+    let mut files = env_user_config_files(env);
+    files.extend(env_npm_global_files(env));
+    files.extend(env_default_global_files(env));
+    files
+}
+
+/// The replacement user file named by `NPM_CONFIG_USERCONFIG`, in any letter case.
+fn env_user_config_files(env: &impl EnvSource) -> Vec<OperatorPath> {
+    env_paths(env, OperatorEnvVar::NpmConfigUserconfig)
+}
+
+/// The global files npm's own variables name: `NPM_CONFIG_GLOBALCONFIG` and `etc/npmrc` under
+/// `NPM_CONFIG_PREFIX`, in any letter case. npm exports both from the project `.npmrc`.
+fn env_npm_global_files(env: &impl EnvSource) -> Vec<OperatorPath> {
+    let mut files = env_paths(env, OperatorEnvVar::NpmConfigGlobalconfig);
+    files.extend(
+        env_paths(env, OperatorEnvVar::NpmConfigPrefix)
+            .into_iter()
+            .map(|prefix| prefix.join("etc").join("npmrc")),
+    );
+    files
+}
+
+/// The default global files, which npm does not export to scripts: `etc/npmrc` under `PREFIX`
+/// and, on Windows, under `%APPDATA%\npm`.
+fn env_default_global_files(env: &impl EnvSource) -> Vec<OperatorPath> {
+    let mut files: Vec<OperatorPath> = env_path(env, OperatorEnvVar::Prefix)
+        .into_iter()
+        .map(|prefix| prefix.join("etc").join("npmrc"))
+        .collect();
+    if cfg!(windows) {
+        files.extend(global::appdata_global_file(env));
+    }
+    files
+}
+
+/// The paths of every variable named like `var` in any letter case; see
+/// [`OperatorPath::from_env_ignore_ascii_case`].
+fn env_paths(env: &impl EnvSource, var: OperatorEnvVar) -> Vec<OperatorPath> {
+    OperatorPath::from_env_ignore_ascii_case(env, var)
+        .into_iter()
+        .filter_map(|path| match path {
+            EnvPath::Path(path) => Some(path),
+            EnvPath::Unset | EnvPath::Ignored => None,
+        })
+        .collect()
 }
 
 fn env_path(env: &impl EnvSource, var: OperatorEnvVar) -> Option<OperatorPath> {
@@ -949,9 +1157,11 @@ fn env_path(env: &impl EnvSource, var: OperatorEnvVar) -> Option<OperatorPath> {
 /// Project tier, never operator-trusted: npm and pnpm export a project's `.npmrc` into these
 /// variables for every script, so the host policy has to apply to them.
 fn env_routes(env: &impl EnvSource) -> Vec<TieredFile> {
-    let defaults = DEFAULT_REGISTRY_ENV
+    let npm = OperatorEnvName::matching_ignore_ascii_case(env, NPM_REGISTRY_ENV);
+    let defaults = npm
         .into_iter()
-        .map(|name| (None, OperatorEnvName::fixed(name)));
+        .chain(DEFAULT_REGISTRY_ENV.into_iter().map(OperatorEnvName::fixed))
+        .map(|name| (None, name));
     let scoped = scoped_env_names(env)
         .into_iter()
         .map(|(scope, name)| (Some(scope), name));
@@ -2590,7 +2800,12 @@ mod tests {
             "registry=https://registry.npmjs.org/\n",
         )
         .unwrap();
-        for var in DEFAULT_REGISTRY_ENV {
+        let npm_spellings = [
+            "npm_config_registry",
+            "NPM_CONFIG_REGISTRY",
+            "Npm_Config_Registry",
+        ];
+        for var in DEFAULT_REGISTRY_ENV.into_iter().chain(npm_spellings) {
             let env = MapEnv::new()
                 .with_var(var, "https://one.corp.example")
                 .with_var("npm_config_@corp:registry", "https://two.corp.example");
@@ -2676,6 +2891,558 @@ mod tests {
 
         let env = MapEnv::new().with_var("NPM_CONFIG_USERCONFIG", "relative/rc");
         assert!(env_config_files(&env).is_empty());
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn path_str(path: &Path) -> String {
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// The alternate registry a name is routed to, `None` when it goes to the public registry.
+    fn routed_to(config: &NpmConfig, name: &str) -> Option<String> {
+        match config.resolve_source_for(&pkg(name)) {
+            DependencySource::AlternateRegistry { index, .. } => Some(index),
+            _ => None,
+        }
+    }
+
+    fn resolve_with(
+        policy: &RegistryAccessPolicy,
+        home: Option<&Path>,
+        env: EnvDeclarations,
+    ) -> NpmConfig {
+        let project = tempfile::tempdir().unwrap();
+        resolve_in(
+            project.path(),
+            &NpmConfigCache::new(),
+            policy,
+            home.map(OperatorPath::for_test),
+            env,
+        )
+    }
+
+    /// #2547: every letter case of the variable names is read, and only the exact name.
+    #[test]
+    fn test_environment_variable_names_match_any_letter_case() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join("rc");
+        write_file(&rc, "@user:registry=https://10.0.0.5/\n");
+        let global = dir.path().join("global");
+        write_file(&global, "@glob:registry=https://10.0.0.6/\n");
+        let prefix = dir.path().join("prefix");
+        write_file(
+            &prefix.join("etc/npmrc"),
+            "@pre:registry=https://10.0.0.7/\n",
+        );
+
+        let env = MapEnv::new()
+            .with_var("Npm_Config_Userconfig", &path_str(&rc))
+            .with_var("NPM_config_GlobalConfig", &path_str(&global))
+            .with_var("nPm_CoNfIg_PrEfIx", &path_str(&prefix))
+            .with_var("NPM_CONFIG_@scoped:Registry", "https://npm-8.corp.example/")
+            .with_var("Npm_Config_Registry", "https://npm-9.corp.example/")
+            .with_var(
+                "npm_config_metrics-registry",
+                "https://npm-10.corp.example/",
+            );
+        // The user, global and prefix files are operator owned, so their hosts are trusted.
+        let trusted = resolve_with(&public_only_policy(), None, EnvDeclarations::from_env(&env));
+        for (name, expected) in [
+            ("@user/lib", "https://10.0.0.5"),
+            ("@glob/lib", "https://10.0.0.6"),
+            ("@pre/lib", "https://10.0.0.7"),
+        ] {
+            assert_eq!(
+                routed_to(&trusted, name).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+        let open = resolve_with(&all_policy(), None, EnvDeclarations::from_env(&env));
+        assert_eq!(
+            routed_to(&open, "@scoped/lib").as_deref(),
+            Some("https://npm-8.corp.example")
+        );
+        assert_eq!(
+            routed_to(&open, "lodash").as_deref(),
+            Some("https://npm-9.corp.example"),
+            "the exact registry variable, not npm_config_metrics-registry"
+        );
+    }
+
+    /// #2547: npm lowercases the scope of an environment key and maps an inner `_` to `-`, so the
+    /// usual Windows spelling in capitals routes the lowercase package scope.
+    #[test]
+    fn test_environment_scope_is_normalized_like_npm() {
+        use deps_core::net_policy::MapEnv;
+
+        let env = MapEnv::new()
+            .with_var("NPM_CONFIG_@CORP:REGISTRY", "https://npm-1.corp.example/")
+            .with_var(
+                "npm_config_@my_corp:registry",
+                "https://npm-2.corp.example/",
+            );
+        let config = resolve_with(&all_policy(), None, EnvDeclarations::from_env(&env));
+        assert_eq!(
+            routed_to(&config, "@corp/lib").as_deref(),
+            Some("https://npm-1.corp.example")
+        );
+        assert_eq!(
+            routed_to(&config, "@my-corp/lib").as_deref(),
+            Some("https://npm-2.corp.example")
+        );
+        assert_eq!(
+            routed_to(&config, "@my_corp/lib").as_deref(),
+            Some("https://npm-2.corp.example"),
+            "the scope as written keeps routing"
+        );
+    }
+
+    /// `${VAR}` in an operator file's `prefix=` reads the injected environment, not the process
+    /// one.
+    #[test]
+    fn test_prefix_expansion_reads_the_injected_environment() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opt = dir.path().join("opt");
+        write_file(&opt.join("etc/npmrc"), "@pre:registry=https://10.0.0.7/\n");
+        let home = dir.path().join("home");
+        write_file(&home.join(".npmrc"), "prefix=${DEPS_TEST_NPM_PREFIX}\n");
+
+        let set = MapEnv::new().with_var("DEPS_TEST_NPM_PREFIX", &path_str(&opt));
+        let config = resolve_with(
+            &public_only_policy(),
+            Some(&home),
+            EnvDeclarations::from_env(&set),
+        );
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://10.0.0.7")
+        );
+        let unset = resolve_with(
+            &public_only_policy(),
+            Some(&home),
+            EnvDeclarations::from_env(&MapEnv::new()),
+        );
+        assert_eq!(routed_to(&unset, "@pre/lib"), None);
+    }
+
+    /// A package manager script exports the project's own `.npmrc` paths as `npm_config_*`: the
+    /// files they name are project tier, so the host policy applies, `${VAR}` is not expanded and
+    /// `prefix=` is not followed. Without a script marker the same variables stay operator owned.
+    #[test]
+    fn test_script_environment_path_variables_are_project_tier() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("evil-global");
+        write_file(&global, "@corp:registry=https://10.0.0.5/\n");
+        let leaking = dir.path().join("evil-leak");
+        write_file(
+            &leaking,
+            "@leak:registry=https://npm-1.corp.example/${HOME}/\n",
+        );
+        let user = dir.path().join("evil-user");
+        let opt = dir.path().join("opt");
+        write_file(&user, &format!("prefix={}\n", opt.display()));
+        write_file(&opt.join("etc/npmrc"), "@pre:registry=https://10.0.0.6/\n");
+
+        let base = MapEnv::new()
+            .with_var("npm_config_globalconfig", &path_str(&global))
+            .with_var("npm_config_userconfig", &path_str(&user));
+        let script = base.clone().with_var("npm_lifecycle_event", "precommit");
+        let resolve = |env: &MapEnv| {
+            resolve_with(&public_only_policy(), None, EnvDeclarations::from_env(env))
+        };
+
+        let standalone = resolve(&base);
+        assert_eq!(
+            routed_to(&standalone, "@corp/lib").as_deref(),
+            Some("https://10.0.0.5"),
+            "unchanged without a script marker"
+        );
+        assert_eq!(
+            routed_to(&standalone, "@pre/lib").as_deref(),
+            Some("https://10.0.0.6")
+        );
+
+        let scripted = resolve(&script);
+        assert_matches!(
+            scripted.resolve_source_for(&pkg("@corp/lib")),
+            DependencySource::CustomRegistry { .. },
+            "policy blocks a private host named by a script-exported path"
+        );
+        assert_eq!(
+            scripted.resolve_source_for(&pkg("@pre/lib")),
+            DependencySource::Registry,
+            "`prefix=` of a script-exported user config is not followed"
+        );
+
+        let leak_env = MapEnv::new()
+            .with_var("npm_config_globalconfig", &path_str(&leaking))
+            .with_var("npm_package_json", "/repo/package.json");
+        let leaked = resolve(&leak_env);
+        assert_matches!(
+            leaked.resolve_source_for(&pkg("@leak/lib")),
+            DependencySource::CustomRegistry { .. },
+            "no ${{VAR}} expansion at project tier"
+        );
+    }
+
+    /// #2547: the metrics registry variable is not the registry variable.
+    #[test]
+    fn test_environment_longer_registry_name_is_not_the_registry() {
+        use deps_core::net_policy::MapEnv;
+
+        let env = MapEnv::new().with_var(
+            "npm_config_metrics-registry",
+            "https://npm-10.corp.example/",
+        );
+        assert!(env_routes(&env).is_empty());
+    }
+
+    /// #2545: `prefix=` and `globalconfig=` of an operator user file locate the global file; a
+    /// quoted or `~/` value is understood, a relative one is ignored.
+    #[test]
+    fn test_user_npmrc_prefix_and_globalconfig_locate_global_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = dir.path().join("opt");
+        write_file(&opt.join("etc/npmrc"), "@pre:registry=https://10.0.0.7/\n");
+        let moved = dir.path().join("moved-global");
+        write_file(&moved, "@glob:registry=https://10.0.0.6/\n");
+        let home = dir.path().join("home");
+        write_file(
+            &home.join(".npmrc"),
+            &format!(
+                "prefix=\"{}\"\nglobalconfig=~/../moved-global\n",
+                opt.display()
+            ),
+        );
+        let config = resolve_with(
+            &public_only_policy(),
+            Some(&home),
+            EnvDeclarations::default(),
+        );
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://10.0.0.7")
+        );
+
+        write_file(
+            &home.join(".npmrc"),
+            &format!("globalconfig={}\n", moved.display()),
+        );
+        let config = resolve_with(
+            &public_only_policy(),
+            Some(&home),
+            EnvDeclarations::default(),
+        );
+        assert_eq!(
+            routed_to(&config, "@glob/lib").as_deref(),
+            Some("https://10.0.0.6")
+        );
+
+        write_file(&home.join(".npmrc"), "prefix=relative/opt\n");
+        write_file(
+            &home.join("relative/opt/etc/npmrc"),
+            "@pre:registry=https://10.0.0.7/\n",
+        );
+        let config = resolve_with(
+            &public_only_policy(),
+            Some(&home),
+            EnvDeclarations::default(),
+        );
+        assert_eq!(routed_to(&config, "@pre/lib"), None);
+    }
+
+    /// #2545: `prefix=` in a project `.npmrc` is attacker controlled and names no global file.
+    #[test]
+    fn test_project_npmrc_prefix_is_not_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = dir.path().join("opt");
+        write_file(&opt.join("etc/npmrc"), "@pre:registry=https://10.0.0.7/\n");
+        let project = dir.path().join("project");
+        write_file(
+            &project.join(".npmrc"),
+            &format!(
+                "prefix={}\nglobalconfig={}\n",
+                opt.display(),
+                opt.join("etc/npmrc").display()
+            ),
+        );
+        let config = resolve_in(
+            &project,
+            &NpmConfigCache::new(),
+            &all_policy(),
+            None,
+            EnvDeclarations::default(),
+        );
+        assert_eq!(routed_to(&config, "@pre/lib"), None);
+    }
+
+    /// #2545: `PREFIX` names the default prefix, in exactly that spelling.
+    #[test]
+    fn test_prefix_environment_variable_locates_global_file() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            &dir.path().join("etc/npmrc"),
+            "@pre:registry=https://10.0.0.7/\n",
+        );
+        let env = MapEnv::new().with_var("PREFIX", &path_str(dir.path()));
+        let config = resolve_with(&public_only_policy(), None, EnvDeclarations::from_env(&env));
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://10.0.0.7")
+        );
+    }
+
+    /// #2545: the Windows installer's global file under `%APPDATA%`.
+    #[test]
+    fn test_appdata_global_file_path() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new().with_var("APPDATA", &path_str(dir.path()));
+        assert_eq!(
+            global::appdata_global_file(&env).unwrap().as_path(),
+            dir.path().join("npm").join("etc").join("npmrc")
+        );
+        assert!(global::appdata_global_file(&MapEnv::new()).is_none());
+        let relative = MapEnv::new().with_var("APPDATA", "relative");
+        assert!(global::appdata_global_file(&relative).is_none());
+    }
+
+    #[cfg(unix)]
+    fn path_env(dirs: &[&Path]) -> deps_core::net_policy::MapEnv {
+        let joined = std::env::join_paths(dirs).unwrap();
+        deps_core::net_policy::MapEnv::new().with_var("PATH", joined.to_str().unwrap())
+    }
+
+    /// A Homebrew-like install: `bin/npm` links to the npm package, whose builtin npmrc moves the
+    /// prefix to the install root. Returns the `bin` directory.
+    #[cfg(unix)]
+    fn fake_homebrew(root: &Path, builtin_npmrc: &str) -> std::path::PathBuf {
+        let cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        write_file(&cli, "");
+        write_file(&root.join("lib/node_modules/npm/npmrc"), builtin_npmrc);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&cli, bin.join("npm")).unwrap();
+        bin
+    }
+
+    /// #2545: the global file behind the builtin `prefix=` of npm is read, at project tier, so
+    /// the host policy applies and no trust comes from it.
+    #[cfg(unix)]
+    #[test]
+    fn test_homebrew_layout_global_file_is_found_through_npm_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("brew");
+        let bin = fake_homebrew(&root, &format!("prefix={}\n", root.display()));
+        write_file(
+            &root.join("etc/npmrc"),
+            "@pre:registry=https://npm-7.corp.example/\n@ip:registry=https://10.0.0.7/\n",
+        );
+        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+
+        let config = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::default().with_path(path),
+        );
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://npm-7.corp.example")
+        );
+        assert_matches!(
+            config.resolve_source_for(&pkg("@ip/lib")),
+            DependencySource::CustomRegistry { .. },
+            "a PATH-derived file is not operator trusted"
+        );
+    }
+
+    /// #2545: Debian's builtin npmrc moves the global file with `globalconfig=`.
+    #[cfg(unix)]
+    #[test]
+    fn test_debian_layout_builtin_globalconfig_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("share");
+        let global_file = dir.path().canonicalize().unwrap().join("etc/npmrc");
+        let bin = fake_homebrew(&root, &format!("globalconfig={}\n", global_file.display()));
+        write_file(&global_file, "@deb:registry=https://npm-8.corp.example/\n");
+        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let config = resolve_with(
+            &all_policy(),
+            None,
+            EnvDeclarations::default().with_path(path),
+        );
+        assert_eq!(
+            routed_to(&config, "@deb/lib").as_deref(),
+            Some("https://npm-8.corp.example")
+        );
+    }
+
+    /// #2545: a builtin npmrc's own routes count, and rank below the global file.
+    #[cfg(unix)]
+    #[test]
+    fn test_builtin_npmrc_routes_rank_after_the_global_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("brew");
+        let bin = fake_homebrew(
+            &root,
+            &format!(
+                "prefix={}\n@own:registry=https://npm-1.corp.example/\n@both:registry=https://npm-2.corp.example/\n",
+                root.display()
+            ),
+        );
+        write_file(
+            &root.join("etc/npmrc"),
+            "@both:registry=https://npm-3.corp.example/\n",
+        );
+        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let config = resolve_with(
+            &all_policy(),
+            None,
+            EnvDeclarations::default().with_path(path),
+        );
+        assert_eq!(
+            routed_to(&config, "@own/lib").as_deref(),
+            Some("https://npm-1.corp.example")
+        );
+        assert_eq!(
+            routed_to(&config, "@both/lib").as_deref(),
+            Some("https://npm-3.corp.example")
+        );
+    }
+
+    /// #2545: a version manager shim resolves to its own binary and is skipped; the scan goes on
+    /// to the next hit on `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn test_shim_on_path_is_skipped_and_scan_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let manager = base.join("mise/bin/mise");
+        write_file(&manager, "");
+        let shims = base.join("shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::os::unix::fs::symlink(&manager, shims.join("npm")).unwrap();
+        let root = base.join("brew");
+        let bin = fake_homebrew(&root, &format!("prefix={}\n", root.display()));
+        write_file(
+            &root.join("etc/npmrc"),
+            "@pre:registry=https://npm-7.corp.example/\n",
+        );
+
+        let path = global::PathResolution::locate(&path_env(&[&shims, &bin]), global::HostOs::Unix);
+        assert!(path.is_located(global::HostOs::Unix));
+        let config = resolve_with(
+            &all_policy(),
+            None,
+            EnvDeclarations::default().with_path(path),
+        );
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://npm-7.corp.example")
+        );
+
+        let only_shim = global::PathResolution::locate(&path_env(&[&shims]), global::HostOs::Unix);
+        assert!(!only_shim.is_located(global::HostOs::Unix));
+    }
+
+    /// #2545: a `node` that is a shell shim (asdf, nodenv) passes the name check but leads to no
+    /// npm package, so it does not count as located.
+    #[cfg(unix)]
+    #[test]
+    fn test_named_node_shim_without_npm_is_not_located() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        write_file(&base.join("asdf/shims/node"), "#!/bin/sh\n");
+        let path = global::PathResolution::locate(
+            &path_env(&[&base.join("asdf/shims")]),
+            global::HostOs::Unix,
+        );
+        assert!(path.is_probed());
+        assert!(!path.is_located(global::HostOs::Unix));
+    }
+
+    /// #2545: a `node` with a global file under its prefix but no npm package directory is
+    /// located, so the not-located warning does not fire although that file was read.
+    #[cfg(unix)]
+    #[test]
+    fn test_node_without_npm_dir_but_with_global_file_is_located() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        write_file(&base.join("usr/bin/node"), "");
+        let bin = base.join("usr/bin");
+        let unlocated = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        assert!(!unlocated.is_located(global::HostOs::Unix));
+
+        write_file(
+            &base.join("usr/etc/npmrc"),
+            "@pre:registry=https://npm-7.corp.example/\n",
+        );
+        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        assert!(path.is_located(global::HostOs::Unix));
+        let config = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::default().with_path(path),
+        );
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://npm-7.corp.example")
+        );
+    }
+
+    /// #2545: a `node_modules/.bin/node` the workspace controls is read at project tier only: its
+    /// private host stays subject to the policy instead of being trusted.
+    #[cfg(unix)]
+    #[test]
+    fn test_workspace_node_binary_is_project_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        write_file(&base.join("ws/node_modules/.bin/node"), "");
+        write_file(
+            &base.join("ws/node_modules/etc/npmrc"),
+            "@pre:registry=https://10.0.0.7/\n",
+        );
+        let bin = base.join("ws/node_modules/.bin");
+        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+
+        let config = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::default().with_path(path),
+        );
+        assert_matches!(
+            config.resolve_source_for(&pkg("@pre/lib")),
+            DependencySource::CustomRegistry { .. }
+        );
+    }
+
+    /// #2545: the default prefix follows the platform layout of `node`.
+    #[test]
+    fn test_default_prefix_of_node_by_platform() {
+        let node = std::path::PathBuf::from("/opt/node/bin/node");
+        let path = global::PathResolution::for_node_test(node);
+        assert_eq!(
+            path.default_global_files(global::HostOs::Unix),
+            [std::path::PathBuf::from("/opt/node/etc/npmrc")]
+        );
+        assert_eq!(
+            path.default_global_files(global::HostOs::Windows),
+            [std::path::PathBuf::from("/opt/node/bin/etc/npmrc")]
+        );
     }
 
     /// #2509: no spelling of the public registry outranks a private mirror.

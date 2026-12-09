@@ -77,8 +77,7 @@ impl LockFileProvider for GoSumParser {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<ResolvedPackages>> {
         Box::pin(async move {
             read_and_parse_packages(lockfile_path, "go.sum", |content| {
                 Ok(parse_go_sum(&content))

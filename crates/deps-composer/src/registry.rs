@@ -516,9 +516,7 @@ fn expand_minified_versions(entries: Vec<MinifiedVersion>) -> Vec<ComposerVersio
 fn deprecation_from_abandoned(abandoned: Option<&Abandoned>) -> Option<Deprecation> {
     let replacement = match abandoned? {
         Abandoned::Flag(true) => None,
-        Abandoned::Replacement(name) => {
-            Some(name.trim().to_string()).filter(|name| !name.is_empty())
-        }
+        Abandoned::Replacement(name) => deps_core::ReplacementName::parse(name),
         Abandoned::Flag(false) | Abandoned::Unknown(_) => return None,
     };
     Some(Deprecation {
@@ -897,7 +895,7 @@ mod tests {
         let entries = vec![MinifiedVersion {
             version: Some("3.0.0".into()),
             version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(Abandoned::Replacement("Use other/package".into())),
+            abandoned: Some(Abandoned::Replacement(" other/package ".into())),
             time: None,
             license: None,
         }];
@@ -909,7 +907,7 @@ mod tests {
             versions[0].deprecation,
             Some(Deprecation {
                 reason: None,
-                replacement: Some("Use other/package".to_string()),
+                replacement: deps_core::ReplacementName::parse("other/package"),
             })
         );
     }
@@ -919,6 +917,8 @@ mod tests {
         for (abandoned, expected) in [
             ("true", Some(None)),
             (r#"" vendor/next ""#, Some(Some("vendor/next"))),
+            (r#""Use vendor/next""#, Some(None)),
+            (r#""   ""#, Some(None)),
             ("false", None),
             ("null", None),
             ("42", None),
@@ -929,10 +929,11 @@ mod tests {
                 r#"{{"packages":{{"a/b":[{{"version":"1.0.0","version_normalized":"1.0.0.0","abandoned":{abandoned}}}]}}}}"#
             );
             let versions = parse_package_metadata("a/b", json.as_bytes()).unwrap();
-            let replacement = versions[0]
-                .deprecation
-                .as_ref()
-                .map(|d| d.replacement.as_deref());
+            let replacement = versions[0].deprecation.as_ref().map(|d| {
+                d.replacement
+                    .as_ref()
+                    .map(deps_core::ReplacementName::as_str)
+            });
             assert_eq!(replacement, expected, "abandoned: {abandoned}");
         }
     }

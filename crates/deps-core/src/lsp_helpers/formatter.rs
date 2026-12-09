@@ -2514,14 +2514,33 @@ pub trait DiagnosticMessages: Send + Sync {
     }
 
     /// Lead-in of the "newer version" diagnostic for a dependency declared with `requirement`
-    /// (`None` when it declares none), followed by `: <version>`.
+    /// (`None` when it declares none) when `newer` is the version it reports, followed by
+    /// `: <version>`.
     ///
     /// Default: `Newer version available`. Override only where the update edit cannot rewrite
     /// `requirement`, so the wording does not promise a fix that no code action offers (NuGet
-    /// intervals, #1939). Must be a cheap classification of `requirement`, not a lookup.
-    fn newer_version_notice(&self, _requirement: Option<&VersionReq>) -> &'static str {
+    /// intervals, #1939), or where `requirement` admits `newer` and the text must not claim it
+    /// is excluded (#2539). Must be a cheap classification, not a lookup.
+    fn newer_version_notice(
+        &self,
+        _requirement: Option<&VersionReq>,
+        _newer: &ConcreteVersion,
+    ) -> &'static str {
         "Newer version available"
     }
+}
+
+/// Whether a dependency takes part in the "newer version available" findings (#2546).
+///
+/// Only the findings about the newest version (newer-version available, flagged latest) and the
+/// outdated hint depend on it; vulnerability, yanked, deprecated and unknown findings of the
+/// entry's own version are unaffected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewerVersionFinding {
+    /// The dependency gets its ordinary newer-version diagnostics and hints.
+    Reported,
+    /// Another entry of the same package already reports the newer version.
+    Omitted,
 }
 
 /// Per-ecosystem opt-outs for which diagnostics apply to which dependency/requirement shapes.
@@ -3211,6 +3230,19 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
     fn non_public_route(&self, dep: &Self::Dep) -> crate::osv::NonPublicRoute {
         let _ = dep;
         crate::osv::NonPublicRoute::Private
+    }
+
+    /// Whether `dep` gets the newer-version diagnostics and hints (#2546).
+    ///
+    /// [`NewerVersionFinding::Omitted`] suits an entry that only adds a second in-use version of a
+    /// package whose other entry already carries them. The newer-version and flagged-latest
+    /// findings and the outdated hint are dropped, never the vulnerability, yanked, deprecated
+    /// or unknown ones.
+    ///
+    /// Default: [`NewerVersionFinding::Reported`].
+    fn newer_version_finding(&self, dep: &Self::Dep) -> NewerVersionFinding {
+        let _ = dep;
+        NewerVersionFinding::Reported
     }
 
     /// Whether a lock file is expected to list `dep` (#1946). A dependency reported as

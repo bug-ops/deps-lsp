@@ -144,7 +144,7 @@ async fn rename_action_is_offered_once_per_position_on_a_candidate_set() {
         NormalizedName::for_test(NAME.to_lowercase()),
         Deprecation {
             reason: None,
-            replacement: Some("Deps.Lsp.Fixture.Next".to_owned()),
+            replacement: deps_core::ReplacementName::parse("Deps.Lsp.Fixture.Next"),
         },
     );
     let cached = HashMap::from([(

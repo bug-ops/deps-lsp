@@ -4,6 +4,7 @@
 //! [`deps_core::lsp_helpers::fetch_gossip_findings_batch`]) rather than one call per
 //! dependency.
 
+use super::prefetch_support::PrefetchOutcome;
 use super::state::{ServerState, spawn_supervised};
 use crate::config::DepsConfig;
 use crate::handlers::diagnostics;
@@ -88,10 +89,10 @@ fn findings_for_document(
 /// **Not** joined before the main diagnostics publish (mirrors `run_typosquat_prefetch`'s
 /// NFR-001-driven design): the caller (`spawn_gossip_prefetch_and_republish`) lets the main
 /// publish proceed on its existing schedule and issues a second, later publish only if this
-/// returns `true`.
+/// returns [`PrefetchOutcome::Merged`].
 ///
-/// Returns whether the merge actually *changed* [`super::state::PackageSignals::gossip_findings`]
-/// (security/impl-critic review M3) — `false` covers every early-out (disabled, offline, no
+/// Returns [`PrefetchOutcome::Merged`] only if the merge actually *changed* [`super::state::PackageSignals::gossip_findings`]
+/// (security/impl-critic review M3) — [`PrefetchOutcome::Unchanged`] covers every early-out (disabled, offline, no
 /// document, no parse result, timeout, every fetched name filtered out by a mid-fetch
 /// content change) *and* the case where the fetch found only data the document already had,
 /// so a caller can skip a pointless republish.
@@ -100,15 +101,15 @@ pub(crate) async fn run_gossip_prefetch(
     state: Arc<ServerState>,
     ecosystem: Arc<dyn Ecosystem>,
     fetch_timeout: FetchTimeout,
-) -> bool {
+) -> PrefetchOutcome {
     if !state.gossip_checks().is_active() {
-        return false;
+        return PrefetchOutcome::Unchanged;
     }
 
     let Some(((), parse_result)) =
         super::prefetch_support::document_prefetch_snapshot(&state, &uri, |_, _| ())
     else {
-        return false;
+        return PrefetchOutcome::Unchanged;
     };
 
     let Some(findings) = super::prefetch_support::bounded_prefetch_fetch(
@@ -124,11 +125,11 @@ pub(crate) async fn run_gossip_prefetch(
     )
     .await
     else {
-        return false;
+        return PrefetchOutcome::Unchanged;
     };
 
     if findings.is_empty() {
-        return false;
+        return PrefetchOutcome::Unchanged;
     }
 
     if let Some(mut doc) = state.documents.get_mut(&uri) {
@@ -139,7 +140,7 @@ pub(crate) async fn run_gossip_prefetch(
         let findings = findings_for_document(&findings, doc.parse_result(), ecosystem.formatter());
         if findings.is_empty() {
             tracing::debug!("no GOSSIP finding applies to the document");
-            return false;
+            return PrefetchOutcome::Unchanged;
         }
 
         // Security/impl-critic review M3: only report a change (triggering the caller's
@@ -150,9 +151,9 @@ pub(crate) async fn run_gossip_prefetch(
             .iter()
             .any(|(name, value)| doc.signals.gossip_findings.get(name) != Some(value));
         doc.merge_gossip_findings(findings);
-        return changed;
+        return PrefetchOutcome::merged_if(changed);
     }
-    false
+    PrefetchOutcome::Unchanged
 }
 
 /// Detects a GOSSIP version-equality mismatch (spec 072 FR-008) for `uri`'s document
@@ -363,7 +364,7 @@ mod tests {
         )
         .await;
 
-        assert!(!changed);
+        assert_eq!(changed, PrefetchOutcome::Unchanged);
         assert_eq!(state.document_count(), 0);
     }
 
@@ -387,7 +388,7 @@ mod tests {
         )
         .await;
 
-        assert!(!changed);
+        assert_eq!(changed, PrefetchOutcome::Unchanged);
         assert_eq!(state.document_count(), 0);
     }
 
@@ -793,8 +794,9 @@ mod tests {
         }
 
         let changed = prefetch.await.expect("prefetch task must not panic");
-        assert!(
+        assert_eq!(
             changed,
+            PrefetchOutcome::Merged,
             "the surviving \"vite\" finding must count as a change"
         );
 
@@ -1016,8 +1018,9 @@ mod tests {
             .await;
 
         let changed = p1.await.expect("P1 must not panic or be aborted");
-        assert!(
+        assert_eq!(
             changed,
+            PrefetchOutcome::Merged,
             "P1 must still complete and report a merged change despite P2 superseding it"
         );
 

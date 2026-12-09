@@ -701,6 +701,10 @@ pub enum UnplannableReason {
     /// The declared span holds an alias specifier around the requirement,
     /// which a rewrite would have to splice into; the requirement itself is known.
     AliasedSpecifier,
+    /// The declared requirement spans several lines (a backslash continuation, a wrapped XML
+    /// element or a multi-line scalar), so a rewrite would have to rejoin them; the requirement
+    /// itself is known.
+    SplitAcrossLines,
     /// The formatter's rewrite would be a no-op (no single unambiguous rewrite exists, e.g.
     /// `deps-gradle`'s `{strictly}!!{preferred}` shorthand).
     NoOpRewrite,
@@ -738,7 +742,10 @@ impl UnplannableReason {
     #[must_use]
     pub const fn outranks_release_age_hold(self) -> bool {
         match self {
-            Self::NonLiteralSpan | Self::EntityEncodedLiteral | Self::AliasedSpecifier => true,
+            Self::NonLiteralSpan
+            | Self::EntityEncodedLiteral
+            | Self::AliasedSpecifier
+            | Self::SplitAcrossLines => true,
             Self::UnsafeLatestVersion
             | Self::NoOpRewrite
             | Self::LatestFlaggedByOsv
@@ -860,7 +867,8 @@ pub enum UpdateCandidate {
         reason: UnplannableReason,
         /// What is known of the in-use version: the parsed requirement
         /// ([`PlannedCurrent::Declared`]) for [`UnplannableReason::NonLiteralSpan`],
-        /// [`UnplannableReason::EntityEncodedLiteral`] and [`UnplannableReason::AliasedSpecifier`],
+        /// [`UnplannableReason::EntityEncodedLiteral`], [`UnplannableReason::AliasedSpecifier`] and
+        /// [`UnplannableReason::SplitAcrossLines`],
         /// otherwise [`PlannedCurrent::Unresolved`].
         current: PlannedCurrent,
     },
@@ -1233,6 +1241,8 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
                 UnplannableReason::EntityEncodedLiteral
             } else if dep.indirect_version() == Some(crate::IndirectVersion::Alias) {
                 UnplannableReason::AliasedSpecifier
+            } else if version_range.start.line != version_range.end.line {
+                UnplannableReason::SplitAcrossLines
             } else {
                 UnplannableReason::NonLiteralSpan
             }
@@ -3013,6 +3023,65 @@ mod tests {
                     ..
                 } if req.as_str() == "1.2.3"
             );
+        }
+
+        /// #2516: a multi-line span that is not a line continuation (a property reference
+        /// wrapped over lines) gets the same ecosystem-neutral reason.
+        #[test]
+        fn test_multi_line_non_continuation_span_is_split_across_lines() {
+            let content = "<version>\n  ${rev}\n</version>\n";
+            let pr = parse_result(vec![dep("lib", "1.2.3", range(0, 9, 2, 0))]);
+            let cached = HashMap::from([(
+                NormalizedName::for_test("lib"),
+                PackageVersions::latest_only("2.0.0"),
+            )]);
+            let resolved: HashMap<NormalizedName, ConcreteVersion> = HashMap::new();
+            let versions = VersionData::new(&cached, &resolved);
+
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+            );
+            assert_matches!(
+                candidates[0],
+                UpdateCandidate::Unplannable {
+                    reason: UnplannableReason::SplitAcrossLines,
+                    ..
+                }
+            );
+        }
+
+        /// #2516: a requirement split by a line continuation gets its own reason.
+        #[test]
+        fn test_requirement_split_across_lines_is_unplannable_with_its_own_reason() {
+            let content = "six>=1.0,\\\n<1.10\n";
+            let pr = parse_result(vec![dep("six", ">=1.0,<1.10", range(0, 3, 1, 5))]);
+            let cached = HashMap::from([(
+                NormalizedName::for_test("six"),
+                PackageVersions::latest_only("1.17.0"),
+            )]);
+            let resolved: HashMap<NormalizedName, ConcreteVersion> = HashMap::new();
+            let versions = VersionData::new(&cached, &resolved);
+
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                versions,
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+            );
+            assert_eq!(candidates.len(), 1);
+            assert_matches!(
+                candidates[0],
+                UpdateCandidate::Unplannable {
+                    reason: UnplannableReason::SplitAcrossLines,
+                    ..
+                }
+            );
+            assert!(UnplannableReason::SplitAcrossLines.outranks_release_age_hold());
         }
 
         #[test]

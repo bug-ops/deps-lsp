@@ -676,7 +676,7 @@ impl DependencyFormatter for GitlabCiFormatter {
             called.candidates().all(|path| {
                 self.path_evidence
                     .paths
-                    .is_absent(&repository, path, target.as_str())
+                    .is_absent(&repository, path, &target)
             })
         })
     }

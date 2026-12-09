@@ -74,8 +74,7 @@ impl LockFileProvider for CargoLockParser {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<ResolvedPackages>> {
         Box::pin(async move {
             let packages =
                 read_and_parse_packages(lockfile_path, "Cargo.lock", parse_cargo_lock).await?;

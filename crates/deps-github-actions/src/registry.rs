@@ -1447,7 +1447,7 @@ mod tests {
     async fn test_get_versions_rejects_invalid_owner_repo_with_zero_requests() {
         let registry = mock_registry("http://127.0.0.1:1", false);
         let err = registry.get_versions("../../etc/passwd").await.unwrap_err();
-        assert_matches!(err, DepsError::InvalidUri(_));
+        assert_matches!(err, DepsError::InvalidOwnerRepo(_));
     }
 
     #[tokio::test]

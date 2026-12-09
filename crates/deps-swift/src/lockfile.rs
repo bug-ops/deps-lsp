@@ -87,8 +87,7 @@ impl LockFileProvider for SwiftLockParser {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<ResolvedPackages>> {
         Box::pin(async move {
             let packages =
                 read_and_parse_packages(lockfile_path, "Package.resolved", parse_package_resolved)

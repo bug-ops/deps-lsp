@@ -77,7 +77,7 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
     ) -> RequirementStatus;
 
     /// See [`crate::osv::non_public_skip_reason`].
-    fn non_public_skip_reason(&self) -> StructuralSkipReason;
+    fn non_public_skip_reason(&self, ecosystem: EcosystemId) -> StructuralSkipReason;
 
     /// See [`crate::lsp_helpers::resolve_in_use_version`].
     fn resolve_in_use_version(
@@ -270,8 +270,8 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
             .requirement_status_against(self.dep, requirement, versions)
     }
 
-    fn non_public_skip_reason(&self) -> StructuralSkipReason {
-        crate::osv::non_public_skip_reason(self.dep, self.formatter)
+    fn non_public_skip_reason(&self, ecosystem: EcosystemId) -> StructuralSkipReason {
+        crate::osv::non_public_skip_reason(self.dep, self.formatter, ecosystem)
     }
 
     fn resolve_in_use_version(

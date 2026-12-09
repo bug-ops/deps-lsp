@@ -3,13 +3,13 @@ use crate::document::keychain_refresh::{KeychainRefreshLifecycle, KeychainRefres
 use crate::document::republish::{self, RepublishLifecycle};
 use crate::document::tag_refresh::{TagRefreshLifecycle, TagRefreshSubscriptions};
 use crate::document::{
-    CLIENT_REFRESH_TIMEOUT, ChangeOutcome, ChangeTaskTriggerGates, CommitRefusal, PlannedRevision,
-    ReceivedVersion, RefreshKind, ResolvedVersionMove, ServerState, change_task_triggers,
-    handle_document_change_for_open, handle_document_open, refresh_with_timeout,
-    reload_resolved_versions, rescan_after_resolved_version_change, run_license_prefetch,
-    spawn_supervised, tracked_ecosystem, trigger_gossip_prefetch_for_open_documents,
-    trigger_license_prefetch_for_open_documents, trigger_osv_rescan_for_open_documents,
-    trigger_typosquat_prefetch_for_open_documents,
+    CLIENT_REFRESH_TIMEOUT, ChangeOutcome, ChangeTaskTriggerGates, ColdStartCleanupLifecycle,
+    CommitRefusal, PlannedRevision, ReceivedVersion, RefreshKind, ResolvedVersionMove, ServerState,
+    change_task_triggers, handle_document_change_for_open, handle_document_open,
+    refresh_with_timeout, reload_resolved_versions, rescan_after_resolved_version_change,
+    run_license_prefetch, spawn_cold_start_cleanup, spawn_supervised, tracked_ecosystem,
+    trigger_gossip_prefetch_for_open_documents, trigger_license_prefetch_for_open_documents,
+    trigger_osv_rescan_for_open_documents, trigger_typosquat_prefetch_for_open_documents,
 };
 use crate::file_watcher;
 use crate::handlers::code_lens::{UpdateAllInput, UpdateAllPolicy, update_all_edits};
@@ -502,6 +502,7 @@ pub struct Backend {
     tag_refresh: std::sync::Mutex<TagRefreshLifecycle>,
     keychain_refresh: std::sync::Mutex<KeychainRefreshLifecycle>,
     republish: std::sync::Mutex<RepublishLifecycle>,
+    cold_start_cleanup: std::sync::Mutex<ColdStartCleanupLifecycle>,
     /// Serializes config applies (#1799): notifications run concurrently, and two overlapping
     /// `parse -> swap -> mirror onto ServerState` sequences could leave one config's mirrored
     /// flags next to the other's `DepsConfig`.
@@ -592,6 +593,7 @@ impl Backend {
             tag_refresh: std::sync::Mutex::new(tag_refresh),
             keychain_refresh: std::sync::Mutex::new(keychain_refresh),
             republish: std::sync::Mutex::new(RepublishLifecycle::Subscribed(())),
+            cold_start_cleanup: std::sync::Mutex::new(ColdStartCleanupLifecycle::Subscribed(())),
             config_apply: tokio::sync::Mutex::new(()),
             config: Arc::new(RwLock::new(DepsConfig::default())),
             client_capabilities: Arc::new(RwLock::new(None)),
@@ -757,6 +759,23 @@ impl Backend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         lifecycle.start(|()| republish::spawn(&self.state, &self.client, &self.config));
+    }
+
+    /// Spawns the supervised cold-start limiter cleanup worker; a repeated call is a no-op.
+    fn start_cold_start_cleanup(&self) {
+        let mut lifecycle = self
+            .cold_start_cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lifecycle.start(|()| spawn_cold_start_cleanup(&self.state));
+    }
+
+    /// Aborts the cold-start cleanup worker so it does not outlive the server.
+    fn stop_cold_start_cleanup(&self) {
+        self.cold_start_cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop();
     }
 
     /// Aborts the republish worker so it does not outlive the server.
@@ -1546,25 +1565,9 @@ impl LanguageServer for Backend {
             )
             .await;
 
-        // Supervised so a panic surfaces as an `error!` log instead of silently stopping
-        // cleanup forever. Spawned before the registration requests below (#493 S1) so an
-        // unresponsive client stalling those never delays this from starting.
-        let state_clone = Arc::clone(&self.state);
-        let cleanup_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
-            loop {
-                interval.tick().await;
-                state_clone
-                    .cold_start_limiter
-                    .cleanup_old_entries(std::time::Duration::from_mins(5));
-                tracing::trace!("Cleaned up old cold start rate limit entries");
-            }
-        });
-        tokio::spawn(async move {
-            // Inner loop never returns, so `Ok` is unreachable and this pattern is irrefutable.
-            let Err(e) = cleanup_task.await;
-            tracing::error!("Cold start rate limiter cleanup task exited unexpectedly: {e}");
-        });
+        // Spawned before the registration requests below (#493 S1) so an unresponsive client
+        // stalling those never delays this from starting; stopped in `shutdown` (#2482).
+        self.start_cold_start_cleanup();
 
         // Lockfile patterns plus each ecosystem's non-lockfile watched config files (e.g.
         // npm's pnpm-workspace.yaml/.npmrc, #590) in one registration — both are just
@@ -1851,6 +1854,7 @@ impl LanguageServer for Backend {
         self.stop_tag_refresh_listeners();
         self.stop_keychain_refresh_listener();
         self.stop_republish_worker();
+        self.stop_cold_start_cleanup();
         let cache = Arc::clone(&self.state.cache);
         async move {
             let outcome = cache.flush_persistence(PERSISTENCE_FLUSH_DEADLINE).await;

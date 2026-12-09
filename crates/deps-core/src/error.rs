@@ -533,6 +533,10 @@ pub enum DepsError {
     #[error("invalid URI: {0}")]
     InvalidUri(InvalidUriTarget),
 
+    /// An `owner/repo` identifier that must not become part of a request URL.
+    #[error("invalid owner/repo format: '{0}'")]
+    InvalidOwnerRepo(RedactedName),
+
     /// Returned by `deps_core::cache::HttpCache`'s 4 send sites (issue #483) when
     /// `network.offline` is set, instead of attempting the request. `url` is the request
     /// that was blocked, for diagnostic/logging purposes.
@@ -633,22 +637,19 @@ impl std::fmt::Display for UnsupportedSubject {
 /// ```
 /// use deps_core::error::InvalidUriTarget;
 ///
-/// let target = InvalidUriTarget::OwnerRepo("not-a-repo".into());
-/// assert_eq!(target.to_string(), "invalid owner/repo format: 'not-a-repo'");
+/// let target = InvalidUriTarget::Url("not a uri".into());
+/// assert_eq!(target.to_string(), "not a uri");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidUriTarget {
     /// A URI or URL that cannot be used as one: unparseable, or not a local file.
     Url(RedactedUrl),
-    /// An `owner/repo` identifier that must not become part of a request URL.
-    OwnerRepo(RedactedName),
 }
 
 impl std::fmt::Display for InvalidUriTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Url(url) => url.fmt(f),
-            Self::OwnerRepo(name) => write!(f, "invalid owner/repo format: '{name}'"),
         }
     }
 }
@@ -809,6 +810,7 @@ impl std::fmt::Debug for DepsError {
                 f.debug_tuple("AmbiguousEcosystem").field(path).finish()
             }
             Self::InvalidUri(target) => f.debug_tuple("InvalidUri").field(target).finish(),
+            Self::InvalidOwnerRepo(name) => f.debug_tuple("InvalidOwnerRepo").field(name).finish(),
             Self::Offline { url } => f.debug_struct("Offline").field("url", url).finish(),
             Self::ChainResolutionHalted => f.write_str("ChainResolutionHalted"),
             Self::PaginatedListIncomplete {
@@ -1126,7 +1128,8 @@ impl DepsError {
             | Self::Json(_)
             | Self::UnsupportedEcosystem(_)
             | Self::AmbiguousEcosystem(_)
-            | Self::InvalidUri(_) => FetchFailure::Transient,
+            | Self::InvalidUri(_)
+            | Self::InvalidOwnerRepo(_) => FetchFailure::Transient,
         }
     }
 
@@ -1190,6 +1193,7 @@ impl DepsError {
             | Self::UnsupportedEcosystem(_)
             | Self::AmbiguousEcosystem(_)
             | Self::InvalidUri(_)
+            | Self::InvalidOwnerRepo(_)
             | Self::CredentialOutsideTrustedPrefix { .. }
             | Self::Offline { .. }
             | Self::ChainResolutionHalted
@@ -1247,6 +1251,7 @@ impl DepsError {
             Self::UnsupportedEcosystem(_) => (None, "unsupported-ecosystem"),
             Self::AmbiguousEcosystem(_) => (None, "ambiguous-ecosystem"),
             Self::InvalidUri(_) => (None, "invalid-uri"),
+            Self::InvalidOwnerRepo(_) => (None, "invalid-owner-repo"),
             Self::ChainResolutionHalted => (None, "chain-resolution-halted"),
             Self::PaginatedListIncomplete { .. } => (None, "paginated-list-incomplete"),
             Self::HostBlockedByPolicy { .. } => (None, "host-blocked-by-policy"),
@@ -1312,6 +1317,7 @@ impl DepsError {
             | Self::UnsupportedEcosystem(_)
             | Self::AmbiguousEcosystem(_)
             | Self::InvalidUri(_)
+            | Self::InvalidOwnerRepo(_)
             | Self::Offline { .. }
             | Self::HostBlockedByPolicy { .. }
             | Self::CredentialOutsideTrustedPrefix { .. } => ErrorOrigin::Unattributed,
@@ -1597,6 +1603,10 @@ mod tests {
             (None, "invalid-uri")
         );
         assert_eq!(
+            DepsError::InvalidOwnerRepo("x".into()).safe_tracing_summary(),
+            (None, "invalid-owner-repo")
+        );
+        assert_eq!(
             DepsError::ChainResolutionHalted.safe_tracing_summary(),
             (None, "chain-resolution-halted")
         );
@@ -1837,7 +1847,7 @@ mod tests {
         let raw = "https://user:hunter2@host.example/x?token=hunter2";
         for error in [
             DepsError::InvalidUri(InvalidUriTarget::Url(raw.into())),
-            DepsError::InvalidUri(InvalidUriTarget::OwnerRepo(raw.into())),
+            DepsError::InvalidOwnerRepo(raw.into()),
             DepsError::UnsupportedEcosystem(UnsupportedSubject::Document(raw.into())),
             DepsError::UnsupportedEcosystem(UnsupportedSubject::Id(raw.into())),
         ] {

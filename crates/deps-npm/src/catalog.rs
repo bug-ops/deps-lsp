@@ -49,7 +49,7 @@ use std::sync::Arc;
 use deps_core::position::Range;
 use url::Url;
 
-use crate::types::{CatalogId, CatalogSource, NpmDependency, NpmDependencyOrigin};
+use crate::types::{CatalogId, CatalogSite, CatalogSource, NpmDependency, NpmDependencyOrigin};
 use crate::workspace::{EntryValue, WorkspaceDocument, WorkspaceEntry};
 
 /// Why a `pnpm-workspace.yaml`, once found, cannot resolve any catalog specifier at all.
@@ -75,19 +75,75 @@ pub(crate) enum MisshapenScope {
     EveryNamed,
 }
 
+/// The key the catalog keys hang off: the document root, or `package.json`'s `workspaces`
+/// object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MisshapenRoot {
+    /// `catalog` / `catalogs` at the top level of the file.
+    Document,
+    /// `workspaces.catalog` / `workspaces.catalogs` of a `package.json`.
+    Workspaces,
+}
+
+impl MisshapenRoot {
+    /// The root a catalog definition at `site` lives under.
+    pub(crate) const fn of(site: CatalogSite) -> Self {
+        match site {
+            CatalogSite::WorkspacesCatalog | CatalogSite::WorkspacesCatalogs => Self::Workspaces,
+            CatalogSite::TopLevelCatalog
+            | CatalogSite::CatalogsDefault
+            | CatalogSite::CatalogsNamed
+            | CatalogSite::PackageJsonCatalog
+            | CatalogSite::PackageJsonCatalogs => Self::Document,
+        }
+    }
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Document => "",
+            Self::Workspaces => "workspaces.",
+        }
+    }
+}
+
 /// A catalog section whose value has the wrong shape, isolated to the catalogs it defines so the
 /// other catalogs of the same file keep resolving.
+///
+/// One variant per wrong-shaped key, so the affected catalogs and the dotted key path both
+/// follow from the variant and no inconsistent pair can be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MisshapenSection {
-    pub(crate) scope: MisshapenScope,
-    /// Dotted key path of the offending section, e.g. `catalogs.a`.
-    pub(crate) path: String,
+pub(crate) enum MisshapenSection {
+    /// The `catalog` section (the default catalog).
+    Catalog(MisshapenRoot),
+    /// The `catalogs` section itself, so no named catalog is defined.
+    Catalogs(MisshapenRoot),
+    /// One entry of `catalogs`: `catalogs.<name>`, or `catalogs.default` for the default
+    /// catalog.
+    NamedCatalog(MisshapenRoot, CatalogId),
 }
 
 impl MisshapenSection {
+    /// Dotted key path of the offending section, e.g. `catalogs.a` or `workspaces.catalog`.
+    pub(crate) fn path(&self) -> String {
+        match self {
+            Self::Catalog(root) => format!("{}catalog", root.prefix()),
+            Self::Catalogs(root) => format!("{}catalogs", root.prefix()),
+            Self::NamedCatalog(root, id) => format!("{}catalogs.{}", root.prefix(), id.name()),
+        }
+    }
+
+    /// Which catalogs this wrong-shaped section makes unresolvable.
+    pub(crate) fn scope(&self) -> MisshapenScope {
+        match self {
+            Self::Catalog(_) => MisshapenScope::Catalog(CatalogId::Default),
+            Self::Catalogs(_) => MisshapenScope::EveryNamed,
+            Self::NamedCatalog(_, id) => MisshapenScope::Catalog(id.clone()),
+        }
+    }
+
     fn affects(&self, id: &CatalogId) -> bool {
-        match &self.scope {
-            MisshapenScope::Catalog(own) => own == id,
+        match self.scope() {
+            MisshapenScope::Catalog(own) => own == *id,
             MisshapenScope::EveryNamed => matches!(id, CatalogId::Named(_)),
         }
     }
@@ -704,7 +760,7 @@ fn resolve(
     }
 
     if let Some(section) = config.misshapen.iter().find(|section| section.affects(id)) {
-        let section = section.path.clone();
+        let section = section.path();
         return (CatalogOutcome::MisshapenSection { section }, None);
     }
 

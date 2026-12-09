@@ -53,13 +53,15 @@ use crate::cache::HttpCache;
 /// route a [`NonPublicRoute::UnverifiedMirror`] *and* the package name maps to an OSV name, i.e.
 /// a scan would have been possible on a public registry. A [`NonPublicRoute::Private`] route to
 /// a custom or non-mirroring alternate registry is
-/// [`StructuralSkipReason::PrivateRegistrySource`]; every other case is the silent
+/// [`StructuralSkipReason::PrivateRegistrySource`], unless `ecosystem` has no OSV ecosystem
+/// (no registry would be scanned, private or not; #2423), which makes it
+/// [`StructuralSkipReason::NonRegistrySource`]; every other case is the silent
 /// [`StructuralSkipReason::NonRegistrySource`] (VCS and path forks, unmappable mirrors).
 ///
 /// # Examples
 ///
 /// ```
-/// use deps_core::TypedParseResult;
+/// use deps_core::{EcosystemId, TypedParseResult};
 /// use deps_core::osv::{StructuralSkipReason, non_public_skip_reason};
 /// use deps_core::test_util::{StubFormatter, stub_parse_result};
 ///
@@ -67,7 +69,7 @@ use crate::cache::HttpCache;
 /// let dep = &parse_result.own_dependencies()[0];
 /// // A formatter that does not opt in keeps the skip silent.
 /// assert_eq!(
-///     non_public_skip_reason(dep, &StubFormatter::DEFAULT),
+///     non_public_skip_reason(dep, &StubFormatter::DEFAULT, EcosystemId::Cargo),
 ///     StructuralSkipReason::NonRegistrySource
 /// );
 /// ```
@@ -75,6 +77,7 @@ use crate::cache::HttpCache;
 pub fn non_public_skip_reason<F: crate::lsp_helpers::DependencyFormatter>(
     dep: &F::Dep,
     formatter: &F,
+    ecosystem: crate::EcosystemId,
 ) -> StructuralSkipReason {
     use crate::parser::DependencySource;
 
@@ -92,7 +95,12 @@ pub fn non_public_skip_reason<F: crate::lsp_helpers::DependencyFormatter>(
             | DependencySource::AlternateRegistry {
                 mirrors_public_registry: false,
                 ..
-            } => StructuralSkipReason::PrivateRegistrySource,
+            } if ecosystem.osv_ecosystem().is_some() => StructuralSkipReason::PrivateRegistrySource,
+            DependencySource::CustomRegistry { .. }
+            | DependencySource::AlternateRegistry {
+                mirrors_public_registry: false,
+                ..
+            } => StructuralSkipReason::NonRegistrySource,
             DependencySource::AlternateRegistry {
                 mirrors_public_registry: true,
                 ..
@@ -4865,7 +4873,11 @@ mod non_public_skip_reason_tests {
         );
 
         assert_eq!(
-            non_public_skip_reason(&dep, &crate::test_util::StubFormatter::DEFAULT),
+            non_public_skip_reason(
+                &dep,
+                &crate::test_util::StubFormatter::DEFAULT,
+                crate::EcosystemId::Cargo
+            ),
             StructuralSkipReason::UnresolvedRepositorySource
         );
     }

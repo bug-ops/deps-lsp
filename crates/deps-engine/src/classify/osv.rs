@@ -264,15 +264,7 @@ pub fn build_scan_targets(
         let key = deps_core::osv::vuln_key_for(dep, Some(&keys), formatter);
 
         if bound.public_content().is_none() {
-            let reason = match bound.non_public_skip_reason() {
-                // Without an OSV ecosystem no registry would be scanned, private or not (#2423).
-                deps_core::osv::StructuralSkipReason::PrivateRegistrySource
-                    if ecosystem.osv_ecosystem().is_none() =>
-                {
-                    deps_core::osv::StructuralSkipReason::NonRegistrySource
-                }
-                reason => reason,
-            };
+            let reason = bound.non_public_skip_reason(ecosystem);
             skipped.insert(key, ScanOutcome::Skipped(reason.as_skip_reason()));
             return;
         }
@@ -408,13 +400,14 @@ enum DepCheckClassification<'a> {
 fn classify_dep_for_check_targets<'a>(
     bound: &dyn deps_core::FormattedDependency<'_>,
     cached_versions: &'a deps_core::CachedVersionsMap,
+    ecosystem: deps_core::EcosystemId,
 ) -> DepCheckClassification<'a> {
     let (dep, formatter) = (bound.dependency(), bound.formatter());
     if !declares_checked_version(dep) {
         return DepCheckClassification::VersionSelector;
     }
     if bound.public_content().is_none() {
-        return DepCheckClassification::NonPublicSource(bound.non_public_skip_reason());
+        return DepCheckClassification::NonPublicSource(bound.non_public_skip_reason(ecosystem));
     }
 
     let Some(cached) =
@@ -503,6 +496,7 @@ pub fn build_latest_check_targets(
 ) {
     use deps_core::osv::{SkipReason, UpgradeStatus, vuln_key_for};
 
+    let ecosystem = document.ecosystem_id();
     let mut targets = Vec::new();
     let mut structural = deps_core::osv::LatestStatusMap::new();
     let mut seen = std::collections::HashSet::new();
@@ -511,7 +505,7 @@ pub fn build_latest_check_targets(
         let (dep, formatter) = (bound.dependency(), bound.formatter());
         let key = vuln_key_for(dep, Some(vuln_keys), formatter);
 
-        match classify_dep_for_check_targets(bound, cached_versions) {
+        match classify_dep_for_check_targets(bound, cached_versions, ecosystem) {
             DepCheckClassification::NonPublicSource(reason) => {
                 structural.insert(key, UpgradeStatus::StructurallyUnchecked(reason));
             }
@@ -625,6 +619,7 @@ pub fn build_candidate_check_targets(
 ) {
     use deps_core::osv::{CandidateStatuses, StructuralSkipReason, vuln_key_for};
 
+    let ecosystem = document.ecosystem_id();
     let mut rounds: Vec<Vec<deps_core::osv::ScanTarget>> =
         vec![Vec::new(); MAX_CANDIDATE_CHECK_VERSIONS];
     let mut structural = deps_core::osv::CandidateStatusMap::new();
@@ -635,7 +630,7 @@ pub fn build_candidate_check_targets(
         let key = vuln_key_for(dep, Some(vuln_keys), formatter);
 
         let (osv_name, package_versions) =
-            match classify_dep_for_check_targets(bound, cached_versions) {
+            match classify_dep_for_check_targets(bound, cached_versions, ecosystem) {
                 DepCheckClassification::NonPublicSource(reason) => {
                     structural.insert(key, CandidateStatuses::Structural(reason));
                     return;
@@ -1674,7 +1669,7 @@ mod tests {
         #[test]
         fn build_scan_targets_github_actions_sha_pin_with_moving_major_comment_stays_skipped() {
             use deps_core::lsp_helpers::{CommitSha, TagIndex};
-            use deps_core::osv::{ScanOutcome, SkipReason};
+            use deps_core::osv::ScanOutcome;
             use deps_github_actions::{GithubActionsFormatter, GithubActionsRegistry};
             use std::sync::Arc;
 
@@ -3122,6 +3117,75 @@ mod tests {
                     StructuralSkipReason::NonRegistrySource
                 ))
             );
+        }
+
+        #[test]
+        fn custom_registry_skip_reason_agrees_across_scan_latest_and_candidate() {
+            use deps_core::osv::ScanOutcome;
+
+            for (ecosystem, expected) in [
+                (
+                    EcosystemId::GitlabCi,
+                    StructuralSkipReason::NonRegistrySource,
+                ),
+                (
+                    EcosystemId::PreCommit,
+                    StructuralSkipReason::NonRegistrySource,
+                ),
+                (
+                    EcosystemId::Maven,
+                    StructuralSkipReason::PrivateRegistrySource,
+                ),
+            ] {
+                let parse_result = MockParseResult {
+                    deps: vec![MockDep {
+                        name: PackageName::new("internal"),
+                        source: DependencySource::CustomRegistry {
+                            url: "https://p.example/m2".to_string(),
+                        },
+                    }],
+                };
+                let document = stub_document_with(
+                    parse_result,
+                    StubFormatter::DEFAULT.for_dependency::<MockDep>(),
+                    ecosystem,
+                );
+                let vuln_keys = vuln_keys_for(document.as_ref());
+                let key = deps_core::test_util::vuln_key("internal");
+
+                let (_, scanned) = build_scan_targets(
+                    document.as_ref(),
+                    &HashMap::new(),
+                    &deps_core::ResolvedCandidatesMap::default(),
+                );
+                let (_, latest) = build_latest_check_targets(
+                    document.as_ref(),
+                    &HashMap::new(),
+                    &vuln_keys,
+                    &no_tags(),
+                );
+                let (_, candidate) = build_candidate_check_targets(
+                    document.as_ref(),
+                    &HashMap::new(),
+                    &vuln_keys,
+                    &no_tags(),
+                );
+
+                let Some(ScanOutcome::Skipped(skip)) = scanned.get(&key) else {
+                    panic!("scan must skip the dependency, {ecosystem:?}");
+                };
+                assert_eq!(*skip, expected.as_skip_reason(), "scan, {ecosystem:?}");
+                assert_eq!(
+                    latest.get(&key),
+                    Some(&UpgradeStatus::StructurallyUnchecked(expected)),
+                    "latest, {ecosystem:?}"
+                );
+                assert_eq!(
+                    candidate.get(&key),
+                    Some(&CandidateStatuses::Structural(expected)),
+                    "candidate, {ecosystem:?}"
+                );
+            }
         }
 
         #[test]

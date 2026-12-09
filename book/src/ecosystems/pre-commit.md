@@ -31,7 +31,8 @@ workflow and in a hook config from a single fetch. Set `GITHUB_TOKEN` to raise t
 ## What is parsed
 
 One dependency per `repos[]` entry whose `repo:` is `https://github.com/<owner>/<repo>` (an
-optional `.git` suffix or trailing `/` is accepted) and that has a `rev:`. The dependency name is
+optional `.git` suffix or trailing `/` is accepted; the scheme and host are matched ignoring
+letter case, and `www.github.com` counts as GitHub) and that has a `rev:`. The dependency name is
 `owner/repo`.
 
 | Entry | Result |

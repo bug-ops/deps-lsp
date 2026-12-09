@@ -934,6 +934,9 @@ impl PlannedUpdateItem {
             NotEditable::Unplannable(UnplannableReason::AliasedSpecifier) => {
                 "the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand"
             }
+            NotEditable::Unplannable(UnplannableReason::SplitAcrossLines) => {
+                "the requirement spans several lines and is not rewritten: edit it by hand"
+            }
             NotEditable::Unplannable(UnplannableReason::NoOpRewrite) => {
                 "no single unambiguous rewrite exists for this dependency's requirement syntax"
             }

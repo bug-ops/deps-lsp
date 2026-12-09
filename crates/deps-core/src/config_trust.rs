@@ -45,18 +45,17 @@ pub enum OperatorEnvVar {
     AppData,
     /// `CARGO_HOME`: the directory holding Cargo's operator-owned `config.toml`.
     CargoHome,
-    /// `NPM_CONFIG_USERCONFIG`: the file npm reads instead of `~/.npmrc`.
+    /// `NPM_CONFIG_USERCONFIG`: the file npm reads instead of `~/.npmrc`. Matched in any letter
+    /// case by [`OperatorPath::from_env_ignore_ascii_case`].
     NpmConfigUserconfig,
-    /// `npm_config_userconfig`: the lowercase spelling of [`Self::NpmConfigUserconfig`].
-    NpmConfigUserconfigLower,
-    /// `NPM_CONFIG_GLOBALCONFIG`: the file npm reads instead of `$PREFIX/etc/npmrc`.
+    /// `NPM_CONFIG_GLOBALCONFIG`: the file npm reads instead of `$PREFIX/etc/npmrc`. Matched in
+    /// any letter case by [`OperatorPath::from_env_ignore_ascii_case`].
     NpmConfigGlobalconfig,
-    /// `npm_config_globalconfig`: the lowercase spelling of [`Self::NpmConfigGlobalconfig`].
-    NpmConfigGlobalconfigLower,
-    /// `NPM_CONFIG_PREFIX`: the npm prefix directory holding `etc/npmrc`.
+    /// `NPM_CONFIG_PREFIX`: the npm prefix directory holding `etc/npmrc`. Matched in any letter
+    /// case by [`OperatorPath::from_env_ignore_ascii_case`].
     NpmConfigPrefix,
-    /// `npm_config_prefix`: the lowercase spelling of [`Self::NpmConfigPrefix`].
-    NpmConfigPrefixLower,
+    /// `PREFIX`: the default global prefix npm reads, in exactly this spelling.
+    Prefix,
 }
 
 impl OperatorEnvVar {
@@ -76,11 +75,9 @@ impl OperatorEnvVar {
             Self::AppData => "APPDATA",
             Self::CargoHome => "CARGO_HOME",
             Self::NpmConfigUserconfig => "NPM_CONFIG_USERCONFIG",
-            Self::NpmConfigUserconfigLower => "npm_config_userconfig",
             Self::NpmConfigGlobalconfig => "NPM_CONFIG_GLOBALCONFIG",
-            Self::NpmConfigGlobalconfigLower => "npm_config_globalconfig",
             Self::NpmConfigPrefix => "NPM_CONFIG_PREFIX",
-            Self::NpmConfigPrefixLower => "npm_config_prefix",
+            Self::Prefix => "PREFIX",
         }
     }
 }
@@ -132,11 +129,81 @@ impl OperatorPath {
     /// The path named by `var` in `source`; see [`EnvPath`].
     #[must_use]
     pub fn from_env(source: &(impl EnvSource + ?Sized), var: OperatorEnvVar) -> EnvPath {
-        match source.var_os(var.name()) {
-            None => EnvPath::Unset,
-            Some(value) if value.is_empty() => EnvPath::Unset,
-            Some(value) if !Path::new(&value).is_absolute() => EnvPath::Ignored,
-            Some(value) => EnvPath::Path(Self(PathBuf::from(value))),
+        source
+            .var_os(var.name())
+            .map_or(EnvPath::Unset, Self::classify)
+    }
+
+    /// The paths named by every variable of `source` whose name equals `var`'s ignoring ASCII
+    /// case, sorted by name, each classified like [`Self::from_env`]; unset and empty variables
+    /// are left out. For tools that match their variable names case-insensitively (npm matches
+    /// `npm_config_` in any case).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::{EnvPath, OperatorEnvVar, OperatorPath};
+    /// use deps_core::net_policy::MapEnv;
+    /// use std::assert_matches;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let env = MapEnv::new().with_var("Npm_Config_Userconfig", dir.path().to_str().unwrap());
+    /// let found =
+    ///     OperatorPath::from_env_ignore_ascii_case(&env, OperatorEnvVar::NpmConfigUserconfig);
+    /// assert_matches!(found.as_slice(), [EnvPath::Path(_)]);
+    /// ```
+    #[must_use]
+    pub fn from_env_ignore_ascii_case(
+        source: &(impl EnvSource + ?Sized),
+        var: OperatorEnvVar,
+    ) -> Vec<EnvPath> {
+        OperatorEnvName::matching_ignore_ascii_case(source, var.name())
+            .iter()
+            .filter_map(|name| source.var_os(name.as_str()))
+            .map(Self::classify)
+            .filter(|path| *path != EnvPath::Unset)
+            .collect()
+    }
+
+    fn classify(value: std::ffi::OsString) -> EnvPath {
+        if value.is_empty() {
+            EnvPath::Unset
+        } else if !Path::new(&value).is_absolute() {
+            EnvPath::Ignored
+        } else {
+            EnvPath::Path(Self(PathBuf::from(value)))
+        }
+    }
+
+    /// The path an operator-owned config file names in `value`: an absolute path as is, or
+    /// `~/rest` resolved against `home`. `None` for anything else (relative, empty, `~user`), so
+    /// a value cannot resolve against a directory a repository can influence.
+    ///
+    /// `file` is proof that `value` was read from an operator-owned file; a value of any other
+    /// origin breaks the provenance this type records.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::OperatorPath;
+    /// use std::path::Path;
+    ///
+    /// let file = OperatorPath::for_test("/home/me/.npmrc");
+    /// let home = OperatorPath::for_test("/home/me");
+    /// let abs = OperatorPath::declared_in(&file, "/opt/npm", Some(&home)).unwrap();
+    /// assert_eq!(abs.as_path(), Path::new("/opt/npm"));
+    /// let tilde = OperatorPath::declared_in(&file, "~/npm", Some(&home)).unwrap();
+    /// assert_eq!(tilde.as_path(), Path::new("/home/me/npm"));
+    /// assert!(OperatorPath::declared_in(&file, "rel/npm", Some(&home)).is_none());
+    /// ```
+    #[must_use]
+    pub fn declared_in(_file: &Self, value: &str, home: Option<&Self>) -> Option<Self> {
+        match (value.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) if !rest.is_empty() => Some(Self(home.0.join(rest))),
+            (Some(_), _) => None,
+            (None, _) => Path::new(value)
+                .is_absolute()
+                .then(|| Self(PathBuf::from(value))),
         }
     }
 
@@ -229,6 +296,77 @@ impl OperatorEnvName {
         names
     }
 
+    /// The names `source` reports as set that equal `name` ignoring ASCII case, sorted. Only whole
+    /// names match: a longer name that merely contains `name` does not.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::OperatorEnvName;
+    /// use deps_core::net_policy::MapEnv;
+    ///
+    /// let env = MapEnv::new()
+    ///     .with_var("NPM_CONFIG_REGISTRY", "https://npm.example/")
+    ///     .with_var("npm_config_metrics-registry", "https://metrics.example/");
+    /// let found = OperatorEnvName::matching_ignore_ascii_case(&env, "npm_config_registry");
+    /// let found: Vec<&str> = found.iter().map(OperatorEnvName::as_str).collect();
+    /// assert_eq!(found, ["NPM_CONFIG_REGISTRY"]);
+    /// ```
+    #[must_use]
+    pub fn matching_ignore_ascii_case(
+        source: &(impl EnvSource + ?Sized),
+        name: &'static str,
+    ) -> Vec<Self> {
+        Self::matching(source, |candidate| candidate.eq_ignore_ascii_case(name))
+    }
+
+    /// The names `source` reports as set that start with `prefix` and end with `suffix`,
+    /// ignoring ASCII case, sorted and deduplicated. The prefix and suffix may not overlap.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::OperatorEnvName;
+    /// use deps_core::net_policy::MapEnv;
+    ///
+    /// let env = MapEnv::new()
+    ///     .with_var("NPM_CONFIG_@Corp:REGISTRY", "https://npm.example/")
+    ///     .with_var("npm_config_registry", "https://other.example/");
+    /// let found = OperatorEnvName::discovered_ignore_ascii_case(&env, "npm_config_", ":registry");
+    /// let found: Vec<&str> = found.iter().map(OperatorEnvName::as_str).collect();
+    /// assert_eq!(found, ["NPM_CONFIG_@Corp:REGISTRY"]);
+    /// ```
+    #[must_use]
+    pub fn discovered_ignore_ascii_case(
+        source: &(impl EnvSource + ?Sized),
+        prefix: &'static str,
+        suffix: &'static str,
+    ) -> Vec<Self> {
+        Self::matching(source, |candidate| {
+            let bytes = candidate.as_bytes();
+            let tail_start = bytes.len().checked_sub(suffix.len());
+            bytes.len() >= prefix.len() + suffix.len()
+                && bytes
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                && tail_start
+                    .and_then(|start| bytes.get(start..))
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+        })
+    }
+
+    fn matching(source: &(impl EnvSource + ?Sized), keep: impl Fn(&str) -> bool) -> Vec<Self> {
+        let mut names: Vec<Self> = source
+            .var_names_with_prefix("")
+            .into_iter()
+            .filter(|name| keep(name))
+            .map(|name| Self(std::borrow::Cow::Owned(name)))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// This name with its trailing `old` replaced by `new`, or `None` when it does not end in
     /// `old`. Keeps the fixed-prefix anchoring of the original name.
     #[must_use]
@@ -297,6 +435,129 @@ impl OperatorEnvValue {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+/// The canonical path of an executable found on `PATH`.
+///
+/// Never an [`OperatorPath`]: npm scripts and editors put workspace directories
+/// (`node_modules/.bin`) first on `PATH`, so a file located beside such a binary is read with
+/// project-tier trust. Callers check the canonical file name themselves, since a version manager
+/// shim resolves to the manager's own binary.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::config_trust::PathExecutable;
+/// use deps_core::net_policy::MapEnv;
+///
+/// assert!(PathExecutable::find_all(&MapEnv::new(), "node").is_empty());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathExecutable(PathBuf);
+
+impl PathExecutable {
+    /// Every executable `stem` (`stem.exe` on Windows) held by an absolute `PATH` entry of
+    /// `source`, in `PATH` order, canonicalized. Relative entries are skipped and no process is
+    /// run. Yields every hit, so a caller that rejects one (a shim) can go on to the next.
+    #[must_use]
+    pub fn find_all(source: &(impl EnvSource + ?Sized), stem: &'static str) -> Vec<Self> {
+        Self::hits(source, stem).collect()
+    }
+
+    /// The first hit of [`Self::find_all`]; later `PATH` entries are not examined.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::PathExecutable;
+    /// use deps_core::net_policy::MapEnv;
+    ///
+    /// assert!(PathExecutable::find(&MapEnv::new(), "node").is_none());
+    /// ```
+    #[must_use]
+    pub fn find(source: &(impl EnvSource + ?Sized), stem: &'static str) -> Option<Self> {
+        Self::hits(source, stem).next()
+    }
+
+    /// The hits in `PATH` order, each checked and canonicalized only when the iterator reaches it.
+    fn hits(source: &(impl EnvSource + ?Sized), stem: &'static str) -> impl Iterator<Item = Self> {
+        let file = if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem.to_owned()
+        };
+        let dirs: Vec<PathBuf> = source
+            .var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        dirs.into_iter()
+            .filter(|dir| dir.is_absolute())
+            .map(move |dir| dir.join(&file))
+            .filter(|candidate| candidate.is_file())
+            .filter_map(|candidate| candidate.canonicalize().ok())
+            .map(Self)
+    }
+
+    /// The canonical path.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// A `PathExecutable` for `path`, without any filesystem lookup: for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn for_test(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+}
+
+/// Whether the process environment shows that a package manager script is running this process.
+///
+/// npm and pnpm copy a project's own `.npmrc` keys (`prefix`, `globalconfig`, `userconfig`) into
+/// the environment of every script as `npm_config_*` variables, so under a script such a variable
+/// names a path a repository chose. Callers read those paths with project-tier trust.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::config_trust::ScriptContext;
+/// use deps_core::net_policy::MapEnv;
+///
+/// assert_eq!(ScriptContext::detect(&MapEnv::new()), ScriptContext::Standalone);
+/// let env = MapEnv::new().with_var("npm_lifecycle_event", "precommit");
+/// assert_eq!(ScriptContext::detect(&env), ScriptContext::PackageManagerScript);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptContext {
+    /// No package manager script marker is set.
+    Standalone,
+    /// A marker that npm or pnpm sets for scripts is present.
+    PackageManagerScript,
+}
+
+impl ScriptContext {
+    /// The variables npm and pnpm set for a script, matched in any letter case.
+    const MARKERS: [&'static str; 5] = [
+        "npm_lifecycle_event",
+        "npm_execpath",
+        "npm_command",
+        "npm_package_json",
+        "PNPM_SCRIPT_SRC_DIR",
+    ];
+
+    /// The context `source` shows.
+    #[must_use]
+    pub fn detect(source: &(impl EnvSource + ?Sized)) -> Self {
+        let marked = Self::MARKERS
+            .into_iter()
+            .any(|name| !OperatorEnvName::matching_ignore_ascii_case(source, name).is_empty());
+        if marked {
+            Self::PackageManagerScript
+        } else {
+            Self::Standalone
+        }
     }
 }
 
@@ -594,6 +855,36 @@ pub fn process_env(name: &str) -> Option<Zeroizing<String>> {
     std::env::var(name).ok().map(Zeroizing::new)
 }
 
+/// A variable lookup over `source` for [`expand_env_vars`], so expansion reads an injected
+/// environment instead of the process one. A name that is unset or not valid Unicode is absent.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::config_trust::{ConfigTier, EnvVarSyntax, env_lookup, expand_env_vars};
+/// use deps_core::net_policy::MapEnv;
+///
+/// let env = MapEnv::new().with_var("REGISTRY_HOST", "npm.corp.example");
+/// let expanded = expand_env_vars(
+///     "https://${REGISTRY_HOST}/",
+///     EnvVarSyntax::Shell,
+///     ConfigTier::User,
+///     env_lookup(&env),
+/// )
+/// .unwrap();
+/// assert_eq!(expanded.as_str(), "https://npm.corp.example/");
+/// ```
+pub fn env_lookup(
+    source: &(impl EnvSource + ?Sized),
+) -> impl Fn(&str) -> Option<Zeroizing<String>> + '_ {
+    |name| {
+        source
+            .var_os(name)
+            .and_then(|value| value.into_string().ok())
+            .map(Zeroizing::new)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +892,48 @@ mod tests {
 
     fn z(s: &str) -> Zeroizing<String> {
         Zeroizing::new(s.to_string())
+    }
+
+    #[test]
+    fn env_names_match_ignoring_ascii_case_only_when_whole() {
+        let env = MapEnv::new()
+            .with_var("Npm_Config_Registry", "a")
+            .with_var("NPM_CONFIG_REGISTRY", "b")
+            .with_var("npm_config_metrics-registry", "c")
+            .with_var("npm_config_@s:Registry", "d")
+            .with_var("npm_config_:registry", "e")
+            .with_var("registry", "f");
+        let exact = OperatorEnvName::matching_ignore_ascii_case(&env, "npm_config_registry");
+        let exact: Vec<_> = exact.iter().map(OperatorEnvName::as_str).collect();
+        assert_eq!(exact, ["NPM_CONFIG_REGISTRY", "Npm_Config_Registry"]);
+        let scoped =
+            OperatorEnvName::discovered_ignore_ascii_case(&env, "npm_config_", ":registry");
+        let scoped: Vec<_> = scoped.iter().map(OperatorEnvName::as_str).collect();
+        assert_eq!(scoped, ["npm_config_:registry", "npm_config_@s:Registry"]);
+    }
+
+    #[test]
+    fn from_env_ignore_ascii_case_classifies_each_variable() {
+        let env = MapEnv::new()
+            .with_var("PREFIX", "/abs")
+            .with_var("Prefix", "rel")
+            .with_var("prefix", "");
+        let found = OperatorPath::from_env_ignore_ascii_case(&env, OperatorEnvVar::Prefix);
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&EnvPath::Ignored));
+        assert!(found.contains(&EnvPath::Path(OperatorPath::for_test("/abs"))));
+    }
+
+    #[test]
+    fn declared_in_rejects_relative_and_tilde_without_home() {
+        let file = OperatorPath::for_test("/h/.npmrc");
+        let home = OperatorPath::for_test("/h");
+        let declared = |value, home| OperatorPath::declared_in(&file, value, home);
+        assert!(declared("", Some(&home)).is_none());
+        assert!(declared("~/", Some(&home)).is_none());
+        assert!(declared("~/x", None).is_none());
+        assert!(declared("~root/x", Some(&home)).is_none());
+        assert!(declared("x/y", Some(&home)).is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use crate::lockfile::DirectPackage;
 use crate::parser::{ImportElement, ImportPath, NuGetParseResult, parse_project_file};
-use crate::types::{NuGetDependency, PackageManagement};
+use crate::types::{NuGetDependency, PackageManagement, VersionSite};
 use deps_core::position::Range;
 use deps_core::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
 use std::collections::{HashSet, VecDeque};
@@ -309,8 +309,29 @@ pub(crate) fn add_undeclared(result: &mut NuGetParseResult, locked: &[DirectPack
     let mut undeclared = locked.iter().filter(|package| {
         !(package.is_lock_lookup_pick && declared.contains(&package.name.to_lowercase()))
     });
+    // A declared package is reported at its declaration, so every entry left for it is a
+    // sibling; a lock-only package reports its newest `Direct` entry, not the lock-wide pick.
+    let mut newest_direct = std::collections::HashMap::<String, &str>::new();
+    for package in locked {
+        newest_direct
+            .entry(package.name.to_lowercase())
+            .and_modify(|kept| {
+                if crate::version::compare_versions(&package.resolved, kept).is_gt() {
+                    *kept = &package.resolved;
+                }
+            })
+            .or_insert(&package.resolved);
+    }
     for package in undeclared.by_ref().take(room) {
-        let dep = NuGetDependency::inherited(&package.name, &package.requirement);
+        let key = package.name.to_lowercase();
+        let mut dep = NuGetDependency::inherited(&package.name, &package.requirement);
+        let reports_finding = !declared.contains(&key)
+            && newest_direct.get(&key).is_some_and(|newest| {
+                crate::version::compare_versions(&package.resolved, newest).is_eq()
+            });
+        if !reports_finding {
+            dep.version_site = VersionSite::LockFileSibling;
+        }
         push_inherited(result, dep, anchor);
     }
     let dropped = undeclared.count();

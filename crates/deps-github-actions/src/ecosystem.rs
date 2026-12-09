@@ -15,7 +15,7 @@ use deps_core::{
     WatchedConfig, WatchedConfigEffect,
     diagnostic::{Diagnostic, DiagnosticKind, GitTagsPlatform, Severity},
     lsp_helpers::{
-        FixAvailability, GitTagsPinning, MAX_DIAGNOSTIC_VALUE_CHARS, MutablePinPolicy,
+        CommentSlot, FixAvailability, GitTagsPinning, MAX_DIAGNOSTIC_VALUE_CHARS, MutablePinPolicy,
         MutableRefPin, PinSubject, git_tags_diagnostics, redact_name_for_diagnostic,
         sanitize_and_truncate_for_diagnostic,
     },
@@ -641,8 +641,7 @@ fn extract_prefix(line: &str, character: u32) -> &str {
 /// through `resolve_static_sha_pin`.
 pub(crate) fn is_sha_pinnable_tag(gha_dep: &GithubActionsDependency) -> bool {
     gha_dep.pin == Some(PinStyle::Tag)
-        && gha_dep.is_plain_scalar
-        && gha_dep.is_last_on_line
+        && gha_dep.comment_slot() == CommentSlot::Appendable
         && !gha_dep.requires_tag_ref()
 }
 
