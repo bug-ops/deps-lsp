@@ -88,7 +88,9 @@ This needs a client that supports watched-file notifications.
 A `Direct` entry in the project's `packages.lock.json` that no followed file declares (inherited
 through an import that cannot be followed, for example) is checked too, with its finding on the
 root `<Project>` element. This applies to `.csproj`, `.fsproj` and `.vbproj`. There is one entry per
-distinct resolved version, checked at exactly that version. A stale lock file can report a package
+distinct resolved version, checked at exactly that version. This includes a package you declare
+yourself: when a multi-target project resolves it to several versions in `packages.lock.json`, every
+resolved version is checked for vulnerabilities, not only the newest. A stale lock file can report a package
 you removed. In the editor, a lock file change refreshes these entries.
 
 These entries, imported packages and packages sharing an `Include` list are report-only: their

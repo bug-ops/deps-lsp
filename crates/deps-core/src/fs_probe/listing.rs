@@ -32,15 +32,15 @@ pub struct ListedEntry {
     pub kind: EntryKind,
 }
 
-/// The entries of one directory and what the listing missed.
+/// The entries of one directory and what the listing missed; read it with [`Self::split`].
 #[derive(Debug, Default)]
 pub struct DirListing {
     /// The entries read, in the filesystem's order.
-    pub entries: Vec<ListedEntry>,
+    pub(super) entries: Vec<ListedEntry>,
     /// Set when the directory, or one of its entries, could not be read; the last such error.
-    pub unreadable: Option<ErrorKind>,
+    pub(super) unreadable: Option<ErrorKind>,
     /// More entries exist past the cap.
-    pub truncated: bool,
+    pub(super) truncated: bool,
 }
 
 /// Lists at most `max_entries` entries of `dir`.
@@ -49,11 +49,10 @@ pub struct DirListing {
 ///
 /// ```
 /// use deps_core::fs_probe::read_dir_bounded;
-/// use std::io::ErrorKind;
 ///
-/// let listing = read_dir_bounded(std::path::Path::new("/no/such/dir"), 10);
-/// assert_eq!(listing.unreadable, Some(ErrorKind::NotFound));
-/// assert!(listing.entries.is_empty() && !listing.truncated);
+/// let dir = std::path::Path::new("/no/such/dir");
+/// let (entries, gaps) = read_dir_bounded(dir, 10).split(dir);
+/// assert!(entries.is_empty() && gaps.is_empty(), "a missing directory is no gap");
 /// ```
 #[must_use]
 pub fn read_dir_bounded(dir: &Path, max_entries: usize) -> DirListing {

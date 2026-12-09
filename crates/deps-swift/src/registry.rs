@@ -20,10 +20,11 @@ use deps_core::github::{
 };
 use deps_core::lsp_helpers::{LowercaseNaming, NormalizeName, TagIndex};
 use deps_core::parser::DependencySource;
+use deps_core::rate_limit::{DEFAULT_COOLDOWN_SECS, ProbeAllowance, RateLimitGate};
 use deps_core::registry::{CapResult, KeyShape, register_capped_with_occupied};
 use deps_core::{
-    DepsError, EcosystemId, HttpCache, NormalizedName, PackageName, PublishTime, RegistryEndpoint,
-    Result, Version,
+    DepsError, EcosystemId, HttpCache, NormalizedName, PackageName, PublishTime, RateLimitEvidence,
+    RegistryEndpoint, Result, Version,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -38,6 +39,19 @@ pub(crate) type RepositoryIndexes = DashMap<NormalizedName, Arc<TagIndex>>;
 
 /// Upper bound on repositories remembered in a [`RepositoryIndexes`].
 const MAX_REPOSITORY_INDEXES: usize = 1024;
+
+/// How one canonical-name lookup ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameConfirmation {
+    /// The tags request was answered and read.
+    Asked,
+    /// The probe budget denied the request.
+    OverBudget,
+    /// The request failed or its answer was unreadable.
+    Failed,
+    /// The name is not an `owner/repo` identity, so no request was sent.
+    Invalid,
+}
 
 /// Client for fetching Swift package information from GitHub, plus the router that sends
 /// `id:` dependencies to their registered SE-0292 registry clients.
@@ -55,6 +69,10 @@ pub struct SwiftRegistry {
     identity_memo: Arc<ScmIdentityMemo>,
     /// Canonical repository names, for case-sensitive OSV queries.
     repositories: Arc<RepositoryIndexes>,
+    /// The budget of optional canonical-name lookups against the GitHub API.
+    probe_allowance: Arc<ProbeAllowance>,
+    /// Tripped by a rate-limited GitHub response; denies the probes of `probe_allowance`.
+    rate_limit: Arc<RateLimitGate>,
 }
 
 impl SwiftRegistry {
@@ -63,14 +81,44 @@ impl SwiftRegistry {
     /// Reads `GITHUB_TOKEN` from environment for authenticated requests
     /// (5000 req/h vs 60 req/h unauthenticated).
     pub fn new(cache: Arc<HttpCache>) -> Self {
+        Self::assemble(GithubTagsClient::new(Arc::clone(&cache)), cache)
+    }
+
+    fn assemble(github: GithubTagsClient, cache: Arc<HttpCache>) -> Self {
+        let rate_limit = Arc::new(RateLimitGate::new(DEFAULT_COOLDOWN_SECS));
+        let probe_allowance = Arc::new(ProbeAllowance::new(
+            github.probe_credential(),
+            Arc::clone(github.quota_meter()),
+            Arc::clone(&rate_limit),
+        ));
         Self {
-            github: GithubTagsClient::new(Arc::clone(&cache)),
+            github,
             release_dates: Arc::new(ReleaseDatesCache::new()),
             cache,
             alternates: Arc::new(DashMap::new()),
             identity_memo: Arc::default(),
             repositories: Arc::default(),
+            probe_allowance,
+            rate_limit,
         }
+    }
+
+    /// Classifies a failed GitHub tags request and trips the probe gate when it is a rate
+    /// limit, so optional lookups stop while the limit lasts.
+    fn map_tags_error(&self, name: &str, error: DepsError) -> DepsError {
+        let classified = classify_tags_fetch_error(error, name, REGISTRY, self.github.has_token());
+        match classified {
+            DepsError::RateLimited {
+                verified: RateLimitEvidence::Confirmed,
+                ..
+            } => self.rate_limit.trip_verified(),
+            DepsError::RateLimited {
+                verified: RateLimitEvidence::Inferred,
+                ..
+            } => self.rate_limit.trip(),
+            _ => {}
+        }
+        classified
     }
 
     /// Creates a registry whose GitHub requests go to `github_api_base` (a mock server URL)
@@ -80,14 +128,10 @@ impl SwiftRegistry {
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
     pub fn for_test(cache: Arc<HttpCache>, github_api_base: &str) -> Self {
-        Self {
-            github: GithubTagsClient::for_test(Arc::clone(&cache), github_api_base, false),
-            release_dates: Arc::new(ReleaseDatesCache::new()),
+        Self::assemble(
+            GithubTagsClient::for_test(Arc::clone(&cache), github_api_base, false),
             cache,
-            alternates: Arc::new(DashMap::new()),
-            identity_memo: Arc::default(),
-            repositories: Arc::default(),
-        }
+        )
     }
 
     /// The repository data shared with [`crate::SwiftFormatter`].
@@ -111,6 +155,38 @@ impl SwiftRegistry {
             TagIndex::default().with_canonical_repo_name(Some(canonical)),
             MAX_REPOSITORY_INDEXES,
         );
+    }
+
+    /// Confirms the canonical casing of `name` (`owner/repo`) with one tags request, recording
+    /// it for [`crate::SwiftFormatter`]. For repositories no version fetch visits, such as the
+    /// source of a registry-swizzled dependency.
+    ///
+    /// Each lookup draws a permit from the probe budget, so a repository that keeps failing is
+    /// retried only as often as the budget refills.
+    pub(crate) async fn confirm_canonical_name(&self, name: &str) -> NameConfirmation {
+        if validate_owner_repo(name).is_err() {
+            return NameConfirmation::Invalid;
+        }
+        let Some(_permit) = self.probe_allowance.try_acquire() else {
+            return NameConfirmation::OverBudget;
+        };
+        let confirmed = async {
+            let page = self
+                .github
+                .fetch_tags_page(name, 1)
+                .await
+                .map_err(|e| self.map_tags_error(name, e))?;
+            self.record_canonical_name(name, &deps_core::github::parse_tags_page(&page)?);
+            Ok::<(), DepsError>(())
+        }
+        .await;
+        match confirmed {
+            Ok(()) => NameConfirmation::Asked,
+            Err(error) => {
+                tracing::debug!(%error, "canonical repository name not confirmed");
+                NameConfirmation::Failed
+            }
+        }
     }
 
     /// The memo of repository-URL identities shared by every document of this registry.
@@ -240,7 +316,7 @@ impl SwiftRegistry {
             self.github
                 .fetch_tags_page(name, page)
                 .await
-                .map_err(|e| classify_tags_fetch_error(e, name, REGISTRY, self.github.has_token()))
+                .map_err(|e| self.map_tags_error(name, e))
         })
         .await?;
         self.record_canonical_name(name, &tags.items);
@@ -997,14 +1073,10 @@ mod tests {
     /// `Registry::get_versions_with` end-to-end without a live network call.
     fn mock_registry(base: &str, has_token: bool) -> SwiftRegistry {
         let cache = Arc::new(HttpCache::new());
-        SwiftRegistry {
-            github: GithubTagsClient::for_test(Arc::clone(&cache), base, has_token),
-            release_dates: Arc::new(deps_core::github::ReleaseDatesCache::new()),
+        SwiftRegistry::assemble(
+            GithubTagsClient::for_test(Arc::clone(&cache), base, has_token),
             cache,
-            alternates: Arc::new(DashMap::new()),
-            identity_memo: Arc::default(),
-            repositories: Arc::default(),
-        }
+        )
     }
 
     // --- SE-0292 routing (spec 077) ---
@@ -1306,6 +1378,54 @@ mod tests {
             },
             "expected verified RateLimited, got {err:?}"
         );
+    }
+
+    /// #2538: a rate-limited tags response trips the gate the probe budget consults, so no
+    /// canonical-name lookup is sent while the limit lasts.
+    #[tokio::test]
+    async fn test_rate_limited_fetch_stops_canonical_name_lookups() {
+        let mut server = mockito::Server::new_async().await;
+        let _limited = server
+            .mock("GET", "/repos/owner/repo/tags")
+            .match_query(mockito::Matcher::Any)
+            .with_status(403)
+            .with_header("x-ratelimit-remaining", "0")
+            .with_body("{}")
+            .create_async()
+            .await;
+        let lookup = server
+            .mock("GET", "/repos/other/repo/tags")
+            .match_query(mockito::Matcher::Any)
+            .with_body("[]")
+            .expect(0)
+            .create_async()
+            .await;
+        let registry = mock_registry(&server.url(), false);
+
+        registry.get_versions("owner/repo").await.unwrap_err();
+
+        assert_eq!(
+            registry.confirm_canonical_name("other/repo").await,
+            NameConfirmation::OverBudget
+        );
+        lookup.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_invalid_name_sends_no_canonical_name_lookup() {
+        let mut server = mockito::Server::new_async().await;
+        let any = server
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let registry = mock_registry(&server.url(), false);
+
+        assert_eq!(
+            registry.confirm_canonical_name("not-an-owner-repo").await,
+            NameConfirmation::Invalid
+        );
+        any.assert_async().await;
     }
 
     /// An unconfirmed no-token 403 still classifies as `RateLimited` for its actionable hint,

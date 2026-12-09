@@ -295,11 +295,21 @@ includeGroupByRegex("androidx.*") } }`) are never reclassified this way, since t
 themselves registry-shaped (the exception is `exclusiveContent` with `mavenLocal()`, below). A `content {}` restriction declared inside a `buildscript {}`
 block (plugin resolution) never affects the project's own `dependencies {}` classification.
 Versioned plugins are governed by the filters of `pluginManagement { repositories {} }` in the
-root settings file instead; scripts that the settings file applies are not read for this.
+root settings file instead, including those in scripts the settings file applies
+(`apply from: "$rootDir/..."` or `"$settingsDir/..."` among them).
 If that block lists repositories but none of `mavenCentral()`, `google()`, `gradlePluginPortal()`
 or `jcenter()` (outside `exclusiveContent`), no plugin is looked up publicly. A public repository
 written as a `maven { url ... }` counts as private here. Without the block, plugins are looked up
 as usual.
+
+A content filter counts only in the `repositories {}` body it appears in, not in a sibling body of
+the same file.
+
+Libraries are not looked up on Maven Central when every repository a build declares is private
+(`maven { url ... }` without a content filter, `ivy`, `flatDir`, or `mavenLocal()` alone). They are
+reported as unchecked, like other claimed dependencies below. A repository declared by the
+URL of a known public host (`repo1.maven.org`, `repo.maven.apache.org`, `maven.google.com`,
+`dl.google.com`, `plugins.gradle.org`) counts as public.
 
 `includeGroupAndSubgroups("com.acme")` matches the group `com.acme` and every group below it, such
 as `com.acme.tools`. When several restrictions match one dependency, the literal filters
@@ -357,9 +367,10 @@ repositories {
   dependency, unless it is the root build's `gradle/libs.versions.toml` or that build declares it.
 - A symlinked or unreadable directory in the area searched for those settings files counts as not
   searched. Without a `.git` directory, a symlinked direct sibling of the catalog's project is
-  read through the link, and the lookup is incomplete if its settings cannot be read. A sibling
-  directory that is merely unreadable is ignored, so an unrelated neighbour does not block every
-  lookup. This is a known gap, tracked in #2543.
+  read through the link, and the lookup is incomplete if its settings cannot be read. An unreadable
+  directory owned by another user is ignored, but one owned by you makes the lookup incomplete. So
+  does a directory not seen at any depth below the searched ancestors. Incomplete means public
+  lookups are withheld.
 - Past a per-file limit (64 filter regexes or 512 filters, 1 KiB per regex, 1 MiB compiled, 2 KiB
   per repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
 

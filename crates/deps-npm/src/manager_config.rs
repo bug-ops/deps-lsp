@@ -8,7 +8,12 @@ use std::collections::HashMap;
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The file names read besides `.npmrc`, in precedence order.
-pub(crate) const FILE_NAMES: [&str; 3] = [".yarnrc.yml", "pnpm-workspace.yaml", "bunfig.toml"];
+pub(crate) const FILE_NAMES: [&str; 4] = [
+    ".yarnrc.yml",
+    ".yarnrc",
+    "pnpm-workspace.yaml",
+    "bunfig.toml",
+];
 
 /// The raw, unvalidated registry URLs of one config file.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,6 +38,7 @@ impl Routes {
 pub(crate) fn parse(file_name: &str, content: &str) -> Routes {
     match file_name {
         ".yarnrc.yml" => parse_yaml(content, ".yarnrc.yml", yarn_routes),
+        ".yarnrc" => yarn_classic_routes(content),
         "pnpm-workspace.yaml" => parse_yaml(content, "pnpm-workspace.yaml", pnpm_routes),
         "bunfig.toml" | ".bunfig.toml" => bun_routes(content),
         _ => Routes::default(),
@@ -64,6 +70,38 @@ fn yarn_routes(root: &Yaml, routes: &mut Routes) {
             routes.set_scope(scope, url);
         }
     }
+}
+
+/// Yarn classic's `.yarnrc`: one `key value` pair per line, either side optionally quoted, with
+/// `registry` and `"@scope:registry"` as the routing keys.
+fn yarn_classic_routes(content: &str) -> Routes {
+    let mut routes = Routes::default();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let (key, value) = (unquote_token(key), unquote_token(value.trim()));
+        if key == "registry" {
+            routes.set_default(value);
+        } else if let Some(scope) = key
+            .strip_suffix(":registry")
+            .filter(|scope| scope.starts_with('@'))
+        {
+            routes.set_scope(scope, value);
+        }
+    }
+    routes
+}
+
+fn unquote_token(token: &str) -> &str {
+    token
+        .strip_circumfix('"', '"')
+        .or_else(|| token.strip_circumfix('\'', '\''))
+        .unwrap_or(token)
 }
 
 /// `registries` is either scope (or `default`) to URL, or URL to an entry listing `scopes`.
@@ -136,6 +174,19 @@ mod tests {
         );
         assert_eq!(routes.registry.as_deref(), Some("https://all.invalid"));
         assert_eq!(scope(&routes, "@types"), Some("https://npm.corp.invalid"));
+    }
+
+    #[test]
+    fn reads_yarn_classic_registry_lines() {
+        let routes = parse(
+            ".yarnrc",
+            "# comment\nregistry \"https://npm.corp.invalid/\"\n\"@corp:registry\" \"https://scoped.invalid/\"\n--install.frozen true\n",
+        );
+        assert_eq!(
+            routes.registry.as_deref(),
+            Some("https://npm.corp.invalid/")
+        );
+        assert_eq!(scope(&routes, "@corp"), Some("https://scoped.invalid/"));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::config::{SwiftParseContext, TrustedLookupRegistry};
 use crate::formatter::SwiftFormatter;
 use crate::lockfile::SwiftLockParser;
 use crate::parser::SwiftParseResult;
-use crate::registry::SwiftRegistry;
+use crate::registry::{NameConfirmation, SwiftRegistry};
 use crate::scm::{
     IdentityLookup, MemoKey, ScmLookupUrl, ScmSwizzleMode, SwiftForm, SwiftOrigin,
     SwiftRequirementForm, decide_from_memo, identity_pins, parsed_form,
@@ -214,6 +214,48 @@ impl SwiftEcosystem {
             report.effect = ProbeEffect::Reparse;
         }
         report
+    }
+
+    /// Confirms the canonical casing of each swizzled GitHub dependency's source repository,
+    /// which no version fetch visits, so OSV can be queried for it. One lookup per repository.
+    pub(crate) async fn confirm_swizzled_repositories(
+        &self,
+        parsed: &SwiftParseResult,
+    ) -> ProbeReport {
+        let mut repositories: Vec<String> = parsed
+            .dependencies
+            .iter()
+            .filter_map(|dependency| self.formatter.unconfirmed_swizzled_repository(dependency))
+            .collect();
+        repositories.sort_unstable();
+        repositories.dedup();
+        let concurrency = self.context.scm_handle().fetch_concurrency().get();
+        let outcomes: Vec<NameConfirmation> = futures::stream::iter(repositories)
+            .map(|repository: String| async move {
+                self.registry.confirm_canonical_name(&repository).await
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+        let count = |wanted| {
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == wanted)
+                .count()
+        };
+        let asked = count(NameConfirmation::Asked);
+        let failed = count(NameConfirmation::Failed);
+        ProbeReport {
+            issued: asked + failed,
+            skipped_over_budget: count(NameConfirmation::OverBudget),
+            inconclusive: failed,
+            effect: if asked > 0 {
+                ProbeEffect::Republish
+            } else {
+                ProbeEffect::Unchanged
+            },
+            ..ProbeReport::default()
+        }
     }
 
     /// The form [`decide_from_memo`] gives `dependency`, except that an identity whose registry
@@ -545,7 +587,7 @@ impl TypedEcosystem for SwiftEcosystem {
     ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
         match phase {
             ProbePhase::PreFetch => Box::pin(self.warm_identities(parsed.typed())),
-            ProbePhase::PostFetch => Box::pin(std::future::ready(ProbeReport::default())),
+            ProbePhase::PostFetch => Box::pin(self.confirm_swizzled_repositories(parsed.typed())),
         }
     }
 

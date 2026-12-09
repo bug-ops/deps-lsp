@@ -49,7 +49,8 @@ A newer ref can lack what you include. Before a tag or SHA pin is moved, `deps-l
 `templates/<name>/template.yml`), exist at the target ref:
 
 - `deps-cli update` checks the exact version it is about to write.
-- The editor checks the latest release. Older targets are not checked ahead of time.
+- The editor checks the latest release. When the latest release no longer has the file, it also
+  checks older targets, so a pin that still works is not reported as broken.
 
 An update is withheld only when GitLab answers `404`. A rate limit, a timeout or an offline run
 does not block it.

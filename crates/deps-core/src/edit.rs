@@ -802,7 +802,9 @@ impl ReportOnlyReason {
             RewriteRestriction::HashPinned => Some(Self::HashPinned),
             RewriteRestriction::InlineAlias => Some(Self::InlineAlias),
             RewriteRestriction::VersionElsewhere => Some(Self::VersionElsewhere),
-            RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin => None,
+            RewriteRestriction::VersionSelector
+            | RewriteRestriction::ReplacementPin
+            | RewriteRestriction::WorkspaceReplacement => None,
         }
     }
 }
@@ -1792,6 +1794,10 @@ pub enum VulnFixSkip {
     /// The declared version is a [`RewriteRestriction::ReplacementPin`], which a bulk writer
     /// never moves.
     ReplacementPin,
+    /// The declared version is a [`RewriteRestriction::WorkspaceReplacement`]: a `go.work`
+    /// `replace` pins it, so neither a rewrite of the declaration nor a lock file update
+    /// changes the version in use (#2528).
+    WorkspaceReplacement,
     /// The declaration is a [`RewriteRestriction::PeerRange`]: a bulk writer reports it instead
     /// of narrowing the host versions the library supports. [`plan_verified_fix`] and
     /// [`plan_vulnerability_fix`] never return this: a per-position code action may still
@@ -2325,6 +2331,9 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
 ) -> Result<PlannedUpdate, VulnFixSkip> {
     match dep.rewrite_restriction() {
         Some(RewriteRestriction::VersionSelector) => return Err(VulnFixSkip::VersionSelector),
+        Some(RewriteRestriction::WorkspaceReplacement) => {
+            return Err(VulnFixSkip::WorkspaceReplacement);
+        }
         Some(RewriteRestriction::HashPinned) => return Err(VulnFixSkip::HashPinned),
         Some(RewriteRestriction::InlineAlias) => return Err(VulnFixSkip::InlineAlias),
         Some(

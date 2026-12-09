@@ -6,7 +6,9 @@
 //! the project tier (walked from the opened `package.json`'s directory up to the filesystem
 //! root, mirroring `deps-cargo`'s `.cargo/config.toml` ancestor walk) and the user tier
 //! (`~/.npmrc`). The project tier also reads the routes of `.yarnrc.yml`, `pnpm-workspace.yaml`
-//! and `bunfig.toml` (see `manager_config`). The global tier (`$PREFIX/etc/npmrc`) is out of scope (spec FR-002/FR-014).
+//! and `bunfig.toml` (see `manager_config`). The files named by `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and
+//! `$NPM_CONFIG_PREFIX/etc/npmrc` are read as user tier; the default global prefix is not
+//! guessed (#2536).
 //!
 //! # Security model (read before touching this module)
 //!
@@ -58,7 +60,8 @@ use std::sync::Arc;
 use crate::types::NpmRegistryEntry;
 use deps_core::config_dedupe::OperatorFiles;
 use deps_core::config_trust::{
-    self, ConfigTier, EnvVarSyntax, OperatorEnvName, OperatorEnvValue, OperatorPath,
+    self, ConfigTier, EnvPath, EnvVarSyntax, OperatorEnvName, OperatorEnvValue, OperatorEnvVar,
+    OperatorPath,
 };
 use deps_core::net_policy::{
     BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, IndexUrlError, OperatorRegistries,
@@ -467,7 +470,7 @@ struct TieredRawValue {
 }
 
 /// The user-tier files, in precedence order. Bun's global file is `.bunfig.toml`.
-const USER_CONFIG_FILES: [&str; 3] = [".npmrc", ".yarnrc.yml", ".bunfig.toml"];
+const USER_CONFIG_FILES: [&str; 4] = [".npmrc", ".yarnrc.yml", ".yarnrc", ".bunfig.toml"];
 
 /// Files in the home directory that no manager treats as user configuration.
 const HOME_PROJECT_FILES: [&str; 2] = ["bunfig.toml", "pnpm-workspace.yaml"];
@@ -742,7 +745,7 @@ pub fn resolve(
         config_cache,
         policy,
         OperatorPath::home(),
-        env_routes(&ProcessEnv),
+        EnvDeclarations::from_env(&ProcessEnv),
     )
 }
 
@@ -757,20 +760,43 @@ pub fn resolve_with_home(
     policy: &RegistryAccessPolicy,
     home: Option<OperatorPath>,
 ) -> NpmConfig {
-    resolve_in(manifest_dir, config_cache, policy, home, Vec::new())
+    resolve_in(
+        manifest_dir,
+        config_cache,
+        policy,
+        home,
+        EnvDeclarations::default(),
+    )
 }
 
-/// [`resolve_with_home`] with the routes of an environment.
+/// What the process environment declares: registry routes set directly, and the operator-owned
+/// config files it names (#2536).
+#[derive(Default)]
+struct EnvDeclarations {
+    routes: Vec<TieredFile>,
+    files: Vec<OperatorPath>,
+}
+
+impl EnvDeclarations {
+    fn from_env(env: &impl EnvSource) -> Self {
+        Self {
+            routes: env_routes(env),
+            files: env_config_files(env),
+        }
+    }
+}
+
+/// [`resolve_with_home`] with the declarations of an environment.
 fn resolve_in(
     manifest_dir: &Path,
     config_cache: &NpmConfigCache,
     policy: &RegistryAccessPolicy,
     home: Option<OperatorPath>,
-    env: Vec<TieredFile>,
+    env: EnvDeclarations,
 ) -> NpmConfig {
     // The home directory's files rank with the user tier, read below, even when the walk
     // reaches them (`deps_core::config_dedupe`).
-    let home_paths: Vec<OperatorPath> = home
+    let mut home_paths: Vec<OperatorPath> = home
         .iter()
         .flat_map(|home| {
             USER_CONFIG_FILES
@@ -779,9 +805,10 @@ fn resolve_in(
                 .map(|name| home.join(name))
         })
         .collect();
+    home_paths.extend(env.files.iter().cloned());
     let operator_files = OperatorFiles::new(&home_paths);
 
-    let mut declared = env;
+    let mut declared = env.routes;
     let mut operator = OperatorRegistries::default();
 
     // FR-002: deliberate superset of npm's own behavior (project-root `.npmrc` only) —
@@ -815,6 +842,15 @@ fn resolve_in(
             if let Some(parsed) = config_cache.get_or_parse(home.join(name).as_path()) {
                 declared.push((parsed, ConfigTier::Project));
             }
+        }
+    }
+
+    // The files `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `$PREFIX/etc/npmrc` name
+    // are operator-owned like `~/.npmrc` (#2536).
+    for path in &env.files {
+        if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
+            operator.extend(user_tier_registries(path, &parsed));
+            declared.push((parsed, ConfigTier::User));
         }
     }
 
@@ -877,6 +913,34 @@ fn scoped_env_names(env: &impl EnvSource) -> Vec<(String, OperatorEnvName)> {
 
 fn env_value(env: &impl EnvSource, name: &OperatorEnvName) -> Option<OperatorEnvValue> {
     OperatorEnvValue::read(env, name).filter(|value| !value.as_str().is_empty())
+}
+
+/// The npmrc files the environment names: a replacement user file, a replacement global file,
+/// and the global file under a prefix. A relative path is ignored (see [`OperatorPath`]).
+fn env_config_files(env: &impl EnvSource) -> Vec<OperatorPath> {
+    let named = [
+        OperatorEnvVar::NpmConfigUserconfig,
+        OperatorEnvVar::NpmConfigUserconfigLower,
+        OperatorEnvVar::NpmConfigGlobalconfig,
+        OperatorEnvVar::NpmConfigGlobalconfigLower,
+    ]
+    .into_iter()
+    .filter_map(|var| env_path(env, var));
+    let under_prefix = [
+        OperatorEnvVar::NpmConfigPrefix,
+        OperatorEnvVar::NpmConfigPrefixLower,
+    ]
+    .into_iter()
+    .filter_map(|var| env_path(env, var))
+    .map(|prefix| prefix.join("etc").join("npmrc"));
+    named.chain(under_prefix).collect()
+}
+
+fn env_path(env: &impl EnvSource, var: OperatorEnvVar) -> Option<OperatorPath> {
+    match OperatorPath::from_env(env, var) {
+        EnvPath::Path(path) => Some(path),
+        EnvPath::Unset | EnvPath::Ignored => None,
+    }
 }
 
 /// The routes the process environment declares, one pseudo-file per variable, so that
@@ -2418,6 +2482,29 @@ mod tests {
         }
     }
 
+    /// #2536: Yarn classic's `~/.yarnrc` routes a private name away from npmjs.
+    #[test]
+    fn test_home_yarn_classic_rc_routes_registry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".yarnrc"),
+            "registry \"https://10.0.0.4/\"\n",
+        )
+        .unwrap();
+
+        let config = resolve_with_home(
+            home.path(),
+            &NpmConfigCache::new(),
+            &public_only_policy(),
+            Some(OperatorPath::for_test(home.path())),
+        );
+
+        assert_matches!(
+            config.resolve_source_for(&pkg("corp-secret-lib-zq9")),
+            DependencySource::AlternateRegistry { index, .. } if index == "https://10.0.0.4"
+        );
+    }
+
     /// `~/bunfig.toml` and `~/pnpm-workspace.yaml` are not user files: they keep routing, but
     /// with project-tier trust and below `~/.npmrc`.
     #[test]
@@ -2513,7 +2600,7 @@ mod tests {
                     &NpmConfigCache::new(),
                     &policy,
                     None,
-                    env_routes(&env),
+                    EnvDeclarations::from_env(&env),
                 )
             };
             let (open, closed) = (resolve(all_policy()), resolve(off_policy()));
@@ -2534,6 +2621,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #2536: files named by `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and the prefix
+    /// route private names, with user-tier trust.
+    #[test]
+    fn test_environment_named_npmrc_files_route_registry() {
+        use deps_core::net_policy::MapEnv;
+
+        let files = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user = files.path().join("custom-user-rc");
+        let global = files.path().join("custom-global-rc");
+        let prefix = files.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("etc")).unwrap();
+        std::fs::write(&user, "registry=https://10.0.0.5/\n").unwrap();
+        std::fs::write(&global, "@glob:registry=https://10.0.0.6/\n").unwrap();
+        std::fs::write(
+            prefix.join("etc/npmrc"),
+            "@pre:registry=https://10.0.0.7/\n",
+        )
+        .unwrap();
+
+        let path = |p: &Path| p.to_str().unwrap().to_owned();
+        let env = MapEnv::new()
+            .with_var("NPM_CONFIG_USERCONFIG", &path(&user))
+            .with_var("npm_config_globalconfig", &path(&global))
+            .with_var("NPM_CONFIG_PREFIX", &path(&prefix));
+        let config = resolve_in(
+            project.path(),
+            &NpmConfigCache::new(),
+            &public_only_policy(),
+            None,
+            EnvDeclarations::from_env(&env),
+        );
+
+        for (name, expected) in [
+            ("corp-secret-lib-zq9", "https://10.0.0.5"),
+            ("@glob/lib", "https://10.0.0.6"),
+            ("@pre/lib", "https://10.0.0.7"),
+        ] {
+            assert_matches!(
+                config.resolve_source_for(&pkg(name)),
+                DependencySource::AlternateRegistry { index, .. } if index == expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// #2536: a relative path in the variable names no operator-owned file.
+    #[test]
+    fn test_environment_relative_npmrc_path_is_ignored() {
+        use deps_core::net_policy::MapEnv;
+
+        let env = MapEnv::new().with_var("NPM_CONFIG_USERCONFIG", "relative/rc");
+        assert!(env_config_files(&env).is_empty());
     }
 
     /// #2509: no spelling of the public registry outranks a private mirror.

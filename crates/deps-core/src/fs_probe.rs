@@ -192,6 +192,21 @@ pub fn config_ancestors(start_dir: &Path) -> impl Iterator<Item = &Path> {
 mod listing;
 pub use listing::{DirListing, EntryKind, ListedEntry, read_dir_bounded};
 
+#[cfg(all(unix, any(test, feature = "test-util")))]
+mod denied;
+#[cfg(all(unix, any(test, feature = "test-util")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub use denied::{DeniedDirectory, deny_read};
+
+mod ownership;
+pub use ownership::{Ownership, owner_of};
+
+mod walk;
+pub use walk::{
+    BoundedWalk, SymlinkPolicy, WalkGap, WalkGaps, WalkLimits, WalkedDirectory, is_hidden_name,
+    is_pruned_directory_name,
+};
+
 #[cfg(any(test, feature = "test-util"))]
 mod counting;
 #[cfg(any(test, feature = "test-util"))]

@@ -7,7 +7,6 @@
 //! ...) out of the scan either way — see [`walk`]'s doc.
 
 use deps_core::ecosystem::ClaimBound;
-use deps_core::fs_probe::PRUNED_WALK_DIRECTORIES as PRUNED_DIRECTORIES;
 use deps_core::{Ecosystem, EcosystemRegistry};
 use ignore::WalkBuilder;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -27,7 +26,7 @@ use std::sync::{Arc, Mutex};
 pub const MAX_WALKED_FILES: usize = 50_000;
 
 /// Returns `false` for a directory entry [`ignore::WalkBuilder::filter_entry`] should prune —
-/// its basename is in [`PRUNED_DIRECTORIES`]. Never prunes depth 0 (the walk root itself), so
+/// its basename is in [`PRUNED_WALK_DIRECTORIES`](deps_core::fs_probe::PRUNED_WALK_DIRECTORIES). Never prunes depth 0 (the walk root itself), so
 /// an explicitly-walked root that happens to be named e.g. `vendor` still works, matching the
 /// existing convention that an explicitly-given path is trusted.
 fn is_not_pruned_directory(entry: &ignore::DirEntry) -> bool {
@@ -35,10 +34,7 @@ fn is_not_pruned_directory(entry: &ignore::DirEntry) -> bool {
         || !entry
             .file_type()
             .is_some_and(|file_type| file_type.is_dir())
-        || !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| PRUNED_DIRECTORIES.contains(&name))
+        || !deps_core::fs_probe::is_pruned_directory_name(entry.file_name())
 }
 
 /// Returns `false` for a directory entry [`ignore::WalkBuilder::filter_entry`] should prune
@@ -739,11 +735,9 @@ impl DeclaredSelection {
                 let mut components = relative.components().peekable();
                 while let Some(component) = components.next() {
                     let name = component.as_os_str();
-                    hidden |= name.as_encoded_bytes().starts_with(b".");
+                    hidden |= deps_core::fs_probe::is_hidden_name(name);
                     pruned |= components.peek().is_some()
-                        && name
-                            .to_str()
-                            .is_some_and(|name| PRUNED_DIRECTORIES.contains(&name));
+                        && deps_core::fs_probe::is_pruned_directory_name(name);
                 }
                 if !hidden || pruned {
                     continue;
@@ -1057,14 +1051,14 @@ fn walk_directory(
 }
 
 /// Checks a directory [`is_not_pruned_directory`] excluded (its basename matched
-/// [`PRUNED_DIRECTORIES`]) for a manifest sitting directly at its own root, and records any
+/// [`PRUNED_WALK_DIRECTORIES`](deps_core::fs_probe::PRUNED_WALK_DIRECTORIES)) for a manifest sitting directly at its own root, and records any
 /// found onto [`WalkOutcome::ignored_manifests`] or [`WalkOutcome::broken_manifest_symlinks`]
 /// (reviewer follow-up on issue #1109's pruning fix, extended for #1124: an unusual monorepo
 /// layout can have a *real* subproject's manifest — or a manifest-shaped, possibly broken,
 /// symlink — directly inside a directory named `vendor`/`build`/`dist`/...).
 ///
 /// Deliberately one level deep only — a full recursive re-walk of the pruned directory would
-/// reintroduce the exact cost [`PRUNED_DIRECTORIES`] exists to avoid for a large vendored tree
+/// reintroduce the exact cost [`PRUNED_WALK_DIRECTORIES`](deps_core::fs_probe::PRUNED_WALK_DIRECTORIES) exists to avoid for a large vendored tree
 /// (a `node_modules` with hundreds of packages has no manifest directly at its own root, only
 /// nested under each package directory, so this check costs one cheap `read_dir` per pruned
 /// directory and stays silent for it). A manifest nested two or more levels inside a pruned
@@ -1075,14 +1069,15 @@ fn warn_on_pruned_directory_manifest(
     display_root: &Path,
     ctx: &mut WalkCtx<'_>,
 ) {
-    let listing = deps_core::fs_probe::read_dir_bounded(pruned_dir, ctx.limit);
-    if listing.unreadable.is_some() || listing.truncated {
+    let (entries, gaps) =
+        deps_core::fs_probe::read_dir_bounded(pruned_dir, ctx.limit).split(pruned_dir);
+    if !gaps.is_empty() {
         tracing::warn!(
             directory = %display_relative_path(pruned_dir, display_root).display(),
             "pruned directory not fully listed; a manifest in it may go unreported"
         );
     }
-    for entry in listing.entries {
+    for entry in entries {
         let path = entry.path;
         let display = display_relative_path(&path, display_root);
         classify_symlink(&path, ctx.registry, ctx.bound.as_ref()).record(
@@ -1093,7 +1088,7 @@ fn warn_on_pruned_directory_manifest(
     }
 }
 
-/// Diffs an unfiltered (but still [`PRUNED_DIRECTORIES`]-pruned) walk of `walk_root` against
+/// Diffs an unfiltered (but still [`PRUNED_WALK_DIRECTORIES`](deps_core::fs_probe::PRUNED_WALK_DIRECTORIES)-pruned) walk of `walk_root` against
 /// `visited` (the file set an ignore-aware walk already found) and records any
 /// *manifest-shaped* file present only in the unfiltered walk onto
 /// [`WalkOutcome::ignored_manifests`] (issue #1109) — reusing [`EcosystemRegistry::for_uri`]
@@ -1538,7 +1533,7 @@ mod tests {
 
     /// Critic S1 (post-#1109 default-flip regression): disabling `.gitignore`/`.ignore` by
     /// default must not turn a vendored `node_modules/` tree back into hundreds of scanned
-    /// manifests — the compiled-in [`PRUNED_DIRECTORIES`] denylist must prune it regardless.
+    /// manifests — the compiled-in [`PRUNED_WALK_DIRECTORIES`](deps_core::fs_probe::PRUNED_WALK_DIRECTORIES) denylist must prune it regardless.
     #[test]
     fn test_walk_default_prunes_node_modules() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -1713,7 +1708,7 @@ mod tests {
 
     /// Critic S2: with `respect_gitignore: true`, a `node_modules/` excluded by an ordinary,
     /// non-security-relevant `.gitignore` entry must not be reported via
-    /// [`WalkOutcome::ignored_manifests`] — [`PRUNED_DIRECTORIES`] removes it from both the
+    /// [`WalkOutcome::ignored_manifests`] — [`PRUNED_WALK_DIRECTORIES`](deps_core::fs_probe::PRUNED_WALK_DIRECTORIES) removes it from both the
     /// filtered and unfiltered walk, so there is nothing to diff.
     #[test]
     fn test_walk_respect_gitignore_does_not_warn_on_pruned_directory() {

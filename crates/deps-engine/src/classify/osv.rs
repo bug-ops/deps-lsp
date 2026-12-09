@@ -787,6 +787,7 @@ fn resolve_fix_target(
             | VulnFixSkip::MultipleConstraints
             | VulnFixSkip::VersionSelector
             | VulnFixSkip::ReplacementPin
+            | VulnFixSkip::WorkspaceReplacement
             | VulnFixSkip::PeerRange
             | VulnFixSkip::HashPinned
             | VulnFixSkip::InlineAlias

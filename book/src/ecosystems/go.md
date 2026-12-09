@@ -124,6 +124,12 @@ Bulk updates never do:
 
 A vulnerable target without a verified fix is reported as `unfixable`, like any other dependency.
 
+A vulnerable module pinned by a `go.work` replacement gets its own skip reason: change the `replace`
+directive in `go.work`, because neither a lock-file update nor an edit of `go.mod` moves it. In
+`deps-cli update --security-only --format json` its `outcome` is `skipped` (it was
+`requires-lockfile-update`); the exit code is unchanged. `deps-cli check` names `go.work` and the
+replaced version in each advisory message.
+
 ## Versions That Are Never Rewritten
 
 Some versions in `go.mod` are not in use. The versions in `exclude` and on the left side of

@@ -3438,6 +3438,7 @@ fn push_vulnerability_diagnostics(
     let visible = suppressed.visible_advisories(dv);
     let (dv, exempted_ids) = ExemptionCheck::apply(exemptions, &visible);
     let display_advisories = dv.advisories_for_display();
+    let workspace_note = workspace_replacement_note(dep);
     for advisory in display_advisories.items() {
         let code_description = advisory
             .url()
@@ -3445,7 +3446,8 @@ fn push_vulnerability_diagnostics(
             .ok()
             .map(CodeDescription::new);
 
-        let message = advisory_text(advisory);
+        let mut message = advisory_text(advisory);
+        message.push_str(&workspace_note);
         let message = match dv.sibling_match(advisory.id()) {
             Some(tags) => format!("{message} ({})", SiblingMatchNote::new(formatter, tags)),
             None => message,
@@ -3484,6 +3486,24 @@ fn push_vulnerability_diagnostics(
             .with_severity(Severity::Information),
         );
     }
+}
+
+/// The note naming where a `go.work` replacement is pinned (#2528), empty for any other
+/// declaration: the finding sits on the module's own manifest, which cannot change the version
+/// the build uses.
+fn workspace_replacement_note(dep: &dyn Dependency) -> String {
+    if dep.rewrite_restriction() != Some(crate::RewriteRestriction::WorkspaceReplacement) {
+        return String::new();
+    }
+    let version = dep.version_requirement().map_or_else(String::new, |req| {
+        format!(
+            " {}",
+            sanitize_and_truncate_for_diagnostic(req.as_str(), MAX_VERSION_DIAGNOSTIC_CHARS)
+        )
+    });
+    format!(
+        " (version in use{version} is pinned by a `replace` directive in go.work: change that directive)"
+    )
 }
 
 /// Ids listed in an exemption notice before the rest collapse into "+N more".

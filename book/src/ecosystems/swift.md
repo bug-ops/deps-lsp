@@ -346,6 +346,13 @@ for it at all — `validate_package_name` accepts non-GitHub URLs (mirroring
 a misleading "name must be a GitHub `owner/repo` identifier" error that implied
 the manifest itself was wrong.
 
+## Registry-Resolved GitHub Dependencies
+
+A dependency that SwiftPM resolves through a registry but whose source is a GitHub repository needs
+its canonical `owner/repo` spelling before it can be checked for vulnerabilities. `deps-lsp` confirms
+it with one tags lookup per repository. The lookup counts against the probe budget; when it fails or
+the budget is spent, the dependency stays unchecked.
+
 ## Release-Freshness Coverage (shared with GitHub Actions)
 
 Unlike the ecosystems whose registry already carries a publish timestamp, Swift and [GitHub

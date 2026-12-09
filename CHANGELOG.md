@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- `RewriteRestriction`, `VulnFixSkip` and `deps_cli::update::SkipReason` gain a `WorkspaceReplacement` variant; a vulnerable `go.work` replacement reports JSON outcome `skipped` instead of `requires-lockfile-update` (exit code unchanged) (#PR)
+- `deps_core::fs_probe::DirListing` fields are private; directory listings are read through `split` or `BoundedWalk` (#PR)
 - deps-maven/deps-gradle: the Gradle Plugin Portal is queried only for Gradle plugin markers; `MavenCentralRegistry::new` no longer contacts it (#2542)
 - `deps_core::edit::UnplannableReason` keeps planner reasons only; `deps_cli::update::SkipReason::NotSafelyEditable` holds `NotEditable` (#2542)
 - `deps_core::osv::CoverageGap` gains `UnqueryableRepository` and `LockAlternativesUnchecked` (#2542)
@@ -88,6 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- Gradle: libraries stay off Maven Central when every declared repository is private, and plugin repositories declared in applied settings scripts are read (#PR)
+- Gradle: an unreadable directory of the same owner or an unseen directory at any depth makes the catalog lookup incomplete without `.git` (#PR)
+- npm: Yarn classic `.yarnrc`, `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `NPM_CONFIG_PREFIX/etc/npmrc` route private registries, and `pnpm.overrides` is checked (#PR)
+- NuGet: every resolved lock-file version of a declared package is vulnerability-checked, not only the newest (#PR)
+- Swift: the canonical repository name of registry-swizzled GitHub dependencies is confirmed with one tags lookup (#PR)
+- GitLab CI: include path checks probe older targets when the latest release lost the file (#PR)
+- Go: a vulnerable `go.work` replacement is reported with its own skip reason instead of lock-file-update advice (#PR)
 - Gradle: property chains that name no declared catalog are reported instead of skipped (#2542)
 - Gradle: custom configurations nested in control flow and `constraints` are read (#2542)
 - Gradle: without `.git`, symlinked sibling directories are read through when locating catalog settings (#2542)
@@ -210,6 +219,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: acceptance criteria of shipped specs 031, 033 and 062-066 are verified and ticked (#2347)
 
 ### Changed
+- deps-core: shared bounded directory walk with a symlink policy and a `#[must_use]` gap type; Gradle and `deps-cli` directory scans no longer drop unreadable or truncated listings (#PR)
 - deps-gradle: one Groovy/Kotlin lexer, exact settings file names, one masking pass per parse (#2542)
 - deps-lsp: per-document cleanup, staleness guards, publish ceiling and refresh coalescing consolidated (#2542)
 - **deps**: `serde` moves back to 1.0.228 because 1.0.229 was yanked (#2527)

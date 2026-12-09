@@ -295,7 +295,9 @@ fn merge(
     }));
 }
 
-/// Appends the `locked` packages no declaration of `result` names, anchored on its root.
+/// Appends the `locked` packages no declaration of `result` names, plus every resolved version
+/// of a declared package other than its newest one (target frameworks may differ, #2529),
+/// anchored on its root.
 pub(crate) fn add_undeclared(result: &mut NuGetParseResult, locked: &[DirectPackage]) {
     let declared: HashSet<String> = result
         .dependencies
@@ -304,9 +306,9 @@ pub(crate) fn add_undeclared(result: &mut NuGetParseResult, locked: &[DirectPack
         .collect();
     let room = deps_core::MAX_DEPENDENCIES_PER_DOCUMENT.saturating_sub(result.dependencies.len());
     let anchor = result.root_range;
-    let mut undeclared = locked
-        .iter()
-        .filter(|package| !declared.contains(&package.name.to_lowercase()));
+    let mut undeclared = locked.iter().filter(|package| {
+        !(package.is_lock_lookup_pick && declared.contains(&package.name.to_lowercase()))
+    });
     for package in undeclared.by_ref().take(room) {
         let dep = NuGetDependency::inherited(&package.name, &package.requirement);
         push_inherited(result, dep, anchor);
@@ -514,6 +516,8 @@ mod tests {
             .map(|index| DirectPackage {
                 name: format!("P{index}"),
                 requirement: "[1.0.0]".to_owned(),
+                resolved: "1.0.0".to_owned(),
+                is_lock_lookup_pick: true,
             })
             .collect();
         add_undeclared(&mut result, &locked);
@@ -530,6 +534,63 @@ mod tests {
             cache.remember(&dir.path().join(format!("{index}.props")));
         }
         assert!(cache.was_imported(&dir.path().join("later.props")));
+    }
+
+    /// #2529: a declared package resolved to several versions across target frameworks is
+    /// checked at each of them, not only at the newest.
+    #[test]
+    fn every_resolved_version_of_a_declared_package_is_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut result = follow(
+            dir.path(),
+            r#"<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="[12.0.1,)" /></ItemGroup></Project>"#,
+        );
+        let locked = crate::lockfile::direct_packages(
+            r#"{"dependencies":{
+                "net6.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"}},
+                "net8.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"13.0.3"}}}}"#,
+        );
+
+        add_undeclared(&mut result, &locked);
+
+        let requirements: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.version_requirement.clone())
+            .collect();
+        assert_eq!(
+            requirements,
+            [Some("[12.0.1,)".into()), Some("[12.0.1]".into())]
+        );
+    }
+
+    /// #2529: the declaration is checked at the lock lookup's pick, which spans every entry
+    /// kind, so a `Direct` version below a newer `Transitive` one of another target framework
+    /// is not covered by it.
+    #[test]
+    fn direct_version_below_a_newer_transitive_one_of_a_declared_package_is_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut result = follow(
+            dir.path(),
+            r#"<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="12.0.1" /></ItemGroup></Project>"#,
+        );
+        let locked = crate::lockfile::direct_packages(
+            r#"{"dependencies":{
+                "net6.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"}},
+                "net8.0":{"Newtonsoft.Json":{"type":"Transitive","resolved":"13.0.3"}}}}"#,
+        );
+
+        add_undeclared(&mut result, &locked);
+
+        let requirements: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| d.version_requirement.clone())
+            .collect();
+        assert_eq!(
+            requirements,
+            [Some("12.0.1".into()), Some("[12.0.1]".into())]
+        );
     }
 
     #[test]

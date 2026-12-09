@@ -406,12 +406,18 @@ impl TypedEcosystem for GitlabCiEcosystem {
             if phase != ProbePhase::PostFetch {
                 return report;
             }
-            let questions = parsed
+            let latest = parsed
                 .own_dependencies()
                 .iter()
                 .flat_map(|dep| self.formatter.latest_path_questions(dep))
                 .collect();
-            report.merge(self.registry.run_path_probes(questions).await)
+            let report = report.merge(self.registry.run_path_probes(latest).await);
+            let window = parsed
+                .own_dependencies()
+                .iter()
+                .flat_map(|dep| self.formatter.window_path_questions(dep))
+                .collect();
+            report.merge(self.registry.run_path_probes(window).await)
         })
     }
 
