@@ -914,14 +914,15 @@ mod tests {
 
     #[test]
     fn from_env_ignore_ascii_case_classifies_each_variable() {
+        let abs = if cfg!(windows) { r"C:\abs" } else { "/abs" };
         let env = MapEnv::new()
-            .with_var("PREFIX", "/abs")
+            .with_var("PREFIX", abs)
             .with_var("Prefix", "rel")
             .with_var("prefix", "");
         let found = OperatorPath::from_env_ignore_ascii_case(&env, OperatorEnvVar::Prefix);
         assert_eq!(found.len(), 2);
         assert!(found.contains(&EnvPath::Ignored));
-        assert!(found.contains(&EnvPath::Path(OperatorPath::for_test("/abs"))));
+        assert!(found.contains(&EnvPath::Path(OperatorPath::for_test(abs))));
     }
 
     #[test]

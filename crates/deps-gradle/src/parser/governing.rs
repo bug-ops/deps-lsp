@@ -1993,7 +1993,13 @@ mod tests {
 
     fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        // A canonical Windows path is verbatim (`\\?\C:\...`), which `Url::from_file_path` strips,
+        // so paths derived from `root` would not match paths returned by `Url::to_file_path()`.
+        let root = if cfg!(windows) {
+            dir.path().to_path_buf()
+        } else {
+            dir.path().canonicalize().unwrap()
+        };
         for (relative, content) in files {
             write(&root.join(relative), content);
         }
