@@ -56,6 +56,28 @@ pub const MAX_TAG_PAGES: u32 = 30;
 // [`crate::pagination::paginate_pages`]'s internal `CONCURRENCY` constant, which this
 // crate's tags pagination delegates to.
 
+/// Whether `host` is GitHub's own hostname (case-insensitive, `www.` accepted).
+///
+/// A credential-bearing fetch-URL gate shared by every ecosystem that maps a repository URL
+/// onto a GitHub `owner/repo` identity (`deps-swift`, `deps-github-actions`' pre-commit
+/// parser), so they cannot drift on what counts as GitHub. A plain suffix match would accept
+/// attacker-owned hosts like `github.com.evil.com`; callers must pass the fully-parsed host
+/// component, never a raw URL string.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::github::is_github_host;
+///
+/// assert!(is_github_host("GitHub.com"));
+/// assert!(is_github_host("www.github.com"));
+/// assert!(!is_github_host("github.com.evil.com"));
+/// ```
+#[must_use]
+pub fn is_github_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
+}
+
 /// Whether `name` matches the `owner/repo` GitHub identifier shape every GitHub-tags-backed
 /// ecosystem accepts.
 ///
@@ -100,7 +122,7 @@ pub fn is_valid_github_identity(name: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`DepsError::InvalidUri`] when `name` is not a valid `owner/repo` identifier.
+/// Returns [`DepsError::InvalidOwnerRepo`] when `name` is not a valid `owner/repo` identifier.
 pub fn validate_owner_repo(name: &str) -> Result<()> {
     if is_valid_github_identity(name) {
         return Ok(());
@@ -110,9 +132,7 @@ pub fn validate_owner_repo(name: &str) -> Result<()> {
     {
         warn_rejected_value("is_dot_segment", "GitHub owner/repo request URL", name);
     }
-    Err(DepsError::InvalidUri(
-        crate::error::InvalidUriTarget::OwnerRepo(name.into()),
-    ))
+    Err(DepsError::InvalidOwnerRepo(name.into()))
 }
 
 /// Message for a *confirmed* rate limit (`verified: RateLimitEvidence::Confirmed`, #1295): the response itself
@@ -1348,7 +1368,8 @@ mod tests {
     #[test]
     fn test_validate_owner_repo_invalid_format_message() {
         let err = validate_owner_repo("no-slash").unwrap_err();
-        assert!(err.to_string().contains("invalid owner/repo format"));
+        assert_matches!(err, DepsError::InvalidOwnerRepo(_));
+        assert_eq!(err.to_string(), "invalid owner/repo format: 'no-slash'");
     }
 
     #[test]
@@ -1382,7 +1403,7 @@ mod tests {
     }
 
     /// Code-review finding #2 (post-critic-review sweep, #1209): the invalid-format rejection
-    /// message embedded the raw `name` directly into `DepsError::InvalidUri`'s `Display` text —
+    /// message embedded the raw `name` directly into `DepsError::InvalidOwnerRepo`'s `Display` text —
     /// reachable through the same `error = %e` fields already redacted at the `package` level
     /// for every caller this PR instrumented (`deps-swift`, `deps-github-actions`).
     #[test]

@@ -94,6 +94,9 @@ pub(crate) enum VersionSite {
     Elsewhere,
     /// Nowhere in any manifest: the requirement is a lock file's resolved version.
     LockFile,
+    /// Like [`Self::LockFile`], for an extra resolved version (another target framework) of a
+    /// package whose own entry already carries the newer-version finding.
+    LockFileSibling,
 }
 
 impl NuGetDependency {
@@ -167,11 +170,11 @@ impl deps_core::Dependency for NuGetDependency {
         match (self.version_site, self.rewrite_restriction) {
             // A superseded version is not even checked, wherever it is written.
             (
-                VersionSite::Elsewhere | VersionSite::LockFile,
+                VersionSite::Elsewhere | VersionSite::LockFile | VersionSite::LockFileSibling,
                 Some(RewriteRestriction::VersionSelector),
             )
             | (VersionSite::Literal, _) => self.rewrite_restriction,
-            (VersionSite::Elsewhere | VersionSite::LockFile, _) => {
+            (VersionSite::Elsewhere | VersionSite::LockFile | VersionSite::LockFileSibling, _) => {
                 Some(RewriteRestriction::VersionElsewhere)
             }
         }

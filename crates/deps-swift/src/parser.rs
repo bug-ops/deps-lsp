@@ -155,7 +155,7 @@ static RE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 pub fn url_to_identity(url: &str) -> Option<String> {
     let parsed = parse_git_url(url)?;
     let host = parsed.host_str()?;
-    if !crate::is_github_host(host) {
+    if !deps_core::github::is_github_host(host) {
         return None;
     }
 

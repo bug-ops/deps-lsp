@@ -3,10 +3,11 @@
 use crate::types::{NuGetDependency, NuGetFeedRoute};
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    RequirementRewriteShape, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
-    classify_requirement_rewrite_shape, fit_segments, format_version_replacing_by_shape,
-    grammar_candidates, grammar_matcher, requirement_contains_template_placeholder,
+    NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
+    RequirementResolution, RequirementRewriteShape, RewriteTarget, SourcePolicy, VersionGrammar,
+    bare_meaning, classify_requirement_rewrite_shape, fit_segments,
+    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
+    requirement_contains_template_placeholder,
 };
 use deps_core::osv::NonPublicRoute;
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq};
@@ -372,15 +373,22 @@ impl RequirementResolution for NuGetFormatter {
 
 impl DiagnosticMessages for NuGetFormatter {
     /// A bounded interval is never rewritten by an update edit (#1602), so its notice says the
-    /// bounds need a manual edit instead of promising a quick fix (#1939).
-    fn newer_version_notice(&self, requirement: Option<&VersionReq>) -> &'static str {
-        let is_interval = requirement.is_some_and(|req| {
+    /// bounds need a manual edit instead of promising a quick fix (#1939). An interval that
+    /// admits `newer` (an open upper bound) is not told it excludes it (#2539).
+    fn newer_version_notice(
+        &self,
+        requirement: Option<&VersionReq>,
+        newer: &ConcreteVersion,
+    ) -> &'static str {
+        let Some(req) = requirement.filter(|req| {
             classify_requirement_rewrite_shape(req.as_str()) == RequirementRewriteShape::Compound
-        });
-        if is_interval {
-            "Newer version outside the declared range (edit the bounds manually)"
+        }) else {
+            return "Newer version available";
+        };
+        if crate::version::satisfies(newer.as_str(), req.as_str()) {
+            "Newer version available within the declared range"
         } else {
-            "Newer version available"
+            "Newer version outside the declared range (edit the bounds manually)"
         }
     }
 }
@@ -414,7 +422,21 @@ impl DependencyFormatter for NuGetFormatter {
     /// A package known from the lock file only is checked at that very version: the
     /// name-keyed lock lookup would show the newest of several target frameworks instead.
     fn manifest_requirement_is_resolved_version(&self, dep: &NuGetDependency) -> bool {
-        dep.version_site == crate::types::VersionSite::LockFile
+        matches!(
+            dep.version_site,
+            crate::types::VersionSite::LockFile | crate::types::VersionSite::LockFileSibling
+        )
+    }
+
+    /// An extra lock-file version of a package shares it with an entry that carries the
+    /// outdated finding already; it only adds its own vulnerability check (#2546). A lock-only
+    /// package no declaration names keeps its own finding.
+    fn newer_version_finding(&self, dep: &NuGetDependency) -> NewerVersionFinding {
+        if dep.version_site == crate::types::VersionSite::LockFileSibling {
+            NewerVersionFinding::Omitted
+        } else {
+            NewerVersionFinding::Reported
+        }
     }
 
     /// A dependency on a plain feed chain, whether it dropped nuget.org (`<clear/>`,
@@ -551,19 +573,46 @@ mod tests {
     fn test_newer_version_notice_interval_makes_no_fix_promise() {
         let f = NuGetFormatter;
         let interval = VersionReq::new("[2.0.0,3.0.0)");
+        let newer = ConcreteVersion::new("3.1.0");
         assert_eq!(
-            f.newer_version_notice(Some(&interval)),
+            f.newer_version_notice(Some(&interval), &newer),
             "Newer version outside the declared range (edit the bounds manually)"
         );
         for plain in ["3.*", "12.0.1", "[1.0.0]"] {
             let req = VersionReq::new(plain);
             assert_eq!(
-                f.newer_version_notice(Some(&req)),
+                f.newer_version_notice(Some(&req), &newer),
                 "Newer version available",
                 "{plain}"
             );
         }
-        assert_eq!(f.newer_version_notice(None), "Newer version available");
+        assert_eq!(
+            f.newer_version_notice(None, &newer),
+            "Newer version available"
+        );
+    }
+
+    /// #2539: an open-ended interval admits the newer version, so the text must not exclude it.
+    #[test]
+    fn test_newer_version_notice_open_ended_interval_is_not_excluded() {
+        let f = NuGetFormatter;
+        let open = VersionReq::new("[12.0.1,)");
+        let notice = f.newer_version_notice(Some(&open), &ConcreteVersion::new("13.0.4"));
+        assert!(!notice.contains("outside"), "{notice}");
+        assert!(notice.contains("within the declared range"), "{notice}");
+    }
+
+    /// #2546: only an extra lock-file version drops its newer-version finding; a lock-only
+    /// package no declaration names keeps it.
+    #[test]
+    fn test_newer_version_finding_omitted_for_lock_file_sibling_only() {
+        let f = NuGetFormatter;
+        let mut dep = NuGetDependency::inherited("Newtonsoft.Json", "13.0.3");
+        assert_eq!(f.newer_version_finding(&dep), NewerVersionFinding::Reported);
+        dep.version_site = crate::types::VersionSite::LockFileSibling;
+        assert_eq!(f.newer_version_finding(&dep), NewerVersionFinding::Omitted);
+        dep.version_site = crate::types::VersionSite::Literal;
+        assert_eq!(f.newer_version_finding(&dep), NewerVersionFinding::Reported);
     }
 
     /// #1602 impl-critic S2: a prerelease-label float (`1.2.0-rc.*`,

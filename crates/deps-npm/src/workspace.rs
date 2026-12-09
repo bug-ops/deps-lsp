@@ -33,7 +33,7 @@ use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
-use crate::catalog::{ConfigDefect, MisshapenScope, MisshapenSection};
+use crate::catalog::{ConfigDefect, MisshapenRoot, MisshapenSection};
 use crate::config::NpmParseContext;
 use crate::parser::NpmParseResult;
 use crate::types::{
@@ -355,14 +355,8 @@ impl Receiver {
 
     fn mark_root_misshapen(&mut self, pending: PendingKey) {
         let section = match pending {
-            PendingKey::Catalog => MisshapenSection {
-                scope: MisshapenScope::Catalog(CatalogId::Default),
-                path: "catalog".to_string(),
-            },
-            PendingKey::Catalogs => MisshapenSection {
-                scope: MisshapenScope::EveryNamed,
-                path: "catalogs".to_string(),
-            },
+            PendingKey::Catalog => MisshapenSection::Catalog(MisshapenRoot::Document),
+            PendingKey::Catalogs => MisshapenSection::Catalogs(MisshapenRoot::Document),
             PendingKey::None | PendingKey::Packages | PendingKey::Overrides => return,
         };
         self.misshapen.push(section);
@@ -372,14 +366,11 @@ impl Receiver {
     /// when the key has no usable name.
     fn mark_named_misshapen(&mut self, name: Option<MarkedScalar>) {
         let section = match name.filter(|name| !name.text().is_empty()) {
-            Some(name) => MisshapenSection {
-                path: format!("catalogs.{}", name.text()),
-                scope: MisshapenScope::Catalog(CatalogId::from_name(name.text())),
-            },
-            None => MisshapenSection {
-                scope: MisshapenScope::EveryNamed,
-                path: "catalogs".to_string(),
-            },
+            Some(name) => MisshapenSection::NamedCatalog(
+                MisshapenRoot::Document,
+                CatalogId::from_name(name.text()),
+            ),
+            None => MisshapenSection::Catalogs(MisshapenRoot::Document),
         };
         self.misshapen.push(section);
     }
@@ -1067,6 +1058,7 @@ pub(crate) fn push_dependency(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::MisshapenScope;
     use std::assert_matches;
 
     fn uri() -> Url {
@@ -1302,14 +1294,12 @@ mod tests {
         ] {
             let doc = document(content);
             assert_eq!(doc.defect, None, "{content}");
-            assert_eq!(
-                doc.misshapen,
-                [MisshapenSection {
-                    scope,
-                    path: path.to_string()
-                }],
-                "{content}"
-            );
+            let found: Vec<_> = doc
+                .misshapen
+                .iter()
+                .map(|section| (section.scope(), section.path()))
+                .collect();
+            assert_eq!(found, [(scope, path.to_string())], "{content}");
         }
     }
 

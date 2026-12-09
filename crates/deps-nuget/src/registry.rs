@@ -605,8 +605,8 @@ impl CatalogDeprecation {
         let replacement = self
             .alternate_package
             .as_ref()
-            .map(|package| package.id.trim().to_owned())
-            .filter(|id| crate::formatter::is_valid_nuget_id(id));
+            .and_then(|package| deps_core::ReplacementName::parse(&package.id))
+            .filter(|id| crate::formatter::is_valid_nuget_id(id.as_str()));
         deps_core::Deprecation {
             reason,
             replacement,
@@ -1109,6 +1109,14 @@ impl NuGetRegistry {
             || is_public_registry_url(&self.service_index_url)
     }
 
+    fn replacement_trust(&self) -> ReplacementTrust {
+        if self.is_public_registry() {
+            ReplacementTrust::PublicFeed
+        } else {
+            ReplacementTrust::PrivateFeed
+        }
+    }
+
     async fn get_versions_needing(
         &self,
         name: &str,
@@ -1140,11 +1148,10 @@ impl NuGetRegistry {
                 if freshness.is_enabled() {
                     attach_publish_times(&mut versions, &enrichment.published);
                 }
-                let keep_replacement = self.is_public_registry();
                 attach_deprecations(
                     &mut versions,
                     enrichment.deprecations.clone(),
-                    keep_replacement,
+                    self.replacement_trust(),
                 );
             }
             Ok(versions)
@@ -1394,17 +1401,30 @@ fn attach_publish_times(versions: &mut [NuGetVersion], times: &HashMap<String, P
     }
 }
 
-/// Attaches each version's deprecation, dropping the replacement unless the feed is the
-/// public registry (a private feed's `alternatePackage` is not a trusted rename target).
+/// Whether a feed's `alternatePackage` may be offered as a rename target.
+///
+/// A [`RegistryTrust`] cannot express this: the public registry has no declared-feed trust,
+/// and a declared feed may still point at the public index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplacementTrust {
+    /// The public registry: the replacement is kept.
+    PublicFeed,
+    /// Any other feed: its `alternatePackage` is not a trusted rename target and is dropped.
+    PrivateFeed,
+}
+
+/// Attaches each version's deprecation, dropping the replacement unless `trust` is
+/// [`ReplacementTrust::PublicFeed`].
 fn attach_deprecations(
     versions: &mut [NuGetVersion],
     mut deprecations: HashMap<String, deps_core::Deprecation>,
-    keep_replacement: bool,
+    trust: ReplacementTrust,
 ) {
     for v in versions {
         v.deprecation = deprecations.remove(v.version.as_str()).map(|mut found| {
-            if !keep_replacement {
-                found.replacement = None;
+            match trust {
+                ReplacementTrust::PublicFeed => {}
+                ReplacementTrust::PrivateFeed => found.replacement = None,
             }
             found
         });
@@ -2900,7 +2920,7 @@ mod tests {
     fn found(reason: Option<&str>, replacement: Option<&str>) -> Option<deps_core::Deprecation> {
         Some(deps_core::Deprecation {
             reason: reason.map(str::to_owned),
-            replacement: replacement.map(str::to_owned),
+            replacement: replacement.and_then(deps_core::ReplacementName::parse),
         })
     }
 
@@ -2976,16 +2996,24 @@ mod tests {
                 "1.0.0".to_owned(),
                 deps_core::Deprecation {
                     reason: None,
-                    replacement: Some("Other.Package".to_owned()),
+                    replacement: deps_core::ReplacementName::parse("Other.Package"),
                 },
             )])
         };
         let mut versions = vec![v("1.0.0"), v("0.9.0")];
-        attach_deprecations(&mut versions, with_alternate(), true);
+        attach_deprecations(
+            &mut versions,
+            with_alternate(),
+            ReplacementTrust::PublicFeed,
+        );
         assert_eq!(versions[0].deprecation, found(None, Some("Other.Package")));
         assert_eq!(versions[1].deprecation, None);
 
-        attach_deprecations(&mut versions, with_alternate(), false);
+        attach_deprecations(
+            &mut versions,
+            with_alternate(),
+            ReplacementTrust::PrivateFeed,
+        );
         assert_eq!(versions[0].deprecation, found(None, None));
     }
 

@@ -1549,9 +1549,9 @@ fn push_deprecation_hover_section(
         markdown.push_text(reason, FieldKind::Prose);
         markdown.push_static("\n\n");
     }
-    if let Some(replacement) = deprecation.replacement.as_deref().filter(|r| !r.is_empty()) {
+    if let Some(replacement) = &deprecation.replacement {
         markdown.push_static("Suggested replacement: ");
-        markdown.push_code(replacement, FieldKind::Name);
+        markdown.push_code(replacement.as_str(), FieldKind::Name);
         markdown.push_static("\n\n");
     }
 }
@@ -2595,7 +2595,7 @@ mod tests {
         let long_replacement = "p".repeat(5000);
         let deprecation = Deprecation {
             reason: Some(long_reason.clone()),
-            replacement: Some(long_replacement.clone()),
+            replacement: crate::ReplacementName::parse(&long_replacement),
         };
         let mut markdown = HoverMarkdown::new();
         push_deprecation_hover_section(&mut markdown, &MOCK_FORMATTER, Some(&deprecation));
@@ -2650,7 +2650,7 @@ mod tests {
         let at_cap = "p".repeat(cap);
         let deprecation = Deprecation {
             reason: None,
-            replacement: Some(at_cap.clone()),
+            replacement: crate::ReplacementName::parse(&at_cap),
         };
         let mut markdown = HoverMarkdown::new();
         push_deprecation_hover_section(&mut markdown, &MOCK_FORMATTER, Some(&deprecation));
@@ -2664,7 +2664,7 @@ mod tests {
         let over_cap = "p".repeat(cap + 1);
         let deprecation = Deprecation {
             reason: None,
-            replacement: Some(over_cap),
+            replacement: crate::ReplacementName::parse(&over_cap),
         };
         let mut markdown = HoverMarkdown::new();
         push_deprecation_hover_section(&mut markdown, &MOCK_FORMATTER, Some(&deprecation));
@@ -2706,7 +2706,7 @@ mod tests {
         let replacement = format!("left{}pad", '\u{0600}');
         let deprecation = Deprecation {
             reason: None,
-            replacement: Some(replacement),
+            replacement: crate::ReplacementName::parse(&replacement),
         };
         let mut markdown = HoverMarkdown::new();
         push_deprecation_hover_section(&mut markdown, &MOCK_FORMATTER, Some(&deprecation));

@@ -312,12 +312,12 @@ pub use lsp_helpers::{
     DependencyOutcomes, DiagnosticMessages, DiagnosticPolicy, DiagnosticSeverities,
     EcosystemFormatter, FormattedDependency, HOVER_RECENT_VERSIONS,
     LICENSE_POLICY_VIOLATION_DIAGNOSTIC_CODE, LineOffsetTable, LockCandidates, LookupMiss,
-    NormalizeName, OsvNaming, PackageNaming, PackageRendering, PackageVersions, RequirementMatcher,
-    RequirementResolution, RequirementStatus, ResolvedCandidatesMap, ResolvedVersionsMap,
-    SourcePolicy, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData, is_dot_segment, is_safe_feature_name,
-    is_safe_maven_coordinate_segment, is_safe_package_name, is_safe_registry_url,
-    is_safe_version_string, is_same_major_minor, maven_coordinate_path, position_in_range,
-    requirement_is_unsatisfiable, warn_rejected_value,
+    NewerVersionFinding, NormalizeName, OsvNaming, PackageNaming, PackageRendering,
+    PackageVersions, RequirementMatcher, RequirementResolution, RequirementStatus,
+    ResolvedCandidatesMap, ResolvedVersionsMap, SourcePolicy, UNSATISFIABLE_DIAGNOSTIC_CODE,
+    VersionData, is_dot_segment, is_safe_feature_name, is_safe_maven_coordinate_segment,
+    is_safe_package_name, is_safe_registry_url, is_safe_version_string, is_same_major_minor,
+    maven_coordinate_path, position_in_range, requirement_is_unsatisfiable, warn_rejected_value,
 };
 /// LSP-response-shaped re-exports, present only when the `lsp-responses` feature is enabled.
 #[cfg(feature = "lsp-responses")]
@@ -343,7 +343,7 @@ pub use position::{Position, Range};
 pub use registry::{
     ChainNotFound, Deprecation, FetchDeadline, Metadata, MetadataAny, MissingPublishTime,
     PreparedSelection, PublishTimeDemand, Quarantine, Registry, RegistryAny, ReleaseAge,
-    RemovalStatus, Version, VersionAny, VersionCatalog, VersionQuery,
+    RemovalStatus, ReplacementName, Version, VersionAny, VersionCatalog, VersionQuery,
     classify_default_registry_url, existence_wildcard_req, find_latest_stable,
     has_default_prerelease_marker, hash_routing_key, is_existence_wildcard,
     is_existence_wildcard_str, not_found_or, select_latest_for_existence,

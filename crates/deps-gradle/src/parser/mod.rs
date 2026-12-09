@@ -184,14 +184,44 @@ pub fn resolve_variables(
     deps: &mut [GradleDependency],
     properties: &HashMap<String, PropertyValue>,
 ) {
+    resolve_version_variables(deps, |name| properties.get(name).map(PropertyValue::as_str));
+}
+
+/// Resolves whole-version `$name` / `${name}` references through `lookup`.
+fn resolve_version_variables<'a>(
+    deps: &mut [GradleDependency],
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) {
     for dep in deps.iter_mut() {
         if let Some(ref ver) = dep.version_req
-            && let Some(resolved) = resolve_variable_ref(ver.as_str(), properties)
+            && let Some(resolved) = resolve_variable_ref(ver.as_str(), &lookup)
         {
             dep.version_req = Some(resolved.into());
             dep.indirect_version = Some(deps_core::IndirectVersion::Property);
         }
     }
+}
+
+/// Resolves version variables from the script's own `def`/`val` declarations first, then from
+/// `gradle.properties` (#2514). A name the script assigns two different values stays unresolved.
+fn resolve_script_version_variables(
+    deps: &mut [GradleDependency],
+    source: Masked<'_>,
+    properties: Option<&HashMap<String, PropertyValue>>,
+) {
+    let references_variable = deps.iter().any(|dep| {
+        dep.version_req
+            .as_ref()
+            .is_some_and(|v| v.as_str().trim().starts_with('$'))
+    });
+    if !references_variable {
+        return;
+    }
+    let locals = local_variables(source);
+    resolve_version_variables(deps, |name| match locals.get(name) {
+        Some(local) => local.filter(|value| value.len() <= MAX_INTERPOLATED_VALUE_BYTES),
+        None => properties?.get(name).map(PropertyValue::as_str),
+    });
 }
 
 /// `$name` or `${name}` inside a coordinate.
@@ -286,21 +316,31 @@ fn resolve_name_variables(
     });
 }
 
-/// `name` with every variable replaced; `None` unless the result is a plain `group:artifact`.
-fn substitute_name<'a>(name: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+/// `text` with every `$name` / `${name}` replaced through `lookup`; `None` when a variable is
+/// unknown or the result exceeds `MAX_INTERPOLATED_VALUE_BYTES`.
+pub(crate) fn substitute_variables<'a>(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
     let mut resolved = String::new();
     let mut copied = 0;
-    for captures in RE_NAME_VARIABLE.captures_iter(name) {
+    for captures in RE_NAME_VARIABLE.captures_iter(text) {
         let whole = captures.get(0)?;
         let variable = captures.get(1).or_else(|| captures.get(2))?;
-        resolved.push_str(name.get(copied..whole.start())?);
+        resolved.push_str(text.get(copied..whole.start())?);
         resolved.push_str(lookup(variable.as_str())?);
         copied = whole.end();
         if resolved.len() > MAX_INTERPOLATED_VALUE_BYTES {
             return None;
         }
     }
-    resolved.push_str(name.get(copied..)?);
+    resolved.push_str(text.get(copied..)?);
+    (resolved.len() <= MAX_INTERPOLATED_VALUE_BYTES).then_some(resolved)
+}
+
+/// `name` with every variable replaced; `None` unless the result is a plain `group:artifact`.
+fn substitute_name<'a>(name: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let resolved = substitute_variables(name, lookup)?;
     let (group, artifact) = resolved.split_once(':')?;
     let plain =
         |part: &str| !part.is_empty() && !part.contains(|c: char| c == ':' || c.is_whitespace());
@@ -309,15 +349,15 @@ fn substitute_name<'a>(name: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> 
 }
 
 /// Returns the resolved value if `value` is a `$name` or `${name}` reference. Returns `None` otherwise.
-fn resolve_variable_ref(
+fn resolve_variable_ref<'a>(
     value: &str,
-    properties: &HashMap<String, PropertyValue>,
+    lookup: impl Fn(&str) -> Option<&'a str>,
 ) -> Option<String> {
     let trimmed = value.trim();
     let name = trimmed
         .strip_circumfix("${", '}')
         .or_else(|| trimmed.strip_prefix('$'))?;
-    properties.get(name).map(|v| v.as_str().to_string())
+    lookup(name).map(str::to_string)
 }
 
 /// A Gradle DSL block [`find_block_spans`] can locate; a closed set, so its keywords are ASCII
@@ -479,9 +519,7 @@ pub(crate) fn parse_gradle_with_caches(
         tag_buildscript_scope(&mut result.dependencies, content, masked.view().structure);
 
         let props = project_dir.map(|dir| properties::load_gradle_properties(dir, cache));
-        if let Some(props) = props.as_ref().filter(|props| !props.is_empty()) {
-            resolve_variables(&mut result.dependencies, props);
-        }
+        resolve_script_version_variables(&mut result.dependencies, masked.view(), props.as_ref());
         resolve_name_variables(&mut result, masked.view(), props.as_ref());
 
         let scan = scan_repositories(content, masked, skipped_blocks());
@@ -3679,6 +3717,86 @@ dependencies {
             assert!(result.dependencies.is_empty(), "{declaration}");
             assert!(result.invalid_declarations.is_empty(), "{declaration}");
         }
+    }
+
+    /// #2541: helper calls inside `dependencies` declare nothing and are not reported.
+    #[test]
+    fn helper_calls_in_dependencies_are_not_reported() {
+        for call in [
+            "requireNotNull(x)",
+            "checkNotNull(x)",
+            "evaluationDependsOn(path)",
+            "evaluationDependsOnChildren(path)",
+            "info(msg)",
+            "warn(msg)",
+            "error(msg)",
+            "debug(msg)",
+            "lifecycle(msg)",
+            "TODO(msg)",
+        ] {
+            let result = parse(
+                "build.gradle.kts",
+                &format!("dependencies {{\n {call}\n}}\n"),
+            );
+            assert!(result.dependencies.is_empty(), "{call}");
+            assert!(result.invalid_declarations.is_empty(), "{call}");
+        }
+    }
+
+    /// #2514: a version held in a script `def`/`val` variable resolves.
+    #[test]
+    fn version_from_script_variable_resolves() {
+        for (file, script) in [
+            (
+                "build.gradle",
+                "def v = '2.14.1'\ndependencies { implementation \"org.apache.logging.log4j:log4j-core:$v\" }\n",
+            ),
+            (
+                "build.gradle.kts",
+                "val v = \"2.14.1\"\ndependencies { implementation(\"org.apache.logging.log4j:log4j-core:${v}\") }\n",
+            ),
+        ] {
+            let result = parse(file, script);
+            assert_eq!(result.dependencies.len(), 1, "{file}");
+            assert_eq!(
+                result.dependencies[0]
+                    .version_req
+                    .as_ref()
+                    .map(|v| v.as_str()),
+                Some("2.14.1"),
+                "{file}"
+            );
+            assert!(result.invalid_declarations.is_empty(), "{file}");
+        }
+    }
+
+    /// #2514: a name assigned two different values stays unresolved.
+    #[test]
+    fn ambiguous_script_variable_version_stays_unresolved() {
+        let result = parse(
+            "build.gradle",
+            "def v = '1.0'\ndef v = '2.0'\ndependencies { implementation \"g:a:$v\" }\n",
+        );
+        assert_ne!(
+            result
+                .dependencies
+                .first()
+                .and_then(|d| d.version_req.as_ref())
+                .map(|v| v.as_str()),
+            Some("1.0")
+        );
+    }
+
+    #[test]
+    fn substitute_variables_replaces_and_bounds() {
+        let lookup = |name: &str| (name == "v").then_some("1.2");
+        assert_eq!(
+            substitute_variables("a-$v-${v}", lookup).as_deref(),
+            Some("a-1.2-1.2")
+        );
+        assert_eq!(substitute_variables("$missing", lookup), None);
+        let big = "x".repeat(MAX_INTERPOLATED_VALUE_BYTES + 1);
+        assert_eq!(substitute_variables("$v", |_| Some(big.as_str())), None);
     }
 
     #[test]

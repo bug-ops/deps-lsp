@@ -93,7 +93,8 @@ pub struct CheckArgs {
     /// file, or a dependency whose satisfying lock-file entries were not all scanned even
     /// though some already carry advisories; a Gradle dependency bound to a repository whose
     /// location cannot be determined or to the local Maven cache; a dependency bound to a private
-    /// registry; or a declaration that could not be read), or when vulnerability scanning is
+    /// registry; or a declaration that was not checked: unreadable, importing an unchecked
+    /// file, or replaced by a workspace file), or when vulnerability scanning is
     /// disabled in the config. Git, path and URL dependencies are not counted, nor are GitLab
     /// CI and pre-commit sources, which have no advisory data. It adds to the
     /// categories rather than replacing them: `--fail-on unchecked` keeps the default

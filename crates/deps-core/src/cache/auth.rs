@@ -109,6 +109,7 @@ impl RateLimitRevocation {
             | DepsError::UnsupportedEcosystem(_)
             | DepsError::AmbiguousEcosystem(_)
             | DepsError::InvalidUri(_)
+            | DepsError::InvalidOwnerRepo(_)
             | DepsError::Offline { .. }
             | DepsError::ChainResolutionHalted
             | DepsError::PaginatedListIncomplete { .. }

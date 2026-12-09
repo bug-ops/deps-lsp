@@ -207,7 +207,11 @@ fn build_script_version_context<'a>(
 }
 
 /// Scripts whose repository content filters route the dependencies of other files (#2405).
-const WATCHED_CONFIGS: [WatchedConfig; 4] = [
+/// The conventional version catalog, whose appearing or vanishing changes how `libs.` accessors
+/// resolve (#2534). Catalogs declared elsewhere with `from(files(..))` are not watched.
+const CONVENTIONAL_CATALOG: &str = "gradle/libs.versions.toml";
+
+const WATCHED_CONFIGS: [WatchedConfig; 10] = [
     WatchedConfig::new(
         GradleSettingsFile::Groovy.file_name(),
         WatchedConfigEffect::ChangesRouting,
@@ -228,6 +232,18 @@ const WATCHED_CONFIGS: [WatchedConfig; 4] = [
         WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
+    WatchedConfig::new(
+        CONVENTIONAL_CATALOG,
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+    // Applied scripts and build logic have arbitrary names (#2432). The fixed names above come
+    // first, because the first matching entry decides the reach.
+    WatchedConfig::any_with_extension(".gradle", WatchedConfigEffect::ChangesRouting),
+    WatchedConfig::any_with_extension(".kts", WatchedConfigEffect::ChangesRouting),
+    WatchedConfig::any_with_extension(".kt", WatchedConfigEffect::ChangesRouting),
+    WatchedConfig::any_with_extension(".groovy", WatchedConfigEffect::ChangesRouting),
+    WatchedConfig::any_with_extension(".java", WatchedConfigEffect::ChangesRouting),
 ];
 
 impl EcosystemBase for GradleEcosystem {
@@ -278,7 +294,8 @@ impl EcosystemBase for GradleEcosystem {
     }
 
     fn watched_config_changed(&self, path: &std::path::Path) -> bool {
-        crate::parser::governing_filters_changed(path, &self.properties_cache)
+        path.ends_with(CONVENTIONAL_CATALOG)
+            || crate::parser::governing_filters_changed(path, &self.properties_cache)
     }
 
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
@@ -568,6 +585,38 @@ dependencies {
                 "{name}"
             );
         }
+    }
+
+    /// #2534, #2432: the conventional catalog, applied scripts and build-logic sources are
+    /// watched, and a fixed name keeps its own reach ahead of the extension entries.
+    #[test]
+    fn catalog_and_script_sources_are_watched() {
+        let ecosystem = GradleEcosystem::new(make_cache());
+        let watching = |path: &str| {
+            ecosystem
+                .watched_configs()
+                .iter()
+                .find(|config| config.matches(std::path::Path::new(path)))
+                .copied()
+        };
+        for path in [
+            "/work/gradle/libs.versions.toml",
+            "/work/repos.gradle",
+            "/work/gradle/repos.gradle.kts",
+            "/work/build-logic/src/main/kotlin/Repos.kt",
+            "/work/buildSrc/src/main/groovy/Repos.groovy",
+            "/work/buildSrc/src/main/java/Repos.java",
+        ] {
+            assert!(watching(path).is_some(), "{path}");
+        }
+        assert!(watching("/work/gradle/other.versions.toml").is_none());
+        let settings = watching("/work/settings.gradle").unwrap();
+        assert_eq!(settings.path_suffix(), "settings.gradle");
+        assert!(
+            ecosystem
+                .watched_config_changed(std::path::Path::new("/work/gradle/libs.versions.toml"))
+        );
+        assert!(!ecosystem.watched_config_changed(std::path::Path::new("/work/Unread.kt")));
     }
 
     #[tokio::test]

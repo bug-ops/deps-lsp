@@ -107,12 +107,13 @@ pub(crate) use diagnostics::MAX_VERSION_DIAGNOSTIC_CHARS;
 pub use formatted_dependency::{BoundDependency, FormattedDependency};
 pub use formatter::{
     BareMeaning, BuildMetadataPolicy, DependencyFormatter, DependencyGate, DiagnosticMessages,
-    DiagnosticPolicy, EcosystemFormatter, LowercaseNaming, NormalizeName, OperatorGrammar,
-    OsvNameAvailability, OsvNaming, PackageNaming, PackageRendering, ProbeDependency,
-    PublicContent, RequirementGate, RequirementResolution, RequirementRewriteShape, RewriteTarget,
-    SourcePolicy, bare_meaning, classify_requirement_rewrite_shape, fit_segments,
-    format_version_replacing_by_shape, requirement_is_compound,
-    up_to_date_for_comparators_via_compiled_matcher, up_to_date_via_compiled_matcher,
+    DiagnosticPolicy, EcosystemFormatter, LowercaseNaming, NewerVersionFinding, NormalizeName,
+    OperatorGrammar, OsvNameAvailability, OsvNaming, PackageNaming, PackageRendering,
+    ProbeDependency, PublicContent, RequirementGate, RequirementResolution,
+    RequirementRewriteShape, RewriteTarget, SourcePolicy, bare_meaning,
+    classify_requirement_rewrite_shape, fit_segments, format_version_replacing_by_shape,
+    requirement_is_compound, up_to_date_for_comparators_via_compiled_matcher,
+    up_to_date_via_compiled_matcher,
 };
 pub use git_pin::{
     GitPinView, git_candidate_tag_source, git_commit_rewrite, git_tag_replacement, resolve_git_pin,

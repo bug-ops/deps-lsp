@@ -13,7 +13,7 @@ use deps_core::json_ast::{JsonAst, JsonSection};
 use deps_core::lsp_helpers::LineOffsetTable;
 use serde_json::{Map, Value};
 
-use crate::catalog::{MisshapenScope, MisshapenSection};
+use crate::catalog::{MisshapenRoot, MisshapenSection};
 use crate::types::{CatalogId, CatalogSite};
 use crate::workspace::{EntryValue, WorkspaceEntry};
 
@@ -159,11 +159,12 @@ impl Reader<'_> {
                 }
             }
             _ => {
-                let scope = match site.shape {
-                    Shape::Default => MisshapenScope::Catalog(CatalogId::Default),
-                    Shape::Named => MisshapenScope::EveryNamed,
+                let root = MisshapenRoot::of(site.site);
+                let section = match site.shape {
+                    Shape::Default => MisshapenSection::Catalog(root),
+                    Shape::Named => MisshapenSection::Catalogs(root),
                 };
-                self.mark_misshapen(shadowed, scope, site.path.join("."));
+                self.mark_misshapen(shadowed, section);
             }
         }
     }
@@ -181,11 +182,12 @@ impl Reader<'_> {
             return;
         }
         let Value::Object(map) = catalog else {
-            let path = format!("{}.{name}", site.path.join("."));
             self.mark_misshapen(
                 shadowed,
-                MisshapenScope::Catalog(CatalogId::from_name(name)),
-                path,
+                MisshapenSection::NamedCatalog(
+                    MisshapenRoot::of(site.site),
+                    CatalogId::from_name(name),
+                ),
             );
             return;
         };
@@ -198,9 +200,9 @@ impl Reader<'_> {
         );
     }
 
-    fn mark_misshapen(&mut self, shadowed: bool, scope: MisshapenScope, path: String) {
+    fn mark_misshapen(&mut self, shadowed: bool, section: MisshapenSection) {
         if !shadowed {
-            self.out.misshapen.push(MisshapenSection { scope, path });
+            self.out.misshapen.push(section);
         }
     }
 
@@ -240,6 +242,7 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::MisshapenScope;
     use std::assert_matches;
 
     fn catalogs(content: &str) -> PackageCatalogs {
@@ -356,10 +359,7 @@ mod tests {
 
     #[test]
     fn test_wrong_shaped_active_site_is_isolated_to_its_catalogs() {
-        let section = |scope, path: &str| MisshapenSection {
-            scope,
-            path: path.to_string(),
-        };
+        let section = |scope, path: &str| (scope, path.to_string());
         let named = |name| MisshapenScope::Catalog(CatalogId::from_name(name));
         for (content, expected) in [
             (
@@ -394,7 +394,12 @@ mod tests {
                 section(named("a"), "workspaces.catalogs.a"),
             ),
         ] {
-            assert_eq!(catalogs(content).misshapen, [expected], "{content}");
+            let found: Vec<_> = catalogs(content)
+                .misshapen
+                .iter()
+                .map(|section| (section.scope(), section.path()))
+                .collect();
+            assert_eq!(found, [expected], "{content}");
         }
     }
 

@@ -447,15 +447,16 @@ mod tests {
             version_normalized: "2.0.0.0".into(),
             deprecation: Some(deps_core::Deprecation {
                 reason: None,
-                replacement: Some("other/package".to_string()),
+                replacement: deps_core::ReplacementName::parse("other/package"),
             }),
             published_at: None,
             license: vec![],
         };
         assert_eq!(
-            with_payload
-                .deprecation()
-                .and_then(|d| d.replacement.as_deref()),
+            with_payload.deprecation().and_then(|d| d
+                .replacement
+                .as_ref()
+                .map(deps_core::ReplacementName::as_str)),
             Some("other/package")
         );
 

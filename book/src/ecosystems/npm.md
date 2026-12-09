@@ -10,7 +10,7 @@ Yarn — all three read the same `package.json` format.
 | Manifest file | `package.json`; `pnpm-workspace.yaml` and `.yarnrc.yml` for [catalog entries](#editing-pnpm-workspaceyaml-catalog-entries) (Bun keeps its catalogs in the root `package.json`, see [Bun and Yarn Catalogs](#bun-and-yarn-catalogs)) |
 | Lock file (in-use version) | `package-lock.json` (versions 2 and 3), `pnpm-lock.yaml`, `yarn.lock` (Yarn v1 and Berry) or `bun.lock` (Bun 1.2+) |
 | Registry | npm registry — packument API (`registry.npmjs.org/{package}`) for versions, search API (`registry.npmjs.org/-/v1/search`) for package-name search |
-| Version syntax | node-semver ranges: `^`, `~`, `=`, `<`, `<=`, `>`, `>=`, `*` |
+| Version syntax | node-semver ranges: `^`, `~`, `=`, `<`, `<=`, `>`, `>=`, `*`; an empty specifier (`""`) means `*` |
 
 `deps-npm` parses `dependencies`, `devDependencies`, `peerDependencies`, and
 `optionalDependencies`, tracking each entry's exact key/value byte span for accurate
@@ -64,7 +64,7 @@ discovery — see [Cargo](cargo.md#customprivate-registries)) and the user tier
 public npmjs entry, however near that entry is; among private routes the environment wins, then
 the nearest directory, then your user files. So a project `registry=https://registry.npmjs.org/`
 does not override a private mirror in your `~/.npmrc`. The public registry is recognized by its
-parsed `https` URL, as `registry.npmjs.org` or `registry.yarnpkg.com`. The global tier (`$PREFIX/etc/npmrc`) is not read. A
+parsed `https` URL, as `registry.npmjs.org` or `registry.yarnpkg.com`. The global tier is read from the places listed under [Global npm config](#global-npm-config). A
 `@scope:registry=` entry always takes precedence over a top-level `registry=`
 override for a dependency in that scope. Scope keys are matched byte-exact, with
 no case folding, matching npm's own lookup. A `${VAR}`-style placeholder in
@@ -126,20 +126,56 @@ it lives.
   scanning (reported as unchecked) and loses its npmjs.com hover link (an advisory or link keyed to the
   public package name does not apply to a same-named private package) and its
   relative-age ("published N days ago") hover suffix.
-- The default global npm prefix (the Node install directory) and a `prefix=` line in `~/.npmrc` are not
-  searched for a global `etc/npmrc`, so a private registry declared only there is missed (#2545). Set
-  `NPM_CONFIG_PREFIX` or `NPM_CONFIG_GLOBALCONFIG` to make that file visible.
+- The global npm config is not located behind a version manager shim (mise, asdf, volta, scoop) or
+  when neither `node` nor `npm` is on the editor's `PATH` (common for GUI-launched editors on macOS).
+  A warning is logged once and lookups continue without it; set `NPM_CONFIG_GLOBALCONFIG` to make
+  the file visible. See [Global npm config](#global-npm-config).
 
 ### Registry Environment Variables
 
 These variables set the default registry: `npm_config_registry`, `NPM_CONFIG_REGISTRY`,
 `pnpm_config_registry`, `PNPM_CONFIG_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `YARN_REGISTRY` and
 `BUN_CONFIG_REGISTRY`. `npm_config_@scope:registry` (or the `NPM_CONFIG_` spelling) routes one
-scope. Deno `npm:` imports follow the same rules.
+scope. The `npm_config_` variables match in any letter case (`Npm_Config_Registry` works), but only
+the exact name: `npm_config_metrics-registry` is not a registry route. Deno `npm:` imports follow the
+same rules.
 
 Files named by environment variables are read as user-level configuration, like `~/.npmrc`:
-`NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `$NPM_CONFIG_PREFIX/etc/npmrc` (the
-lower-case spellings work too). Only absolute paths are read; a relative path is ignored.
+`NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `$NPM_CONFIG_PREFIX/etc/npmrc` (any letter
+case). Only absolute paths are read; a relative path is ignored.
+
+**Exception under a package manager script.** npm and pnpm copy the project's own `.npmrc` keys
+(`prefix`, `globalconfig`, `userconfig`) into the environment of every script as `npm_config_*`
+variables, so under a script those variables name paths the repository chose. deps-lsp and
+`deps-cli` detect a script run by any of these variables, matched in any letter case:
+`npm_lifecycle_event`, `npm_execpath`, `npm_command`, `npm_package_json` and
+`PNPM_SCRIPT_SRC_DIR`. In that case the files named by `NPM_CONFIG_USERCONFIG`,
+`NPM_CONFIG_GLOBALCONFIG` and `NPM_CONFIG_PREFIX` are read at the project tier: `${VAR}` is not
+expanded, the reachability policy applies, and `prefix=` and `globalconfig=` keys inside them are not
+followed. `PREFIX` and `APPDATA` are not exported to scripts and keep the user tier.
+
+### Global npm config
+
+npm reads a global `etc/npmrc` under its prefix. deps-lsp reads every candidate below, because each
+one can only add routes:
+
+| Source | File read | Tier |
+|---|---|---|
+| `NPM_CONFIG_GLOBALCONFIG`, `NPM_CONFIG_PREFIX` | the file, or `<prefix>/etc/npmrc` | User; Project under a package manager script |
+| `globalconfig=` or `prefix=` in `~/.npmrc` or the `NPM_CONFIG_USERCONFIG` file | the file, or `<prefix>/etc/npmrc` | User; not followed from the `NPM_CONFIG_USERCONFIG` file under a package manager script |
+| `PREFIX` (exact case) | `$PREFIX/etc/npmrc` | User |
+| `APPDATA` (Windows) | `%APPDATA%\npm\etc\npmrc` | User |
+| `npm` or `node` found on `PATH` | npm's builtin `npmrc` (including its `prefix=` and `globalconfig=`) and `<node prefix>/etc/npmrc` | Project |
+
+Files found through `PATH` are read at the project tier: the reachability policy applies, so a
+private-network registry that only such a file names is blocked unless you also declare it at the
+user level. `PATH` can lead into the workspace (`node_modules/.bin` comes first in npm scripts), so
+it never earns trust. A `node` or `npm` that is a version manager shim is ignored. A `prefix=` or
+`globalconfig=` in a project `.npmrc` is ignored.
+
+When none of these locates a global file, deps-lsp logs
+`global npm config not located; set NPM_CONFIG_GLOBALCONFIG to have it read` once per process and
+continues without it.
 
 These variables only route: their URLs get the same trust as a project `.npmrc`, so the
 [reachability policy](#customprivate-registries) applies. For a private host named only in the

@@ -65,8 +65,9 @@ pub use loader::load_document_from_disk;
 pub(crate) use osv_scan::{rescan_after_resolved_version_change, run_license_prefetch};
 pub(crate) use resolved::RefetchPolicy;
 pub(crate) use state::{
-    CLIENT_REFRESH_TIMEOUT, DocStamp, LicenseRefresh, PrefetchVisibility, PublishGate,
-    PublishTicket, RefreshKind, SignalsSnapshot, refresh_with_timeout, spawn_supervised,
+    CLIENT_REFRESH_TIMEOUT, ColdStartCleanupLifecycle, DocStamp, LicenseRefresh,
+    PrefetchVisibility, PublishGate, PublishTicket, RefreshKind, SignalsSnapshot,
+    refresh_with_timeout, spawn_cold_start_cleanup, spawn_supervised,
 };
 pub use state::{
     ColdStartLimiter, DocumentState, LSP_DISPATCH_CONCURRENCY, LoadingState, PackageSignals,

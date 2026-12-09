@@ -193,8 +193,7 @@ impl LockFileProvider for NpmLockParser {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<ResolvedPackages>> {
         Box::pin(async move {
             match NpmLockfileKind::from_path(lockfile_path) {
                 NpmLockfileKind::PnpmLock => parse_pnpm_lock(lockfile_path).await,

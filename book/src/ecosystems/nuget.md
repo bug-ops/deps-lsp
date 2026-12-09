@@ -51,7 +51,8 @@ hand-rolls its own comparator (the same pattern `deps-maven` uses for Maven's ow
 An update keeps a stable floating version's wildcard and precision: `3.*` with a latest of
 5.0.0 becomes `5.*` and `1.1.*` becomes `1.2.*`. A bounded interval such as `[2.0.0,3.0.0)` has
 no update edit, so its diagnostic reads `Newer version outside the declared range (edit the
-bounds manually)` instead of promising a quick fix. Under `deps-cli update --security-only`, a bounded
+bounds manually)` instead of promising a quick fix. An open-ended interval such as `[1.0.0,)` already admits the newer
+version, so its notice reads `Newer version available within the declared range`. Under `deps-cli update --security-only`, a bounded
 interval resolves to the fix only at its inclusive lower bound (`[1.5.2,)` with target `1.5.2`); any
 other bounded range is reported `unfixable` rather than `requires-lockfile-update`. With
 `--lockfile regenerate`, a lock-file-only pin on a floating (`*`) declaration, or on a declaration whose
@@ -91,7 +92,9 @@ root `<Project>` element. This applies to `.csproj`, `.fsproj` and `.vbproj`. Th
 distinct resolved version, checked at exactly that version. This includes a package you declare
 yourself: when a multi-target project resolves it to several versions in `packages.lock.json`, every
 resolved version is checked for vulnerabilities, not only the newest. A stale lock file can report a package
-you removed. In the editor, a lock file change refreshes these entries.
+you removed. In the editor, a lock file change refreshes these entries. An inherited entry has no
+declaration to edit, so it gets no "newer version" diagnostic or inlay hint; vulnerability and
+deprecation findings are still reported.
 
 These entries, imported packages and packages sharing an `Include` list are report-only: their
 version is written elsewhere or shared, so no code action, completion or `deps-cli update` rewrites

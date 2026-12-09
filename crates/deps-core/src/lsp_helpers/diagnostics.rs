@@ -27,9 +27,10 @@ use crate::{
 
 use super::{
     CooldownBlocker, CooldownDisposition, DependencyFormatter, DependencyGate, DiagnosticMessages,
-    EcosystemFormatter, HeldOutcome, LatestVerdict, LookupMiss, NewestEligible, PackageVersions,
-    RequirementMatcher, RequirementStatus, SuppressedKinds, VersionData, cooldown_disposition,
-    judge_held_latest, resolve_scan_outcome, version_range_is_synthetic_empty,
+    EcosystemFormatter, HeldOutcome, LatestVerdict, LookupMiss, NewerVersionFinding,
+    NewestEligible, PackageVersions, RequirementMatcher, RequirementStatus, SuppressedKinds,
+    VersionData, cooldown_disposition, judge_held_latest, resolve_scan_outcome,
+    version_range_is_synthetic_empty,
 };
 
 /// Stable [`Diagnostic::code`] set on the unsatisfiable-requirement diagnostic.
@@ -3011,9 +3012,10 @@ fn held_message<F: DependencyFormatter>(
     latest_clause: &str,
     latest_clause_after_version: &str,
 ) -> Option<String> {
-    let notice = ctx
-        .formatter
-        .newer_version_notice(ctx.dep.version_requirement());
+    let notice_for = |newer: &ConcreteVersion| {
+        ctx.formatter
+            .newer_version_notice(ctx.dep.version_requirement(), newer)
+    };
     match judge_held_latest(
         ctx.dep,
         ctx.key,
@@ -3024,11 +3026,15 @@ fn held_message<F: DependencyFormatter>(
         newest,
     ) {
         HeldOutcome::Silent => None,
-        HeldOutcome::ReportLatest => Some(format!("{notice}: {latest} ({latest_clause})")),
+        HeldOutcome::ReportLatest => Some(format!(
+            "{}: {latest} ({latest_clause})",
+            notice_for(&package_versions.latest)
+        )),
         HeldOutcome::Name {
             version,
             unverified,
         } => {
+            let notice = notice_for(version);
             let version = sanitize_and_truncate_for_diagnostic(
                 version.as_str(),
                 MAX_VERSION_DIAGNOSTIC_CHARS,
@@ -3053,6 +3059,9 @@ fn apply_outdated_rule<F: DependencyFormatter>(
     vulnerable_in_use: Option<&crate::osv::DependencyVulnerabilities>,
 ) {
     let dep = ctx.dep;
+    if ctx.formatter.newer_version_finding(dep) == NewerVersionFinding::Omitted {
+        return;
+    }
     let package_versions = resolved.package_versions;
     let latest = &package_versions.latest;
 
@@ -3098,7 +3107,7 @@ fn apply_outdated_rule<F: DependencyFormatter>(
         sanitize_and_truncate_for_diagnostic(latest.as_str(), MAX_VERSION_DIAGNOSTIC_CHARS);
     let notice = ctx
         .formatter
-        .newer_version_notice(dep.version_requirement());
+        .newer_version_notice(dep.version_requirement(), &package_versions.latest);
     let (kind, message, severity) = match &verdict {
         LatestVerdict::Flagged {
             advisory_ids,
@@ -3333,9 +3342,9 @@ fn push_deprecation_diagnostic(
         let reason = sanitize_advisory_text_for_diagnostic(reason, MAX_DIAGNOSTIC_PROSE_CHARS);
         let _ = write!(message, ": {reason}");
     }
-    if let Some(replacement) = deprecation.replacement.as_deref().filter(|r| !r.is_empty()) {
+    if let Some(replacement) = &deprecation.replacement {
         let replacement =
-            sanitize_and_truncate_for_diagnostic(replacement, MAX_DIAGNOSTIC_NAME_CHARS);
+            sanitize_and_truncate_for_diagnostic(replacement.as_str(), MAX_DIAGNOSTIC_NAME_CHARS);
         let _ = write!(message, " (replacement: {replacement})");
     }
 
@@ -5919,7 +5928,7 @@ mod tests {
             crate::NormalizedName::for_test("left-pad"),
             Deprecation {
                 reason: Some(format!("bidi\u{202E}{overlong_reason}")),
-                replacement: Some("left-pad\u{202E}evil".to_string()),
+                replacement: crate::ReplacementName::parse("left-pad\u{202E}evil"),
             },
         );
 
@@ -7865,6 +7874,66 @@ mod tests {
         );
         assert!(diagnostics[0].message().contains("1.0.8"));
         assert!(diagnostics[0].message().contains("MAL-2026-16332"));
+    }
+
+    /// #2546: an `Omitted` entry drops the newer-version and flagged-latest findings (its
+    /// partner entry carries them); a `Reported` entry still warns once.
+    #[test]
+    fn test_generate_diagnostics_omitted_newer_version_drops_newer_and_flagged_latest() {
+        use crate::osv::{Capped, LatestStatusMap, UpgradeStatus, VulnSeverity};
+        use crate::position::{Position, Range};
+        use std::collections::HashMap;
+
+        const OMITTED: crate::test_util::StubFormatter<MockDep> =
+            crate::test_util::StubFormatter::new()
+                .with_omitted_newer_version_finding()
+                .for_dependency();
+        let parse_result = MockParseResult {
+            deps: vec![MockDep {
+                name: "pkg".into(),
+                version_req: "1.0".into(),
+                version_range: Range::new(Position::new(0, 10), Position::new(0, 20)),
+                name_range: Range::new(Position::new(0, 0), Position::new(0, 5)),
+            }],
+            uri: crate::test_util::test_uri("/test/Cargo.toml"),
+        };
+        let cached_versions = HashMap::from([(
+            NormalizedName::for_test("pkg"),
+            PackageVersions::latest_only("2.0.0"),
+        )]);
+        let resolved_versions = HashMap::new();
+        let mut flagged = LatestStatusMap::new();
+        flagged.insert(
+            crate::test_util::vuln_key("pkg"),
+            UpgradeStatus::CandidateVulnerable {
+                version: ConcreteVersion::new("2.0.0"),
+                advisory_ids: Capped::new(vec![crate::test_util::osv_id("GHSA-xxxx")], 1),
+                worst_severity: Some(VulnSeverity::High),
+                via_sibling_tags: None,
+            },
+        );
+        let run = |status: Option<&LatestStatusMap>, formatter: &_| {
+            let mut versions = VersionData::new(&cached_versions, &resolved_versions);
+            if let Some(status) = status {
+                versions = versions.with_latest_status(status);
+            }
+            generate_diagnostics_from_cache(
+                &parse_result,
+                versions,
+                formatter,
+                parse_result.uri(),
+                crate::freshness::FreshnessSettings::default(),
+                DiagnosticSeverities::default(),
+                PublishTime::now(),
+            )
+        };
+
+        assert!(run(Some(&flagged), &OMITTED).is_empty());
+        assert!(run(None, &OMITTED).is_empty());
+        assert_eq!(run(None, &MOCK_FORMATTER).len(), 1);
+        let warned = run(Some(&flagged), &MOCK_FORMATTER);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert_eq!(warned[0].kind(), &DiagnosticKind::FlaggedLatest);
     }
 
     /// Sibling to the malicious case above: a `Flagged` but non-malicious verdict on an

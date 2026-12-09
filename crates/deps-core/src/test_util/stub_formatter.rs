@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use super::StubDependency;
 use crate::lsp_helpers::{
     CommentCheck, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    GitTagsPinning, OsvNaming, PackageNaming, PackageRendering, PinResolution, ProbeDependency,
-    RequirementResolution, ShaPinComment, SourcePolicy, UnknownRefTarget,
+    GitTagsPinning, NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, PinResolution,
+    ProbeDependency, RequirementResolution, ShaPinComment, SourcePolicy, UnknownRefTarget,
 };
 use crate::{ConcreteVersion, PackageName};
 
@@ -92,6 +92,7 @@ pub struct StubFormatter<D = StubDependency> {
     alternate_registry_resolution: bool,
     go_style_osv_version_to_native: bool,
     unpublished_pin_resolution: bool,
+    newer_version_omitted: bool,
     dependency: PhantomData<fn() -> D>,
 }
 
@@ -128,6 +129,7 @@ impl<D> StubFormatter<D> {
             alternate_registry_resolution: self.alternate_registry_resolution,
             go_style_osv_version_to_native: self.go_style_osv_version_to_native,
             unpublished_pin_resolution: self.unpublished_pin_resolution,
+            newer_version_omitted: self.newer_version_omitted,
             dependency: PhantomData,
         }
     }
@@ -150,6 +152,7 @@ impl StubFormatter {
             alternate_registry_resolution: false,
             go_style_osv_version_to_native: false,
             unpublished_pin_resolution: false,
+            newer_version_omitted: false,
             dependency: PhantomData,
         }
     }
@@ -210,6 +213,14 @@ impl StubFormatter {
     #[must_use]
     pub const fn with_unpublished_pin_resolution(mut self) -> Self {
         self.unpublished_pin_resolution = true;
+        self
+    }
+
+    /// [`DependencyFormatter::newer_version_finding`] reports
+    /// [`NewerVersionFinding::Omitted`] for every dependency.
+    #[must_use]
+    pub const fn with_omitted_newer_version_finding(mut self) -> Self {
+        self.newer_version_omitted = true;
         self
     }
 }
@@ -277,6 +288,15 @@ impl<D: ProbeDependency + 'static> DependencyFormatter for StubFormatter<D> {
     fn manifest_requirement_is_resolved_version(&self, dep: &D) -> bool {
         let _ = dep;
         self.manifest_requirement_as_resolved_version
+    }
+
+    fn newer_version_finding(&self, dep: &D) -> NewerVersionFinding {
+        let _ = dep;
+        if self.newer_version_omitted {
+            NewerVersionFinding::Omitted
+        } else {
+            NewerVersionFinding::Reported
+        }
     }
 
     fn resolved_pin_version(&self, dep: &D) -> PinResolution {

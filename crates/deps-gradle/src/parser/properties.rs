@@ -109,6 +109,18 @@ impl GradlePropertiesCache {
         state.seen.insert(path.to_path_buf(), seen)
     }
 
+    /// Whether a parse read `path`: it was recorded as governing, or lies in a build-logic build
+    /// that was listed.
+    pub(super) fn has_read(&self, path: &Path) -> bool {
+        self.governing().seen.contains_key(path)
+            || self
+                .build_logic
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .any(|root| path.starts_with(root))
+    }
+
     /// Whether `reason` was not yet reported about `path`; a readable file clears
     /// [`UNREADABLE_WARNING`].
     pub(super) fn first_warning(&self, path: &Path, reason: &'static str) -> bool {
@@ -142,7 +154,7 @@ impl GradlePropertiesCache {
         {
             return known;
         }
-        let listing = Arc::new(BuildLogicListing::walk(dir));
+        let listing = Arc::new(BuildLogicListing::walk(dir, self));
         let mut listings = lock();
         evict_arbitrary_from_hash_map_if_full(&mut listings, MAX_BUILD_LOGIC_LISTINGS);
         listings.insert(dir.to_path_buf(), Arc::clone(&listing));

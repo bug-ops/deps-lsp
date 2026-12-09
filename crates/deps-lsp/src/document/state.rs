@@ -1,6 +1,7 @@
 use super::config_epoch::{ConfigApplyGuard, ConfigEpoch, ConfigEpochCell};
 use super::lifecycle::{DocumentUnavailable, OPEN_LANDING_POLL};
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use deps_core::HttpCache;
 use deps_core::NormalizeName;
 use deps_core::cache::{CacheDir, PersistenceTarget};
@@ -626,17 +627,18 @@ impl ColdStartLimiter {
         let min_interval = Duration::from_millis(self.min_interval_ms.load(Ordering::Relaxed));
         let now = Instant::now();
 
-        if let Some(mut entry) = self.last_attempts.get_mut(uri) {
-            let elapsed = now.duration_since(*entry);
-            if elapsed < min_interval {
-                return false;
+        // `entry` holds the shard lock, so two concurrent first attempts cannot both see a vacant slot.
+        match self.last_attempts.entry(uri.clone()) {
+            Entry::Occupied(entry) if now.duration_since(*entry.get()) < min_interval => false,
+            Entry::Occupied(mut entry) => {
+                entry.insert(now);
+                true
             }
-            *entry = now;
-        } else {
-            self.last_attempts.insert(uri.clone(), now);
+            Entry::Vacant(entry) => {
+                entry.insert(now);
+                true
+            }
         }
-
-        true
     }
 
     /// Cleans up old entries periodically.
@@ -1209,6 +1211,40 @@ impl DocumentState {
         self.loading_started_at()
             .map(|start| Instant::now().duration_since(start))
     }
+}
+
+/// Lifecycle of the cold-start limiter cleanup worker owned by the backend; there is nothing to
+/// subscribe at construction.
+pub(crate) type ColdStartCleanupLifecycle =
+    super::listener_lifecycle::ListenerLifecycle<(), tokio::task::AbortHandle>;
+
+/// Period between cold-start limiter cleanup passes.
+const COLD_START_CLEANUP_PERIOD: Duration = Duration::from_mins(1);
+/// Age after which a cold-start attempt record is dropped.
+const COLD_START_MAX_ENTRY_AGE: Duration = Duration::from_mins(5);
+
+/// Spawns the supervised cold-start limiter cleanup worker; abort the returned handle to stop it.
+pub(crate) fn spawn_cold_start_cleanup(state: &Arc<ServerState>) -> tokio::task::AbortHandle {
+    spawn_cold_start_cleanup_with(state, COLD_START_CLEANUP_PERIOD, COLD_START_MAX_ENTRY_AGE)
+}
+
+fn spawn_cold_start_cleanup_with(
+    state: &Arc<ServerState>,
+    period: Duration,
+    max_age: Duration,
+) -> tokio::task::AbortHandle {
+    let state = Arc::clone(state);
+    spawn_supervised(
+        async move {
+            let mut interval = tokio::time::interval(period);
+            loop {
+                interval.tick().await;
+                state.cold_start_limiter.cleanup_old_entries(max_age);
+                tracing::trace!("Cleaned up old cold start rate limit entries");
+            }
+        },
+        |e| tracing::error!("Cold start rate limiter cleanup task exited unexpectedly: {e}"),
+    )
 }
 
 /// Spawns `fut` as a detached background task, then spawns a second task that awaits it and
@@ -4053,6 +4089,61 @@ mod tests {
     mod cold_start_limiter {
         use super::*;
         use std::time::Duration;
+
+        #[test]
+        fn concurrent_first_attempts_admit_exactly_one() {
+            const CALLERS: usize = 16;
+            let limiter = Arc::new(ColdStartLimiter::new(Duration::from_mins(10)));
+            let uri =
+                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+            let barrier = Arc::new(std::sync::Barrier::new(CALLERS));
+
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    let (limiter, uri, barrier) =
+                        (Arc::clone(&limiter), uri.clone(), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        limiter.allow_cold_start(&uri)
+                    })
+                })
+                .collect();
+            let admitted = handles
+                .into_iter()
+                .map(|h| h.join().expect("caller thread must not panic"))
+                .filter(|allowed| *allowed)
+                .count();
+
+            assert_eq!(admitted, 1, "only one concurrent first attempt may pass");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn cleanup_worker_prunes_until_aborted() {
+            let state = Arc::new(ServerState::new());
+            let uri =
+                crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri("/test.toml"));
+            let handle =
+                spawn_cold_start_cleanup_with(&state, Duration::from_secs(1), Duration::ZERO);
+
+            assert!(state.cold_start_limiter.allow_cold_start(&uri));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(
+                state.cold_start_limiter.tracked_count(),
+                0,
+                "the running worker prunes aged entries"
+            );
+
+            handle.abort();
+            tokio::task::yield_now().await;
+            assert!(handle.is_finished(), "abort must stop the worker");
+            assert!(state.cold_start_limiter.allow_cold_start(&uri));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(
+                state.cold_start_limiter.tracked_count(),
+                1,
+                "an aborted worker no longer prunes"
+            );
+        }
 
         #[test]
         fn test_allows_first_request() {

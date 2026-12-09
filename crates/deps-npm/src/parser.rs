@@ -472,7 +472,7 @@ pub(crate) fn split_specifier(value: &str, range: Option<Range>) -> Specifier {
     }
     let (package, version_req) = match parse_npm_alias(value) {
         Some(alias) => (Some(alias.package.into()), alias.version_req),
-        None if is_dist_tag(value) => (None, "*".to_string()),
+        None if value.trim().is_empty() || is_dist_tag(value) => (None, "*".to_string()),
         None => (None, value.to_string()),
     };
     Specifier {
@@ -1719,6 +1719,31 @@ mod tests {
         assert_eq!(req("chalk").as_deref(), Some("4"));
         assert_eq!(req("left").as_deref(), Some("https://example.com/a.tgz"));
         assert_eq!(req("wk").as_deref(), Some("workspace:*"));
+    }
+
+    /// #2454: an empty or blank specifier means any version, exactly like `*`.
+    #[test]
+    fn test_parse_empty_specifier_is_existence_wildcard() {
+        let json = r#"{
+  "dependencies": {
+    "lodash": "",
+    "blank": "  ",
+    "minimist": "*"
+  }
+}"#;
+
+        let result = parse_package_json(json, &test_uri()).unwrap();
+        let req = |name: &str| {
+            result
+                .dependencies
+                .iter()
+                .find(|d| d.name == name)
+                .and_then(|d| d.version_req.clone())
+                .map(|r| r.as_str().to_string())
+        };
+        for name in ["lodash", "blank", "minimist"] {
+            assert_eq!(req(name).as_deref(), Some("*"), "{name}");
+        }
     }
 
     /// Critique M2: a dist-tag alias (`"npm:react@beta"`) is legal npm syntax but not a

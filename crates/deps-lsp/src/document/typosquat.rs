@@ -4,6 +4,7 @@
 //! None of this is OSV-related — it lived in `osv_scan.rs` only for historical reasons and
 //! is split out here as a pure move (no behavior change).
 
+use super::prefetch_support::PrefetchOutcome;
 use super::state::{DocumentState, ServerState};
 use deps_core::Ecosystem;
 use deps_core::PackageName;
@@ -197,13 +198,14 @@ impl FromIterator<(PackageName, TyposquatSourceEligibility)> for TyposquatGate {
 /// content) would let a best-effort signal violate NFR-001's "never becomes a reliability
 /// liability". Callers (`document::lifecycle::spawn_typosquat_prefetch_and_republish`) instead
 /// let the main publish proceed on its existing schedule and issue a second, later publish
-/// once this returns `true`.
+/// once this returns [`PrefetchOutcome::Merged`].
 ///
-/// Returns whether a non-empty result was actually merged — `false` covers every early-out
+/// Returns [`PrefetchOutcome::Merged`] only if a non-empty result was actually merged —
+/// [`PrefetchOutcome::Unchanged`] covers every early-out
 /// (disabled, offline, no document, no parse result, timeout, stale-names drop) *and* the
 /// case where the fetch genuinely found nothing, so a caller can skip a pointless republish
 /// whose diagnostic set would be identical to the one already published. A degraded
-/// ([`deps_core::FetchCompleteness::Incomplete`]) result may still return `true` if some
+/// ([`deps_core::FetchCompleteness::Incomplete`]) result may still return `Merged` if some
 /// *other* dependency in the same fan-out did resolve a signal — completeness and "was
 /// anything merged" are independent (issue #1463): the gate clear this function performs on
 /// an incomplete result is unconditional, but the merge/republish decision below it is not.
@@ -212,9 +214,9 @@ pub(crate) async fn run_typosquat_prefetch(
     state: Arc<ServerState>,
     ecosystem: Arc<dyn Ecosystem>,
     fetch_timeout: FetchTimeout,
-) -> bool {
+) -> PrefetchOutcome {
     if !state.typosquat_checks().is_active() {
-        return false;
+        return PrefetchOutcome::Unchanged;
     }
 
     // Issue #1455 critic S1: snapshots the declared *name set*, not full `content` — a
@@ -233,7 +235,7 @@ pub(crate) async fn run_typosquat_prefetch(
             declared_names(parse_result.as_ref(), ecosystem.formatter())
         })
     else {
-        return false;
+        return PrefetchOutcome::Unchanged;
     };
 
     let Some(outcome) = super::prefetch_support::bounded_prefetch_fetch(
@@ -259,7 +261,7 @@ pub(crate) async fn run_typosquat_prefetch(
                 .typosquat_checked_names
                 .clear_if_stale(&names_snapshot);
         }
-        return false;
+        return PrefetchOutcome::Unchanged;
     };
 
     // Issue #1463 (impl-critic S1): the outer timeout above only catches the
@@ -284,7 +286,7 @@ pub(crate) async fn run_typosquat_prefetch(
     }
 
     if outcome.signals.is_empty() {
-        return false;
+        return PrefetchOutcome::Unchanged;
     }
 
     if let Some(mut doc) = state.documents.get_mut(&uri) {
@@ -294,12 +296,12 @@ pub(crate) async fn run_typosquat_prefetch(
                 "dropping stale typosquat pre-fetch result: declared dependency names changed \
                  mid-fetch"
             );
-            return false;
+            return PrefetchOutcome::Unchanged;
         }
         doc.merge_typosquats(outcome.signals);
-        return true;
+        return PrefetchOutcome::Merged;
     }
-    false
+    PrefetchOutcome::Unchanged
 }
 
 #[cfg(test)]
@@ -441,7 +443,7 @@ mod tests {
             )
             .await;
 
-            assert!(!changed);
+            assert_eq!(changed, PrefetchOutcome::Unchanged);
             assert_eq!(state.document_count(), 0);
         }
 
@@ -466,7 +468,7 @@ mod tests {
             )
             .await;
 
-            assert!(!changed);
+            assert_eq!(changed, PrefetchOutcome::Unchanged);
             assert_eq!(state.document_count(), 0);
         }
 
@@ -544,8 +546,9 @@ mod tests {
                 FetchTimeout::constant::<5>(),
             )
             .await;
-            assert!(
-                !changed,
+            assert_eq!(
+                changed,
+                PrefetchOutcome::Unchanged,
                 "a fetch that resolved no usable signal must not report a merge"
             );
 

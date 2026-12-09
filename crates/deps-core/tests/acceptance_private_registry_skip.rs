@@ -2,17 +2,36 @@
 
 #![cfg(feature = "test-util")]
 
-use deps_core::PackageName;
 use deps_core::lsp_helpers::ProbeDependency;
 use deps_core::osv::{
     CoverageGap, LockPresence, SkipReason, StructuralSkipReason, non_public_skip_reason,
 };
 use deps_core::parser::DependencySource;
 use deps_core::test_util::{StubDependency, StubFormatter};
+use deps_core::{EcosystemId, PackageName};
+
+fn reason_in(source: DependencySource, ecosystem: EcosystemId) -> StructuralSkipReason {
+    let dep = StubDependency::probe(PackageName::new("lib"), source);
+    non_public_skip_reason(&dep, &StubFormatter::DEFAULT, ecosystem)
+}
 
 fn reason_for(source: DependencySource) -> StructuralSkipReason {
-    let dep = StubDependency::probe(PackageName::new("lib"), source);
-    non_public_skip_reason(&dep, &StubFormatter::DEFAULT)
+    reason_in(source, EcosystemId::Maven)
+}
+
+#[test]
+fn custom_registry_without_osv_ecosystem_is_non_registry_source() {
+    for ecosystem in [EcosystemId::GitlabCi, EcosystemId::PreCommit] {
+        assert_eq!(
+            reason_in(
+                DependencySource::CustomRegistry {
+                    url: "https://p.example/m2".into()
+                },
+                ecosystem
+            ),
+            StructuralSkipReason::NonRegistrySource
+        );
+    }
 }
 
 #[test]

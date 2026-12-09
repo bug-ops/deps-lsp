@@ -270,12 +270,24 @@ impl GithubActionsDependency {
         }
     }
 
+    /// Whether a `# tag` comment may be appended after this ref: only a plain scalar that is
+    /// last on its line, since a quoted value or flow content would swallow it (#473/#633).
+    ///
+    /// The single owner of the YAML edit-safety predicate; [`Self::sha_pin_tail`] and the SHA
+    /// pin eligibility check both read it.
+    #[must_use]
+    pub const fn comment_slot(&self) -> CommentSlot {
+        if self.is_plain_scalar && self.is_last_on_line {
+            CommentSlot::Appendable
+        } else {
+            CommentSlot::Unavailable
+        }
+    }
+
     /// What follows a SHA pin's SHA, as the shared rewrite rule needs it; `None` for any
     /// other pin style.
     ///
-    /// A commentless pin is [`CommentSlot::Appendable`] only for a plain scalar that is last
-    /// on its line (a `# tag` after a quoted value or flow content would corrupt the YAML,
-    /// #473/#633).
+    /// A commentless pin carries [`Self::comment_slot`].
     #[must_use]
     pub fn sha_pin_tail(&self) -> Option<ShaPinTail> {
         let Some(PinStyle::Sha { comment, .. }) = &self.pin else {
@@ -283,10 +295,7 @@ impl GithubActionsDependency {
         };
         Some(match comment {
             Some(comment) => ShaPinTail::Commented(comment.comment.clone()),
-            None if self.is_plain_scalar && self.is_last_on_line => {
-                ShaPinTail::Bare(CommentSlot::Appendable)
-            }
-            None => ShaPinTail::Bare(CommentSlot::Unavailable),
+            None => ShaPinTail::Bare(self.comment_slot()),
         })
     }
 }

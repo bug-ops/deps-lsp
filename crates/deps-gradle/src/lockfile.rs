@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 
 use deps_core::LockScope;
 use deps_core::fs_probe::EntryKind;
@@ -207,8 +206,7 @@ impl LockFileProvider for GradleLockParser {
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> Pin<Box<dyn std::future::Future<Output = deps_core::Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
         Box::pin(async move {
             let companions = self.companion_lockfiles(lockfile_path);
             self.parse_lock_set(lockfile_path, &companions).await
@@ -219,8 +217,7 @@ impl LockFileProvider for GradleLockParser {
         &'a self,
         located: &'a Path,
         companions: &'a [PathBuf],
-    ) -> Pin<Box<dyn std::future::Future<Output = deps_core::Result<ResolvedPackages>> + Send + 'a>>
-    {
+    ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
         Box::pin(async move {
             if GradleLockLayout::of(located) == GradleLockLayout::Legacy {
                 return parse_legacy_set(located, companions).await;

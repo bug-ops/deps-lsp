@@ -127,9 +127,14 @@ dependencies.implementation 'org.apache.commons:commons-text:1.11.0'
 hold a coordinate but cannot be read (`ext.x`, `Deps.junit`, a bare variable) is reported as not
 checked. Local references such as `project(":core")` or a version catalog accessor stay silent.
 
+Calls to Gradle and Kotlin helpers such as `requireNotNull(...)`, `checkNotNull(...)`, `error(...)`,
+`TODO(...)`, `evaluationDependsOn(...)` and the logging calls (`info`, `warn`, `debug`, `lifecycle`)
+are not mistaken for custom configurations, so they are not reported as not checked.
+
 A variable in a group or artifact name is resolved from the script's string variables and
 `gradle.properties` in Gradle, and from `<properties>` in Maven. A name that cannot be resolved is
-reported as not checked instead of being looked up.
+reported as not checked instead of being looked up. A version variable resolves the same way: the
+script's own variables first, then `gradle.properties`.
 
 Custom configurations are also read inside control flow (such as an `if` block) and
 `constraints {}`. A call without parentheses such as `myConf dep` is reported as not checked.
@@ -334,8 +339,9 @@ Filters declared elsewhere in the build apply too. For a build script or version
 |---|---|
 | Nearest settings file | Its filters, except those under `pluginManagement {}` or `buildscript {}` |
 | Root and parent build scripts | Every filter applies, including a root script renamed with a literal `rootProject.buildFileName` |
-| Applied scripts | `apply from:`, `apply(from = ...)` and `apply { from(...) }` with a literal relative path, optionally via `rootDir`, `projectDir` or `file(...)` |
-| Build logic | Sources under `src/main` in `buildSrc` and in literal `includeBuild(...)` paths of `pluginManagement` |
+| Applied scripts | `apply from:`, `apply(from = ...)` and `apply { from(...) }` with a literal relative path, optionally via `rootDir`, `projectDir` or `file(...)`, or with a path built from a script variable or a `gradle.properties` value (`apply from: scriptPath`, `"${scriptDir}/repos.gradle"`) |
+| Build logic | Sources under `src/main` in `buildSrc` and in literal `includeBuild(...)` paths of `pluginManagement`, plus top-level `includeBuild(...)` builds that define plugins (see below) |
+| Relocated projects | The build scripts of a project's logical parents, for a project moved with `project(':x').projectDir = file(...)` |
 | Settings declaring a catalog | For a catalog outside the build, the settings files that declare it and their build |
 
 ```groovy
@@ -385,18 +391,28 @@ one that cannot be determined.
 **Known limitations.** In these cases filters can be missed, so a private coordinate can reach a
 public registry:
 
-- `apply from:` with a remote URL or a computed path is not followed (a warning is logged).
-- Build logic added by a top-level `includeBuild(...)`, outside `pluginManagement`, is not read.
-- A project relocated with `project(':x').projectDir = file(...)` is governed by the scripts above
-  its directory on disk, not by its logical parents.
+- `apply from:` with a remote URL, or a path built from something other than a script variable or a
+  `gradle.properties` value, is not followed (a warning is logged).
 - Declaring settings files are searched up to two levels below each of the four directories above a
   catalog. A catalog more than four levels below the declaring build is not governed by it.
 
-In the editor, changes to applied scripts, build logic and a renamed root script are not watched:
-an open document picks them up the next time it is parsed.
+A top-level `includeBuild(...)` outside `pluginManagement` counts as build logic when the included
+build defines plugins: its root script, or a script of a project its settings include, applies
+`java-gradle-plugin`, `kotlin-dsl` or `groovy-gradle-plugin`, or declares `gradlePlugin {}`. This
+covers the common `build-logic/convention` layout with no root script. An included build that has
+a settings file is read only under `src/main` of its root and of the projects it includes
+(`include(...)`, `includeFlat(...)` and `projectDir` remaps), so an `includeBuild("..")` no longer
+scans a whole parent repository. A settings file that cannot be read or computes its projects falls
+back to the full walk.
 
-The opposite also happens: `includeBuild("..")` in a sample project's `pluginManagement` scans the
-whole parent repository, which can exhaust the budgets and stop every public lookup for the sample.
+In the editor, a change to `gradle/libs.versions.toml`, or to a build script, settings file or
+build-logic source (`.gradle`, `.kts`, `.kt`, `.groovy`, `.java`) that an earlier parse read,
+re-evaluates the open documents. A catalog declared with `from(files(...))` and a renamed root
+script are not watched: an open document picks those changes up the next time it is parsed.
+
+An `includeBuild("..")` in a sample project's `pluginManagement` can still scan a whole parent
+repository when that build's settings file cannot be read or computes its projects, which can
+exhaust the budgets and stop every public lookup for the sample.
 
 ## Version Completion (Maven)
 

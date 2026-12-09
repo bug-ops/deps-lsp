@@ -18,7 +18,10 @@ use deps_core::osv::{
 };
 use deps_core::policy_config::{OsvChecks, PolicyConfig};
 use deps_core::position::Range;
-use deps_core::{Dependency, Ecosystem, EcosystemId, HttpCache, ParsedManifest};
+use deps_core::{
+    Dependency, Ecosystem, EcosystemId, HttpCache, InvalidDeclarationOccurrence,
+    InvalidDeclarationReason, ParsedManifest,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -636,7 +639,50 @@ pub fn probe_notes(
 pub struct OsvCoverage {
     /// One counter per [`CoverageGap`], indexed by its discriminant.
     gaps: [usize; CoverageGap::ALL.len()],
-    unreadable_declarations: usize,
+    invalid: InvalidDeclarationCounts,
+}
+
+/// Declarations no parser turned into a dependency, counted per cause so the stderr note names
+/// the right one (#2524).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct InvalidDeclarationCounts {
+    unreadable: usize,
+    unresolved_import: usize,
+    replaced_by_workspace: usize,
+}
+
+impl InvalidDeclarationCounts {
+    const fn total(self) -> usize {
+        self.unreadable + self.unresolved_import + self.replaced_by_workspace
+    }
+
+    const fn add(&mut self, other: Self) {
+        self.unreadable += other.unreadable;
+        self.unresolved_import += other.unresolved_import;
+        self.replaced_by_workspace += other.replaced_by_workspace;
+    }
+
+    /// One note per non-zero cause, in a fixed order.
+    fn notes(self) -> impl Iterator<Item = String> {
+        [
+            (self.unreadable, "that could not be read"),
+            (
+                self.unresolved_import,
+                "whose imported file could not be checked",
+            ),
+            (self.replaced_by_workspace, "replaced by a workspace file"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, cause)| {
+            let declarations = if count == 1 {
+                "1 declaration".to_string()
+            } else {
+                format!("{count} declarations")
+            };
+            format!("vulnerability data not checked for {declarations} {cause}")
+        })
+    }
 }
 
 impl OsvCoverage {
@@ -646,7 +692,11 @@ impl OsvCoverage {
     pub const fn new(unverified_registry: usize, scan_incomplete: usize) -> Self {
         let mut coverage = Self {
             gaps: [0; CoverageGap::ALL.len()],
-            unreadable_declarations: 0,
+            invalid: InvalidDeclarationCounts {
+                unreadable: 0,
+                unresolved_import: 0,
+                replaced_by_workspace: 0,
+            },
         };
         *coverage.slot(CoverageGap::UnverifiedRegistry) = unverified_registry;
         *coverage.slot(CoverageGap::ScanIncomplete) = scan_incomplete;
@@ -665,20 +715,44 @@ impl OsvCoverage {
         *self.slot(gap)
     }
 
-    /// This coverage with `unreadable_declarations` declarations no parser could turn into a
-    /// dependency (#2387), so nothing about them was checked.
+    /// This coverage with the `invalid` declarations no parser could turn into a dependency
+    /// (#2387), so nothing about them was checked. Each [`InvalidDeclarationReason`] is
+    /// counted under its own cause in [`Self::note`]; every one counts toward
+    /// [`Self::unchecked`].
     ///
     /// # Examples
     ///
     /// ```
     /// use deps_cli::report::OsvCoverage;
+    /// use deps_core::{InvalidDeclarationOccurrence, InvalidDeclarationReason, Range};
     ///
-    /// let coverage = OsvCoverage::default().with_unreadable_declarations(1);
+    /// let replaced = InvalidDeclarationOccurrence {
+    ///     range: Range::default(),
+    ///     key: "example.com/mod".to_string(),
+    ///     reason: InvalidDeclarationReason::ReplacedByWorkspace,
+    /// };
+    /// let coverage = OsvCoverage::default().with_invalid_declarations(&[replaced]);
     /// assert_eq!(coverage.unchecked(), 1);
+    /// assert_eq!(
+    ///     coverage.note().as_deref(),
+    ///     Some("vulnerability data not checked for 1 declaration replaced by a workspace file")
+    /// );
     /// ```
     #[must_use]
-    pub const fn with_unreadable_declarations(mut self, unreadable_declarations: usize) -> Self {
-        self.unreadable_declarations = unreadable_declarations;
+    pub fn with_invalid_declarations(mut self, invalid: &[InvalidDeclarationOccurrence]) -> Self {
+        let mut counts = InvalidDeclarationCounts::default();
+        for occurrence in invalid {
+            match occurrence.reason {
+                InvalidDeclarationReason::MalformedCoordinate
+                | InvalidDeclarationReason::MissingCoordinate
+                | InvalidDeclarationReason::UnsupportedValue => counts.unreadable += 1,
+                InvalidDeclarationReason::UnresolvedImport => counts.unresolved_import += 1,
+                InvalidDeclarationReason::ReplacedByWorkspace => {
+                    counts.replaced_by_workspace += 1;
+                }
+            }
+        }
+        self.invalid = counts;
         self
     }
 
@@ -769,7 +843,7 @@ impl OsvCoverage {
             *self.slot(gap) += other.count(gap);
             index += 1;
         }
-        self.unreadable_declarations += other.unreadable_declarations;
+        self.invalid.add(other.invalid);
     }
 
     /// Dependencies whose vulnerability data was not checked, across all gap classes.
@@ -779,7 +853,7 @@ impl OsvCoverage {
         reason = "`index` is below `CoverageGap::ALL.len()`"
     )]
     pub const fn unchecked(&self) -> usize {
-        let mut total = self.unreadable_declarations;
+        let mut total = self.invalid.total();
         let mut index = 0;
         while index < CoverageGap::ALL.len() {
             total += self.count(CoverageGap::ALL[index]);
@@ -792,17 +866,10 @@ impl OsvCoverage {
     /// skipped for a reason that needs no report.
     #[must_use]
     pub fn note(&self) -> Option<String> {
-        let unreadable = (self.unreadable_declarations > 0).then(|| {
-            let declarations = match self.unreadable_declarations {
-                1 => "1 declaration that".to_string(),
-                count => format!("{count} declarations that"),
-            };
-            format!("vulnerability data not checked for {declarations} could not be read")
-        });
         let notes: Vec<String> = CoverageGap::ALL
             .into_iter()
             .filter_map(|gap| gap_note(gap, self.count(gap)))
-            .chain(unreadable)
+            .chain(self.invalid.notes())
             .collect();
         (!notes.is_empty()).then(|| notes.join("; "))
     }
@@ -1020,8 +1087,8 @@ pub async fn check_manifest(
         osv_coverage.add_truncated(truncation.omitted());
     }
     // Every rejection reason counts: whatever the cause, the declared dependency was not scanned.
-    let osv_coverage = osv_coverage
-        .with_unreadable_declarations(analysis.parse_result.invalid_declarations().len());
+    let osv_coverage =
+        osv_coverage.with_invalid_declarations(&analysis.parse_result.invalid_declarations());
     let findings = diagnostics
         .into_iter()
         .map(|diagnostic| {
@@ -2160,6 +2227,37 @@ mod tests {
                 "vulnerability data not checked for 1 dependency (bound to a repository that cannot be queried)"
             )
         );
+    }
+
+    /// #2524: each invalid-declaration cause gets its own wording, and all of them count as
+    /// unchecked.
+    #[test]
+    fn invalid_declarations_are_reported_per_cause() {
+        let occurrence = |reason| InvalidDeclarationOccurrence {
+            range: Range::default(),
+            key: "k".to_string(),
+            reason,
+        };
+        let coverage = OsvCoverage::default().with_invalid_declarations(&[
+            occurrence(InvalidDeclarationReason::MalformedCoordinate),
+            occurrence(InvalidDeclarationReason::MissingCoordinate),
+            occurrence(InvalidDeclarationReason::UnresolvedImport),
+            occurrence(InvalidDeclarationReason::ReplacedByWorkspace),
+        ]);
+
+        assert_eq!(coverage.unchecked(), 4);
+        assert_eq!(
+            coverage.note().as_deref(),
+            Some(
+                "vulnerability data not checked for 2 declarations that could not be read; \
+                 vulnerability data not checked for 1 declaration whose imported file could not be checked; \
+                 vulnerability data not checked for 1 declaration replaced by a workspace file"
+            )
+        );
+        let mut total = OsvCoverage::default();
+        total.add(&coverage);
+        total.add(&coverage);
+        assert_eq!(total.unchecked(), 8);
     }
 
     /// #2487: every gap class counts as unchecked and is reported on exactly one stderr line.

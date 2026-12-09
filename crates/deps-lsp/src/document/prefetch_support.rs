@@ -18,6 +18,26 @@ use tower_lsp_server::ls_types::Uri;
 
 use super::state::{DocumentState, ServerState};
 
+/// Whether a background prefetch merged a result the document did not already hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefetchOutcome {
+    /// An early-out, or a fetch that found nothing new; nothing to republish.
+    Unchanged,
+    /// A result was merged into the document; the caller should republish diagnostics.
+    Merged,
+}
+
+impl PrefetchOutcome {
+    /// `Merged` when `merged` holds, `Unchanged` otherwise.
+    pub(super) const fn merged_if(merged: bool) -> Self {
+        if merged {
+            Self::Merged
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
 /// Snapshots a value derived from `uri`'s currently open document and its parse result via
 /// `snapshot`, or returns `None` if the document is not open or has no parse result yet.
 pub(super) fn document_prefetch_snapshot<S>(

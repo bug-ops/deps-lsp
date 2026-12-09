@@ -14,7 +14,7 @@
 //!
 //! This crate exists only because Cargo forbids a cycle: `deps-core` cannot depend on any
 //! `deps-<ecosystem>` crate, since all 14 already depend on `deps-core`. Every driving adapter
-//! (`deps-lsp`, and future `deps-cli`/`deps-mcp`) depends on `deps-engine` instead of
+//! (`deps-lsp`, `deps-cli`, and any future adapter such as `deps-mcp`) depends on `deps-engine` instead of
 //! reimplementing ecosystem registration itself — see `specs/062-cli-check-mode/
 //! architecture-decision.md` for the full design rationale (issue #1058).
 //!
@@ -26,7 +26,7 @@
 //! - [`classify`] — the pure dependency-classification layer (in-use-version/lockfile
 //!   resolution, OSV scan-target and fix-target-verification decisions, registry fetch
 //!   fan-out, and outcome-merging helpers), moved from `deps-lsp`'s `document/` module
-//!   (issue #1059) so a future `deps-cli` reaches identical verdicts without reimplementing
+//!   (issue #1059) so `deps-cli` reaches the same verdicts as `deps-lsp` without reimplementing
 //!   any of it.
 //! - [`manifest_probe`] — manifest recognition that needs no registry or policy (#2182).
 //! - [`probe`] — the PreFetch/PostFetch background-probe sequence the CLI and the server share.

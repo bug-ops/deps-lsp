@@ -101,7 +101,7 @@ impl GithubActionsFormatter {
     }
 
     /// Whether the path `gha_dep` calls is proven missing at `target`.
-    fn calls_missing_path(&self, gha_dep: &GithubActionsDependency, target: &str) -> bool {
+    fn calls_missing_path(&self, gha_dep: &GithubActionsDependency, target: &ProbeRef) -> bool {
         gha_dep.called_path.as_ref().is_some_and(|path| {
             self.path_evidence.paths.is_absent(
                 &self.normalize_package_name(&gha_dep.name),
@@ -109,6 +109,12 @@ impl GithubActionsFormatter {
                 target,
             )
         })
+    }
+
+    /// [`Self::calls_missing_path`] for a ref written as text; a ref that cannot be probed
+    /// is never proven missing.
+    fn calls_missing_path_at(&self, gha_dep: &GithubActionsDependency, written: &str) -> bool {
+        ProbeRef::parse(written).is_some_and(|target| self.calls_missing_path(gha_dep, &target))
     }
 
     /// The ref an update of `gha_dep` to `version` would write, `None` when it writes none or
@@ -170,7 +176,7 @@ impl GithubActionsFormatter {
     ) -> Vec<PathQuestion> {
         let latest_is_absent = self
             .latest_path_question(gha_dep)
-            .is_some_and(|question| self.calls_missing_path(gha_dep, question.target.as_str()));
+            .is_some_and(|question| self.calls_missing_path(gha_dep, &question.target));
         if !latest_is_absent {
             return Vec::new();
         }
@@ -498,7 +504,7 @@ impl DependencyFormatter for GithubActionsFormatter {
             Some(PinStyle::Tag) => {
                 let index = self.tag_index.get(gha_dep.name());
                 let target = git_tag_replacement(current, version, index.as_deref());
-                if self.calls_missing_path(gha_dep, &target) {
+                if self.calls_missing_path_at(gha_dep, &target) {
                     current.to_string()
                 } else {
                     target
@@ -508,7 +514,7 @@ impl DependencyFormatter for GithubActionsFormatter {
                 .sha_pin_tail()
                 .zip(
                     self.release_commit_for(gha_dep.name(), version.as_str())
-                        .filter(|(tag, _)| !self.calls_missing_path(gha_dep, tag.as_str())),
+                        .filter(|(tag, _)| !self.calls_missing_path_at(gha_dep, tag.as_str())),
                 )
                 .map_or_else(
                     || gha_dep.version_literal().unwrap_or(current).to_string(),
@@ -565,7 +571,7 @@ impl DependencyFormatter for GithubActionsFormatter {
         version: &ConcreteVersion,
     ) -> bool {
         self.write_target(gha_dep, version)
-            .is_some_and(|target| self.calls_missing_path(gha_dep, target.as_str()))
+            .is_some_and(|target| self.calls_missing_path(gha_dep, &target))
     }
 
     fn commit_rewrite_for(

@@ -1862,7 +1862,7 @@ macro_rules! formatter_conformance {
 ///         locate_lockfile_for_manifest(manifest_uri, &["fake.lock", "fake-alt.lock"])
 ///     }
 ///     fn parse_lockfile<'a>(&'a self, path: &'a Path)
-///         -> std::pin::Pin<Box<dyn std::future::Future<Output = deps_core::Result<ResolvedPackages>> + Send + 'a>> {
+///         -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
 ///         Box::pin(async move { read_and_parse_lockfile(path, "fake.lock", |_| Ok(ResolvedPackages::new())).await })
 ///     }
 /// }

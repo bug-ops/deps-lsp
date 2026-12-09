@@ -303,7 +303,9 @@ fn discontinued_deprecation(
     is_discontinued.then(|| {
         Arc::new(deps_core::Deprecation {
             reason: None,
-            replacement: replaced_by.filter(|name| !name.trim().is_empty()),
+            replacement: replaced_by
+                .as_deref()
+                .and_then(deps_core::ReplacementName::parse),
         })
     })
 }
@@ -556,7 +558,7 @@ mod tests {
     fn deprecation(replacement: Option<&str>) -> deps_core::Deprecation {
         deps_core::Deprecation {
             reason: None,
-            replacement: replacement.map(str::to_owned),
+            replacement: replacement.and_then(deps_core::ReplacementName::parse),
         }
     }
 

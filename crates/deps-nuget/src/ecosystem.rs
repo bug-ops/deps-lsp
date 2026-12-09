@@ -751,10 +751,12 @@ mod tests {
 
         let parse_result = eco.parse(content, uri).await.unwrap();
         let mut cached = std::collections::HashMap::new();
-        cached.insert(
-            NormalizedName::for_test("newtonsoft.json"),
-            PackageVersions::latest_only(latest),
-        );
+        let mut versions = PackageVersions::latest_only(latest);
+        versions.available = [latest, "13.0.3", "12.0.1"]
+            .into_iter()
+            .map(deps_core::ConcreteVersion::new)
+            .collect();
+        cached.insert(NormalizedName::for_test("newtonsoft.json"), versions);
         let resolved = std::collections::HashMap::new();
 
         deps_core::ecosystem::diagnostics(
@@ -823,6 +825,70 @@ mod tests {
         assert!(eco.watched_config_changed(&common));
         assert!(!eco.watched_config_changed(&dir.path().join("other.props")));
         assert!(eco.watched_configs().iter().any(|c| c.matches(&common)));
+    }
+
+    /// #2546, #2539: a second lock-file version of a declared package adds no second outdated
+    /// finding, and an open-ended interval is not told it excludes the newer version.
+    #[tokio::test]
+    async fn test_diagnostics_inherited_lock_entry_adds_no_outdated_finding() {
+        let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("packages.lock.json"),
+            r#"{"version":1,"dependencies":{
+                "net6.0":{"Newtonsoft.Json":{"type":"Direct","requested":"[12.0.1, )","resolved":"12.0.1"}},
+                "net8.0":{"Newtonsoft.Json":{"type":"Direct","requested":"[12.0.1, )","resolved":"13.0.3"}}}}"#,
+        )
+        .unwrap();
+        let uri = Url::from_file_path(dir.path().join("app.csproj")).unwrap();
+        let content = r#"<Project><PropertyGroup><TargetFrameworks>net6.0;net8.0</TargetFrameworks></PropertyGroup><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="[12.0.1,)" /></ItemGroup></Project>"#;
+
+        let messages = diagnostic_messages(&eco, content, &uri, "13.0.4").await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(!messages[0].contains("outside"), "{messages:?}");
+    }
+
+    /// #2546: a package only the lock file names is no sibling of a declaration, so it keeps
+    /// its own newer-version finding.
+    #[tokio::test]
+    async fn test_diagnostics_lock_only_package_keeps_outdated_finding() {
+        let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("packages.lock.json"),
+            r#"{"version":1,"dependencies":{
+                "net8.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"}}}}"#,
+        )
+        .unwrap();
+        let uri = Url::from_file_path(dir.path().join("app.csproj")).unwrap();
+
+        let messages = diagnostic_messages(&eco, "<Project></Project>", &uri, "13.0.4").await;
+        assert!(
+            messages.iter().any(|m| m.starts_with("Newer version")),
+            "{messages:?}"
+        );
+    }
+
+    /// #2546: a lock-only package whose only `Direct` entry is older than a `Transitive`
+    /// resolution has no other entry carrying the finding, so it keeps its own.
+    #[tokio::test]
+    async fn test_diagnostics_lock_only_direct_older_than_transitive_keeps_outdated_finding() {
+        let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("packages.lock.json"),
+            r#"{"version":1,"dependencies":{
+                "net6.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"}},
+                "net8.0":{"Newtonsoft.Json":{"type":"Transitive","resolved":"13.0.3"}}}}"#,
+        )
+        .unwrap();
+        let uri = Url::from_file_path(dir.path().join("app.csproj")).unwrap();
+
+        let messages = diagnostic_messages(&eco, "<Project></Project>", &uri, "13.0.4").await;
+        assert!(
+            messages.iter().any(|m| m.starts_with("Newer version")),
+            "{messages:?}"
+        );
     }
 
     #[tokio::test]
@@ -1580,6 +1646,42 @@ mod tests {
             let content = r#"<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup></Project>"#;
 
             let labels = inlay_hint_labels(&eco, content, &uri, "13.0.4").await;
+            assert_eq!(labels, vec!["❌ 13.0.4"]);
+        }
+
+        /// #2546: an inherited lock-file entry adds no outdated hint next to the declaration's.
+        #[tokio::test]
+        async fn test_inlay_hint_inherited_lock_entry_adds_no_outdated_hint() {
+            let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("packages.lock.json"),
+                r#"{"version":1,"dependencies":{
+                    "net6.0":{"Newtonsoft.Json":{"type":"Direct","requested":"[12.0.1, )","resolved":"12.0.1"}},
+                    "net8.0":{"Newtonsoft.Json":{"type":"Direct","requested":"[12.0.1, )","resolved":"13.0.3"}}}}"#,
+            )
+            .unwrap();
+            let uri = Url::from_file_path(dir.path().join("app.csproj")).unwrap();
+            let content = r#"<Project><PropertyGroup><TargetFrameworks>net6.0;net8.0</TargetFrameworks></PropertyGroup><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="[12.0.1,)" /></ItemGroup></Project>"#;
+
+            let labels = inlay_hint_labels(&eco, content, &uri, "13.0.4").await;
+            assert_eq!(labels.len(), 1, "{labels:?}");
+        }
+
+        /// #2546: a package only the lock file names keeps its outdated hint.
+        #[tokio::test]
+        async fn test_inlay_hint_lock_only_package_keeps_outdated_hint() {
+            let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("packages.lock.json"),
+                r#"{"version":1,"dependencies":{
+                    "net8.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"}}}}"#,
+            )
+            .unwrap();
+            let uri = Url::from_file_path(dir.path().join("app.csproj")).unwrap();
+
+            let labels = inlay_hint_labels(&eco, "<Project></Project>", &uri, "13.0.4").await;
             assert_eq!(labels, vec!["❌ 13.0.4"]);
         }
 

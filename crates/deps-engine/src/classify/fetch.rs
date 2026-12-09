@@ -597,8 +597,6 @@ pub async fn fetch_latest_versions_parallel(
 
     let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let wildcard_req = deps_core::VersionReq::new("*");
-    let check_yanked = registry.reports_yanked();
-
     let mut observers: HashMap<deps_core::RegistryEndpoint, deps_core::EndpointObserver> =
         HashMap::new();
     let results: Vec<_> = stream::iter(package_sources)
@@ -625,7 +623,6 @@ pub async fn fetch_latest_versions_parallel(
                         demand,
                         fetch_timeout,
                         selection_context,
-                        check_yanked,
                         gossip,
                         &fetched,
                         progress_sender.as_ref(),
@@ -859,11 +856,11 @@ async fn fetch_and_classify_package(
     demand: deps_core::PublishTimeDemand,
     fetch_timeout: FetchTimeout,
     selection_context: &deps_core::SelectionContext,
-    check_yanked: bool,
     gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
     fetched: &std::sync::atomic::AtomicUsize,
     progress_sender: Option<&ProgressSender>,
 ) -> PackageOutcome {
+    let check_yanked = registry.reports_yanked();
     let name = key.declared();
     // Single round trip: the full version list is fetched once and "latest" is a pure
     // in-memory pick over it, no second registry call. `fetch_versions` (source-aware,
@@ -4608,7 +4605,7 @@ mod tests {
             let registry: Arc<dyn Registry> = Arc::new(SingleVersionRegistry {
                 deprecation: Some(Deprecation {
                     reason: Some("archived".to_string()),
-                    replacement: Some("other/pkg".to_string()),
+                    replacement: deps_core::ReplacementName::parse("other/pkg"),
                 }),
             });
 
@@ -4631,7 +4628,7 @@ mod tests {
                 result.deprecations.get(&NormalizedName::for_test("pkg")),
                 Some(&Deprecation {
                     reason: Some("archived".to_string()),
-                    replacement: Some("other/pkg".to_string()),
+                    replacement: deps_core::ReplacementName::parse("other/pkg"),
                 })
             );
         }
