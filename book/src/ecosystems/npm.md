@@ -18,7 +18,7 @@ hover/diagnostic/completion positioning.
 
 Literal versions in `overrides` (nested objects and the `"."` key included) and in Yarn
 `resolutions` are checked too. Values such as `$name` and `-` carry no version of their own and
-are skipped. `pnpm.overrides` inside `package.json` is not read.
+are skipped. `pnpm.overrides` inside `package.json` is checked the same way as `overrides`.
 
 A `peerDependencies` range lists the host versions your package supports, not a version it
 installs. Bulk updates therefore report an outdated peer range and never rewrite it: `deps-cli
@@ -126,8 +126,9 @@ it lives.
   scanning (reported as unchecked) and loses its npmjs.com hover link (an advisory or link keyed to the
   public package name does not apply to a same-named private package) and its
   relative-age ("published N days ago") hover suffix.
-- The Yarn v1 `.yarnrc` file is not read.
-- `NPM_CONFIG_USERCONFIG` is not read.
+- The default global npm prefix (the Node install directory) and a `prefix=` line in `~/.npmrc` are not
+  searched for a global `etc/npmrc`, so a private registry declared only there is missed (#2545). Set
+  `NPM_CONFIG_PREFIX` or `NPM_CONFIG_GLOBALCONFIG` to make that file visible.
 
 ### Registry Environment Variables
 
@@ -135,6 +136,10 @@ These variables set the default registry: `npm_config_registry`, `NPM_CONFIG_REG
 `pnpm_config_registry`, `PNPM_CONFIG_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `YARN_REGISTRY` and
 `BUN_CONFIG_REGISTRY`. `npm_config_@scope:registry` (or the `NPM_CONFIG_` spelling) routes one
 scope. Deno `npm:` imports follow the same rules.
+
+Files named by environment variables are read as user-level configuration, like `~/.npmrc`:
+`NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG` and `$NPM_CONFIG_PREFIX/etc/npmrc` (the
+lower-case spellings work too). Only absolute paths are read; a relative path is ignored.
 
 These variables only route: their URLs get the same trust as a project `.npmrc`, so the
 [reachability policy](#customprivate-registries) applies. For a private host named only in the
@@ -148,6 +153,7 @@ You do not need to repeat your registry setup in `.npmrc`. These files are read 
 
 | File | Keys read |
 |---|---|
+| `.yarnrc` (Yarn classic) | `registry`, `"@scope:registry"` |
 | `.yarnrc.yml` | `npmRegistryServer`, `npmScopes.<scope>.npmRegistryServer` |
 | `pnpm-workspace.yaml` | `registry`, `registries` (scope or `default` to URL, or URL with a `scopes` list) |
 | `bunfig.toml` | `[install] registry`, `[install.scopes]` |
@@ -166,10 +172,10 @@ npmScopes:
 - In a project, these files count as project configuration, so a URL containing `${VAR}` is
   rejected.
 - When the files in one directory disagree, a private registry wins over the public one.
-- `~/.yarnrc.yml` and `~/.bunfig.toml` are your user configuration. A private project route
+- `~/.yarnrc`, `~/.yarnrc.yml` and `~/.bunfig.toml` are your user configuration. A private project route
   overrides them, and `~/.npmrc` comes first among them. A private route in one of them wins over
   a public npmjs entry in `~/.npmrc` or in the project.
-- Among the files in your home directory, only `~/.npmrc`, `~/.yarnrc.yml` and `~/.bunfig.toml` are
+- Among the files in your home directory, only `~/.npmrc`, `~/.yarnrc`, `~/.yarnrc.yml` and `~/.bunfig.toml` are
   trusted as user configuration. Routes in `~/bunfig.toml` and `~/pnpm-workspace.yaml` still count,
   but with project trust: no `${VAR}` expansion, and the reachability policy applies.
 - `https://registry.yarnpkg.com` counts as the public registry.

@@ -5,7 +5,7 @@ use deps_core::lsp_helpers::{
     AheadProof, BoundedVersionReq, BranchEvidence, CandidateTagSource, CommentCheck, CommentSlot,
     CommitRewrite, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     GitPinView, NormalizeName, OsvNaming, PackageNaming, PackageRendering, PartialTagPolicy,
-    PathEvidence, PathQuestion, PinResolution, ProbeRef, ProbeStores, RequirementResolution,
+    PathHistory, PathQuestion, PinResolution, ProbeRef, ProbeStores, RequirementResolution,
     RequirementStatus, ShaPinComment, ShaPinLookup, ShaPinTail, SourcePolicy, TagIndex,
     compare_tags, git_candidate_tag_source, git_commit_rewrite, git_tag_replacement,
     requirement_contains_template_placeholder, resolve_git_pin, sha_pin_rewrite,
@@ -39,7 +39,7 @@ pub struct GitlabCiFormatter {
     /// synchronously by diagnostics, status and hover. Empty unless shared with the registry
     /// through [`Self::with_probe_stores`].
     pub(crate) probe_stores: Arc<ProbeStores>,
-    path_evidence: Arc<PathEvidence>,
+    path_evidence: Arc<PathHistory>,
 }
 
 impl GitlabCiFormatter {
@@ -53,12 +53,12 @@ impl GitlabCiFormatter {
             routes,
             tag_index,
             probe_stores: Arc::new(ProbeStores::default()),
-            path_evidence: Arc::new(PathEvidence::default()),
+            path_evidence: Arc::new(PathHistory::default()),
         }
     }
 
     /// Reads path evidence from the registry's probe pass.
-    pub(crate) fn with_path_evidence(mut self, path_evidence: Arc<PathEvidence>) -> Self {
+    pub(crate) fn with_path_evidence(mut self, path_evidence: Arc<PathHistory>) -> Self {
         self.path_evidence = path_evidence;
         self
     }
@@ -130,6 +130,40 @@ impl GitlabCiFormatter {
             .map_or_default(|latest| {
                 self.path_questions(gl_dep, &ConcreteVersion::new(latest.tag.as_str()))
             })
+    }
+
+    /// The questions for the older targets of a dependency whose latest release is proven to
+    /// lack a called file, read from the already fetched release list (#2537).
+    pub(crate) fn window_path_questions(
+        &self,
+        gl_dep: &GitlabCiDependency,
+    ) -> Vec<PathQuestion<FileLocator>> {
+        let repository = self.normalize_package_name(&gl_dep.name);
+        let latest_is_absent = self.probe_stores.latest(&repository).is_some_and(|latest| {
+            self.target_lacks_called_path(gl_dep, &ConcreteVersion::new(latest.tag.as_str()))
+        });
+        if !latest_is_absent {
+            return Vec::new();
+        }
+        let tagged = match &gl_dep.pin {
+            Some(PinStyle::Sha { sha, .. }) => self
+                .endpoint_index(gl_dep)
+                .and_then(|index| index.tag_for_sha(sha).map(str::to_owned)),
+            Some(PinStyle::Tag | PinStyle::Partial | PinStyle::Latest | PinStyle::Branch)
+            | None => None,
+        };
+        self.path_evidence
+            .releases_above_pin(
+                &repository,
+                tagged.as_deref(),
+                gl_dep
+                    .version_req
+                    .as_ref()
+                    .map(deps_core::VersionReq::as_str),
+            )
+            .iter()
+            .flat_map(|version| self.path_questions(gl_dep, version))
+            .collect()
     }
 
     /// Reads probe evidence from `probe_stores`, the handle
@@ -641,6 +675,7 @@ impl DependencyFormatter for GitlabCiFormatter {
         gl_dep.called_paths.iter().any(|called| {
             called.candidates().all(|path| {
                 self.path_evidence
+                    .paths
                     .is_absent(&repository, path, target.as_str())
             })
         })

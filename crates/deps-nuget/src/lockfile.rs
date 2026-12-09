@@ -40,6 +40,7 @@ use deps_core::lockfile::{
 use deps_core::lsp_helpers::PackageNaming;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -104,6 +105,11 @@ const SDK_AUTO_REFERENCES: [&str; 10] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectPackage {
     pub(crate) name: String,
+    /// The resolved version, as the lock file spells it.
+    pub(crate) resolved: String,
+    /// Whether this is the version the name-keyed lock lookup picks for the package, over every
+    /// entry kind: a declaration of the package is checked at that one.
+    pub(crate) is_lock_lookup_pick: bool,
     /// An exact pin of the resolved version, in manifest spelling.
     pub(crate) requirement: String,
 }
@@ -115,11 +121,26 @@ pub(crate) fn direct_packages(content: &str) -> Vec<DirectPackage> {
     let Ok(lock) = deps_core::parse_json_checked::<PackagesLock>(content.as_bytes()) else {
         return Vec::new();
     };
+    let mut newest = HashMap::<String, String>::new();
     let mut direct = std::collections::BTreeMap::<(String, String), String>::new();
     for (name, entry) in lock.dependencies.into_values().flatten() {
-        let (Some("Direct"), Some(resolved)) = (entry.kind.as_deref(), entry.resolved) else {
+        let Some(resolved) = entry.resolved else {
             continue;
         };
+        let key = name.to_lowercase();
+        match newest.entry(key.clone()) {
+            Entry::Occupied(mut kept) => {
+                if crate::version::compare_versions(&resolved, kept.get()).is_gt() {
+                    kept.insert(resolved.clone());
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(resolved.clone());
+            }
+        }
+        if entry.kind.as_deref() != Some("Direct") {
+            continue;
+        }
         if SDK_AUTO_REFERENCES
             .iter()
             .any(|sdk| sdk.eq_ignore_ascii_case(&name))
@@ -128,7 +149,7 @@ pub(crate) fn direct_packages(content: &str) -> Vec<DirectPackage> {
         }
         // The smallest spelling wins, independently of `HashMap` iteration order.
         direct
-            .entry((name.to_lowercase(), resolved))
+            .entry((key, resolved))
             .and_modify(|kept| {
                 if name < *kept {
                     kept.clone_from(&name);
@@ -138,9 +159,13 @@ pub(crate) fn direct_packages(content: &str) -> Vec<DirectPackage> {
     }
     direct
         .into_iter()
-        .map(|((_, resolved), name)| DirectPackage {
+        .map(|((key, resolved), name)| DirectPackage {
             name,
             requirement: format!("[{resolved}]"),
+            is_lock_lookup_pick: newest
+                .get(&key)
+                .is_some_and(|newest| crate::version::compare_versions(&resolved, newest).is_eq()),
+            resolved,
         })
         .collect()
 }

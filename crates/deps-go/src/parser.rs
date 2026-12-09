@@ -1127,7 +1127,7 @@ mod tests {
         assert_eq!(target.version_range, None);
         assert_eq!(
             deps_core::Dependency::rewrite_restriction(target),
-            Some(deps_core::RewriteRestriction::ReplacementPin)
+            Some(deps_core::RewriteRestriction::WorkspaceReplacement)
         );
     }
     fn test_uri() -> Url {

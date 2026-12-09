@@ -436,3 +436,58 @@ async fn update_is_withheld_only_when_the_included_file_is_gone() {
         );
     }
 }
+
+/// #2537: when the latest release lost the included file, the older targets above the pin are
+/// asked too, so the newest one that still has it can be offered.
+#[tokio::test]
+async fn older_targets_are_asked_after_an_absent_latest() {
+    let mut server = mockito::Server::new_async().await;
+    let fx = fixture(&server);
+    let tags: Vec<String> = ["v3.0.0", "v2.0.0", "v1.0.0"]
+        .iter()
+        .map(|tag| format!(r#"{{"name":"{tag}","commit":{{"id":"{}"}}}}"#, sha(RELEASE)))
+        .collect();
+    let _tags = server
+        .mock("GET", "/api/v4/projects/org%2Fproj/repository/tags")
+        .match_query(mockito::Matcher::Any)
+        .with_body(format!("[{}]", tags.join(",")))
+        .create_async()
+        .await;
+    let mut files = Vec::new();
+    for (target, status) in [("v3.0.0", 404), ("v2.0.0", 200)] {
+        files.push(
+            server
+                .mock("GET", "/api/v4/projects/org%2Fproj/repository/files/a.yml")
+                .match_query(mockito::Matcher::UrlEncoded("ref".into(), target.into()))
+                .with_status(status)
+                .with_body("{}")
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
+    let mut parsed = on_mock(&fx, include(&["v1.0.0"]));
+    parsed.dependencies[0].called_paths = vec![crate::types::CalledPath::File(
+        deps_core::github::RepoPath::parse("a.yml").unwrap(),
+    )];
+    let route = fx
+        .eco
+        .registry
+        .route(&parsed.dependencies[0].source)
+        .unwrap();
+    fx.eco.registry.fetch_route(&fx.name, &route).await.unwrap();
+
+    probe(&fx, &parsed).await;
+
+    for file in files {
+        file.assert_async().await;
+    }
+    let dep = &parsed.dependencies[0];
+    let lacks = |tag: &str| {
+        fx.eco
+            .formatter
+            .target_lacks_called_path(dep, &ConcreteVersion::new(tag))
+    };
+    assert!(lacks("v3.0.0"));
+    assert!(!lacks("v2.0.0"));
+}

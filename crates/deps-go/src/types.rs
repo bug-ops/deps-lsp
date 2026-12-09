@@ -48,14 +48,14 @@ pub enum GoDirective {
 }
 
 impl GoDirective {
-    /// A `require` in effect is kept current, a replacement target is checked but moved only
-    /// per position, and every other version is not the one in use (#2226, #2242).
+    /// A `require` in effect is kept current, a go.mod replacement target is checked but moved
+    /// only per position, a go.work replacement is checked but never rewritten here (#2528), and
+    /// every other version is not the one in use (#2226, #2242).
     const fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
         match self {
             Self::Require => None,
-            Self::ReplaceTarget | Self::WorkspaceTarget => {
-                Some(deps_core::RewriteRestriction::ReplacementPin)
-            }
+            Self::ReplaceTarget => Some(deps_core::RewriteRestriction::ReplacementPin),
+            Self::WorkspaceTarget => Some(deps_core::RewriteRestriction::WorkspaceReplacement),
             Self::OverriddenRequire(_) | Self::Replace | Self::Exclude | Self::Retract => {
                 Some(deps_core::RewriteRestriction::VersionSelector)
             }

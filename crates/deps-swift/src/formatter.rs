@@ -83,6 +83,18 @@ impl SwiftFormatter {
         Self { repositories }
     }
 
+    /// The `owner/repo` of a swizzled GitHub `dep` whose canonical casing no tags response has
+    /// confirmed yet, so one repository lookup can confirm it.
+    pub(crate) fn unconfirmed_swizzled_repository(&self, dep: &SwiftDependency) -> Option<String> {
+        if !matches!(dep.origin, SwiftOrigin::Swizzled { .. }) {
+            return None;
+        }
+        let repository = self.osv_repository(dep)?;
+        self.canonical_name(&repository)
+            .is_none()
+            .then(|| repository.as_str().to_string())
+    }
+
     fn canonical_name(&self, name: &PackageName) -> Option<String> {
         let index = self.repositories.get(&self.normalize_package_name(name))?;
         Some(index.canonical_repo_name()?.as_str().to_string())
@@ -781,6 +793,106 @@ mod tests {
             confirmed.osv_name_availability(&dep),
             OsvNameAvailability::Ready
         );
+    }
+
+    /// #2538: the post-fetch probe confirms a swizzled repository with one tags lookup, so the
+    /// dependency is no longer awaiting registry data.
+    #[tokio::test]
+    async fn test_swizzled_repository_is_confirmed_by_the_post_fetch_probe() {
+        let mut server = mockito::Server::new_async().await;
+        let tags = server
+            .mock("GET", "/repos/Vapor/Vapor/tags?per_page=100&page=1")
+            .with_body(
+                r#"[{"name":"4.50.0","commit":{"sha":"a","url":"https://api.github.com/repos/vapor/vapor/commits/a"}}]"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let registry = Arc::new(crate::SwiftRegistry::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            &server.url(),
+        ));
+        let ecosystem = crate::SwiftEcosystem::with_context(
+            Arc::clone(&registry),
+            crate::SwiftParseContext::default(),
+        );
+        let mut parsed =
+            crate::parse_package_swift("", &deps_core::test_util::test_uri("/test/Package.swift"));
+        let dep = swizzled_dep("https://github.com/Vapor/Vapor.git");
+        parsed.dependencies = vec![dep.clone(), dep.clone()];
+        let formatter = deps_core::TypedEcosystem::own_formatter(&ecosystem);
+        assert_eq!(formatter.osv_package_name(&dep), None);
+
+        let report = deps_core::TypedEcosystem::probes(
+            &ecosystem,
+            deps_core::ParsedView::new(&parsed),
+            deps_core::lsp_helpers::ProbePhase::PostFetch,
+        )
+        .await;
+
+        tags.assert_async().await;
+        assert_eq!(report.issued, 1);
+        assert_eq!(
+            report.effect,
+            deps_core::lsp_helpers::ProbeEffect::Republish
+        );
+        assert_eq!(
+            formatter.osv_package_name(&dep),
+            OsvPackageName::new("github.com/vapor/vapor").ok()
+        );
+        assert_eq!(
+            formatter.osv_name_availability(&dep),
+            OsvNameAvailability::Ready
+        );
+    }
+
+    /// #2538: a failing lookup stays unconfirmed, is counted as inconclusive, and the probe
+    /// budget, not the number of passes, bounds how often GitHub is asked again.
+    #[tokio::test]
+    async fn test_failed_confirmation_is_counted_and_bounded_by_the_probe_budget() {
+        let mut server = mockito::Server::new_async().await;
+        let tags = server
+            .mock("GET", "/repos/Vapor/Vapor/tags?per_page=100&page=1")
+            .with_status(500)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let registry = Arc::new(crate::SwiftRegistry::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            &server.url(),
+        ));
+        let ecosystem = crate::SwiftEcosystem::with_context(
+            Arc::clone(&registry),
+            crate::SwiftParseContext::default(),
+        );
+        let mut parsed =
+            crate::parse_package_swift("", &deps_core::test_util::test_uri("/test/Package.swift"));
+        let dep = swizzled_dep("https://github.com/Vapor/Vapor.git");
+        parsed.dependencies = vec![dep.clone()];
+
+        let mut reports = Vec::new();
+        for _ in 0..200 {
+            reports.push(ecosystem.confirm_swizzled_repositories(&parsed).await);
+        }
+
+        let first = reports[0];
+        assert_eq!(
+            (first.issued, first.inconclusive, first.skipped_over_budget),
+            (1, 1, 0)
+        );
+        assert_eq!(first.effect, deps_core::lsp_helpers::ProbeEffect::Unchanged);
+        assert_eq!(
+            deps_core::TypedEcosystem::own_formatter(&ecosystem).osv_package_name(&dep),
+            None
+        );
+        let issued: usize = reports.iter().map(|report| report.issued).sum();
+        let skipped: usize = reports
+            .iter()
+            .map(|report| report.skipped_over_budget)
+            .sum();
+        assert!(issued < 200, "budget must stop retries, issued {issued}");
+        assert_eq!(issued + skipped, 200);
+        tags.assert_async().await;
     }
 
     #[test]

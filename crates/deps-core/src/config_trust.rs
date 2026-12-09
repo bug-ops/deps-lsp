@@ -45,6 +45,18 @@ pub enum OperatorEnvVar {
     AppData,
     /// `CARGO_HOME`: the directory holding Cargo's operator-owned `config.toml`.
     CargoHome,
+    /// `NPM_CONFIG_USERCONFIG`: the file npm reads instead of `~/.npmrc`.
+    NpmConfigUserconfig,
+    /// `npm_config_userconfig`: the lowercase spelling of [`Self::NpmConfigUserconfig`].
+    NpmConfigUserconfigLower,
+    /// `NPM_CONFIG_GLOBALCONFIG`: the file npm reads instead of `$PREFIX/etc/npmrc`.
+    NpmConfigGlobalconfig,
+    /// `npm_config_globalconfig`: the lowercase spelling of [`Self::NpmConfigGlobalconfig`].
+    NpmConfigGlobalconfigLower,
+    /// `NPM_CONFIG_PREFIX`: the npm prefix directory holding `etc/npmrc`.
+    NpmConfigPrefix,
+    /// `npm_config_prefix`: the lowercase spelling of [`Self::NpmConfigPrefix`].
+    NpmConfigPrefixLower,
 }
 
 impl OperatorEnvVar {
@@ -63,6 +75,12 @@ impl OperatorEnvVar {
             Self::XdgConfigHome => "XDG_CONFIG_HOME",
             Self::AppData => "APPDATA",
             Self::CargoHome => "CARGO_HOME",
+            Self::NpmConfigUserconfig => "NPM_CONFIG_USERCONFIG",
+            Self::NpmConfigUserconfigLower => "npm_config_userconfig",
+            Self::NpmConfigGlobalconfig => "NPM_CONFIG_GLOBALCONFIG",
+            Self::NpmConfigGlobalconfigLower => "npm_config_globalconfig",
+            Self::NpmConfigPrefix => "NPM_CONFIG_PREFIX",
+            Self::NpmConfigPrefixLower => "npm_config_prefix",
         }
     }
 }

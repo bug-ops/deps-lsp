@@ -484,27 +484,27 @@ pub(crate) fn parse_gradle_with_caches(
         }
         resolve_name_variables(&mut result, masked.view(), props.as_ref());
 
-        let skipped = path
-            .as_deref()
-            .map_or(&[BlockKeyword::Buildscript][..], skipped_blocks);
-        let scan = scan_repositories(content, masked, skipped);
+        let scan = scan_repositories(content, masked, skipped_blocks());
         warn_unevaluated(&scan.restrictions);
         let scanned = governing::ScannedScript {
             source: masked.view(),
             unbound_filter: scan.unbound_filter,
+            listing: scan.library_listing,
         };
         (scan.restrictions, Some(scanned))
     } else {
         (Vec::new(), None)
     };
     // Settings files declare only plugins, which the project repositories do not govern.
-    if let Some(path) = path.as_deref()
+    let library_only = if let Some(path) = path.as_deref()
         && kind != GradleManifestKind::Settings
     {
-        restrictions.extend(governing::governing_restrictions(
-            path, scanned, cache, catalogs,
-        ));
-    }
+        let governing = governing::governing_restrictions(path, scanned, cache, catalogs);
+        restrictions.extend(governing.shared);
+        governing.libraries
+    } else {
+        Vec::new()
+    };
     // Plugins resolve through `pluginManagement { repositories }`, not the project's.
     let mut plugin_restrictions: Vec<_> = restrictions
         .iter()
@@ -521,6 +521,7 @@ pub(crate) fn parse_gradle_with_caches(
         let declaring = (kind == GradleManifestKind::Catalog).then_some(catalogs);
         plugin_restrictions.extend(governing::plugin_restrictions(path, own, cache, declaring));
     }
+    restrictions.extend(library_only);
     apply_restrictions(&mut result.dependencies, &restrictions, Resolver::Project);
     apply_restrictions(
         &mut result.dependencies,
@@ -540,13 +541,12 @@ pub(crate) enum Resolver {
     Plugins,
 }
 
-/// The blocks of a script at `path` whose repositories do not govern project dependencies.
-fn skipped_blocks(path: &Path) -> &'static [BlockKeyword] {
-    if is_settings_file(path) {
-        &[BlockKeyword::Buildscript, BlockKeyword::PluginManagement]
-    } else {
-        &[BlockKeyword::Buildscript]
-    }
+/// The blocks of a script whose repositories do not govern project dependencies.
+///
+/// `pluginManagement` is skipped in every file: Gradle accepts it only in a settings file, and
+/// in a script a settings file applies, where it governs plugins and not libraries (#2532).
+const fn skipped_blocks() -> &'static [BlockKeyword] {
+    &[BlockKeyword::Buildscript, BlockKeyword::PluginManagement]
 }
 
 fn is_settings_file(path: &Path) -> bool {
@@ -907,8 +907,9 @@ pub(crate) fn parse_repository_content_restrictions(
 
 /// Which repositories the `repositories` declarations of a scanned text list, ordered so that
 /// the maximum of several scans describes them together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum RepositoryListing {
+    #[default]
     Absent,
     /// Repositories are listed, none of them a public shorthand serving everything.
     PrivateOnly,
@@ -921,13 +922,7 @@ fn listing_of(body: &str) -> RepositoryListing {
     if body.trim().is_empty() {
         return RepositoryListing::Absent;
     }
-    let exclusive: Vec<_> = body
-        .match_indices(EXCLUSIVE_CONTENT)
-        .filter_map(|(at, _)| {
-            let open = at + body.get(at..)?.find('{')?;
-            Some(at..find_matching_brace(body, open).unwrap_or(body.len()))
-        })
-        .collect();
+    let exclusive = exclusive_spans(body);
     let mut shorthands = PUBLIC_REPOSITORIES
         .iter()
         .filter(|&&name| name != LOCAL_REPOSITORY);
@@ -949,9 +944,98 @@ fn listing_of(body: &str) -> RepositoryListing {
     }
 }
 
+/// The `exclusiveContent { }` blocks of a `repositories` body.
+fn exclusive_spans(body: &str) -> Vec<std::ops::Range<usize>> {
+    body.match_indices(EXCLUSIVE_CONTENT)
+        .filter_map(|(at, _)| {
+            let open = at + body.get(at..)?.find('{')?;
+            Some(at..find_matching_brace(body, open).unwrap_or(body.len()))
+        })
+        .collect()
+}
+
+/// Hosts of the public registries a library is looked up on, whose repositories count as public
+/// when declared by URL.
+const PUBLIC_REPOSITORY_HOSTS: &[&str] = &[
+    "dl.google.com",
+    "maven.google.com",
+    "plugins.gradle.org",
+    "repo.maven.apache.org",
+    "repo1.maven.org",
+];
+
+/// Whether `code` names a [`PUBLIC_REPOSITORY_HOSTS`] host outside `exclusive`, as the host of a
+/// URL and not as a prefix of a longer name or as user information.
+fn names_public_host(code: &str, exclusive: &[std::ops::Range<usize>]) -> bool {
+    PUBLIC_REPOSITORY_HOSTS.iter().any(|host| {
+        code.match_indices(host).any(|(at, _)| {
+            let after = code
+                .get(at + host.len()..)
+                .and_then(|rest| rest.chars().next());
+            code.get(..at).is_some_and(|before| before.ends_with("://"))
+                && after.is_none_or(|next| {
+                    matches!(next, '/' | '\'' | '"' | ')' | ':' | ';') || next.is_whitespace()
+                })
+                && !exclusive.iter().any(|span| span.contains(&at))
+        })
+    })
+}
+
+/// The private repositories of a `repositories` body, and how many of them have no content
+/// filter. An `exclusiveContent` block is a filtered repository.
+fn private_repositories(structure: &str, exclusive: &[std::ops::Range<usize>]) -> (usize, usize) {
+    let (mut total, mut unfiltered) = (exclusive.len(), 0);
+    for call in PRIVATE_REPOSITORY_CALLS {
+        for (at, _) in structure.match_indices(call) {
+            let ends_inside = structure
+                .as_bytes()
+                .get(at + call.len())
+                .is_some_and(|&b| is_name_byte(b));
+            if ends_inside
+                || starts_inside_word(structure, at)
+                || exclusive.iter().any(|span| span.contains(&at))
+            {
+                continue;
+            }
+            total += 1;
+            let statement = structure
+                .get(at..statement_end(structure, at))
+                .unwrap_or_default();
+            if filter_names(statement).next().is_none() {
+                unfiltered += 1;
+            }
+        }
+    }
+    (total, unfiltered)
+}
+
+/// Repository calls that declare a non-shorthand repository.
+const PRIVATE_REPOSITORY_CALLS: [&str; 3] = ["maven", "ivy", "flatDir"];
+
+/// The listing as it decides where libraries are looked up (#2531). Private repositories that
+/// all carry content filters bind only the coordinates they name (#1212) and leave the rest to
+/// the public default, so they count as [`RepositoryListing::Public`]; so does a public registry
+/// declared by URL. Any private repository without a filter, or the local cache alone, keeps the
+/// build private-only.
+fn library_listing_of(body: Masked<'_>) -> RepositoryListing {
+    let listing = listing_of(body.structure);
+    if listing != RepositoryListing::PrivateOnly {
+        return listing;
+    }
+    let exclusive = exclusive_spans(body.structure);
+    let (total, unfiltered) = private_repositories(body.structure, &exclusive);
+    if names_public_host(body.code, &exclusive) || (total > 0 && unfiltered == 0) {
+        RepositoryListing::Public
+    } else {
+        RepositoryListing::PrivateOnly
+    }
+}
+
 /// What [`scan_repositories`] read from one file.
 struct RepositoryScan {
     listing: RepositoryListing,
+    /// The listing as it decides where libraries are looked up, see [`library_listing_of`].
+    library_listing: RepositoryListing,
     restrictions: Vec<RepositoryContentRestriction>,
     /// A content-filter call sits outside every `repositories` declaration recognized.
     unbound_filter: bool,
@@ -1003,6 +1087,7 @@ fn scan_repositories(
         .collect();
     let mut search_from = 0usize;
     let mut listing = RepositoryListing::Absent;
+    let mut library_listing = RepositoryListing::Absent;
     // Where a filter call is accounted for: recognized bodies and the skipped blocks.
     let mut accounted: Vec<(usize, usize)> = skipped_spans.iter().flatten().copied().collect();
 
@@ -1043,6 +1128,7 @@ fn scan_repositories(
 
         accounted.push((body.start, body.end));
         listing = listing.max(listing_of(&content[body.clone()]));
+        library_listing = library_listing.max(library_listing_of(source.slice(body.clone())));
         extract_repository_entries(source.slice(body), MAX_REPOSITORY_NESTING, &mut scan);
         search_from = next;
     }
@@ -1059,6 +1145,7 @@ fn scan_repositories(
     let unbound_filter = filter_names(content).any(|at| enclosing_span(&accounted, at).is_none());
     RepositoryScan {
         listing,
+        library_listing,
         restrictions: scan.restrictions,
         unbound_filter,
     }

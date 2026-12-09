@@ -247,6 +247,20 @@ pub fn parse_package_json_with_context(
         }
     }
 
+    // #2535: pnpm's own `overrides` use the `pnpm-workspace.yaml` key grammar.
+    if let Some(entries) = root
+        .get("pnpm")
+        .and_then(|pnpm| pnpm.get("overrides"))
+        .and_then(Value::as_object)
+    {
+        let positions = ast
+            .as_ref()
+            .and_then(|ast| ast.nested_section(&["pnpm", "overrides"]));
+        for (key, value) in string_valued_entries(entries) {
+            overrides.push(OverrideSelector::parse(key), key, value, positions.as_ref());
+        }
+    }
+
     // Fast path: a manifest with no `catalog:` reference pays one string check per dependency and
     // no filesystem calls. `apply` always runs once this fires, even if `load` returns `None`.
     // Decided before the catalog entries below join `dependencies`: only references resolve.
@@ -2934,5 +2948,30 @@ mod tests {
                 "qux@1.0.0",
             ]
         );
+    }
+
+    /// #2535: `pnpm.overrides` entries are checked like `overrides`.
+    #[test]
+    fn test_pnpm_overrides_are_dependencies() {
+        let json = r#"{"name":"d","pnpm":{"overrides":{"minimatch":"3.0.0","a>b@^1":"2.0.0","kept":"$x"}}}"#;
+        let uri = deps_core::test_util::test_uri("/test/package.json");
+        let result = parse_package_json(json, &uri).unwrap();
+
+        let mut found: Vec<_> = result
+            .dependencies
+            .iter()
+            .filter(|dep| matches!(dep.origin, NpmDependencyOrigin::Override { .. }))
+            .map(|dep| {
+                let range = dep.version_range.unwrap();
+                assert!(range.start.character > 0, "position must be real");
+                format!(
+                    "{}@{}",
+                    deps_core::Dependency::name(dep).as_str(),
+                    dep.version_req.as_ref().unwrap().as_str()
+                )
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, ["b@2.0.0", "minimatch@3.0.0"]);
     }
 }

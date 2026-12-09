@@ -10,7 +10,7 @@ use deps_core::github::RepoPath;
 use deps_core::github::{normalize_tag, semver_tags_newest_first};
 use deps_core::lsp_helpers::{
     BranchEvidence, CommitLineage, CommitSha, DefaultBranchMembership, GitTagVersion,
-    LowercaseNaming, NormalizeName, PathEvidence, PathQuestion, PathSource, ProbeAnswer,
+    LowercaseNaming, NormalizeName, PathHistory, PathQuestion, PathSource, ProbeAnswer,
     ProbeBackend, ProbeKind, ProbePlan, ProbeRef, ProbeReport, ProbeStores, TagIndex,
     branch_answer, compare_tags, parsed_answer, run_probe_pass,
 };
@@ -260,7 +260,7 @@ pub struct GitlabCiRegistry {
     /// quota meter, token binding and rate-limit gate.
     probe_allowances: Arc<DashMap<GitlabHost, Arc<ProbeAllowance>>>,
     /// Which included files are missing at which refs, shared with the formatter.
-    path_evidence: Arc<PathEvidence>,
+    path_evidence: Arc<PathHistory>,
 }
 
 /// Where a path question is asked: the host and the project on it.
@@ -407,12 +407,19 @@ impl GitlabCiRegistry {
             tag_refreshes: RefreshSender::new(),
             probe_stores: Arc::new(ProbeStores::default()),
             probe_allowances: Arc::new(DashMap::new()),
-            path_evidence: Arc::new(PathEvidence::default()),
+            path_evidence: Arc::new(PathHistory::default()),
         }
     }
 
+    /// Keeps the latest release and the older-target window of `name` from one fetched list.
+    fn record_release_evidence(&self, name: &PackageName, newest_first: &[GitlabCiVersion]) {
+        self.probe_stores.record_latest_from(name, newest_first);
+        self.path_evidence
+            .record_releases(LowercaseNaming.normalize_package_name(name), newest_first);
+    }
+
     /// The path evidence this registry fills, shared with its formatter.
-    pub(crate) fn path_evidence(&self) -> Arc<PathEvidence> {
+    pub(crate) fn path_evidence(&self) -> Arc<PathHistory> {
         Arc::clone(&self.path_evidence)
     }
 
@@ -432,6 +439,7 @@ impl GitlabCiRegistry {
         for (host, questions) in by_host {
             let outcome = self
                 .path_evidence
+                .paths
                 .probe(
                     &questions,
                     &FilesApi(&self.client),
@@ -631,7 +639,7 @@ impl GitlabCiRegistry {
     /// Fetches and converts the version list for `name` via `route`, gated by the route's
     /// origin-scoped rate-limit gate.
     #[tracing::instrument(skip_all, fields(package = %name.for_tracing()), level = "debug")]
-    async fn fetch_route(
+    pub(crate) async fn fetch_route(
         &self,
         name: &PackageName,
         route: &GitlabRoute,
@@ -679,7 +687,7 @@ impl GitlabCiRegistry {
                     tags.coverage,
                 );
                 let versions = tags_to_versions(tags.items);
-                self.probe_stores.record_latest_from(name, &versions);
+                self.record_release_evidence(name, &versions);
                 versions
             }
             EndpointKind::Releases => {
@@ -710,7 +718,7 @@ impl GitlabCiRegistry {
                     releases.coverage,
                 );
                 let versions = releases_to_versions(releases.items);
-                self.probe_stores.record_latest_from(name, &versions);
+                self.record_release_evidence(name, &versions);
                 versions
             }
         };

@@ -4,16 +4,19 @@
 //! component template) share this evidence: an update is withheld only on an authoritative
 //! `404`, so a rate limit or an offline run never blocks one.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ecosystem::BoxFuture;
 use crate::github::RepoPath;
 use crate::rate_limit::ProbeAllowance;
-use crate::{DepsError, NormalizedName, RefreshSender, Result};
+use crate::{ConcreteVersion, DepsError, NormalizedName, RefreshSender, Result};
 
 use super::{
-    EVIDENCE_STORE_CAPACITY, EvidenceStore, ProbeEffect, ProbeRef, ProbeReport, run_bounded,
+    EVIDENCE_STORE_CAPACITY, EvidenceStore, GitTagVersion, MAX_COMPLETION_VERSIONS, ProbeEffect,
+    ProbeRef, ProbeReport, compare_tags, run_bounded,
 };
 
 const PATH_EVIDENCE_TTL: Duration = Duration::from_mins(15);
@@ -168,5 +171,95 @@ impl PathEvidence {
             announce.send_probe_evidence(repository.clone());
         }
         report
+    }
+}
+
+/// One published release, as the older-target window needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Release {
+    version: ConcreteVersion,
+    prerelease: bool,
+}
+
+/// The path answers and the newest releases of every fetched repository, which the older-target
+/// questions of an absent latest release are built from (#2422, #2537).
+#[derive(Debug)]
+pub struct PathHistory {
+    /// The stored answers to "does the path exist at the ref".
+    pub paths: PathEvidence,
+    releases: EvidenceStore<NormalizedName, Arc<[Release]>>,
+}
+
+impl Default for PathHistory {
+    fn default() -> Self {
+        Self {
+            paths: PathEvidence::default(),
+            releases: EvidenceStore::new(EVIDENCE_STORE_CAPACITY, None),
+        }
+    }
+}
+
+impl PathHistory {
+    /// Keeps the newest stable releases and the newest prereleases of `newest_first`.
+    pub fn record_releases<V: GitTagVersion>(
+        &self,
+        repository: NormalizedName,
+        newest_first: &[V],
+    ) {
+        let (mut stable, mut prereleases) = (0_usize, 0_usize);
+        let releases = newest_first
+            .iter()
+            .filter(|release| {
+                let count = if release.is_prerelease() {
+                    &mut prereleases
+                } else {
+                    &mut stable
+                };
+                *count += 1;
+                *count <= MAX_COMPLETION_VERSIONS
+            })
+            .map(|release| Release {
+                version: ConcreteVersion::new(release.tag()),
+                prerelease: release.is_prerelease(),
+            })
+            .collect();
+        self.releases.insert(repository, releases);
+    }
+
+    /// The newest releases above the version a pin stands on: the tag a SHA pin resolves to
+    /// (`resolved_tag`), else the written requirement, else every kept release.
+    #[must_use]
+    pub fn releases_above_pin(
+        &self,
+        repository: &NormalizedName,
+        resolved_tag: Option<&str>,
+        written: Option<&str>,
+    ) -> Vec<ConcreteVersion> {
+        self.releases_above(repository, resolved_tag.or(written).unwrap_or_default())
+    }
+
+    /// The newest releases above `current`, prereleases only when `current` is one.
+    #[must_use]
+    pub fn releases_above(
+        &self,
+        repository: &NormalizedName,
+        current: &str,
+    ) -> Vec<ConcreteVersion> {
+        let with_prereleases = semver::Version::parse(current.trim_start_matches('v'))
+            .is_ok_and(|version| !version.pre.is_empty());
+        self.releases
+            .get(repository)
+            .iter()
+            .flat_map(|releases| releases.iter())
+            .filter(|release| with_prereleases || !release.prerelease)
+            .filter(|release| {
+                !matches!(
+                    compare_tags(release.version.as_str(), current),
+                    Some(Ordering::Less | Ordering::Equal)
+                )
+            })
+            .take(MAX_COMPLETION_VERSIONS)
+            .map(|release| release.version.clone())
+            .collect()
     }
 }

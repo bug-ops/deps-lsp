@@ -608,6 +608,12 @@ pub enum SkipReason {
     /// ([`deps_core::RewriteRestriction::ReplacementPin`]), which bulk updates never move: the
     /// item carries the fix version for a manual edit, exit-neutral.
     ReplacementPin,
+    /// (`--security-only`) The vulnerable version is what a `go.work` `replace` builds
+    /// ([`deps_core::RewriteRestriction::WorkspaceReplacement`]): neither a lock file update nor
+    /// an edit of the module's own manifest changes it, so the item carries the fix version for
+    /// a manual edit of the `replace` directive in `go.work`. The vulnerability stays unfixed, so
+    /// it counts as unresolved (exit `1`), unlike [`Self::ReplacementPin`].
+    WorkspaceReplacement,
     /// The declaration is a peer requirement
     /// ([`deps_core::RewriteRestriction::PeerRange`]): the host versions a library supports.
     /// Bulk updates report it and never rewrite it, in default and `--security-only` mode alike;
@@ -868,7 +874,7 @@ impl PlannedUpdateItem {
                 | SkipReason::PeerRange
                 | SkipReason::OutsideScope
                 | SkipReason::UnclassifiedUpdate => false,
-                SkipReason::NotSafelyEditable(_) => true,
+                SkipReason::NotSafelyEditable(_) | SkipReason::WorkspaceReplacement => true,
             },
             Outcome::RequiresLockfileUpdate { .. } | Outcome::Unfixable(_) => true,
         }
@@ -893,6 +899,15 @@ impl PlannedUpdateItem {
                 }
                 LockfileState::Untouched | LockfileState::MovedTo(_) => base.to_owned(),
             },
+            Outcome::Skipped {
+                reason: SkipReason::WorkspaceReplacement,
+                ..
+            } => {
+                let replaced = self.current.render_text();
+                format!(
+                    "the version in use ({replaced}) is pinned by a `replace` directive in go.work: change that directive. A lock file update or an edit of go.mod does not move it"
+                )
+            }
             _ => base.to_owned(),
         }
     }
@@ -1002,7 +1017,7 @@ impl PlannedUpdateItem {
                 reason: SkipReason::ReplacementPin,
                 ..
             } => {
-                "pins the module of a go.mod replace directive (or of a go.work one); bulk updates never move it: edit the replace line"
+                "pins the module of a go.mod replace directive; bulk updates never move it: edit the replace line"
             }
             Outcome::Skipped {
                 reason: SkipReason::OutsideScope,
@@ -1014,6 +1029,10 @@ impl PlannedUpdateItem {
             } => {
                 "left out by --only: the update type could not be determined (no in-use version resolved for this requirement)"
             }
+            Outcome::Skipped {
+                reason: SkipReason::WorkspaceReplacement,
+                ..
+            } => "pinned by a replace directive in go.work",
             Outcome::Skipped {
                 reason: SkipReason::PeerRange,
                 ..

@@ -157,7 +157,7 @@ pub use interactive_fetch::{
     InteractiveFetchRequest, NoLiveList, SharedVersionCatalog, SharedVersions,
     await_interactive_fetch, await_interactive_version_catalog, await_interactive_versions,
 };
-pub use path_evidence::{PathEvidence, PathQuestion, PathSource};
+pub use path_evidence::{PathEvidence, PathHistory, PathQuestion, PathSource};
 pub use probe_pass::{
     BranchProbe, CommitProbe, EVIDENCE_TTL, GitTagVersion, LatestRelease, PROBE_CONCURRENCY,
     ProbeAnswer, ProbeBackend, ProbeKind, ProbeOutcome, ProbePlan, ProbeQuestion, ProbeStores,

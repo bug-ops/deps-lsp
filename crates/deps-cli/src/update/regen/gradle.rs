@@ -100,15 +100,14 @@ impl Collector {
     /// The entries of `dir`, counted against the walk's budget; anything unseen refuses the set.
     fn list(&mut self, dir: &Path) -> Result<Vec<ListedEntry>, LockSetError> {
         let left = MAX_WALK_ENTRIES.saturating_sub(self.visited);
-        let listing = read_dir_bounded(dir, left);
-        if listing.unreadable.is_some() {
+        let (entries, gaps) = read_dir_bounded(dir, left).split(dir);
+        if gaps.any_unreadable() {
             return Err(LockSetError::Unreadable);
         }
-        if listing.truncated {
-            return Err(UnsupportedReason::LockfileSetTooLarge.into());
-        }
-        self.visited += listing.entries.len();
-        Ok(listing.entries)
+        gaps.require_complete()
+            .map_err(|_| UnsupportedReason::LockfileSetTooLarge)?;
+        self.visited += entries.len();
+        Ok(entries)
     }
 
     fn admit(&mut self, path: &Path) -> Result<(), LockSetError> {

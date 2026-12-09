@@ -95,8 +95,8 @@ impl NpmEcosystem {
 
 impl deps_core::ecosystem::private::Sealed for NpmEcosystem {}
 
-const WATCHED_CONFIGS: [WatchedConfig; 4] = [
-    // All four declare registry routes (#2451), so each change needs a re-fetch.
+const WATCHED_CONFIGS: [WatchedConfig; 5] = [
+    // All declare registry routes (#2451, #2536), so each change needs a re-fetch.
     WatchedConfig::new(
         "pnpm-workspace.yaml",
         WatchedConfigEffect::ChangesRouting,
@@ -104,6 +104,11 @@ const WATCHED_CONFIGS: [WatchedConfig; 4] = [
     ),
     WatchedConfig::new(
         NpmManifestKind::YARN_RC_FILENAME,
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+    WatchedConfig::new(
+        ".yarnrc",
         WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
@@ -596,6 +601,7 @@ mod tests {
             [
                 ("pnpm-workspace.yaml", WatchedConfigEffect::ChangesRouting),
                 (".yarnrc.yml", WatchedConfigEffect::ChangesRouting),
+                (".yarnrc", WatchedConfigEffect::ChangesRouting),
                 (".npmrc", WatchedConfigEffect::ChangesRouting),
                 ("bunfig.toml", WatchedConfigEffect::ChangesRouting),
             ]

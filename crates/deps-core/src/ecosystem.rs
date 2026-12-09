@@ -837,6 +837,11 @@ pub enum RewriteRestriction {
     /// `replace`). It is the version in use, so it is checked, but only a per-position action
     /// may move it: a bulk update would change a pin the author chose deliberately.
     ReplacementPin,
+    /// The declared version is what a `go.work` `replace` builds instead of a `require`. It is
+    /// the version in use, so it is checked, but its version is written in `go.work`, not at
+    /// the declaration: neither a lock file update nor a rewrite of the declaration changes it,
+    /// so no writer rewrites the declaration.
+    WorkspaceReplacement,
     /// The declaration is a peer requirement ([`DependencyKind::Peer`]): the host versions a
     /// library supports, not a version it installs. A bulk update would narrow that contract to
     /// the newest release or an exact pin, so it is reported and never written; a per-position
@@ -875,7 +880,7 @@ impl RewriteRestriction {
             | Self::HashPinned
             | Self::InlineAlias
             | Self::VersionElsewhere => true,
-            Self::VersionSelector | Self::ReplacementPin => false,
+            Self::VersionSelector | Self::ReplacementPin | Self::WorkspaceReplacement => false,
         }
     }
 
@@ -895,6 +900,7 @@ impl RewriteRestriction {
         match self {
             Self::OneOfMultipleConstraints | Self::ReplacementPin | Self::PeerRange => false,
             Self::VersionSelector
+            | Self::WorkspaceReplacement
             | Self::HashPinned
             | Self::InlineAlias
             | Self::VersionElsewhere => true,
@@ -920,6 +926,7 @@ impl RewriteRestriction {
         match self {
             Self::OneOfMultipleConstraints
             | Self::ReplacementPin
+            | Self::WorkspaceReplacement
             | Self::PeerRange
             | Self::HashPinned
             | Self::InlineAlias

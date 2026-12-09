@@ -181,16 +181,14 @@ impl GithubActionsFormatter {
                 .and_then(|index| index.tag_for_sha(sha).map(str::to_owned)),
             Some(PinStyle::Tag | PinStyle::Branch) | None => None,
         };
-        let current = tagged.as_deref().or_else(|| {
-            gha_dep
-                .version_req
-                .as_ref()
-                .map(deps_core::VersionReq::as_str)
-        });
         self.path_evidence
-            .releases_above(
+            .releases_above_pin(
                 &self.normalize_package_name(&gha_dep.name),
-                current.unwrap_or_default(),
+                tagged.as_deref(),
+                gha_dep
+                    .version_req
+                    .as_ref()
+                    .map(deps_core::VersionReq::as_str),
             )
             .iter()
             .filter_map(|version| self.path_question(gha_dep, version))

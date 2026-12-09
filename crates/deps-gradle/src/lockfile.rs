@@ -80,9 +80,12 @@ fn is_legacy_lock_name(name: &str) -> bool {
 /// Classified by [`std::fs::DirEntry::file_type`] without a `stat`; only a symlink is resolved
 /// (via `fs_probe::is_file`), so a link to a directory or FIFO is never eligible.
 fn eligible_legacy_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    // A missing or unreadable directory holds no lock file to use.
-    deps_core::fs_probe::read_dir_bounded(dir, MAX_LEGACY_SCAN_ENTRIES)
-        .entries
+    // A missing directory holds no lock file; an unreadable or oversized one may hide some, which
+    // this infallible lookup can only report.
+    let (entries, gaps) =
+        deps_core::fs_probe::read_dir_bounded(dir, MAX_LEGACY_SCAN_ENTRIES).split(dir);
+    gaps.warn("legacy gradle lock directory");
+    entries
         .into_iter()
         .filter(|entry| entry.name.to_str().is_some_and(is_legacy_lock_name))
         .filter(|entry| match entry.kind {

@@ -383,6 +383,19 @@ fn classify_vulnerable_dependency(
         .spell_fix_target(deps_core::ConcreteVersion::new(version_native))
         .into_string();
 
+    // #2528: a go.work replacement has no declared version range, so it must be recognised
+    // before the missing-range lock-file fallback below, which cannot change it.
+    if dep.rewrite_restriction() == Some(deps_core::RewriteRestriction::WorkspaceReplacement) {
+        return declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::WorkspaceReplacement,
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        );
+    }
+
     // C1 (critic finding, FR-010): a `Vulnerable` dependency with no declared
     // `version_requirement()` at all (a Cargo workspace-inherited dependency, a git/path
     // dependency whose manifest line carries no version) has nothing to rewrite — same
@@ -540,6 +553,14 @@ fn classify_vulnerable_dependency(
             dep,
             current,
             crate::update::SkipReason::ReplacementPin,
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
+        Err(VulnFixSkip::WorkspaceReplacement) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::WorkspaceReplacement,
             &version_native,
             fix.advisory_ids,
             ignore_rule_overridden,
@@ -1366,6 +1387,42 @@ mod tests {
         );
         assert!(!item.is_unresolved());
         assert_eq!(item.advisory_ids.len(), 1);
+    }
+
+    /// #2528: a vulnerable go.work replacement whose requirement already resolves to the fix is
+    /// not a lock file problem: it names go.work and the replaced version, never the lock file.
+    #[test]
+    fn test_classify_workspace_replacement_is_not_a_lockfile_update() {
+        let mut dep = dep("serde", "1.0.1");
+        dep.restriction = Some(deps_core::RewriteRestriction::WorkspaceReplacement);
+        let analysis = test_analysis(cached_with("serde", "1.0.2"), HashSet::new());
+        let formatter = TestFormatter {
+            requirement_already_admits_fix: true,
+            osv_native_differs: false,
+        };
+        let item = classify(
+            mock_parse(dep),
+            &verified_dv("1.0.2"),
+            None,
+            &deps_core::test_util::package_key("serde"),
+            &analysis,
+            formatter,
+            EcosystemId::Cargo,
+            &IgnoreRules::empty(),
+        );
+
+        assert_matches!(
+            item.outcome,
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::WorkspaceReplacement,
+                target: Some(_),
+            }
+        );
+        let reason = item.reason();
+        assert!(reason.contains("go.work"), "{reason}");
+        assert!(reason.contains("1.0.1"), "{reason}");
+        assert!(!reason.contains("lock file update;"), "{reason}");
+        assert!(item.is_unresolved());
     }
 
     #[test]

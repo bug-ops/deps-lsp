@@ -52,6 +52,8 @@ pub(crate) struct ScriptGovernance {
     plugin_builds: Vec<PathBuf>,
     /// A content-filter call outside every recognized `repositories` body.
     unbound_filter: bool,
+    /// Whether its `repositories` declarations list a public repository.
+    listing: RepositoryListing,
     /// What `pluginManagement { repositories }` of a settings file restricts.
     plugin_restrictions: Vec<RepositoryContentRestriction>,
     /// The catalog accessors a settings file declares: a change re-reads the build scripts.
@@ -111,6 +113,8 @@ enum GoverningGap {
     WalkBudget(PathBuf),
     ScriptBudget(PathBuf),
     CatalogSettingsSkipped(PathBuf),
+    /// The scripts list repositories and none of them is public (#2531).
+    PrivateOnlyRepositories(PathBuf),
 }
 
 impl GoverningGap {
@@ -120,7 +124,8 @@ impl GoverningGap {
             | Self::UnboundFilter(path)
             | Self::WalkBudget(path)
             | Self::ScriptBudget(path)
-            | Self::CatalogSettingsSkipped(path) => path,
+            | Self::CatalogSettingsSkipped(path)
+            | Self::PrivateOnlyRepositories(path) => path,
         }
     }
 
@@ -135,6 +140,7 @@ impl GoverningGap {
             Self::CatalogSettingsSkipped(_) => {
                 "settings files that may declare this catalog were not read"
             }
+            Self::PrivateOnlyRepositories(_) => "the declared repositories include no public one",
         }
     }
 }
@@ -199,7 +205,15 @@ pub(super) fn plugin_restrictions(
     if let Some(content) = own {
         let dsl = Dsl::of_script(manifest);
         let masked = MaskedSource::new(content, dsl);
-        return plugin_management_restrictions(content, &masked, dsl);
+        let mut restrictions = plugin_management_restrictions(content, &masked, dsl);
+        if let Some(dir) = manifest.parent() {
+            restrictions.extend(applied_plugin_restrictions(
+                dir,
+                &applied_scripts(masked.view()),
+                cache,
+            ));
+        }
+        return restrictions;
     }
     let mut roots: Vec<PathBuf> = manifest
         .parent()
@@ -223,9 +237,61 @@ pub(super) fn plugin_restrictions(
             continue;
         }
         match cache.governance(&settings, |content| parse_governance(&settings, content)) {
-            Some(parsed) => restrictions.extend(parsed.plugin_restrictions.iter().cloned()),
+            Some(parsed) => {
+                restrictions.extend(parsed.plugin_restrictions.iter().cloned());
+                if let Some(dir) = settings.parent() {
+                    restrictions.extend(applied_plugin_restrictions(dir, &parsed.applied, cache));
+                }
+            }
             None => restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved)),
         }
+    }
+    restrictions
+}
+
+/// What the `pluginManagement` blocks of the scripts a settings file applies, directly or
+/// through each other, restrict (#2532). Gradle resolves their relative paths against the
+/// settings directory. A script that cannot be read or lies past the apply bounds restricts
+/// every plugin, so no plugin id reaches a public host on a guess.
+fn applied_plugin_restrictions(
+    settings_dir: &Path,
+    applied: &AppliedScripts,
+    cache: &GradlePropertiesCache,
+) -> Vec<RepositoryContentRestriction> {
+    let queue_targets = |queue: &mut VecDeque<(PathBuf, u8)>, applied: &AppliedScripts, depth| {
+        for script in &applied.targets {
+            if let AppliedScript::Resolved { path, .. } = script
+                && let Some(path) = fs_probe::lexically_normalize(&settings_dir.join(path))
+                && fs_probe::is_file(&path)
+            {
+                queue.push_back((path, depth));
+            }
+        }
+    };
+    let mut restrictions = Vec::new();
+    let mut unresolved = applied.truncated;
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue_targets(&mut queue, applied, 1);
+    while let Some((path, depth)) = queue.pop_front() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if depth > MAX_APPLY_DEPTH || seen.len() > MAX_APPLIED_SCRIPTS {
+            unresolved = true;
+            continue;
+        }
+        let Some(parsed) = cache.governance(&path, |content| parse_governance(&path, content))
+        else {
+            unresolved = true;
+            continue;
+        };
+        restrictions.extend(parsed.plugin_restrictions.iter().cloned());
+        unresolved |= parsed.applied.truncated;
+        queue_targets(&mut queue, &parsed.applied, depth + 1);
+    }
+    if unresolved {
+        restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved));
     }
     restrictions
 }
@@ -244,17 +310,14 @@ fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
         None => Dsl::of_script(path),
     };
     let masked = MaskedSource::new(content, dsl);
-    let scan = scan_repositories(content, &masked, skipped_blocks(path));
+    let scan = scan_repositories(content, &masked, skipped_blocks());
     warn_unevaluated(&scan.restrictions);
+    let listing = scan.library_listing;
     let view = masked.view();
     let is_settings = is_settings_file(path);
     ScriptGovernance {
         restrictions: scan.restrictions,
-        plugin_restrictions: if is_settings {
-            plugin_management_restrictions(content, &masked, dsl)
-        } else {
-            Vec::new()
-        },
+        plugin_restrictions: plugin_management_restrictions(content, &masked, dsl),
         catalog_names: if is_settings {
             let declared = crate::parser::settings::declared_catalog_files(content, dsl);
             declared
@@ -275,6 +338,7 @@ fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
             Vec::new()
         },
         unbound_filter: scan.unbound_filter,
+        listing,
     }
 }
 
@@ -372,6 +436,8 @@ fn directory_prefix(text: &str) -> Option<(&str, ScriptAnchor)> {
         ("project.rootDir", ScriptAnchor::RootDir),
         ("rootProject.rootDir", ScriptAnchor::RootDir),
         ("rootProject.projectDir", ScriptAnchor::RootDir),
+        ("settingsDir", ScriptAnchor::RootDir),
+        ("settings.settingsDir", ScriptAnchor::RootDir),
         ("projectDir", ScriptAnchor::ProjectDir),
         ("project.projectDir", ScriptAnchor::ProjectDir),
     ]
@@ -452,6 +518,26 @@ enum ListingGap {
     Symlink(PathBuf),
 }
 
+impl ListingGap {
+    /// The gap a walk ends with: an unreadable directory outranks a symlink, which outranks a
+    /// budget, so a gap that must not be cached as current is never masked.
+    fn of(gaps: fs_probe::WalkGaps) -> Option<Self> {
+        use fs_probe::WalkGap;
+        gaps.into_gaps()
+            .into_iter()
+            .map(|gap| match gap {
+                WalkGap::Unreadable { .. } => Self::Unreadable,
+                WalkGap::Symlink { path } => Self::Symlink(path),
+                WalkGap::Truncated { .. } | WalkGap::Budget { .. } => Self::Budget,
+            })
+            .min_by_key(|gap| match gap {
+                Self::Unreadable => 0,
+                Self::Symlink(_) => 1,
+                Self::Budget => 2,
+            })
+    }
+}
+
 impl BuildLogicListing {
     pub(crate) fn is_current(&self) -> bool {
         !matches!(self.gap, Some(ListingGap::Unreadable))
@@ -470,67 +556,66 @@ impl BuildLogicListing {
             sources: Vec::new(),
             gap: None,
         };
-        let mut pending = VecDeque::from([(root.to_path_buf(), false)]);
+        let limits = fs_probe::WalkLimits {
+            max_directories: MAX_WALK_DIRECTORIES,
+            max_entries_per_directory: MAX_WALK_ENTRIES,
+        };
+        let mut walk = fs_probe::BoundedWalk::new(
+            root.to_path_buf(),
+            false,
+            limits,
+            fs_probe::SymlinkPolicy::PassThrough,
+        );
         let mut entries_left = MAX_WALK_ENTRIES;
-        while let Some((dir, in_main)) = pending.pop_front() {
-            if listing.directories.len() >= MAX_WALK_DIRECTORIES {
-                listing.gap = Some(ListingGap::Budget);
-                break;
-            }
-            let mtime = modified(&dir);
-            listing.directories.push((dir.clone(), mtime));
-            let read = fs_probe::read_dir_bounded(&dir, MAX_WALK_ENTRIES);
-            if read.unreadable.is_some() {
-                listing.gap = Some(ListingGap::Unreadable);
-            }
-            if read.truncated {
-                listing.gap = Some(ListingGap::Budget);
-            }
+        'walk: while let Some(visit) = walk.next_directory() {
+            let (dir, in_main) = (visit.dir, visit.state);
+            listing.directories.push((dir.clone(), modified(&dir)));
             let in_src = !in_main && dir.file_name().is_some_and(|name| name == "src");
-            for entry in read.entries {
+            for entry in visit.entries {
                 let kind = entry.kind;
                 let name = entry.name.to_string_lossy();
-                let pruned = fs_probe::PRUNED_WALK_DIRECTORIES.contains(&name.as_ref());
+                let pruned = fs_probe::is_pruned_directory_name(&entry.name);
+                let hidden = fs_probe::is_hidden_name(&entry.name);
                 // A link that may hold sources: under `src/main`, on the way to it, or to any
                 // other directory the walk would enter.
-                if kind == EntryKind::Symlink
-                    && !name.starts_with('.')
-                    && (in_main
-                        || name == "src"
-                        || (in_src && name == "main")
-                        || (!in_src
-                            && !pruned
-                            && fs_probe::metadata(&entry.path).is_ok_and(|m| m.is_dir())))
-                {
-                    listing.gap = Some(ListingGap::Symlink(entry.path));
+                if kind == EntryKind::Symlink {
+                    if !hidden
+                        && (in_main
+                            || name == "src"
+                            || (in_src && name == "main")
+                            || (!in_src
+                                && !pruned
+                                && fs_probe::metadata(&entry.path).is_ok_and(|m| m.is_dir())))
+                    {
+                        walk.record_symlink(&entry.path);
+                    }
                     continue;
                 }
                 let skipped = kind == EntryKind::Directory
-                    && (name.starts_with('.')
-                        || (in_src && name != "main")
-                        || (!in_main && pruned));
+                    && (hidden || (in_src && name != "main") || (!in_main && pruned));
                 if skipped {
                     continue;
                 }
                 let Some(left) = entries_left.checked_sub(1) else {
-                    listing.gap = Some(ListingGap::Budget);
-                    return listing;
+                    walk.record_budget(&dir);
+                    break 'walk;
                 };
                 entries_left = left;
                 if kind == EntryKind::Directory {
-                    pending.push_back((entry.path, in_main || in_src));
+                    walk.descend(entry.path, in_main || in_src);
                 } else if in_main
                     && kind == EntryKind::File
                     && SourceKind::of(&entry.path).is_some()
                 {
                     if listing.sources.len() >= MAX_BUILD_LOGIC_SOURCES {
-                        listing.gap = Some(ListingGap::Budget);
-                        return listing;
+                        walk.record_budget(&dir);
+                        break 'walk;
                     }
                     listing.sources.push(entry.path);
                 }
             }
         }
+        listing.gap = ListingGap::of(walk.finish());
         listing.sources.sort_unstable();
         listing
     }
@@ -553,6 +638,10 @@ struct Collector<'a> {
     sources: usize,
     bytes: u64,
     failed_closed: bool,
+    /// Restrictions that govern libraries only, not the plugins `pluginManagement` resolves.
+    library_only: Vec<RepositoryContentRestriction>,
+    /// The most public listing of the scripts taken so far.
+    listing: RepositoryListing,
 }
 
 impl Collector<'_> {
@@ -563,7 +652,7 @@ impl Collector<'_> {
         }
     }
 
-    fn gap(&mut self, gap: &GoverningGap) {
+    fn warn_gap(&self, gap: &GoverningGap) {
         if self.cache.first_warning(gap.path(), gap.reason()) {
             tracing::warn!(
                 path = %gap.path().display(),
@@ -571,6 +660,10 @@ impl Collector<'_> {
                 gap.reason()
             );
         }
+    }
+
+    fn gap(&mut self, gap: &GoverningGap) {
+        self.warn_gap(gap);
         if !self.failed_closed {
             self.failed_closed = true;
             self.restrictions
@@ -610,6 +703,7 @@ impl Collector<'_> {
 
     /// Takes the declarations of the governing file at `path`.
     fn take(&mut self, path: &Path, parsed: &ScriptGovernance) {
+        self.listing = self.listing.max(parsed.listing);
         self.add(path, &parsed.restrictions);
         if parsed.unbound_filter {
             self.gap(&GoverningGap::UnboundFilter(path.to_path_buf()));
@@ -827,6 +921,17 @@ pub(super) struct ScannedScript<'a> {
     pub(super) source: Masked<'a>,
     /// One of its own content filters is outside every recognized `repositories` body.
     pub(super) unbound_filter: bool,
+    /// Whether its own `repositories` declarations list a public repository.
+    pub(super) listing: RepositoryListing,
+}
+
+/// The restrictions governing a manifest from outside it.
+#[derive(Debug, Default)]
+pub(super) struct GoverningRestrictions {
+    /// Restrictions on libraries and plugins alike.
+    pub(super) shared: Vec<RepositoryContentRestriction>,
+    /// Restrictions on libraries only: plugins are resolved from `pluginManagement`.
+    pub(super) libraries: Vec<RepositoryContentRestriction>,
 }
 
 /// Repository filters declared outside `manifest` that govern it. `script` is the manifest
@@ -836,9 +941,9 @@ pub(super) fn governing_restrictions(
     script: Option<ScannedScript<'_>>,
     cache: &GradlePropertiesCache,
     catalogs: &SettingsCatalogCache,
-) -> Vec<RepositoryContentRestriction> {
+) -> GoverningRestrictions {
     let Some(project_dir) = manifest.parent() else {
-        return Vec::new();
+        return GoverningRestrictions::default();
     };
     let ancestor = fs_probe::config_ancestors(project_dir).find(|dir| has_settings_file(dir));
     let mut collector = Collector {
@@ -850,6 +955,10 @@ pub(super) fn governing_restrictions(
         sources: 0,
         bytes: 0,
         failed_closed: false,
+        library_only: Vec::new(),
+        listing: script
+            .as_ref()
+            .map_or(RepositoryListing::Absent, |script| script.listing),
     };
 
     let mut roots: Vec<PathBuf> = ancestor.map(Path::to_path_buf).into_iter().collect();
@@ -884,7 +993,20 @@ pub(super) fn governing_restrictions(
         let project = if is_script { project_dir } else { root };
         collector.build(root, project);
     }
-    collector.restrictions
+    // Like plugins (#2442): repositories without a public one are all Gradle asks. Plugins are
+    // not resolved from them, so only libraries are held back.
+    if collector.listing == RepositoryListing::PrivateOnly {
+        collector.warn_gap(&GoverningGap::PrivateOnlyRepositories(
+            manifest.to_path_buf(),
+        ));
+        collector
+            .library_only
+            .push(unreadable_restriction(&ClaimingRepository::Unresolved));
+    }
+    GoverningRestrictions {
+        shared: collector.restrictions,
+        libraries: collector.library_only,
+    }
 }
 
 /// Whether a change of the script at `path` can change how other files are routed (#2405): it
@@ -935,6 +1057,7 @@ impl SeenFilters {
 mod tests {
     use super::*;
     use crate::parser::parse_gradle_with_caches;
+    use crate::types::GradleConfiguration;
     use deps_core::parser::DependencySource;
     use url::Url;
 
@@ -982,6 +1105,346 @@ mod tests {
                 [DependencySource::UnresolvedRepository]
             );
         }
+    }
+
+    /// #2531: libraries of a build whose repositories list no public one are not looked up
+    /// publicly; a public listing in the build or in a root script keeps them public.
+    #[test]
+    fn private_only_repositories_without_filters_keep_libraries_off_public_hosts() {
+        let private = "repositories { maven { url 'https://repo.example.invalid/maven' } }\n";
+        let kotlin_private = "repositories { maven(\"https://repo.example.invalid/maven\") }\n";
+        let filtered =
+            "maven { url 'https://repo.example.invalid/m2'; content { includeGroup 'com.corp' } }";
+        let library =
+            "dependencies { implementation 'com.example.zzprivate:internal-lib:1.0.0' }\n";
+        let kotlin_library =
+            "dependencies { implementation(\"com.example.zzprivate:internal-lib:1.0.0\") }\n";
+        let closed = DependencySource::UnresolvedRepository;
+        let open = DependencySource::Registry;
+        for (script, repositories, library, expected) in [
+            ("build.gradle", private.to_owned(), library, closed.clone()),
+            ("build.gradle.kts", kotlin_private.to_owned(), kotlin_library, closed.clone()),
+            ("build.gradle", "repositories { mavenCentral() }\n".to_owned(), library, open.clone()),
+            ("build.gradle", "repositories { google() }\n".to_owned(), library, open.clone()),
+            ("build.gradle", "repositories { mavenLocal() }\n".to_owned(), library, closed.clone()),
+            (
+                "build.gradle",
+                "repositories { maven { url 'https://repo.maven.apache.org/maven2' } }\n".to_owned(),
+                library,
+                open.clone(),
+            ),
+            (
+                "build.gradle.kts",
+                "repositories { maven(\"https://maven.google.com\") }\n".to_owned(),
+                kotlin_library,
+                open.clone(),
+            ),
+            (
+                "build.gradle",
+                "repositories { maven { url 'https://repo.maven.apache.org.evil.invalid/maven2' } }\n".to_owned(),
+                library,
+                closed.clone(),
+            ),
+            (
+                "build.gradle",
+                "repositories { maven { url 'https://nexus.example.invalid//repo1.maven.org/maven2' } }\n".to_owned(),
+                library,
+                closed.clone(),
+            ),
+            (
+                "build.gradle",
+                "repositories { maven { url 'https://nexus.example.invalid/mirror/repo1.maven.org' } }\n".to_owned(),
+                library,
+                closed.clone(),
+            ),
+            ("build.gradle", format!("repositories {{ {filtered} }}\n"), library, open),
+            (
+                "build.gradle",
+                format!("repositories {{ {filtered}\n maven {{ url 'https://repo.example.invalid/maven' }} }}\n"),
+                library,
+                closed.clone(),
+            ),
+            (
+                "build.gradle",
+                "repositories {\n maven { url 'https://repo.example.invalid/maven' }\n exclusiveContent { forRepository { mavenCentral() }; filter { includeGroup 'org.foo' } }\n}\n".to_owned(),
+                library,
+                closed.clone(),
+            ),
+            (
+                "build.gradle",
+                format!("buildscript {{ repositories {{ {filtered} }} }}\n{private}"),
+                library,
+                closed,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            write(&root.join("settings.gradle"), "rootProject.name = 'demo'\n");
+            let manifest = root.join(script);
+            let content = format!("{repositories}{library}");
+            write(&manifest, &content);
+
+            assert_eq!(sources_of(&manifest, &content), [expected], "{content}");
+        }
+    }
+
+    /// #2531: repositories of a root script or of the settings govern a subproject, and a
+    /// settings `pluginManagement` filter does not turn private-only settings repositories public.
+    #[test]
+    fn private_only_repositories_of_the_root_and_the_settings_govern_subprojects() {
+        let private = "repositories { maven { url 'https://repo.example.invalid/maven' } }\n";
+        let public = "repositories { mavenCentral() }\n";
+        let library =
+            "dependencies { implementation 'com.example.zzprivate:internal-lib:1.0.0' }\n";
+        let settings_filter = "pluginManagement { repositories { maven { url 'https://repo.example.invalid/m2'; content { includeGroup 'com.corp' } }\n gradlePluginPortal() } }\n";
+        for (settings, root_script, expected) in [
+            ("", Some(public), DependencySource::Registry),
+            ("", Some(private), DependencySource::UnresolvedRepository),
+            (
+                &format!("{settings_filter}dependencyResolutionManagement {{ {private} }}\n"),
+                None,
+                DependencySource::UnresolvedRepository,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            write(&root.join("settings.gradle"), settings);
+            if let Some(script) = root_script {
+                write(&root.join("build.gradle"), script);
+            }
+            let manifest = root.join("app/build.gradle");
+            write(&manifest, library);
+
+            assert_eq!(sources_of(&manifest, library), [expected], "{settings}");
+        }
+    }
+
+    /// #2532: `pluginManagement` repositories of a script the settings apply govern plugins.
+    #[test]
+    fn plugin_management_of_an_applied_settings_script_governs_plugins() {
+        let applied =
+            "pluginManagement { repositories { maven { url 'https://p.example/m2' } } }\n";
+        let content = "plugins { id 'com.corp.applied' version '1' }\n";
+        for (settings, applied_files) in [
+            (
+                "apply from: 'repos.gradle'\n",
+                vec![("repos.gradle", applied)],
+            ),
+            (
+                "apply from: 'one.gradle'\n",
+                vec![
+                    ("one.gradle", "apply from: 'two.gradle'\n"),
+                    ("two.gradle", applied),
+                ],
+            ),
+            (
+                "apply from: \"$settingsDir/repos.gradle\"\n",
+                vec![("repos.gradle", applied)],
+            ),
+            (
+                "apply from: \"${settingsDir}/gradle/repos.gradle\"\n",
+                vec![("gradle/repos.gradle", applied)],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            write(&root.join("settings.gradle"), settings);
+            for (name, body) in applied_files {
+                write(&root.join(name), body);
+            }
+            let build = root.join("build.gradle");
+            write(&build, content);
+
+            assert_eq!(
+                sources_of(&build, content),
+                [DependencySource::UnresolvedRepository],
+                "{settings}"
+            );
+        }
+    }
+
+    /// #2532: an applied settings script that cannot be read, or lies past the apply bounds,
+    /// restricts every plugin; a harmless applied script does not.
+    #[test]
+    fn an_unreadable_or_over_budget_applied_settings_script_fails_plugins_closed() {
+        let content = "plugins { id 'org.public' version '1' }\n";
+        let oversized = " ".repeat(usize::try_from(deps_core::MAX_CACHED_FILE_BYTES).unwrap() + 1);
+        let chain = |links: usize| {
+            let mut files = vec![(
+                "settings.gradle".to_owned(),
+                "apply from: 'l0.gradle'\n".to_owned(),
+            )];
+            for link in 0..links {
+                files.push((
+                    format!("l{link}.gradle"),
+                    format!("apply from: 'l{}.gradle'\n", link + 1),
+                ));
+            }
+            files.push((format!("l{links}.gradle"), String::new()));
+            files
+        };
+        for (files, expected) in [
+            (
+                vec![
+                    (
+                        "settings.gradle".to_owned(),
+                        "apply from: 'repos.gradle'\n".to_owned(),
+                    ),
+                    ("repos.gradle".to_owned(), oversized),
+                ],
+                DependencySource::UnresolvedRepository,
+            ),
+            (
+                chain(MAX_APPLY_DEPTH as usize + 1),
+                DependencySource::UnresolvedRepository,
+            ),
+            (chain(1), DependencySource::Registry),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for (name, body) in &files {
+                write(&root.join(name), body);
+            }
+            let build = root.join("build.gradle");
+            write(&build, content);
+
+            assert_eq!(
+                sources_of(&build, content),
+                std::slice::from_ref(&expected),
+                "{} files",
+                files.len()
+            );
+
+            // The settings file as the manifest has no library restrictions, so only
+            // `applied_plugin_restrictions` can close its plugins.
+            let settings = root.join("settings.gradle");
+            let own = format!("{}{content}", files[0].1);
+            write(&settings, &own);
+            assert_eq!(
+                sources_of(&settings, &own),
+                std::slice::from_ref(&expected),
+                "{} files, settings manifest",
+                files.len()
+            );
+        }
+    }
+
+    /// #2532: a filtered `pluginManagement` repository of an applied script routes the plugins
+    /// it names to that repository; the others reach the plugin portal only when the script
+    /// lists it, and are otherwise left unresolved. No library gap is involved, since the settings file is the manifest.
+    #[test]
+    fn a_filtered_plugin_repository_of_an_applied_script_routes_plugins() {
+        let filtered =
+            "maven { url 'https://p.example/m2'; content { includeGroup 'com.corp.tool' } }";
+        let own = "apply from: 'repos.gradle'\nplugins { id 'com.corp.tool' version '1'; id 'org.public' version '1' }\n";
+        let routed = DependencySource::CustomRegistry {
+            url: "https://p.example/m2".into(),
+        };
+        for (repositories, expected) in [
+            (
+                format!("{filtered}\ngradlePluginPortal()"),
+                [routed.clone(), DependencySource::Registry],
+            ),
+            (
+                filtered.to_owned(),
+                [routed, DependencySource::UnresolvedRepository],
+            ),
+        ] {
+            let applied = format!("pluginManagement {{ repositories {{ {repositories} }} }}\n");
+            let (_dir, root) = project(&[("settings.gradle", own), ("repos.gradle", &applied)]);
+
+            assert_eq!(
+                sources_of(&root.join("settings.gradle"), own),
+                expected,
+                "{repositories}"
+            );
+        }
+    }
+
+    /// #2531 withholds libraries only: plugins come from `pluginManagement` (the portal by
+    /// default), whatever the project `repositories` list.
+    #[test]
+    fn private_only_project_repositories_do_not_withhold_plugins() {
+        let build = "plugins { id 'org.public' version '1' }\nrepositories { maven { url 'https://repo.example.invalid/maven' } }\ndependencies { implementation 'com.example.zzprivate:internal-lib:1.0.0' }\n";
+        for (settings, applied) in [
+            ("rootProject.name = 'demo'\n", None),
+            (
+                "pluginManagement { repositories { gradlePluginPortal() } }\nrootProject.name = 'demo'\n",
+                None,
+            ),
+            (
+                "apply from: 'repos.gradle'\nrootProject.name = 'demo'\n",
+                Some("pluginManagement { repositories { gradlePluginPortal() } }\n"),
+            ),
+        ] {
+            let mut files = vec![("settings.gradle", settings), ("build.gradle", build)];
+            files.extend(applied.map(|body| ("repos.gradle", body)));
+            let (_dir, root) = project(&files);
+
+            let (plugins, libraries): (Vec<_>, Vec<_>) =
+                sources_by_configuration(&root.join("build.gradle"), build)
+                    .into_iter()
+                    .partition(|(configuration, _)| *configuration == GradleConfiguration::Plugin);
+            assert_eq!(
+                plugins
+                    .into_iter()
+                    .map(|(_, source)| source)
+                    .collect::<Vec<_>>(),
+                [DependencySource::Registry],
+                "{settings}"
+            );
+            assert_eq!(
+                libraries
+                    .into_iter()
+                    .map(|(_, source)| source)
+                    .collect::<Vec<_>>(),
+                [DependencySource::UnresolvedRepository],
+                "{settings}"
+            );
+        }
+    }
+
+    /// A private-only `pluginManagement` (#2442) or applied script (#2532) still withholds
+    /// plugins while the library gap stays out of their restrictions.
+    #[test]
+    fn private_only_plugin_management_still_withholds_plugins() {
+        let build = "plugins { id 'org.public' version '1' }\nrepositories { mavenCentral() }\n";
+        let private =
+            "pluginManagement { repositories { maven { url 'https://p.example/m2' } } }\n";
+        for (settings, applied) in [
+            (format!("{private}rootProject.name = 'demo'\n"), None),
+            ("apply from: 'repos.gradle'\n".to_owned(), Some(private)),
+        ] {
+            let mut files = vec![
+                ("settings.gradle", settings.as_str()),
+                ("build.gradle", build),
+            ];
+            files.extend(applied.map(|body| ("repos.gradle", body)));
+            let (_dir, root) = project(&files);
+
+            assert_eq!(
+                sources_of(&root.join("build.gradle"), build),
+                [DependencySource::UnresolvedRepository],
+                "{settings}"
+            );
+        }
+    }
+
+    /// A `pluginManagement` block of an applied script does not govern libraries.
+    #[test]
+    fn plugin_management_of_an_applied_script_is_not_a_library_repository() {
+        let applied = "pluginManagement { repositories { maven { url 'https://p.example/m2' } } }\nrepositories { mavenCentral() }\n";
+        let build = "dependencies { implementation 'org.public:lib:1.0' }\n";
+        let (_dir, root) = project(&[
+            ("settings.gradle", "apply from: 'repos.gradle'\n"),
+            ("repos.gradle", applied),
+            ("build.gradle", build),
+        ]);
+
+        assert_eq!(
+            sources_of(&root.join("build.gradle"), build),
+            [DependencySource::Registry]
+        );
     }
 
     /// A `pluginManagement` filter that cannot be bound to a repository fails closed.
@@ -1036,6 +1499,24 @@ mod tests {
         assert_eq!(parse().invalid_declarations.len(), 1, "other");
     }
 
+    /// An unbound filter in a root build script restricts the plugins of a subproject too: the
+    /// restrictions shared by libraries and plugins reach `plugin_restrictions`.
+    #[test]
+    fn an_unbound_filter_of_a_governing_script_withholds_plugins() {
+        let root_script = "ext.corp = { r -> r.maven { content { includeGroup 'com.acme' } } }\n";
+        let app = "plugins { id 'org.public' version '1' }\n";
+        let (_dir, root) = project(&[
+            ("settings.gradle", ""),
+            ("build.gradle", root_script),
+            ("app/build.gradle", app),
+        ]);
+
+        assert_eq!(
+            sources_of(&root.join("app/build.gradle"), app),
+            [DependencySource::UnresolvedRepository]
+        );
+    }
+
     /// #2467: the manifest's own unbound filter still fails closed.
     #[test]
     fn an_unbound_filter_of_the_manifest_fails_closed() {
@@ -1051,6 +1532,16 @@ mod tests {
     }
 
     fn sources_of(path: &Path, content: &str) -> Vec<DependencySource> {
+        sources_by_configuration(path, content)
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect()
+    }
+
+    fn sources_by_configuration(
+        path: &Path,
+        content: &str,
+    ) -> Vec<(GradleConfiguration, DependencySource)> {
         parse_gradle_with_caches(
             content,
             &Url::from_file_path(path).unwrap(),
@@ -1060,7 +1551,7 @@ mod tests {
         .unwrap()
         .dependencies
         .into_iter()
-        .map(|dep| dep.source)
+        .map(|dep| (dep.configuration, dep.source))
         .collect()
     }
 
@@ -1274,6 +1765,8 @@ mod tests {
             sources: 0,
             bytes: 0,
             failed_closed: false,
+            library_only: Vec::new(),
+            listing: RepositoryListing::Absent,
         };
         let filters =
             scan_repositories(FILTER, &MaskedSource::new(FILTER, Dsl::Groovy), &[]).restrictions;
@@ -1385,6 +1878,8 @@ mod tests {
             sources: 0,
             bytes: MAX_GOVERNING_BYTES - 1,
             failed_closed: false,
+            library_only: Vec::new(),
+            listing: RepositoryListing::Absent,
         };
 
         assert!(!collector.charge(&root.join("a.gradle"), u64::MAX));
@@ -1504,6 +1999,8 @@ mod tests {
             sources: 0,
             bytes: MAX_GOVERNING_BYTES,
             failed_closed: false,
+            library_only: Vec::new(),
+            listing: RepositoryListing::Absent,
         };
         let reason = GoverningGap::ScriptBudget(PathBuf::new()).reason();
 
@@ -1541,6 +2038,8 @@ mod tests {
             ("project.rootDir", ScriptAnchor::RootDir),
             ("rootProject.rootDir", ScriptAnchor::RootDir),
             ("rootProject.projectDir", ScriptAnchor::RootDir),
+            ("settingsDir", ScriptAnchor::RootDir),
+            ("settings.settingsDir", ScriptAnchor::RootDir),
             ("projectDir", ScriptAnchor::ProjectDir),
             ("project.projectDir", ScriptAnchor::ProjectDir),
         ] {

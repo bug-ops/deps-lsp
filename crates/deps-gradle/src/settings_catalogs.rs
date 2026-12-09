@@ -240,6 +240,49 @@ fn settings_files(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .filter(|path| fs_probe::is_file(path))
 }
 
+/// The settings files directly inside `dir`; a directory whose files cannot be probed (other
+/// than because they are missing) may hide one and is recorded in `gaps` (#2533).
+fn probed_settings_files(dir: &Path, gaps: &mut Gaps) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for settings in GradleSettingsFile::ALL {
+        let path = dir.join(settings.file_name());
+        match fs_probe::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => found.push(path),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_)
+                if dir
+                    .file_name()
+                    .is_some_and(fs_probe::is_pruned_directory_name) => {}
+            Err(_) => gaps.hide(dir, Unseen::Unreadable),
+        }
+    }
+    found
+}
+
+/// Whether a directory whose listing is denied may hold the settings file declaring a catalog
+/// (#2543).
+///
+/// An unreadable directory does only when it belongs to the process user or cannot be
+/// inspected: another user's, such as `/tmp/systemd-private-*`, is not part of this user's
+/// build, and failing closed on it would withhold every lookup beside such a directory.
+/// Residual: a declaring checkout owned by another user stays a silent public lookup. A
+/// symlinked directory is a gap whoever owns its target, except where the platform has no
+/// owner ids (Windows): there nothing denied is a gap, as before #2543, because legacy
+/// profile junctions such as `Application Data` deny every listing and are not part of a build.
+const fn denied_listing_hides_settings(why: Unseen, owner: fs_probe::Ownership) -> bool {
+    match (why, owner) {
+        (_, fs_probe::Ownership::Unsupported) => false,
+        (Unseen::Symlink, _) => true,
+        (Unseen::Unreadable, owner) => {
+            matches!(
+                owner,
+                fs_probe::Ownership::Process | fs_probe::Ownership::Unknown
+            )
+        }
+    }
+}
+
 /// What a listing could not see.
 #[derive(Debug, Default, Clone)]
 struct Gaps {
@@ -260,10 +303,28 @@ enum Unseen {
 
 impl Gaps {
     fn hide(&mut self, path: &Path, why: Unseen) {
+        if self.unseen.iter().any(|(seen, _)| seen == path) {
+            return;
+        }
         if self.unseen.len() < MAX_UNSEEN {
             self.unseen.push((path.to_path_buf(), why));
         } else {
             self.truncated = true;
+        }
+    }
+
+    /// Records what a walk missed: an unreadable directory or a symlink hides settings files,
+    /// a cap makes the listing truncated.
+    fn absorb(&mut self, walked: fs_probe::WalkGaps) {
+        self.truncated |= walked.overflowed();
+        for gap in walked.into_gaps() {
+            match gap {
+                fs_probe::WalkGap::Unreadable { dir, .. } => self.hide(&dir, Unseen::Unreadable),
+                fs_probe::WalkGap::Symlink { path } => self.hide(&path, Unseen::Symlink),
+                fs_probe::WalkGap::Truncated { .. } | fs_probe::WalkGap::Budget { .. } => {
+                    self.truncated = true;
+                }
+            }
         }
     }
 }
@@ -279,7 +340,10 @@ fn governance_directories(ancestor: &Path, gaps: &mut Gaps) -> Vec<PathBuf> {
             break;
         };
         index += 1;
-        if !child.file_name().is_some_and(is_pruned) {
+        if !child
+            .file_name()
+            .is_some_and(fs_probe::is_pruned_directory_name)
+        {
             let below = child_directories(child, MAX_GOVERNANCE_ENTRIES, gaps);
             dirs.extend(below);
         }
@@ -289,40 +353,29 @@ fn governance_directories(ancestor: &Path, gaps: &mut Gaps) -> Vec<PathBuf> {
     dirs
 }
 
-fn is_pruned(name: &std::ffi::OsStr) -> bool {
-    fs_probe::PRUNED_WALK_DIRECTORIES
-        .iter()
-        .any(|pruned| name == *pruned)
-}
-
 /// The child directories of `dir`, hidden and symlinked ones skipped; what was missed is
 /// recorded in `gaps`.
 fn child_directories(dir: &Path, max_entries: usize, gaps: &mut Gaps) -> Vec<PathBuf> {
-    let listing = fs_probe::read_dir_bounded(dir, max_entries);
-    gaps.truncated |= listing.truncated;
-    if listing
-        .unreadable
-        .is_some_and(|kind| kind != std::io::ErrorKind::NotFound)
-    {
-        gaps.hide(dir, Unseen::Unreadable);
-    }
-    let mut children = Vec::new();
-    for entry in listing.entries {
-        if entry.name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        match entry.kind {
-            EntryKind::Directory => children.push(entry.path),
-            EntryKind::Symlink => {
-                if !is_pruned(&entry.name)
-                    && fs_probe::metadata(&entry.path).is_ok_and(|target| target.is_dir())
-                {
-                    gaps.hide(&entry.path, Unseen::Symlink);
-                }
-            }
-            EntryKind::File | EntryKind::Other => {}
-        }
-    }
+    let limits = fs_probe::WalkLimits {
+        max_directories: 1,
+        max_entries_per_directory: max_entries,
+    };
+    let mut walk = fs_probe::BoundedWalk::new(
+        dir.to_path_buf(),
+        (),
+        limits,
+        fs_probe::SymlinkPolicy::ReportDirectories,
+    );
+    let children = walk
+        .next_directory()
+        .into_iter()
+        .flat_map(|visit| visit.entries)
+        .filter(|entry| {
+            entry.kind == EntryKind::Directory && !fs_probe::is_hidden_name(&entry.name)
+        })
+        .map(|entry| entry.path)
+        .collect();
+    gaps.absorb(walk.finish());
     children
 }
 
@@ -473,13 +526,14 @@ impl SettingsCatalogCache {
                 .filter(|_| parent.file_name().is_some_and(|name| name == "gradle"))
                 .unwrap_or(parent)
         });
-        let ancestors = fs_probe::config_ancestors(parent)
+        let ancestors: Vec<&Path> = fs_probe::config_ancestors(parent)
             .take_while(|ancestor| match &limit {
                 Some(limit) => ancestor.starts_with(limit),
                 None => ClaimBound::new(ancestor).is_some(),
             })
-            .take(MAX_SETTINGS_ANCESTORS);
-        for ancestor in ancestors {
+            .take(MAX_SETTINGS_ANCESTORS)
+            .collect();
+        for ancestor in &ancestors {
             let (listing, lookup) = self.forward_declarations(ancestor, ForwardScope::Governance);
             // Without a limit, `.git` or other, the search also walks unrelated neighbors.
             let hidden = ancestor.starts_with(project) && !listing.gaps.unseen.is_empty();
@@ -493,49 +547,53 @@ impl SettingsCatalogCache {
             }
         }
         if limit.is_none() {
-            self.consult_unseen_neighbors(project, &candidate, &mut found);
+            self.consult_unseen_directories(&ancestors, project, &candidate, &mut found);
         }
         found
     }
 
-    /// Without a limit, an unseen neighbor of the catalog's project still counts when it can
-    /// declare the catalog (#2508): a symlinked sibling is read through the link, and one whose
-    /// settings cannot be read makes the lookup incomplete. A merely unreadable sibling is
-    /// skipped (#2463), so a settings file inside it stays an unseen gap.
-    fn consult_unseen_neighbors(
+    /// Without a limit, every unseen directory of the searched ancestors that can declare the
+    /// catalog still counts (#2508, #2533): a symlinked one is read through the link, and one
+    /// whose settings cannot be read makes the lookup incomplete. An unreadable directory
+    /// counts only when `may_hold_settings` says so (#2543). Directories inside the project
+    /// are already covered by the ancestor loop.
+    fn consult_unseen_directories(
         &self,
+        ancestors: &[&Path],
         project: &Path,
         candidate: &Path,
         found: &mut DeclaringSettings,
     ) {
-        let Some(parent) = project.parent() else {
-            return;
-        };
-        if ClaimBound::new(parent).is_none() {
-            return;
-        }
-        let (listing, _) = self.forward_declarations(parent, ForwardScope::Governance);
-        for (dir, why) in &listing.gaps.unseen {
-            if dir.parent() != Some(parent) || dir == project {
-                continue;
-            }
-            // ASSUMPTION: only direct siblings: a deeper unseen directory is not followed.
-            if *why == Unseen::Unreadable {
-                continue;
-            }
-            let readable = fs_probe::read_dir_bounded(dir, 0).unreadable.is_none();
-            let settings: Vec<PathBuf> = settings_files(dir).collect();
-            let declared: Vec<_> = settings.iter().map(|path| self.parsed(path)).collect();
-            if !readable || declared.iter().any(Option::is_none) {
-                found.lookup = Lookup::Incomplete;
-            }
-            if declared
-                .iter()
-                .flatten()
-                .any(|declared| declared.declares_file(dir, candidate))
-                && !found.dirs.contains(dir)
-            {
-                found.dirs.push(dir.clone());
+        let mut consulted = HashSet::new();
+        for ancestor in ancestors {
+            let (listing, _) = self.forward_declarations(ancestor, ForwardScope::Governance);
+            for (dir, why) in &listing.gaps.unseen {
+                if dir.starts_with(project) || !consulted.insert(dir.clone()) {
+                    continue;
+                }
+                let owner = fs_probe::owner_of(dir);
+                if *why == Unseen::Unreadable && !denied_listing_hides_settings(*why, owner) {
+                    continue;
+                }
+                let denied = fs_probe::read_dir_bounded(dir, 0)
+                    .split(dir)
+                    .1
+                    .any_unreadable();
+                let settings: Vec<PathBuf> = settings_files(dir).collect();
+                let declared: Vec<_> = settings.iter().map(|path| self.parsed(path)).collect();
+                if (denied && denied_listing_hides_settings(*why, owner))
+                    || declared.iter().any(Option::is_none)
+                {
+                    found.lookup = Lookup::Incomplete;
+                }
+                if declared
+                    .iter()
+                    .flatten()
+                    .any(|declared| declared.declares_file(dir, candidate))
+                    && !found.dirs.contains(dir)
+                {
+                    found.dirs.push(dir.clone());
+                }
             }
         }
     }
@@ -796,7 +854,7 @@ impl SettingsCatalogCache {
         listing: &mut ForwardDeclarations,
     ) -> Lookup {
         let mut lookup = Lookup::Complete;
-        for settings in settings_files(dir) {
+        for settings in probed_settings_files(dir, &mut listing.gaps) {
             let stamp = FileStamp::of_path(&settings);
             let declared = match self.files.get_if_fresh(&settings) {
                 Some(declared) => Some(declared),
@@ -847,6 +905,20 @@ impl SettingsCatalogCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_listing_classification_follows_kind_and_owner() {
+        use fs_probe::Ownership::{Other, Process, Unknown, Unsupported};
+        for owner in [Process, Unknown] {
+            assert!(denied_listing_hides_settings(Unseen::Unreadable, owner));
+        }
+        assert!(!denied_listing_hides_settings(Unseen::Unreadable, Other));
+        assert!(denied_listing_hides_settings(Unseen::Symlink, Other));
+        assert!(denied_listing_hides_settings(Unseen::Symlink, Process));
+        for why in [Unseen::Unreadable, Unseen::Symlink] {
+            assert!(!denied_listing_hides_settings(why, Unsupported));
+        }
+    }
 
     fn declaration(index: usize) -> DeclaredCatalogFile {
         DeclaredCatalogFile::parse(&format!("gradle/c{index}.toml")).unwrap()
@@ -1195,8 +1267,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unbounded_search_consults_unseen_siblings() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1215,14 +1285,86 @@ mod tests {
 
         std::fs::remove_file(&sibling).unwrap();
         std::fs::create_dir(&sibling).unwrap();
-        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = std::fs::read_dir(&sibling).is_err();
+        let Some(_denied) = deps_core::fs_probe::deny_read(&sibling) else {
+            return;
+        };
         let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
-        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if unreadable {
-            assert_eq!(found.lookup, Lookup::Complete);
-            assert!(found.dirs.is_empty());
-        }
+        assert_eq!(found.lookup, Lookup::Incomplete, "own unreadable sibling");
+        assert!(found.dirs.is_empty());
+    }
+
+    /// An unreadable pruned directory (`node_modules`) cannot hold the build's settings.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_pruned_directory_does_not_block_the_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        let pruned = root.join("node_modules");
+        std::fs::create_dir(&pruned).unwrap();
+        let Some(_denied) = deps_core::fs_probe::deny_read(&pruned) else {
+            return;
+        };
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+        assert_eq!(found.lookup, Lookup::Complete);
+    }
+
+    /// #2533: an unreadable directory below a sibling may hide the declaring settings file too.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_below_a_sibling_makes_the_lookup_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        let locked = root.join("group/locked");
+        write(&locked.join("settings.gradle"), "");
+        let Some(_denied) = deps_core::fs_probe::deny_read(&locked) else {
+            return;
+        };
+
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+
+        assert_eq!(found.lookup, Lookup::Incomplete);
+    }
+
+    /// #2533: an unseen directory below a sibling, or beside a higher ancestor, is consulted too.
+    #[cfg(unix)]
+    #[test]
+    fn unbounded_search_consults_unseen_directories_beyond_direct_siblings() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        std::fs::create_dir(root.join("group")).unwrap();
+        let nested = root.join("group/link");
+        std::os::unix::fs::symlink(elsewhere.path(), &nested).unwrap();
+        write(
+            &elsewhere.path().join("settings.gradle"),
+            &declaring("../../project/gradle/libs.versions.toml"),
+        );
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+        assert_eq!(found.dirs, std::slice::from_ref(&nested), "below a sibling");
+        assert_eq!(found.lookup, Lookup::Complete);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("a/project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        let uncle = root.join("link");
+        std::os::unix::fs::symlink(elsewhere.path(), &uncle).unwrap();
+        write(
+            &elsewhere.path().join("settings.gradle"),
+            &declaring("../a/project/gradle/libs.versions.toml"),
+        );
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+        assert_eq!(
+            found.dirs,
+            std::slice::from_ref(&uncle),
+            "beside an ancestor"
+        );
     }
 
     /// A symlinked sibling whose settings cannot be read still fails closed.
@@ -1243,33 +1385,28 @@ mod tests {
         assert_eq!(found.lookup, Lookup::Incomplete);
     }
 
-    /// Regression: an unreadable unrelated sibling (e.g. under `/tmp`) must not block lookups.
+    /// #2543: an unreadable sibling of the project's own user may hold the declaring settings
+    /// file, so the lookup is incomplete (another user's directory, as under `/tmp`, is skipped).
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_unrelated_sibling_does_not_block_the_lookup() {
-        use std::os::unix::fs::PermissionsExt as _;
-
+    fn an_unreadable_sibling_of_the_same_user_makes_the_lookup_incomplete() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let catalog = root.join("project/gradle/libs.versions.toml");
         write(&catalog, "");
         let other = root.join("other");
         std::fs::create_dir(&other).unwrap();
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = std::fs::read_dir(&other).is_err();
+        let Some(_denied) = deps_core::fs_probe::deny_read(&other) else {
+            return;
+        };
         let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if unreadable {
-            assert_eq!(found.lookup, Lookup::Complete);
-        }
+        assert_eq!(found.lookup, Lookup::Incomplete);
     }
 
     /// #2463: a directory the listing cannot see into makes the lookup incomplete.
     #[cfg(unix)]
     #[test]
     fn a_symlinked_or_unreadable_directory_is_incomplete() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1288,13 +1425,10 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
 
         std::fs::create_dir(&link).unwrap();
-        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = std::fs::read_dir(&link).is_err();
-        let found = lookup();
-        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if unreadable {
-            assert_eq!(found, Lookup::Incomplete, "unreadable directory");
-        }
+        let Some(_denied) = deps_core::fs_probe::deny_read(&link) else {
+            return;
+        };
+        assert_eq!(lookup(), Lookup::Incomplete, "unreadable directory");
     }
 
     #[test]
