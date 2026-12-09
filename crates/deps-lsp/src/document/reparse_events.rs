@@ -11,13 +11,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deps_core::{EcosystemId, ParseInputKey, ParsedManifest, RefreshEvent, RefreshEvents};
-use tokio::sync::{RwLock, broadcast::error::RecvError};
+use tokio::sync::RwLock;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
 
 use super::lifecycle::{
     ChangeOutcome, CommitGuard, CommittedChange, ParseTrigger, commit_document_change,
 };
+use super::refresh_window::{Batch, Channel, next_window};
 use super::resolved::RefetchPolicy;
 use super::state::{OpenEpoch, ServerState};
 use crate::config::DepsConfig;
@@ -82,6 +83,41 @@ impl Announced {
             Self::Inputs { inputs, .. } => manifest
                 .is_some_and(|parsed| inputs.iter().any(|input| parsed.parse_depends_on(input))),
         }
+    }
+}
+
+/// One coalescing window of the listener of one ecosystem.
+struct ReparseBatch {
+    listener: EcosystemId,
+    announced: Announced,
+    /// When the newest event of the window arrived.
+    last_event: Instant,
+}
+
+impl ReparseBatch {
+    fn new(listener: EcosystemId) -> Self {
+        Self {
+            listener,
+            announced: Announced::Nothing,
+            last_event: Instant::now(),
+        }
+    }
+}
+
+impl Batch for ReparseBatch {
+    fn add(&mut self, event: RefreshEvent) {
+        let announced = std::mem::replace(&mut self.announced, Announced::Nothing);
+        self.announced = announced.add(&event, self.listener);
+        self.last_event = Instant::now();
+    }
+
+    fn lagged(&mut self) {
+        self.announced = Announced::Lagged;
+        self.last_event = Instant::now();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.announced == Announced::Nothing
     }
 }
 
@@ -152,9 +188,6 @@ async fn reparse_due(
     last_event: Instant,
 ) {
     ledger.retain_open(state);
-    state
-        .pre_fetch_stamps
-        .retain(|uri, _| state.documents.contains_key(uri));
     let mut reparsed = false;
     for OpenDocument {
         uri,
@@ -168,6 +201,7 @@ async fn reparse_due(
             continue;
         }
         if state
+            .tables
             .pre_fetch_stamps
             .get(&uri)
             .is_some_and(|stamp| *stamp >= last_event)
@@ -222,47 +256,22 @@ pub(crate) async fn run_reparse_listener(
     mut events: RefreshEvents,
 ) {
     let mut ledger = ReparseLedger::default();
-    loop {
-        let mut announced = Announced::Nothing;
-        let mut last_event = Instant::now();
-        match events.recv().await {
-            Ok(event) => announced = announced.add(&event, ecosystem),
-            Err(RecvError::Lagged(_)) => announced = Announced::Lagged,
-            Err(RecvError::Closed) => return,
-        }
-        if announced == Announced::Nothing {
-            continue;
-        }
-        let deadline = tokio::time::Instant::now() + REPARSE_COALESCE_WINDOW;
-        let mut closed = false;
-        loop {
-            match tokio::time::timeout_at(deadline, events.recv()).await {
-                Err(_elapsed) => break,
-                Ok(Ok(event)) => {
-                    announced = announced.add(&event, ecosystem);
-                    last_event = Instant::now();
-                }
-                Ok(Err(RecvError::Lagged(_))) => {
-                    announced = Announced::Lagged;
-                    last_event = Instant::now();
-                }
-                Ok(Err(RecvError::Closed)) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
+    while let Some((batch, channel)) = next_window(&mut events, REPARSE_COALESCE_WINDOW, || {
+        ReparseBatch::new(ecosystem)
+    })
+    .await
+    {
         reparse_due(
             &state,
             &client,
             &config,
             ecosystem,
             &mut ledger,
-            &announced,
-            last_event,
+            &batch.announced,
+            batch.last_event,
         )
         .await;
-        if closed {
+        if channel == Channel::Closed {
             return;
         }
     }

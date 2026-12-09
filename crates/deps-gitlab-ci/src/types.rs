@@ -1,5 +1,6 @@
 //! GitLab CI dependency and version types.
 
+use deps_core::github::RepoPath;
 use deps_core::lsp_helpers::{CommentSlot, CommitSha, ShaPinComment, ShaPinTail};
 use deps_core::parser::DependencySource;
 use deps_core::position::Range;
@@ -35,6 +36,42 @@ impl IncludeKind {
             Self::Project => EndpointKind::Tags,
             Self::Component => EndpointKind::Releases,
         }
+    }
+}
+
+/// A file an include needs at whatever ref it pins; an update to a ref without it would break
+/// the pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalledPath {
+    /// A `project:` include's `file:` entry.
+    File(RepoPath),
+    /// A component's template, which lives at either of two paths.
+    Template {
+        /// `templates/{name}.yml`.
+        flat: RepoPath,
+        /// `templates/{name}/template.yml`.
+        nested: RepoPath,
+    },
+}
+
+impl CalledPath {
+    /// The paths any one of which satisfies the include.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::github::RepoPath;
+    /// use deps_gitlab_ci::CalledPath;
+    ///
+    /// let file = CalledPath::File(RepoPath::parse("ci.yml").unwrap());
+    /// assert_eq!(file.candidates().count(), 1);
+    /// ```
+    pub fn candidates(&self) -> impl Iterator<Item = &RepoPath> {
+        let (first, second) = match self {
+            Self::File(path) => (path, None),
+            Self::Template { flat, nested } => (flat, Some(nested)),
+        };
+        std::iter::once(first).chain(second)
     }
 }
 
@@ -286,6 +323,10 @@ pub struct GitlabCiDependency {
     /// construction and the registry's own fetch-path use.
     #[redact(key)]
     pub project_path: String,
+    /// The files this include needs at its ref: a `project:` include's `file:` entries, or a
+    /// component's template. A value that is not a plain repository path is left out.
+    #[raw]
+    pub called_paths: Vec<CalledPath>,
 }
 
 impl GitlabCiDependency {
@@ -454,6 +495,7 @@ impl deps_core::lsp_helpers::ProbeDependency for GitlabCiDependency {
             pin: None,
             comment_slot: CommentSlot::Unavailable,
             project_path,
+            called_paths: Vec::new(),
         }
     }
 
@@ -489,6 +531,7 @@ mod tests {
             pin: Some(PinStyle::Tag),
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         }
     }
 
@@ -528,6 +571,7 @@ mod tests {
             pin: Some(PinStyle::Tag),
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: deps_core::conformance::CREDENTIAL_PROBE_KEY.to_string(),
+            called_paths: Vec::new(),
         },
     );
 

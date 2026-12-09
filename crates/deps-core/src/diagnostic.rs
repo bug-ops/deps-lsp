@@ -23,6 +23,7 @@ use crate::lsp_helpers::{
 };
 use crate::osv::OsvId;
 use crate::position::Range;
+use crate::{Dependency, PackageName, VersionReq};
 
 /// Wire code of GitHub Actions' mutable-ref-pin diagnostic.
 pub const GITHUB_ACTIONS_MUTABLE_REF_PIN_DIAGNOSTIC_CODE: &str = "mutable-ref-pin";
@@ -415,6 +416,51 @@ impl RelatedInformation {
     }
 }
 
+/// The declaration a [`Diagnostic`] is about.
+///
+/// A range alone does not identify it: several dependencies can share one (an item list in one
+/// attribute, a `go.work` target anchored at its `require`), so a consumer that reports package
+/// names matches on this instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencySubject {
+    name: PackageName,
+    name_range: Range,
+    version_range: Option<Range>,
+    requirement: Option<VersionReq>,
+}
+
+impl DependencySubject {
+    fn of(dep: &dyn Dependency) -> Self {
+        Self {
+            name: dep.name().clone(),
+            name_range: dep.name_range(),
+            version_range: dep.version_range(),
+            requirement: dep.version_requirement().cloned(),
+        }
+    }
+
+    /// The name range of the declaration, for indexing candidates.
+    #[must_use]
+    pub const fn name_range(&self) -> Range {
+        self.name_range
+    }
+
+    /// The package name of the declaration.
+    #[must_use]
+    pub const fn name(&self) -> &PackageName {
+        &self.name
+    }
+
+    /// Whether `dep` is the declaration this subject was taken from.
+    #[must_use]
+    pub fn matches(&self, dep: &dyn Dependency) -> bool {
+        self.name_range == dep.name_range()
+            && self.version_range == dep.version_range()
+            && self.name == *dep.name()
+            && self.requirement.as_ref() == dep.version_requirement()
+    }
+}
+
 /// A single diagnostic finding.
 ///
 /// Field-for-field identical to `tower_lsp_server::ls_types::Diagnostic`'s commonly used
@@ -502,6 +548,7 @@ pub struct Diagnostic {
     /// Other locations related to this diagnostic, e.g. sibling occurrences of a blocked
     /// registry.
     pub related_information: Option<Vec<RelatedInformation>>,
+    subject: Option<DependencySubject>,
 }
 
 impl Diagnostic {
@@ -542,7 +589,39 @@ impl Diagnostic {
             code_description: None,
             message: crate::lsp_helpers::replace_markdown_unsafe_chars(&message.into()),
             related_information: None,
+            subject: None,
         }
+    }
+
+    /// The declaration this finding is about, `None` for a finding about the document or about
+    /// several dependencies at once.
+    #[must_use]
+    pub const fn subject(&self) -> Option<&DependencySubject> {
+        self.subject.as_ref()
+    }
+
+    /// Records `dep` as the declaration this finding is about.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::diagnostic::{Diagnostic, DiagnosticKind};
+    /// use deps_core::position::Range;
+    /// use deps_core::test_util::StubDependency;
+    ///
+    /// # let dep = StubDependency::new("serde");
+    /// let diagnostic =
+    ///     Diagnostic::new(DiagnosticKind::Notice, Range::default(), "note").with_subject(&dep);
+    /// assert!(diagnostic.subject().is_some_and(|subject| subject.matches(&dep)));
+    /// ```
+    #[must_use]
+    pub fn with_subject(mut self, dep: &dyn Dependency) -> Self {
+        self.set_subject(dep);
+        self
+    }
+
+    pub(crate) fn set_subject(&mut self, dep: &dyn Dependency) {
+        self.subject = Some(DependencySubject::of(dep));
     }
 
     /// Appends `note` to the message after an em dash, sanitized like the message itself.

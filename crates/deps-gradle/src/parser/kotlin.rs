@@ -73,7 +73,7 @@ dependencies {
             .iter()
             .map(|d| d.name.as_str())
             .collect();
-        assert_eq!(names, ["a:b", "c:d"]);
+        assert_eq!(names, ["a:b", "c:d", "e:f"]);
         assert!(result.invalid_declarations.is_empty());
     }
 

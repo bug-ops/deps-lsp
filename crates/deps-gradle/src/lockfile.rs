@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use deps_core::LockScope;
+use deps_core::fs_probe::EntryKind;
 use deps_core::lockfile::{
     LockFileProvider, MAX_LOCKFILE_BYTES, ResolvedPackage, ResolvedPackages, ResolvedSource,
     locate_lockfile_for_manifest_with_max_depth, read_and_parse_lockfile, read_lockfile_content,
@@ -79,18 +80,17 @@ fn is_legacy_lock_name(name: &str) -> bool {
 /// Classified by [`std::fs::DirEntry::file_type`] without a `stat`; only a symlink is resolved
 /// (via `fs_probe::is_file`), so a link to a directory or FIFO is never eligible.
 fn eligible_legacy_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(dir)
+    // A missing or unreadable directory holds no lock file to use.
+    deps_core::fs_probe::read_dir_bounded(dir, MAX_LEGACY_SCAN_ENTRIES)
+        .entries
         .into_iter()
-        .flatten()
-        .take(MAX_LEGACY_SCAN_ENTRIES)
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_legacy_lock_name))
-        .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| {
-                kind.is_file() || (kind.is_symlink() && deps_core::fs_probe::is_file(&entry.path()))
-            })
+        .filter(|entry| entry.name.to_str().is_some_and(is_legacy_lock_name))
+        .filter(|entry| match entry.kind {
+            EntryKind::File => true,
+            EntryKind::Symlink => deps_core::fs_probe::is_file(&entry.path),
+            EntryKind::Directory | EntryKind::Other => false,
         })
-        .map(|entry| entry.path())
+        .map(|entry| entry.path)
 }
 
 /// The first [`MAX_LEGACY_DIR_ENTRIES`] eligible lock files of a legacy lock directory by name.

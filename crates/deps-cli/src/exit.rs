@@ -638,7 +638,9 @@ mod tests {
     fn test_update_exit_code_not_safely_editable_skip_is_policy_violation() {
         let plan = UpdatePlan {
             items: vec![update_item(Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::NonLiteralSpan),
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
+                    UnplannableReason::NonLiteralSpan,
+                )),
                 target: None,
             })],
         };

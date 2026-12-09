@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- deps-maven/deps-gradle: the Gradle Plugin Portal is queried only for Gradle plugin markers; `MavenCentralRegistry::new` no longer contacts it (#2542)
+- `deps_core::edit::UnplannableReason` keeps planner reasons only; `deps_cli::update::SkipReason::NotSafelyEditable` holds `NotEditable` (#2542)
+- `deps_core::osv::CoverageGap` gains `UnqueryableRepository` and `LockAlternativesUnchecked` (#2542)
+- `RewriteRestriction`, `ReportOnlyReason`, `VulnFixSkip` and `NotEditable` gain a `VersionElsewhere` variant (#2542)
+- NuGet: a user-level `NuGet.Config` also reached by the project walk stays in the user tier (#2542)
+- npm/Deno: a private registry from any config source or environment variable beats a public one (#2542)
+- `Dependency::name_range_is_synthetic` is replaced by `name_span`; `DartDependency` uses `NameSpan` and `DartSource` (#2542)
 - **deps-core, deps-github-actions**: new `DiagnosticKind::UnlockedAction`, and `GithubActionsDependency` gains `lock` (#2527)
 - **deps-core**: `RewriteRestriction`, `ReportOnlyReason`, `UnplannableReason` and `VulnFixSkip` gain `HashPinned` and `InlineAlias` (#2527)
 - **deps-core**: `InvalidDeclarationReason` gains `ReplacedByWorkspace` and `UnresolvedImport` (#2527)
@@ -54,6 +61,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
+- Gradle: versions in `plugins {}` blocks and catalog `[plugins]` are checked (#2542)
+- npm: literal `overrides` and `resolutions` entries are checked (#2542)
+- npm/Deno: registry environment variables are honored (#2542)
+- GitLab CI: `include:` pins under job `trigger:` are checked (#2542)
+- GitLab CI: updates to refs lacking the included `file:` or component template are withheld (#2542)
+- deps-core: `DepsError::http_status`, `Diagnostic::subject`, `fs_probe::read_dir_bounded` (#2542)
+- deps-core: `impl_redacted_fmt!`, `serde_lenient::or_default`, `ContainerAnchorRecorder`, `PathEvidence`, `NameSpan`; `DartSource`, GitLab `CalledPath` (#2542)
+- deps-core: `config_dedupe::OperatorFiles`, `fs_probe::canonicalize`, `WatchedConfig::any_with_extension`/`owner_reach`, `DependencySetSource`, `GradleBuildFile` (#2542)
 - **deps-core, deps-engine**: `ProbeTarget`, `ProbeTargets`, `ParsedManifest::target_probes`, `probe::run_target_probes` and `MAX_COMPLETION_VERSIONS` (#2437)
 - **deps-core**: `DependencySource::UnresolvedRepository`, `github::RepoPath`, `GithubTagsClient::fetch_path_at_ref` and `run_bounded` (#2427)
 - **deps-github-actions**: reusable-workflow refs get version lookup, SHA-pin quick fix, SHA comment verification and `update` edits (#2420)
@@ -73,6 +88,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- Gradle: property chains that name no declared catalog are reported instead of skipped (#2542)
+- Gradle: custom configurations nested in control flow and `constraints` are read (#2542)
+- Gradle: without `.git`, symlinked sibling directories are read through when locating catalog settings (#2542)
+- Maven: `<parent>` coordinates are read separately; `${project.parent.*}` and `${pom.*}` resolve (#2542)
+- NuGet: packages from `Include` lists and imported files are reported outdated (#2542)
+- NuGet: `$(MSBuildThisFileDirectory)` imports are followed (#2542)
+- NuGet: editing an imported MSBuild file refreshes the importing project (#2542)
+- NuGet: undeclared `Direct` lock-file packages are scanned (#2542)
+- deps-cli: findings of dependencies sharing a range are attributed to the right package (#2542)
+- Go: a `go.work` module replacement is vulnerability-checked (#2542)
+- Swift: a swizzled dependency with unconfirmed repository casing is reported unchecked, not clean (#2542)
+- deps-lsp: GOSSIP findings no longer apply to a name sourced from a private registry, git or path (#2542)
+- Dart: YAML anchor and replay limits match GitLab CI; SDK lock entries are not reported as resolved packages (#2542)
+- Bundler: text after `__END__` and in multi-line strings opened after an operator is ignored, brace blocks are read (#2542)
 - **github-actions**: updating or pinning a ref recorded in `actions.lock` now says to run `gh actions-lock` (#2527)
 - **github-actions**: refs covered by `actions.lock` are not `mutable-ref`; refs missing from it are `unlocked-action` (#2527)
 - **github-actions**: the commit locked in `actions.lock` is the in-use version for hover and vulnerability checks (#2527)
@@ -181,6 +210,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: acceptance criteria of shipped specs 031, 033 and 062-066 are verified and ticked (#2347)
 
 ### Changed
+- deps-gradle: one Groovy/Kotlin lexer, exact settings file names, one masking pass per parse (#2542)
+- deps-lsp: per-document cleanup, staleness guards, publish ceiling and refresh coalescing consolidated (#2542)
 - **deps**: `serde` moves back to 1.0.228 because 1.0.229 was yanked (#2527)
 - **deps-core, deps-cli**: fetch timeouts and the cooldown clamp share `Duration` constants (#2333)
 - **deps-lsp, deps-cli**: update planner readability and type-safety refactors (#2333)

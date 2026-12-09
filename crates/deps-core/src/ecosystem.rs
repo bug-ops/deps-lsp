@@ -361,6 +361,38 @@ impl std::fmt::Display for EcosystemId {
     }
 }
 
+/// Where a dependency's name is written, if anywhere.
+///
+/// A dependency rebuilt from a replayed YAML container anchor has no text of its own, so a
+/// consumer that positions or keys on the name must handle that case.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::{NameSpan, Range};
+///
+/// assert_eq!(NameSpan::Located(Range::default()).located(), Some(Range::default()));
+/// assert_eq!(NameSpan::Synthetic.located(), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSpan {
+    /// The name is written at this range.
+    Located(Range),
+    /// No position in the document corresponds to this occurrence of the name.
+    Synthetic,
+}
+
+impl NameSpan {
+    /// The range of the name, `None` when it is synthetic.
+    #[must_use]
+    pub const fn located(self) -> Option<Range> {
+        match self {
+            Self::Located(range) => Some(range),
+            Self::Synthetic => None,
+        }
+    }
+}
+
 /// Why a dependency declaration could not be turned into a dependency.
 ///
 /// Exhaustive so every consumer must handle each reason (#2170).
@@ -816,6 +848,10 @@ pub enum RewriteRestriction {
     /// The declaration is an inline alias (Composer's `1.0.0 as 2.0.0`): the installed side is
     /// checked, but which of the two versions to move is the author's choice.
     InlineAlias,
+    /// The version text is not at the declaration's recorded span: it is shared by a list of
+    /// packages, declared in another file, or known from a lock file only. The span merely
+    /// anchors findings, so any write to it would corrupt the document.
+    VersionElsewhere,
 }
 
 impl RewriteRestriction {
@@ -837,7 +873,8 @@ impl RewriteRestriction {
             Self::OneOfMultipleConstraints
             | Self::PeerRange
             | Self::HashPinned
-            | Self::InlineAlias => true,
+            | Self::InlineAlias
+            | Self::VersionElsewhere => true,
             Self::VersionSelector | Self::ReplacementPin => false,
         }
     }
@@ -857,7 +894,10 @@ impl RewriteRestriction {
     pub const fn forbids_picked_rewrite(self) -> bool {
         match self {
             Self::OneOfMultipleConstraints | Self::ReplacementPin | Self::PeerRange => false,
-            Self::VersionSelector | Self::HashPinned | Self::InlineAlias => true,
+            Self::VersionSelector
+            | Self::HashPinned
+            | Self::InlineAlias
+            | Self::VersionElsewhere => true,
         }
     }
 
@@ -882,7 +922,8 @@ impl RewriteRestriction {
             | Self::ReplacementPin
             | Self::PeerRange
             | Self::HashPinned
-            | Self::InlineAlias => true,
+            | Self::InlineAlias
+            | Self::VersionElsewhere => true,
             Self::VersionSelector => false,
         }
     }
@@ -1077,26 +1118,15 @@ pub trait Dependency: Send + Sync {
         None
     }
 
-    /// Whether [`name_range`](Dependency::name_range) is a synthetic placeholder rather than a
-    /// real position in the manifest, for a dependency whose name was resolved from something
-    /// other than the live document text — e.g. `deps-dart`'s container-anchor alias
-    /// resolution (issue #905), where a whole `dependencies:`/`environment:` section aliased
-    /// via `*anchor` is reconstructed from a buffered subtree replayed at the alias site, so no
-    /// position in *this* occurrence's own text corresponds to the resolved name.
+    /// Where the name is written, or [`NameSpan::Synthetic`] when it was resolved from text
+    /// elsewhere, such as `deps-dart`'s aliased `dependencies:` section (#905).
     ///
-    /// `name_range()` itself has no `Option` to express this (unlike `version_range()`), so
-    /// callers that would otherwise treat it as a stable, real, per-dependency position must
-    /// check this hook first. In particular: a `HashMap` keyed by `name_range()` (e.g.
-    /// [`crate::osv::vulnerability_keys`]) must not key on it when this returns `true` — every
-    /// such dependency would share the exact same synthetic range and silently collide, one
-    /// evicting another's entry — and a hover/diagnostic anchor must not render at it either
-    /// (it typically resolves to `Range::default()`, i.e. document start).
-    ///
-    /// The default `false` is correct for every ecosystem whose dependency name is always
-    /// literal text at a real position — which, as of this writing, is every ecosystem except
-    /// the one case named above.
-    fn name_range_is_synthetic(&self) -> bool {
-        false
+    /// [`name_range`](Dependency::name_range) has no way to say so; its value is then a
+    /// placeholder shared by every such dependency. Callers that key a map by the name range
+    /// (e.g. [`crate::osv::vulnerability_keys`]) or anchor a hover or diagnostic at it must
+    /// check this first.
+    fn name_span(&self) -> NameSpan {
+        NameSpan::Located(self.name_range())
     }
 
     /// The lock-file scope this dependency resolves in.
@@ -1481,9 +1511,19 @@ impl ConfigOwner {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchedConfig {
+    kind: WatchedKind,
     path_suffix: &'static str,
     effect: WatchedConfigEffect,
     reach: ConfigReach,
+}
+
+/// How a [`WatchedConfig`]'s `path_suffix` is compared with a changed path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchedKind {
+    /// Trailing path components.
+    PathSuffix,
+    /// The file extension, stored with its leading dot.
+    Extension,
 }
 
 const fn assert_plain_relative_suffix(suffix: &str) {
@@ -1547,9 +1587,56 @@ impl WatchedConfig {
     ) -> Self {
         assert_plain_relative_suffix(path_suffix);
         Self {
+            kind: WatchedKind::PathSuffix,
             path_suffix,
             effect,
             reach,
+        }
+    }
+
+    /// Watches every file with the extension `dot_extension` (`".props"`), for configs that
+    /// manifests name by arbitrary path.
+    ///
+    /// Such a file can affect any open document of the ecosystem, so the ecosystem should
+    /// narrow the events with [`EcosystemBase::watched_config_changed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics (at compile time when used in a `const`) under the conditions of [`Self::new`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use deps_core::{OwnerReach, WatchedConfig, WatchedConfigEffect};
+    ///
+    /// const PROPS: WatchedConfig =
+    ///     WatchedConfig::any_with_extension(".props", WatchedConfigEffect::RewritesRequirements);
+    ///
+    /// assert!(PROPS.matches(Path::new("/p/build/common.props")));
+    /// assert_eq!(PROPS.glob_pattern(), "**/*.props");
+    /// assert_eq!(PROPS.owner_reach(), OwnerReach::AllDocuments);
+    /// ```
+    #[must_use]
+    pub const fn any_with_extension(
+        dot_extension: &'static str,
+        effect: WatchedConfigEffect,
+    ) -> Self {
+        assert_plain_relative_suffix(dot_extension);
+        Self {
+            kind: WatchedKind::Extension,
+            path_suffix: dot_extension,
+            effect,
+            reach: ConfigReach::Subtree,
+        }
+    }
+
+    /// The reach of a change to a matching file, including the extension watches' one.
+    #[must_use]
+    pub fn owner_reach(&self) -> OwnerReach {
+        match self.kind {
+            WatchedKind::PathSuffix => self.reach.into(),
+            WatchedKind::Extension => OwnerReach::AllDocuments,
         }
     }
 
@@ -1583,9 +1670,11 @@ impl WatchedConfig {
         if !self.matches(changed) {
             return None;
         }
-        changed
-            .ancestors()
-            .nth(Path::new(self.path_suffix).components().count())
+        let depth = match self.kind {
+            WatchedKind::PathSuffix => Path::new(self.path_suffix).components().count(),
+            WatchedKind::Extension => 1,
+        };
+        changed.ancestors().nth(depth)
     }
 
     /// The trailing path the watched file must end with.
@@ -1603,13 +1692,23 @@ impl WatchedConfig {
     /// Whether `path` is this config file.
     #[must_use]
     pub fn matches(&self, path: &Path) -> bool {
-        path.ends_with(self.path_suffix)
+        match self.kind {
+            WatchedKind::PathSuffix => path.ends_with(self.path_suffix),
+            WatchedKind::Extension => path.extension().is_some_and(|extension| {
+                self.path_suffix
+                    .strip_prefix('.')
+                    .is_some_and(|wanted| extension.eq_ignore_ascii_case(wanted))
+            }),
+        }
     }
 
     /// The client-side file-watcher glob that covers this config file.
     #[must_use]
     pub fn glob_pattern(&self) -> String {
-        format!("**/{}", self.path_suffix)
+        match self.kind {
+            WatchedKind::PathSuffix => format!("**/{}", self.path_suffix),
+            WatchedKind::Extension => format!("**/*{}", self.path_suffix),
+        }
     }
 }
 
@@ -1684,6 +1783,17 @@ impl LicenseSource {
             Self::FetchedDeclaredSpdx | Self::DetectedSpdx | Self::PomFreeText => true,
         }
     }
+}
+
+/// Which files decide the set of dependencies a parse of an ecosystem's manifest reports
+/// (see [`EcosystemBase::dependency_set_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencySetSource {
+    /// The manifest (and its watched configs): a lock-file change moves only resolved versions.
+    Manifest,
+    /// The parse also adds dependencies recorded only in the lock file, so a lock-file change
+    /// requires the open manifests to be parsed again.
+    ManifestAndLockfile,
 }
 
 /// The parse-result-free surface of a package ecosystem: identity, manifest routing, registry
@@ -1821,6 +1931,15 @@ pub trait EcosystemBase: Send + Sync + private::Sealed {
     /// Returns empty slice by default, indicating no lock files are used.
     fn lockfile_filenames(&self) -> &[&'static str] {
         &[]
+    }
+
+    /// Whether the lock file contributes to the dependency set of a parsed manifest.
+    ///
+    /// Default is [`DependencySetSource::Manifest`]. An ecosystem whose parse reads its lock
+    /// file for more than resolved versions must override it, or its documents keep the old
+    /// dependency set after the lock file changes.
+    fn dependency_set_source(&self) -> DependencySetSource {
+        DependencySetSource::Manifest
     }
 
     /// Non-lockfile config files this ecosystem resolves *during* [`TypedEcosystem::parse`]

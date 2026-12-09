@@ -528,6 +528,38 @@ pub enum Outcome {
     Unfixable(UnfixableReason),
 }
 
+/// Why a candidate with a known newer version must be edited by hand (or not at all).
+///
+/// Folds the planner's own [`UnplannableReason`] with the report-only reasons shared by
+/// `update`'s default mode and `--security-only`, so each is rendered from one place.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::update::{NotEditable, SkipReason};
+/// use deps_core::edit::ReportOnlyReason;
+///
+/// assert_eq!(
+///     SkipReason::from_report_only(ReportOnlyReason::HashPinned),
+///     SkipReason::NotSafelyEditable(NotEditable::HashPinned)
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotEditable {
+    /// The planner could not turn the candidate into an edit.
+    Unplannable(UnplannableReason),
+    /// One of several constraints of one package, so no single rewrite is safe.
+    MultipleConstraints,
+    /// The file or directory the dependency calls does not exist at the target tag.
+    CalledPathMissing,
+    /// A hash-pinned requirement.
+    HashPinned,
+    /// An inline alias.
+    InlineAlias,
+    /// The version is not written at the reported declaration.
+    VersionElsewhere,
+}
+
 /// Why a default-mode candidate was skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
@@ -539,8 +571,8 @@ pub enum SkipReason {
     /// `latest` value failed the safety gate, the declared span is not the literal
     /// requirement text (e.g. a Maven `${property}` reference or a Gradle DSL variable/
     /// version-catalog alias), or the formatter has no single unambiguous rewrite for it.
-    /// See [`deps_core::edit::UnplannableReason`] for which of the three applies.
-    NotSafelyEditable(deps_core::edit::UnplannableReason),
+    /// See [`NotEditable`] for which cause applies.
+    NotSafelyEditable(NotEditable),
     /// The edit overlapped another item's edit and was dropped by the apply-time dedup pass
     /// (see [`dedup_applied_items`]) — a report never claims `applied` for something that was
     /// not actually written (critic finding M2).
@@ -593,19 +625,19 @@ impl SkipReason {
     /// The skip reason of a candidate that is reported but never written.
     #[must_use]
     pub const fn from_report_only(reason: deps_core::edit::ReportOnlyReason) -> Self {
+        use deps_core::edit::ReportOnlyReason;
         match reason {
-            deps_core::edit::ReportOnlyReason::MultipleConstraints => {
-                Self::NotSafelyEditable(UnplannableReason::MultipleConstraints)
+            ReportOnlyReason::PeerRange => Self::PeerRange,
+            ReportOnlyReason::MultipleConstraints => {
+                Self::NotSafelyEditable(NotEditable::MultipleConstraints)
             }
-            deps_core::edit::ReportOnlyReason::PeerRange => Self::PeerRange,
-            deps_core::edit::ReportOnlyReason::HashPinned => {
-                Self::NotSafelyEditable(UnplannableReason::HashPinned)
+            ReportOnlyReason::HashPinned => Self::NotSafelyEditable(NotEditable::HashPinned),
+            ReportOnlyReason::InlineAlias => Self::NotSafelyEditable(NotEditable::InlineAlias),
+            ReportOnlyReason::VersionElsewhere => {
+                Self::NotSafelyEditable(NotEditable::VersionElsewhere)
             }
-            deps_core::edit::ReportOnlyReason::InlineAlias => {
-                Self::NotSafelyEditable(UnplannableReason::InlineAlias)
-            }
-            deps_core::edit::ReportOnlyReason::CalledPathMissing => {
-                Self::NotSafelyEditable(UnplannableReason::CalledPathMissing)
+            ReportOnlyReason::CalledPathMissing => {
+                Self::NotSafelyEditable(NotEditable::CalledPathMissing)
             }
         }
     }
@@ -866,7 +898,7 @@ impl PlannedUpdateItem {
     }
 
     /// The base reason text of a [`SkipReason::NotSafelyEditable`] skip.
-    fn not_safely_editable_reason(&self, why: UnplannableReason) -> &'static str {
+    fn not_safely_editable_reason(&self, why: NotEditable) -> &'static str {
         // `NotSafelyEditable(LatestFlaggedByOsv|LatestUnverified)` is reused for a blocked
         // fallback candidate (row 10, FR-011) as well as a blocked `latest`, and
         // `UpdateCandidate` carries no marker of the view, so `cooldown_fallback` names it.
@@ -875,43 +907,46 @@ impl PlannedUpdateItem {
             Some(CooldownFallbackNote::Blocked { .. })
         );
         match why {
-            UnplannableReason::UnsafeLatestVersion => {
+            NotEditable::Unplannable(UnplannableReason::UnsafeLatestVersion) => {
                 "the registry-reported latest version failed a safety check"
             }
-            UnplannableReason::NonLiteralSpan => {
+            NotEditable::Unplannable(UnplannableReason::NonLiteralSpan) => {
                 "the declared version is not a plain literal (e.g. a property reference or variable) and cannot be safely rewritten"
             }
-            UnplannableReason::EntityEncodedLiteral => {
+            NotEditable::Unplannable(UnplannableReason::EntityEncodedLiteral) => {
                 "the declared version is written with XML character references and cannot be safely rewritten: edit it by hand"
             }
-            UnplannableReason::AliasedSpecifier => {
+            NotEditable::Unplannable(UnplannableReason::AliasedSpecifier) => {
                 "the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand"
             }
-            UnplannableReason::NoOpRewrite => {
+            NotEditable::Unplannable(UnplannableReason::NoOpRewrite) => {
                 "no single unambiguous rewrite exists for this dependency's requirement syntax"
             }
-            UnplannableReason::CalledPathMissing => {
+            NotEditable::CalledPathMissing => {
                 "the called file or path does not exist at the target tag"
             }
-            UnplannableReason::InlineAlias => {
+            NotEditable::VersionElsewhere => {
+                "the version is not written in this declaration (it is shared by a list of packages, declared in an imported file, or known from the lock file only): edit it where it is declared"
+            }
+            NotEditable::InlineAlias => {
                 "the requirement is an inline alias (`A as B`) and is not rewritten: edit it by hand"
             }
-            UnplannableReason::HashPinned => {
+            NotEditable::HashPinned => {
                 "the requirement is pinned with --hash and the hashes would have to be regenerated: update it by hand or with the tool that generated the file"
             }
-            UnplannableReason::MultipleConstraints => {
+            NotEditable::MultipleConstraints => {
                 "one of several version constraints of this package; rewriting it would collapse them"
             }
-            UnplannableReason::LatestFlaggedByOsv if fallback_blocked => {
+            NotEditable::Unplannable(UnplannableReason::LatestFlaggedByOsv) if fallback_blocked => {
                 "the cooldown fallback candidate is flagged by OSV.dev — refusing to write it"
             }
-            UnplannableReason::LatestFlaggedByOsv => {
+            NotEditable::Unplannable(UnplannableReason::LatestFlaggedByOsv) => {
                 "the registry's latest version is flagged by OSV.dev — refusing to write it"
             }
-            UnplannableReason::LatestUnverified if fallback_blocked => {
+            NotEditable::Unplannable(UnplannableReason::LatestUnverified) if fallback_blocked => {
                 "the cooldown fallback candidate could not be verified against OSV.dev — refusing to write it"
             }
-            UnplannableReason::LatestUnverified => {
+            NotEditable::Unplannable(UnplannableReason::LatestUnverified) => {
                 "the registry's latest version could not be verified against OSV.dev — refusing to write it"
             }
         }
@@ -967,7 +1002,7 @@ impl PlannedUpdateItem {
                 reason: SkipReason::ReplacementPin,
                 ..
             } => {
-                "pins the module of a go.mod replace directive; bulk updates never move it: edit the replace line (or use the editor's per-line action)"
+                "pins the module of a go.mod replace directive (or of a go.work one); bulk updates never move it: edit the replace line"
             }
             Outcome::Skipped {
                 reason: SkipReason::OutsideScope,
@@ -1871,7 +1906,7 @@ fn resolve_from_latest(
                 }
             } else {
                 Outcome::Skipped {
-                    reason: SkipReason::NotSafelyEditable(reason),
+                    reason: SkipReason::NotSafelyEditable(NotEditable::Unplannable(reason)),
                     target: None,
                 }
             };
@@ -2280,7 +2315,9 @@ impl UpdatePlanner<'_> {
                             build(
                                 current,
                                 Outcome::Skipped {
-                                    reason: SkipReason::NotSafelyEditable(fb_reason),
+                                    reason: SkipReason::NotSafelyEditable(
+                                        NotEditable::Unplannable(fb_reason),
+                                    ),
                                     target: Some(fallback.version.clone()),
                                 },
                                 advisory_ids,
@@ -3134,9 +3171,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestFlaggedByOsv
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -3246,9 +3283,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestFlaggedByOsv
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -3312,9 +3349,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestUnverified
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -3367,9 +3404,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::NonLiteralSpan
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -3408,9 +3445,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestUnverified
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -3562,9 +3599,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::NonLiteralSpan
-                ),
+                )),
                 ..
             }
         );
@@ -3592,9 +3629,9 @@ mod tests {
         assert_matches!(
             item.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::EntityEncodedLiteral
-                ),
+                )),
                 ..
             }
         );
@@ -4718,9 +4755,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestUnverified
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -4815,9 +4852,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestFlaggedByOsv
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -4874,9 +4911,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestUnverified
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -4931,9 +4968,9 @@ mod tests {
         assert_matches!(
             plan.items[0].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::LatestFlaggedByOsv
-                ),
+                )),
                 ..
             },
             "got: {:?}",
@@ -5477,9 +5514,9 @@ mod tests {
         assert_matches!(
             plan.items[1].outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::NonLiteralSpan
-                ),
+                )),
                 ..
             },
             "{:?}",

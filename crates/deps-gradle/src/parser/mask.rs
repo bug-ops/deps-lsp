@@ -6,21 +6,30 @@ use std::ops::Range;
 
 /// A build script with comments blanked, in two variants of the same byte length.
 #[derive(Debug)]
-pub(super) struct MaskedSource {
+pub(crate) struct MaskedSource {
     code: String,
     structure: String,
     /// Delimiter offsets of every blanked slashy string.
     slashy: Vec<(usize, usize)>,
     templates_skipped: bool,
+    strings: Vec<StringSpan>,
+}
+
+/// One quoted string: its opening quote and, when terminated, its closing quote (the first byte
+/// of a closing triple quote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StringSpan {
+    pub(crate) open: usize,
+    pub(crate) close: Option<usize>,
 }
 
 /// A borrowed, equally sliced pair of [`MaskedSource`] variants.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Masked<'a> {
+pub(crate) struct Masked<'a> {
     /// Comments blanked, string literals intact: for reading values.
-    pub(super) code: &'a str,
+    pub(crate) code: &'a str,
     /// Comments and string contents blanked: for matching braces and keywords.
-    pub(super) structure: &'a str,
+    pub(crate) structure: &'a str,
 }
 
 impl Masked<'_> {
@@ -228,11 +237,12 @@ impl MaskedSource {
     /// Masks `content`. Strings follow [`string_end`], so a Kotlin `"${f("//")}"` template stays
     /// one string; an unterminated quote leaves the rest of its line untouched. Groovy slashy
     /// and dollar-slashy contents are blanked in both views, as no value is read from them.
-    pub(super) fn new(content: &str, dsl: Dsl) -> Self {
+    pub(crate) fn new(content: &str, dsl: Dsl) -> Self {
         let bytes = content.as_bytes();
         let mut code = bytes.to_vec();
         let mut structure = bytes.to_vec();
         let mut slashy = Vec::new();
+        let mut strings = Vec::new();
         let mut templates = TemplateSearch {
             budget: bytes.len().saturating_add(TEMPLATE_SEARCH_SLACK),
             skipped: false,
@@ -254,10 +264,15 @@ impl MaskedSource {
             } else if rest.starts_with(br#"""""#) || rest.starts_with(b"'''") {
                 let close = find_or_end(bytes, i + 3, rest.get(..3).unwrap_or_default());
                 blank(&mut structure, i + 3..close);
+                strings.push(StringSpan {
+                    open: i,
+                    close: (close < bytes.len()).then_some(close),
+                });
                 (close + 3).min(bytes.len())
             } else if matches!(byte, b'"' | b'\'') {
                 let close = string_end(bytes, i, bytes.len())
                     .or_else(|| (byte == b'"').then(|| templates.end(bytes, i)).flatten());
+                strings.push(StringSpan { open: i, close });
                 if let Some(close) = close {
                     blank(&mut structure, i + 1..close);
                     close + 1
@@ -298,10 +313,11 @@ impl MaskedSource {
         }
         // Only whole characters between ASCII delimiters are blanked, so both stay UTF-8.
         Self {
-            code: String::from_utf8_lossy(&code).into_owned(),
-            structure: String::from_utf8_lossy(&structure).into_owned(),
+            code: into_utf8(code),
+            structure: into_utf8(structure),
             slashy,
             templates_skipped: templates.skipped,
+            strings,
         }
     }
 
@@ -314,9 +330,9 @@ impl MaskedSource {
     /// Adapts the views for reading repository declarations: slashy strings become `"` strings
     /// in `code`, and the parentheses around a closure argument (`content({ })`) are blanked.
     /// A slashy string containing `"` stays blank, so its filter is unreadable.
-    pub(super) fn for_repository_filters(self, content: &str) -> Self {
-        let mut code = self.code.into_bytes();
-        let mut structure = self.structure.into_bytes();
+    pub(super) fn for_repository_filters(&self, content: &str) -> Self {
+        let mut code = self.code.clone().into_bytes();
+        let mut structure = self.structure.clone().into_bytes();
         for &(open, close) in &self.slashy {
             let Some(text) = content.as_bytes().get(open + 1..close) else {
                 continue;
@@ -341,20 +357,34 @@ impl MaskedSource {
             }
         }
         Self {
-            code: String::from_utf8_lossy(&code).into_owned(),
-            structure: String::from_utf8_lossy(&structure).into_owned(),
-            slashy: self.slashy,
+            code: into_utf8(code),
+            structure: into_utf8(structure),
+            slashy: self.slashy.clone(),
             templates_skipped: self.templates_skipped,
+            strings: self.strings.clone(),
         }
     }
 
+    /// The quoted strings of the source, in order.
+    #[cfg(feature = "lsp-responses")]
+    pub(crate) fn strings(&self) -> &[StringSpan] {
+        &self.strings
+    }
+
     /// Borrows both views.
-    pub(super) fn view(&self) -> Masked<'_> {
+    pub(crate) fn view(&self) -> Masked<'_> {
         Masked {
             code: &self.code,
             structure: &self.structure,
         }
     }
+}
+
+/// `bytes` as a string without copying them again when they are valid UTF-8, as blanking
+/// whole characters keeps them.
+fn into_utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// Offsets of the `(` and `)` that enclose nothing but a `{ }` closure.

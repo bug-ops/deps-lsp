@@ -282,33 +282,15 @@ struct PackageResponse {
     #[serde(
         default,
         rename = "isDiscontinued",
-        deserialize_with = "lenient_or_default"
+        deserialize_with = "deps_core::serde_lenient::or_default"
     )]
     is_discontinued: bool,
     #[serde(
         default,
         rename = "replacedBy",
-        deserialize_with = "lenient_or_default"
+        deserialize_with = "deps_core::serde_lenient::or_default"
     )]
     replaced_by: Option<String>,
-}
-
-/// A malformed value reads as the default (no finding) instead of failing the version list.
-fn lenient_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Lenient<T> {
-        Valid(T),
-        Malformed(serde::de::IgnoredAny),
-    }
-    Ok(match Lenient::<T>::deserialize(deserializer)? {
-        Lenient::Valid(value) => value,
-        Lenient::Malformed(_) => T::default(),
-    })
 }
 
 /// The package-level deprecation pub.dev reports, built once and shared by every version.

@@ -23,7 +23,7 @@ use deps_core::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::path_probe::{PathEvidence, PathQuestion};
+use crate::path_probe::{ContentsApi, PathHistory, PathQuestion};
 use crate::types::GithubActionsVersion;
 
 /// The tag index of every fetched repository, keyed by the repository's normalized spelling.
@@ -156,7 +156,7 @@ pub struct GithubActionsRegistry {
     /// Branch and commit evidence gathered by background probes, and the latest release each
     /// tags fetch saw. Shared with the formatter, which reads it synchronously.
     probe_stores: Arc<ProbeStores>,
-    path_evidence: Arc<PathEvidence>,
+    path_evidence: Arc<PathHistory>,
     /// The budget of optional probes against the GitHub API, beside `rate_limit`.
     probe_allowance: Arc<ProbeAllowance>,
 }
@@ -181,7 +181,7 @@ impl GithubActionsRegistry {
             release_dates: Arc::new(ReleaseDatesCache::new()),
             tag_refreshes: RefreshSender::new(),
             probe_stores: Arc::new(ProbeStores::default()),
-            path_evidence: Arc::new(PathEvidence::default()),
+            path_evidence: Arc::new(PathHistory::default()),
             probe_allowance,
         }
     }
@@ -210,7 +210,7 @@ impl GithubActionsRegistry {
             release_dates: Arc::new(ReleaseDatesCache::new()),
             tag_refreshes: RefreshSender::new(),
             probe_stores: Arc::new(ProbeStores::default()),
-            path_evidence: Arc::new(PathEvidence::default()),
+            path_evidence: Arc::new(PathHistory::default()),
             probe_allowance,
         }
     }
@@ -235,16 +235,17 @@ impl GithubActionsRegistry {
     }
 
     /// The path evidence this registry fills, shared with its formatter.
-    pub(crate) fn path_evidence(&self) -> Arc<PathEvidence> {
+    pub(crate) fn path_evidence(&self) -> Arc<PathHistory> {
         Arc::clone(&self.path_evidence)
     }
 
     /// Asks whether the called paths exist, within the same budget as the other probes.
     pub(crate) async fn run_path_probes(&self, questions: &[PathQuestion]) -> ProbeReport {
         self.path_evidence
+            .paths
             .probe(
                 questions,
-                &self.github,
+                &ContentsApi(&self.github),
                 &self.probe_allowance,
                 &self.tag_refreshes,
             )

@@ -55,8 +55,8 @@ pub use host::{GitlabHost, GitlabInstanceHost, is_valid_gitlab_coordinate};
 pub use parser::parse_gitlab_ci_yaml;
 pub use registry::GitlabCiRegistry;
 pub use types::{
-    EndpointKind, GitlabCiDependency, GitlabCiParseResult, GitlabCiVersion, HostRef, IncludeKind,
-    PinStyle,
+    CalledPath, EndpointKind, GitlabCiDependency, GitlabCiParseResult, GitlabCiVersion, HostRef,
+    IncludeKind, PinStyle,
 };
 
 /// Stable [`tower_lsp_server::ls_types::Diagnostic::code`] for the FR-012 informational

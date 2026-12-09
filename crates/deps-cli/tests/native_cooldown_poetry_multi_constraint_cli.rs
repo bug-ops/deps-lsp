@@ -10,7 +10,6 @@ use deps_cli::analyze::{AnalysisScope, analyze_manifest};
 use deps_cli::report::CheckContext;
 use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::{Outcome, SkipReason, plan_updates};
-use deps_core::edit::UnplannableReason;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::{MapEnv, RegistryEnvironment};
 use deps_core::osv::OsvClient;
@@ -138,7 +137,9 @@ async fn held_target_of_a_multiple_constraint_row_carries_the_window_note() {
         assert_matches!(
             &row.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                reason: SkipReason::NotSafelyEditable(
+                    deps_cli::update::NotEditable::MultipleConstraints
+                ),
                 ..
             },
             "the multiple-constraints reason stays primary: {row:?}"

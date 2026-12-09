@@ -87,6 +87,22 @@ impl SwiftFormatter {
         let index = self.repositories.get(&self.normalize_package_name(name))?;
         Some(index.canonical_repo_name()?.as_str().to_string())
     }
+
+    /// The `owner/repo`, as written, that OSV knows `dep` by. `None` off `github.com`: a
+    /// same-shaped GitLab/self-hosted `owner/repo` must not receive a GitHub project's
+    /// advisories.
+    fn osv_repository<'d>(&self, dep: &'d SwiftDependency) -> Option<Cow<'d, PackageName>> {
+        match &dep.origin {
+            SwiftOrigin::Swizzled { scm, .. } => {
+                crate::parser::parse_git_url(scm.wire())
+                    .filter(|url| url.host_str().is_some_and(crate::is_github_host))?;
+                self.public_content(dep).map(|content| content.name)
+            }
+            SwiftOrigin::Declared => {
+                is_github_url_dependency(dep).then_some(Cow::Borrowed(&dep.name))
+            }
+        }
+    }
 }
 
 /// Whether `dep`'s source URL (HTTPS or scp form) points at GitHub.
@@ -329,38 +345,26 @@ impl DependencyFormatter for SwiftFormatter {
     /// Awaiting until the repository's tags response confirmed its canonical casing; the
     /// written name is offered meanwhile as a provisional query name.
     fn osv_name_availability(&self, dep: &SwiftDependency) -> OsvNameAvailability {
-        match dep.origin {
-            SwiftOrigin::Declared
-                if is_github_url_dependency(dep) && self.canonical_name(&dep.name).is_none() =>
-            {
+        match self.osv_repository(dep) {
+            Some(repository) if self.canonical_name(&repository).is_none() => {
                 OsvNameAvailability::AwaitingRegistryData {
-                    written_fallback: github_osv_name(dep.name.as_str()),
+                    written_fallback: github_osv_name(repository.as_str()),
                 }
             }
-            SwiftOrigin::Declared | SwiftOrigin::Swizzled { .. } => OsvNameAvailability::Ready,
+            Some(_) | None => OsvNameAvailability::Ready,
         }
     }
 
     /// OSV's `SwiftURL` matching is case-sensitive while GitHub identities are not, so only the
-    /// canonical casing confirmed by the repository's tags response is queried. Gated on the
-    /// source host being `github.com`: a same-shaped GitLab/self-hosted `owner/repo` must not
-    /// receive a GitHub project's advisories.
+    /// canonical casing confirmed by the repository's tags response is queried.
     ///
     /// A swizzled dependency (spec 088) is described by its source repository instead:
-    /// `dep.name()` is then the registry identity, which OSV has never heard of.
+    /// `dep.name()` is then the registry identity, which OSV has never heard of. No tags are
+    /// fetched for that repository, so it stays unconfirmed unless another declaration of it
+    /// recorded the canonical name.
     fn osv_package_name(&self, dep: &SwiftDependency) -> Option<OsvPackageName> {
-        match &dep.origin {
-            // TODO(#2517): a swizzled repository's casing is still taken from the manifest.
-            SwiftOrigin::Swizzled { .. } => {
-                github_osv_name(self.public_content(dep)?.name.as_str())
-            }
-            SwiftOrigin::Declared => {
-                if !is_github_url_dependency(dep) {
-                    return None;
-                }
-                github_osv_name(&self.canonical_name(&dep.name)?)
-            }
-        }
+        let repository = self.osv_repository(dep)?;
+        github_osv_name(&self.canonical_name(&repository)?)
     }
 
     /// A swizzled GitHub dependency is the content of its `owner/repo`, case preserved (OSV's
@@ -752,15 +756,36 @@ mod tests {
 
         let content = fmt.public_content(&dep).unwrap();
         assert_eq!(content.name.as_str(), "Apple/Swift-NIO");
+    }
+
+    /// #2517: a swizzled repository's written casing is only a provisional query name.
+    #[test]
+    fn test_swizzled_osv_name_is_awaiting_until_the_canonical_name_is_confirmed() {
+        let dep = swizzled_dep("https://github.com/Vapor/Vapor.git");
+
+        let unconfirmed = SwiftFormatter::default();
+        assert_eq!(unconfirmed.osv_package_name(&dep), None);
         assert_eq!(
-            fmt.osv_package_name(&dep),
-            Some(OsvPackageName::new("github.com/Apple/Swift-NIO").unwrap())
+            unconfirmed.osv_name_availability(&dep),
+            OsvNameAvailability::AwaitingRegistryData {
+                written_fallback: OsvPackageName::new("github.com/Vapor/Vapor").ok()
+            }
+        );
+
+        let confirmed = confirmed_formatter("vapor/vapor");
+        assert_eq!(
+            confirmed.osv_package_name(&dep),
+            OsvPackageName::new("github.com/vapor/vapor").ok()
+        );
+        assert_eq!(
+            confirmed.osv_name_availability(&dep),
+            OsvNameAvailability::Ready
         );
     }
 
     #[test]
     fn test_swizzled_dependency_never_uses_the_registry_identity_for_osv() {
-        let fmt = SwiftFormatter::default();
+        let fmt = confirmed_formatter("apple/swift-nio");
         let dep = swizzled_dep("https://github.com/apple/swift-nio");
         let osv = fmt.osv_package_name(&dep).unwrap();
         assert!(!osv.as_str().contains("apple.swift-nio"));

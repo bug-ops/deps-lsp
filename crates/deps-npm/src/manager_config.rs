@@ -20,21 +20,12 @@ pub(crate) struct Routes {
 
 impl Routes {
     fn set_default(&mut self, url: &str) {
-        self.registry = Some(canonical(url));
+        self.registry = Some(url.to_owned());
     }
 
     fn set_scope(&mut self, scope: &str, url: &str) {
         let scope = scope.strip_prefix('@').unwrap_or(scope);
-        self.scoped.insert(format!("@{scope}"), canonical(url));
-    }
-}
-
-/// Yarn's default registry is a mirror of npmjs, so naming it is not a private route.
-fn canonical(url: &str) -> String {
-    if url.trim_end_matches('/') == "https://registry.yarnpkg.com" {
-        "https://registry.npmjs.org".to_owned()
-    } else {
-        url.to_owned()
+        self.scoped.insert(format!("@{scope}"), url.to_owned());
     }
 }
 
@@ -177,7 +168,7 @@ mod tests {
         );
         assert_eq!(
             routes.registry.as_deref(),
-            Some("https://registry.npmjs.org")
+            Some("https://registry.yarnpkg.com/")
         );
         assert_eq!(parse("bunfig.toml", "[install"), Routes::default());
         assert_eq!(parse(".yarnrc.yml", "a: [\n"), Routes::default());

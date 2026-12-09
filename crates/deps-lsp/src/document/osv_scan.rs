@@ -2,8 +2,9 @@
 //! phase A/B execution, license pre-fetch, and fix-target
 //! verification.
 
+use super::commit_guard::AnalysisStamp;
 use super::osv_fallback::{FallbackViewInputs, run_fallback_check};
-use super::state::{LicenseRefresh, ResolvedGeneration, ServerState};
+use super::state::{LicenseRefresh, ServerState};
 use deps_core::ConcreteVersion;
 use deps_core::Ecosystem;
 use deps_core::EcosystemId;
@@ -121,14 +122,9 @@ fn scan_inputs(
 /// Phase A output, carried from the concurrently-spawned scan task into
 /// phase B (run later, after the registry fetch resolves — critique S1).
 pub(crate) struct OsvScanResult {
-    /// Document content at the moment the scan started, to guard the
-    /// eventual write against a cross-generation stale commit (critique M4).
-    content_snapshot: String,
-    /// `PackageSignals::resolved_versions_generation` at the moment the scan started (issue
-    /// #1395 critic S3) — `content_snapshot` alone cannot order two phase-A/B pairs whose
-    /// resolved-version snapshots differ but whose `content` doesn't (a lock-file-only
-    /// reload never touches `content`).
-    resolved_generation: ResolvedGeneration,
+    /// What the scan read, to guard the eventual write against a cross-generation stale
+    /// commit (critique M4).
+    stamp: AnalysisStamp,
     vulnerabilities: deps_core::osv::VulnerabilityMap,
     /// `key -> osv_name`, needed to build phase B candidates.
     osv_name_by_key: HashMap<deps_core::osv::VulnKey, deps_core::osv::OsvQueryName>,
@@ -155,15 +151,10 @@ pub(crate) async fn run_osv_scan_phase_a(
 ) -> Option<OsvScanResult> {
     let ecosystem_id = ecosystem.ecosystem_id();
 
-    let (content_snapshot, resolved_generation, targets, mut vulnerabilities) = {
+    let (stamp, targets, mut vulnerabilities) = {
         let doc = state.get_document(&uri)?;
         let (targets, skipped) = scan_inputs(&doc)?;
-        (
-            doc.content.clone(),
-            doc.signals.resolved_versions_generation,
-            targets,
-            skipped,
-        )
+        (AnalysisStamp::capture(&doc), targets, skipped)
     };
 
     if targets.is_empty() && vulnerabilities.is_empty() {
@@ -185,8 +176,7 @@ pub(crate) async fn run_osv_scan_phase_a(
     log_osv_run_summary(&vulnerabilities);
 
     Some(OsvScanResult {
-        content_snapshot,
-        resolved_generation,
+        stamp,
         vulnerabilities,
         osv_name_by_key,
         scan_plan,
@@ -353,8 +343,8 @@ pub(crate) async fn rescan_osv_if_tag_index_now_warm(
 /// dispatch below ever awaits. This function keeps only what is genuinely `deps-lsp`'s own:
 /// the document snapshot/staleness guard and the additive `PackageSignals::licenses` commit.
 ///
-/// The commit at the end is staleness-guarded on both `doc.content == content_snapshot`
-/// and `doc.signals.resolved_versions_generation == resolved_generation` (issue #1407, mirroring
+/// The commit at the end is staleness-guarded by an `AnalysisStamp`, covering both the text
+/// and the resolved versions (issue #1407, mirroring
 /// [`run_osv_phase_b_and_commit`]'s identical pair of checks) and merges rather than
 /// replaces (round 3 finding #1/#2). The content check alone is not enough: a
 /// lock-file-only change never touches `content`, so two overlapping lock-file-triggered
@@ -400,9 +390,8 @@ pub(crate) async fn run_license_prefetch(
         return;
     }
 
-    let (content_snapshot, resolved_generation, targets): (
-        String,
-        ResolvedGeneration,
+    let (stamp, targets): (
+        AnalysisStamp,
         Vec<deps_engine::classify::license::Tier3Target>,
     ) = {
         let Some(mut doc) = state.documents.get_mut(&uri) else {
@@ -427,11 +416,7 @@ pub(crate) async fn run_license_prefetch(
             doc.set_license_refresh(LicenseRefresh::Settled);
             return;
         }
-        (
-            doc.content.clone(),
-            doc.signals.resolved_versions_generation,
-            targets,
-        )
+        (AnalysisStamp::capture(&doc), targets)
     };
 
     let result = deps_engine::classify::license::fetch_tier3_licenses(
@@ -443,21 +428,12 @@ pub(crate) async fn run_license_prefetch(
     .await;
 
     if let Some(mut doc) = state.documents.get_mut(&uri) {
-        if doc.content != content_snapshot {
-            tracing::debug!(
-                "dropping stale tier-3 license pre-fetch result: document content changed mid-fetch"
-            );
-        } else if doc.signals.resolved_versions_generation != resolved_generation {
-            // Issue #1407, mirroring #1395 critic S3: `content` alone can't order two
-            // racing pre-fetches whose resolved-version snapshots differ (e.g. two
-            // overlapping lock-file-only reloads) — a newer resolved-versions update
-            // landed on this document after this pre-fetch's snapshot was taken.
-            tracing::debug!(
-                "dropping stale tier-3 license pre-fetch result: resolved versions changed mid-fetch"
-            );
-        } else {
-            doc.merge_licenses(result.licenses);
-            doc.set_license_refresh(LicenseRefresh::Settled);
+        match stamp.check(&doc) {
+            Ok(()) => {
+                doc.merge_licenses(result.licenses);
+                doc.set_license_refresh(LicenseRefresh::Settled);
+            }
+            Err(why) => tracing::debug!(?why, "dropping stale tier-3 license pre-fetch result"),
         }
     }
 }
@@ -643,22 +619,18 @@ pub(crate) async fn run_osv_phase_b_and_commit(
     // point spending a further 6 rounds of OSV network calls whose result is guaranteed to be
     // discarded.
     let stale = if let Some(mut doc) = state.documents.get_mut(uri) {
-        if doc.content != result.content_snapshot {
-            tracing::debug!("dropping stale OSV scan result: document content changed mid-scan");
-            true
-        } else if doc.signals.resolved_versions_generation != result.resolved_generation {
-            // Issue #1395 critic S3: `content` alone can't order two racing phase-A/B
-            // pairs whose resolved-version snapshots differ (e.g. a lock-file-only
-            // reload racing a slower manifest-edit scan) — a newer `update_resolved_versions`
-            // call landed on this document after this scan's snapshot was taken.
-            tracing::debug!("dropping stale OSV scan result: resolved versions changed mid-scan");
-            true
-        } else {
-            doc.update_vulnerabilities(result.vulnerabilities);
-            doc.signals.osv_scan_plan = result.scan_plan;
-            doc.update_latest_status(latest_status);
-            doc.update_fallback_status(fallback_status.unwrap_or_default());
-            false
+        match result.stamp.check(&doc) {
+            Ok(()) => {
+                doc.update_vulnerabilities(result.vulnerabilities);
+                doc.signals.osv_scan_plan = result.scan_plan;
+                doc.update_latest_status(latest_status);
+                doc.update_fallback_status(fallback_status.unwrap_or_default());
+                false
+            }
+            Err(why) => {
+                tracing::debug!(?why, "dropping stale OSV scan result");
+                true
+            }
         }
     } else {
         // Document closed entirely — nothing to commit, and nothing to check candidates for.
@@ -753,16 +725,9 @@ pub(crate) async fn run_osv_phase_b_and_commit(
     // above, and re-checking staleness here (rather than reusing a flag from the first commit)
     // catches a document change that landed *between* the two commits too.
     if let Some(mut doc) = state.documents.get_mut(uri) {
-        if doc.content != result.content_snapshot {
-            tracing::debug!(
-                "dropping stale OSV candidate-status result: document content changed mid-scan"
-            );
-        } else if doc.signals.resolved_versions_generation != result.resolved_generation {
-            tracing::debug!(
-                "dropping stale OSV candidate-status result: resolved versions changed mid-scan"
-            );
-        } else {
-            doc.update_candidate_status(candidate_status);
+        match result.stamp.check(&doc) {
+            Ok(()) => doc.update_candidate_status(candidate_status),
+            Err(why) => tracing::debug!(?why, "dropping stale OSV candidate-status result"),
         }
     }
 }

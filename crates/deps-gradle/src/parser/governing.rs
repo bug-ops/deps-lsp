@@ -10,13 +10,13 @@ use crate::parser::mask::{Masked, MaskedSource};
 use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
 use crate::parser::properties::{GradlePropertiesCache, UNREADABLE_WARNING};
 use crate::parser::{
-    BUILD_SCRIPT_NAMES, BlockKeyword, ClaimingRepository, RepositoryContentRestriction,
+    BlockKeyword, ClaimingRepository, RepositoryContentRestriction, RepositoryListing,
     filter_names, find_blocks, find_matching_brace, has_settings_file, is_settings_file,
-    scan_repositories, skipped_blocks, unreadable_restriction, warn_unevaluated,
+    scan_repositories, skipped_blocks, unreadable_restriction, warn_unevaluated, word_ends,
 };
-use crate::settings_catalogs::{Lookup, SettingsCatalogCache};
-use deps_core::fs_probe;
-use deps_core::gradle_layout::GradleSettingsFile;
+use crate::settings_catalogs::{Lookup, SettingsCatalogCache, modified};
+use deps_core::fs_probe::{self, EntryKind};
+use deps_core::gradle_layout::{GradleBuildFile, GradleSettingsFile};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,10 @@ pub(crate) struct ScriptGovernance {
     plugin_builds: Vec<PathBuf>,
     /// A content-filter call outside every recognized `repositories` body.
     unbound_filter: bool,
+    /// What `pluginManagement { repositories }` of a settings file restricts.
+    plugin_restrictions: Vec<RepositoryContentRestriction>,
+    /// The catalog accessors a settings file declares: a change re-reads the build scripts.
+    catalog_names: Vec<String>,
 }
 
 /// The distinct `apply from:` targets of one script.
@@ -154,6 +158,78 @@ impl SourceKind {
     }
 }
 
+/// What the `pluginManagement { }` blocks restrict: their content filters, and every plugin when
+/// their repositories leave out the public ones, which Gradle then never asks.
+fn plugin_management_restrictions(
+    content: &str,
+    masked: &MaskedSource,
+    dsl: Dsl,
+) -> Vec<RepositoryContentRestriction> {
+    let structure = masked.view().structure;
+    let mut listing = RepositoryListing::Absent;
+    let mut restrictions = Vec::new();
+    for body in find_blocks(structure, BlockKeyword::PluginManagement)
+        .into_iter()
+        .filter_map(|block| content.get(block.open + 1..block.close?))
+    {
+        // The block is read on its own, so that only its own declarations are seen.
+        let masked = MaskedSource::new(body, dsl);
+        let scan = scan_repositories(body, &masked, &[]);
+        listing = listing.max(scan.listing);
+        restrictions.extend(scan.restrictions);
+        if scan.unbound_filter {
+            restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved));
+        }
+    }
+    if listing == RepositoryListing::PrivateOnly {
+        restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved));
+    }
+    restrictions
+}
+
+/// What the `pluginManagement` repositories of the build owning `manifest` restrict; `own` is the
+/// manifest's text when it is itself the settings file. For a version catalog, `declaring` finds
+/// the builds that declare it, which may lie outside its ancestors.
+pub(super) fn plugin_restrictions(
+    manifest: &Path,
+    own: Option<&str>,
+    cache: &GradlePropertiesCache,
+    declaring: Option<&SettingsCatalogCache>,
+) -> Vec<RepositoryContentRestriction> {
+    if let Some(content) = own {
+        let dsl = Dsl::of_script(manifest);
+        let masked = MaskedSource::new(content, dsl);
+        return plugin_management_restrictions(content, &masked, dsl);
+    }
+    let mut roots: Vec<PathBuf> = manifest
+        .parent()
+        .and_then(|dir| fs_probe::config_ancestors(dir).find(|dir| has_settings_file(dir)))
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    if let Some(catalogs) = declaring {
+        for dir in catalogs.declaring_settings(manifest, None).dirs {
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+    }
+    let mut restrictions = Vec::new();
+    for settings in roots
+        .iter()
+        .flat_map(|root| GradleSettingsFile::ALL.map(|file| root.join(file.file_name())))
+    {
+        if !fs_probe::is_file(&settings) {
+            continue;
+        }
+        match cache.governance(&settings, |content| parse_governance(&settings, content)) {
+            Some(parsed) => restrictions.extend(parsed.plugin_restrictions.iter().cloned()),
+            None => restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved)),
+        }
+    }
+    restrictions
+}
+
 /// Reads one governing file.
 fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
     let dsl = match SourceKind::of(path) {
@@ -167,13 +243,30 @@ fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
         Some(SourceKind::Script(dsl)) => dsl,
         None => Dsl::of_script(path),
     };
-    let scan = scan_repositories(content, dsl, skipped_blocks(path));
-    warn_unevaluated(&scan.restrictions);
     let masked = MaskedSource::new(content, dsl);
+    let scan = scan_repositories(content, &masked, skipped_blocks(path));
+    warn_unevaluated(&scan.restrictions);
     let view = masked.view();
     let is_settings = is_settings_file(path);
     ScriptGovernance {
         restrictions: scan.restrictions,
+        plugin_restrictions: if is_settings {
+            plugin_management_restrictions(content, &masked, dsl)
+        } else {
+            Vec::new()
+        },
+        catalog_names: if is_settings {
+            let declared = crate::parser::settings::declared_catalog_files(content, dsl);
+            declared
+                .names()
+                .iter()
+                .map(String::as_str)
+                .chain(declared.default_name())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        },
         applied: applied_scripts(view),
         build_file_name: is_settings.then(|| build_file_name(view)).flatten(),
         plugin_builds: if is_settings {
@@ -183,20 +276,6 @@ fn parse_governance(path: &Path, content: &str) -> ScriptGovernance {
         },
         unbound_filter: scan.unbound_filter,
     }
-}
-
-/// Offsets just past every whole-word `word` of `structure`.
-fn word_ends<'a>(structure: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
-    structure.match_indices(word).filter_map(move |(at, _)| {
-        let end = at + word.len();
-        let bytes = structure.as_bytes();
-        let inside = at
-            .checked_sub(1)
-            .and_then(|before| bytes.get(before))
-            .is_some_and(|&b| is_name_byte(b))
-            || bytes.get(end).is_some_and(|&b| is_name_byte(b));
-        (!inside).then_some(end)
-    })
 }
 
 /// The scripts applied by `apply from:`, `apply(from = ...)` or `apply { from(...) }`.
@@ -373,10 +452,6 @@ enum ListingGap {
     Symlink(PathBuf),
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    fs_probe::metadata(path).ok()?.modified().ok()
-}
-
 impl BuildLogicListing {
     pub(crate) fn is_current(&self) -> bool {
         !matches!(self.gap, Some(ListingGap::Unreadable))
@@ -404,35 +479,33 @@ impl BuildLogicListing {
             }
             let mtime = modified(&dir);
             listing.directories.push((dir.clone(), mtime));
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let read = fs_probe::read_dir_bounded(&dir, MAX_WALK_ENTRIES);
+            if read.unreadable.is_some() {
                 listing.gap = Some(ListingGap::Unreadable);
-                continue;
-            };
+            }
+            if read.truncated {
+                listing.gap = Some(ListingGap::Budget);
+            }
             let in_src = !in_main && dir.file_name().is_some_and(|name| name == "src");
-            for entry in entries {
-                let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind)))
-                else {
-                    listing.gap = Some(ListingGap::Unreadable);
-                    continue;
-                };
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
+            for entry in read.entries {
+                let kind = entry.kind;
+                let name = entry.name.to_string_lossy();
                 let pruned = fs_probe::PRUNED_WALK_DIRECTORIES.contains(&name.as_ref());
                 // A link that may hold sources: under `src/main`, on the way to it, or to any
                 // other directory the walk would enter.
-                if kind.is_symlink()
+                if kind == EntryKind::Symlink
                     && !name.starts_with('.')
                     && (in_main
                         || name == "src"
                         || (in_src && name == "main")
                         || (!in_src
                             && !pruned
-                            && fs_probe::metadata(&entry.path()).is_ok_and(|m| m.is_dir())))
+                            && fs_probe::metadata(&entry.path).is_ok_and(|m| m.is_dir())))
                 {
-                    listing.gap = Some(ListingGap::Symlink(entry.path()));
+                    listing.gap = Some(ListingGap::Symlink(entry.path));
                     continue;
                 }
-                let skipped = kind.is_dir()
+                let skipped = kind == EntryKind::Directory
                     && (name.starts_with('.')
                         || (in_src && name != "main")
                         || (!in_main && pruned));
@@ -444,14 +517,17 @@ impl BuildLogicListing {
                     return listing;
                 };
                 entries_left = left;
-                if kind.is_dir() {
-                    pending.push_back((entry.path(), in_main || in_src));
-                } else if in_main && kind.is_file() && SourceKind::of(&entry.path()).is_some() {
+                if kind == EntryKind::Directory {
+                    pending.push_back((entry.path, in_main || in_src));
+                } else if in_main
+                    && kind == EntryKind::File
+                    && SourceKind::of(&entry.path).is_some()
+                {
                     if listing.sources.len() >= MAX_BUILD_LOGIC_SOURCES {
                         listing.gap = Some(ListingGap::Budget);
                         return listing;
                     }
-                    listing.sources.push(entry.path());
+                    listing.sources.push(entry.path);
                 }
             }
         }
@@ -687,7 +763,7 @@ impl Collector<'_> {
         match root_scripts {
             Some(script) => self.script(script, root, root),
             None => {
-                for name in BUILD_SCRIPT_NAMES {
+                for name in GradleBuildFile::ALL.map(GradleBuildFile::file_name) {
                     self.script(root.join(name), root, root);
                 }
             }
@@ -697,7 +773,7 @@ impl Collector<'_> {
                 .skip(1)
                 .take_while(|dir| *dir != root && dir.starts_with(root))
             {
-                for name in BUILD_SCRIPT_NAMES {
+                for name in GradleBuildFile::ALL.map(GradleBuildFile::file_name) {
                     self.script(parent.join(name), parent, root);
                 }
             }
@@ -746,11 +822,18 @@ impl Collector<'_> {
     }
 }
 
-/// Repository filters declared outside `manifest` that govern it. `script` is the manifest's
-/// text and dialect when it is itself a build script.
+/// A manifest that is itself a build script, as already read by its parser.
+pub(super) struct ScannedScript<'a> {
+    pub(super) source: Masked<'a>,
+    /// One of its own content filters is outside every recognized `repositories` body.
+    pub(super) unbound_filter: bool,
+}
+
+/// Repository filters declared outside `manifest` that govern it. `script` is the manifest
+/// when it is itself a build script.
 pub(super) fn governing_restrictions(
     manifest: &Path,
-    script: Option<(&str, Dsl)>,
+    script: Option<ScannedScript<'_>>,
     cache: &GradlePropertiesCache,
     catalogs: &SettingsCatalogCache,
 ) -> Vec<RepositoryContentRestriction> {
@@ -788,19 +871,17 @@ pub(super) fn governing_restrictions(
         }
     }
 
-    if let Some((content, dsl)) = script {
-        let masked = MaskedSource::new(content, dsl);
+    let is_script = script.is_some();
+    if let Some(script) = script {
         // The manifest's own filters are read by its parser; only unbound ones are added here.
-        if filter_names(masked.view().structure).next().is_some()
-            && scan_repositories(content, dsl, skipped_blocks(manifest)).unbound_filter
-        {
+        if script.unbound_filter {
             collector.gap(&GoverningGap::UnboundFilter(manifest.to_path_buf()));
         }
         let root = ancestor.unwrap_or(project_dir);
-        collector.follow(manifest, &applied_scripts(masked.view()), project_dir, root);
+        collector.follow(manifest, &applied_scripts(script.source), project_dir, root);
     }
     for root in &roots {
-        let project = if script.is_some() { project_dir } else { root };
+        let project = if is_script { project_dir } else { root };
         collector.build(root, project);
     }
     collector.restrictions
@@ -856,6 +937,132 @@ mod tests {
     use crate::parser::parse_gradle_with_caches;
     use deps_core::parser::DependencySource;
     use url::Url;
+
+    /// #2442: plugins are governed by `pluginManagement` repositories, not the project's.
+    #[test]
+    fn build_script_plugins_follow_plugin_management_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("settings.gradle"),
+            "pluginManagement { repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } }; gradlePluginPortal() } }\n",
+        )
+        .unwrap();
+        let build = root.join("build.gradle");
+        let content = "plugins { id 'com.acme' version '1'; id 'org.public' version '1' }\nrepositories { maven { url 'https://q.example/m2'; content { includeGroup 'org.public' } } }\n";
+        std::fs::write(&build, content).unwrap();
+
+        let sources = sources_of(&build, content);
+
+        assert_eq!(
+            sources,
+            [
+                DependencySource::CustomRegistry {
+                    url: "https://p.example/m2".into()
+                },
+                DependencySource::Registry,
+            ]
+        );
+    }
+
+    #[test]
+    fn private_only_plugin_repositories_reach_build_scripts_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let settings = root.join("settings.gradle");
+        let declared = "pluginManagement { repositories { maven { url 'https://p.example/m2' } } }\nplugins { id 'com.corp.settings' version '1' }\n";
+        std::fs::write(&settings, declared).unwrap();
+        let build = root.join("build.gradle");
+        let content = "plugins { id 'com.corp.build' version '1' }\n";
+        std::fs::write(&build, content).unwrap();
+
+        for (path, text) in [(&build, content), (&settings, declared)] {
+            assert_eq!(
+                sources_of(path, text),
+                [DependencySource::UnresolvedRepository]
+            );
+        }
+    }
+
+    /// A `pluginManagement` filter that cannot be bound to a repository fails closed.
+    #[test]
+    fn an_unbound_plugin_management_filter_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("settings.gradle"),
+            "pluginManagement { def f = { includeGroup 'x' } }\n",
+        )
+        .unwrap();
+        let build = root.join("build.gradle");
+        let content = "plugins { id 'org.public' version '1' }\n";
+        std::fs::write(&build, content).unwrap();
+
+        assert_eq!(
+            sources_of(&build, content),
+            [DependencySource::UnresolvedRepository]
+        );
+    }
+
+    /// #2526: the settings file's catalogs decide which chains are accessors.
+    #[test]
+    fn chains_are_judged_by_the_catalogs_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("settings.gradle"),
+            "dependencyResolutionManagement { versionCatalogs { deps { from(files('d.toml')) } } }\n",
+        )
+        .unwrap();
+        let build = root.join("app/build.gradle");
+        std::fs::create_dir(root.join("app")).unwrap();
+        let content = "dependencies {\n implementation deps.a\n implementation libs.b\n implementation other.c\n}\n";
+        std::fs::write(&build, content).unwrap();
+        let uri = Url::from_file_path(&build).unwrap();
+        let parse = || {
+            parse_gradle_with_caches(
+                content,
+                &uri,
+                &GradlePropertiesCache::new(),
+                &SettingsCatalogCache::new(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(parse().invalid_declarations.len(), 2, "libs and other");
+
+        std::fs::create_dir(root.join("gradle")).unwrap();
+        std::fs::write(root.join("gradle/libs.versions.toml"), "").unwrap();
+        assert_eq!(parse().invalid_declarations.len(), 1, "other");
+    }
+
+    /// #2467: the manifest's own unbound filter still fails closed.
+    #[test]
+    fn an_unbound_filter_of_the_manifest_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().canonicalize().unwrap().join("build.gradle");
+        let content = "dependencies { implementation 'g:a:1' }\ndef f = { includeGroup 'x' }\n";
+        std::fs::write(&build, content).unwrap();
+
+        assert_eq!(
+            sources_of(&build, content),
+            [DependencySource::UnresolvedRepository]
+        );
+    }
+
+    fn sources_of(path: &Path, content: &str) -> Vec<DependencySource> {
+        parse_gradle_with_caches(
+            content,
+            &Url::from_file_path(path).unwrap(),
+            &GradlePropertiesCache::new(),
+            &SettingsCatalogCache::new(),
+        )
+        .unwrap()
+        .dependencies
+        .into_iter()
+        .map(|dep| dep.source)
+        .collect()
+    }
 
     const FILTER: &str = "repositories { maven { url 'https://p.example/m2'; content { includeGroup 'com.acme' } } }\n";
     const SCRIPT: &str = "dependencies { implementation 'com.acme:secret:1.0' }\n";
@@ -1068,7 +1275,8 @@ mod tests {
             bytes: 0,
             failed_closed: false,
         };
-        let filters = scan_repositories(FILTER, Dsl::Groovy, &[]).restrictions;
+        let filters =
+            scan_repositories(FILTER, &MaskedSource::new(FILTER, Dsl::Groovy), &[]).restrictions;
         let many = vec![filters[0].clone(); MAX_GOVERNING_RESTRICTIONS + 1];
 
         collector.add(manifest, &many);
@@ -1552,5 +1760,135 @@ mod tests {
             DependencySource::UnresolvedRepository
         );
         assert_eq!(source(&path), DependencySource::Registry);
+    }
+
+    /// #2442: Gradle asks only the listed plugin repositories, so a private-only list keeps
+    /// plugin ids off the public registries.
+    #[test]
+    fn private_only_plugin_repositories_keep_plugins_unchecked() {
+        let sources = |repositories: &str| {
+            let content = format!(
+                "pluginManagement {{ repositories {{ {repositories} }} }}\nplugins {{ id 'com.corp.build' version '1.0' }}\n"
+            );
+            let masked = MaskedSource::new(&content, Dsl::Groovy);
+            plugin_management_restrictions(&content, &masked, Dsl::Groovy).len()
+        };
+        for private in [
+            "maven { url 'https://p.example/m2' }",
+            "mavenLocal()",
+            "maven { name = 'google'; url = repoUrl }",
+            "exclusiveContent { forRepository { google() }; filter { includeGroup 'a' } }\n maven { url 'https://p.example/m2' }",
+        ] {
+            assert!(sources(private) > 0, "{private}");
+        }
+        for public in [
+            "",
+            "gradlePluginPortal()",
+            "maven { url 'https://p.example/m2' }\n mavenCentral()",
+            "google()",
+        ] {
+            assert_eq!(sources(public), 0, "{public}");
+        }
+    }
+
+    /// #2526: `alias(...)` of a catalog plugin applies Compose, the standard multiplatform setup.
+    #[test]
+    fn compose_applied_through_a_catalog_alias_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "").unwrap();
+        let build = root.join("build.gradle.kts");
+        let content = "plugins { alias(libs.plugins.compose.multiplatform) }\ndependencies { implementation(compose.runtime) }\n";
+        std::fs::write(&build, content).unwrap();
+        let uri = Url::from_file_path(&build).unwrap();
+        let unchecked = |content: &str| {
+            parse_gradle_with_caches(
+                content,
+                &uri,
+                &GradlePropertiesCache::new(),
+                &SettingsCatalogCache::new(),
+            )
+            .unwrap()
+            .invalid_declarations
+            .len()
+        };
+        let catalog = root.join("gradle/libs.versions.toml");
+        std::fs::create_dir(root.join("gradle")).unwrap();
+
+        assert_eq!(unchecked(content), 1, "no catalog");
+        for (text, expected) in [
+            (
+                "[plugins]\ncompose-multiplatform = { id = \"org.jetbrains.compose\", version = \"1.7.0\" }\n",
+                0,
+            ),
+            (
+                "[plugins]\ncompose_multiplatform = \"org.jetbrains.compose:1.7.0\"\n",
+                0,
+            ),
+            (
+                "[plugins]\ncompose-multiplatform = { id = \"org.example.other\" }\n",
+                1,
+            ),
+            ("[plugins\n", 1),
+        ] {
+            std::fs::write(&catalog, text).unwrap();
+            assert_eq!(unchecked(content), expected, "{text}");
+        }
+        std::fs::write(
+            &catalog,
+            "[plugins]\ncompose-multiplatform = \"org.jetbrains.compose:1.7.0\"\n",
+        )
+        .unwrap();
+        let deferred = content.replace("multiplatform) }", "multiplatform) apply false }");
+        assert_eq!(unchecked(&deferred), 1);
+    }
+    /// A catalog outside the build that declares it takes that build's plugin repositories.
+    #[test]
+    fn catalog_plugins_follow_the_declaring_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("catalogs")).unwrap();
+        std::fs::write(
+            root.join("app/settings.gradle"),
+            "pluginManagement { repositories { maven { url 'https://p.example/m2' } } }\ndependencyResolutionManagement { versionCatalogs { shared { from(files('../catalogs/shared.versions.toml')) } } }\n",
+        )
+        .unwrap();
+        let catalog = root.join("catalogs/shared.versions.toml");
+        let content = "[plugins]\ncorp = \"com.corp.build:1.0\"\n";
+        std::fs::write(&catalog, content).unwrap();
+
+        assert_eq!(
+            sources_of(&catalog, content),
+            [DependencySource::UnresolvedRepository]
+        );
+    }
+
+    /// The catalog is read once per parse, however many aliases the script applies.
+    #[test]
+    fn plugin_aliases_read_the_catalog_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("gradle")).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "").unwrap();
+        std::fs::write(root.join("gradle/libs.versions.toml"), "[plugins]\n").unwrap();
+        let build = root.join("build.gradle.kts");
+        std::fs::write(&build, "").unwrap();
+        let uri = Url::from_file_path(&build).unwrap();
+        let reads = |aliases: usize| {
+            let content = format!(
+                "plugins {{\n{}}}\ndependencies {{ implementation(compose.runtime) }}\n",
+                "alias(libs.plugins.x)\n".repeat(aliases)
+            );
+            let (cache, catalogs) = (GradlePropertiesCache::new(), SettingsCatalogCache::new());
+            let handle = deps_core::fs_probe::ProbeHandle::default();
+            let attachment = handle.attach();
+            parse_gradle_with_caches(&content, &uri, &cache, &catalogs).unwrap();
+            drop(attachment);
+            handle.counts().reads
+        };
+
+        assert_eq!(reads(200), reads(1));
     }
 }

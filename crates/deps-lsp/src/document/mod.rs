@@ -10,6 +10,7 @@
 //! - `resolved`: Lock-file and in-use dependency version resolution
 //! - `loader`: Disk-based document loading for cold start support
 
+mod commit_guard;
 pub(crate) mod config_epoch;
 mod diff;
 mod fetch;
@@ -43,6 +44,7 @@ mod typosquat;
     )
 ))]
 mod osv_snapshot_tests;
+mod refresh_window;
 pub(crate) mod reparse;
 pub(crate) mod reparse_events;
 pub(crate) mod republish;

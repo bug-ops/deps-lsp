@@ -3,6 +3,7 @@
 //! Gradle runs from the build root, so one run may rewrite the lock file of every project of the
 //! build. The whole lock set is snapshotted before the first spawn and reported as companions.
 
+use deps_core::fs_probe::{EntryKind, ListedEntry, read_dir_bounded};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -96,12 +97,18 @@ struct Collector {
 }
 
 impl Collector {
-    fn visit(&mut self) -> Result<(), LockSetError> {
-        self.visited += 1;
-        if self.visited > MAX_WALK_ENTRIES {
+    /// The entries of `dir`, counted against the walk's budget; anything unseen refuses the set.
+    fn list(&mut self, dir: &Path) -> Result<Vec<ListedEntry>, LockSetError> {
+        let left = MAX_WALK_ENTRIES.saturating_sub(self.visited);
+        let listing = read_dir_bounded(dir, left);
+        if listing.unreadable.is_some() {
+            return Err(LockSetError::Unreadable);
+        }
+        if listing.truncated {
             return Err(UnsupportedReason::LockfileSetTooLarge.into());
         }
-        Ok(())
+        self.visited += listing.entries.len();
+        Ok(listing.entries)
     }
 
     fn admit(&mut self, path: &Path) -> Result<(), LockSetError> {
@@ -117,30 +124,24 @@ impl Collector {
     /// legacy locks of `project`; a directory without any is not a layout.
     fn collect_legacy(&mut self, project: &Path, dir: &Path) -> Result<(), LockSetError> {
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(dir).map_err(|_| LockSetError::Unreadable)? {
-            let entry = entry.map_err(|_| LockSetError::Unreadable)?;
-            self.visit()?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+        for entry in self.list(dir)? {
+            let name = entry.name.to_string_lossy();
             if !name.ends_with(".lockfile") {
                 continue;
             }
-            let kind = entry.file_type().map_err(|_| LockSetError::Unreadable)?;
-            if kind.is_symlink() {
-                return Err(UnsupportedReason::LockfileSymlink.into());
-            }
-            if !kind.is_file() {
-                continue;
+            match entry.kind {
+                EntryKind::Symlink => return Err(UnsupportedReason::LockfileSymlink.into()),
+                EntryKind::Directory | EntryKind::Other => continue,
+                EntryKind::File => {}
             }
             if name.starts_with("settings-") {
                 return Err(LockSetError::Conflict {
                     conflict: LegacyLayoutConflict::SettingsLock,
-                    path: entry.path(),
+                    path: entry.path,
                 });
             }
-            let path = entry.path();
-            self.admit(&path)?;
-            files.push(path);
+            self.admit(&entry.path)?;
+            files.push(entry.path);
         }
         if !files.is_empty() {
             files.sort();
@@ -162,20 +163,15 @@ fn lock_set(root: &Path) -> Result<LockSet, LockSetError> {
     let mut collector = Collector::default();
     let mut pending = vec![(root.to_path_buf(), 0_usize)];
     while let Some((dir, depth)) = pending.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|_| LockSetError::Unreadable)?;
-        for entry in entries {
-            let entry = entry.map_err(|_| LockSetError::Unreadable)?;
-            collector.visit()?;
-            let kind = entry.file_type().map_err(|_| LockSetError::Unreadable)?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if kind.is_dir() {
+        for entry in collector.list(&dir)? {
+            let name = entry.name.to_string_lossy();
+            if entry.kind == EntryKind::Directory {
                 let project = (name == "dependency-locks"
                     && dir.file_name().is_some_and(|parent| parent == "gradle"))
                 .then(|| dir.parent().filter(|project| project.starts_with(root)))
                 .flatten();
                 if let Some(project) = project {
-                    collector.collect_legacy(project, &entry.path())?;
+                    collector.collect_legacy(project, &entry.path)?;
                     continue;
                 }
                 if name == "build" || name.starts_with('.') {
@@ -184,11 +180,10 @@ fn lock_set(root: &Path) -> Result<LockSet, LockSetError> {
                 if depth + 1 >= deps_core::fs_probe::MAX_CONFIG_ANCESTOR_DEPTH {
                     return Err(UnsupportedReason::LockfileSetTooLarge.into());
                 }
-                pending.push((entry.path(), depth + 1));
+                pending.push((entry.path, depth + 1));
             } else if LOCK_FILES.contains(&&*name) {
-                let path = entry.path();
-                collector.admit(&path)?;
-                collector.unified.push(path);
+                collector.admit(&entry.path)?;
+                collector.unified.push(entry.path);
             }
         }
     }

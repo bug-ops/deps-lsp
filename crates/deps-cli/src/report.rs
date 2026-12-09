@@ -634,13 +634,9 @@ pub fn probe_notes(
 /// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OsvCoverage {
-    unverified_registry: usize,
-    scan_incomplete: usize,
-    query_failed: usize,
-    lock_alternatives_unchecked: usize,
+    /// One counter per [`CoverageGap`], indexed by its discriminant.
+    gaps: [usize; CoverageGap::ALL.len()],
     unreadable_declarations: usize,
-    unqueryable_repository: usize,
-    private_registry: usize,
 }
 
 impl OsvCoverage {
@@ -648,15 +644,25 @@ impl OsvCoverage {
     /// `scan_incomplete` dependencies whose scan could not complete.
     #[must_use]
     pub const fn new(unverified_registry: usize, scan_incomplete: usize) -> Self {
-        Self {
-            unverified_registry,
-            scan_incomplete,
-            query_failed: 0,
-            lock_alternatives_unchecked: 0,
+        let mut coverage = Self {
+            gaps: [0; CoverageGap::ALL.len()],
             unreadable_declarations: 0,
-            unqueryable_repository: 0,
-            private_registry: 0,
-        }
+        };
+        *coverage.slot(CoverageGap::UnverifiedRegistry) = unverified_registry;
+        *coverage.slot(CoverageGap::ScanIncomplete) = scan_incomplete;
+        coverage
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`gaps` has one element per `CoverageGap` discriminant"
+    )]
+    const fn slot(&mut self, gap: CoverageGap) -> &mut usize {
+        &mut self.gaps[gap as usize]
+    }
+
+    const fn count(mut self, gap: CoverageGap) -> usize {
+        *self.slot(gap)
     }
 
     /// This coverage with `unreadable_declarations` declarations no parser could turn into a
@@ -683,21 +689,21 @@ impl OsvCoverage {
         mut self,
         lock_alternatives_unchecked: usize,
     ) -> Self {
-        self.lock_alternatives_unchecked = lock_alternatives_unchecked;
+        *self.slot(CoverageGap::LockAlternativesUnchecked) = lock_alternatives_unchecked;
         self
     }
 
     /// This coverage with `query_failed` dependencies whose OSV query failed.
     #[must_use]
     pub const fn with_query_failed(mut self, query_failed: usize) -> Self {
-        self.query_failed = query_failed;
+        *self.slot(CoverageGap::QueryFailed) = query_failed;
         self
     }
 
     /// Dependencies whose OSV query failed.
     #[must_use]
     pub const fn query_failed(&self) -> usize {
-        self.query_failed
+        self.count(CoverageGap::QueryFailed)
     }
 
     /// Counts the dependencies in `vulnerabilities` skipped for a [`CoverageGap`], given whether
@@ -714,33 +720,21 @@ impl OsvCoverage {
     ) -> Self {
         let mut coverage = Self::default();
         for (key, outcome) in vulnerabilities.into_iter().flat_map(|map| map.iter()) {
-            match outcome {
-                ScanOutcome::Skipped(SkipReason::LockAlternativesUnchecked) => {
-                    coverage.lock_alternatives_unchecked += 1;
-                }
-                ScanOutcome::Skipped(SkipReason::UnresolvedRepositorySource) => {
-                    coverage.unqueryable_repository += 1;
-                }
-                ScanOutcome::Skipped(reason) => {
-                    let reason_lock = if unlocked.contains(key) {
-                        LockPresence::Absent
-                    } else {
-                        lock
-                    };
-                    match reason.coverage_gap(reason_lock) {
-                        Some(CoverageGap::UnverifiedRegistry) => coverage.unverified_registry += 1,
-                        Some(CoverageGap::PrivateRegistry) => coverage.private_registry += 1,
-                        Some(CoverageGap::ScanIncomplete) => coverage.scan_incomplete += 1,
-                        Some(CoverageGap::QueryFailed) => coverage.query_failed += 1,
-                        None => {}
-                    }
-                }
+            let gap = match outcome {
+                ScanOutcome::Skipped(reason) => reason.coverage_gap(if unlocked.contains(key) {
+                    LockPresence::Absent
+                } else {
+                    lock
+                }),
                 ScanOutcome::Vulnerable(found)
                     if matches!(found.advisories.overflow(), Some(AdvisoryCount::AtLeast(_))) =>
                 {
-                    coverage.lock_alternatives_unchecked += 1;
+                    Some(CoverageGap::LockAlternativesUnchecked)
                 }
-                ScanOutcome::Vulnerable(_) | ScanOutcome::Clean => {}
+                ScanOutcome::Vulnerable(_) | ScanOutcome::Clean => None,
+            };
+            if let Some(gap) = gap {
+                *coverage.slot(gap) += 1;
             }
         }
         coverage
@@ -749,7 +743,7 @@ impl OsvCoverage {
     /// Adds `count` dependencies that were never scanned because the manifest exceeded the
     /// per-document dependency cap.
     pub const fn add_truncated(&mut self, count: usize) {
-        self.scan_incomplete += count;
+        *self.slot(CoverageGap::ScanIncomplete) += count;
     }
 
     /// Whether `vulnerabilities` holds a [`SkipReason::NoConcreteVersion`] skip, the one reason
@@ -764,65 +758,40 @@ impl OsvCoverage {
     }
 
     /// Adds another manifest's coverage into this run total.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`index` is below `CoverageGap::ALL.len()`"
+    )]
     pub const fn add(&mut self, other: &Self) {
-        self.unverified_registry += other.unverified_registry;
-        self.scan_incomplete += other.scan_incomplete;
-        self.query_failed += other.query_failed;
-        self.lock_alternatives_unchecked += other.lock_alternatives_unchecked;
+        let mut index = 0;
+        while index < CoverageGap::ALL.len() {
+            let gap = CoverageGap::ALL[index];
+            *self.slot(gap) += other.count(gap);
+            index += 1;
+        }
         self.unreadable_declarations += other.unreadable_declarations;
-        self.unqueryable_repository += other.unqueryable_repository;
-        self.private_registry += other.private_registry;
     }
 
     /// Dependencies whose vulnerability data was not checked, across all gap classes.
     #[must_use]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`index` is below `CoverageGap::ALL.len()`"
+    )]
     pub const fn unchecked(&self) -> usize {
-        self.unverified_registry
-            + self.scan_incomplete
-            + self.query_failed
-            + self.lock_alternatives_unchecked
-            + self.unreadable_declarations
-            + self.unqueryable_repository
-            + self.private_registry
+        let mut total = self.unreadable_declarations;
+        let mut index = 0;
+        while index < CoverageGap::ALL.len() {
+            total += self.count(CoverageGap::ALL[index]);
+            index += 1;
+        }
+        total
     }
 
     /// The stderr note for this run, or `None` when every dependency was either checked or
     /// skipped for a reason that needs no report.
     #[must_use]
     pub fn note(&self) -> Option<String> {
-        let unverified = (self.unverified_registry > 0).then(|| {
-            format!(
-                "vulnerability data not checked for {} (registry not verified as a public mirror)",
-                dependency_count(self.unverified_registry)
-            )
-        });
-        let incomplete = (self.scan_incomplete > 0).then(|| {
-            format!(
-                "vulnerability scan incomplete for {} (result truncated, or a version or \
-                 tag lookup unresolved; set GITHUB_TOKEN/GITLAB_TOKEN to avoid rate-limited tag \
-                 lookups)",
-                dependency_count(self.scan_incomplete)
-            )
-        });
-        let unqueryable = (self.unqueryable_repository > 0).then(|| {
-            format!(
-                "vulnerability data not checked for {} (bound to a repository that cannot be \
-                 queried)",
-                dependency_count(self.unqueryable_repository)
-            )
-        });
-        let private = (self.private_registry > 0).then(|| {
-            format!(
-                "vulnerability data not checked for {} (bound to a private registry)",
-                dependency_count(self.private_registry)
-            )
-        });
-        let failed = (self.query_failed > 0).then(|| {
-            format!(
-                "vulnerability data unavailable for {} (OSV query failed)",
-                dependency_count(self.query_failed)
-            )
-        });
         let unreadable = (self.unreadable_declarations > 0).then(|| {
             let declarations = match self.unreadable_declarations {
                 1 => "1 declaration that".to_string(),
@@ -830,17 +799,11 @@ impl OsvCoverage {
             };
             format!("vulnerability data not checked for {declarations} could not be read")
         });
-        let notes: Vec<String> = [
-            unverified,
-            private,
-            incomplete,
-            unqueryable,
-            failed,
-            unreadable,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let notes: Vec<String> = CoverageGap::ALL
+            .into_iter()
+            .filter_map(|gap| gap_note(gap, self.count(gap)))
+            .chain(unreadable)
+            .collect();
         (!notes.is_empty()).then(|| notes.join("; "))
     }
 
@@ -853,15 +816,49 @@ impl OsvCoverage {
     /// `--fail-on unchecked` exits 1 for them.
     #[must_use]
     pub fn lock_alternatives_warning(&self) -> Option<String> {
-        (self.lock_alternatives_unchecked > 0).then(|| {
+        let count = self.count(CoverageGap::LockAlternativesUnchecked);
+        (count > 0).then(|| {
             format!(
                 "not every lock-file entry satisfying the requirement was checked for {} (only \
                  the {MAX_LOCK_ALTERNATIVES} entries nearest the in-use version were scanned \
                  when more satisfy it, or an entry's version could not be matched)",
-                dependency_count(self.lock_alternatives_unchecked)
+                dependency_count(count)
             )
         })
     }
+}
+
+/// The [`OsvCoverage::note`] clause for `count` dependencies in `gap`.
+///
+/// [`CoverageGap::LockAlternativesUnchecked`] has none: it is reported by
+/// [`OsvCoverage::lock_alternatives_warning`] instead.
+fn gap_note(gap: CoverageGap, count: usize) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let dependencies = dependency_count(count);
+    Some(match gap {
+        CoverageGap::UnverifiedRegistry => format!(
+            "vulnerability data not checked for {dependencies} (registry not verified as a \
+             public mirror)"
+        ),
+        CoverageGap::PrivateRegistry => format!(
+            "vulnerability data not checked for {dependencies} (bound to a private registry)"
+        ),
+        CoverageGap::ScanIncomplete => format!(
+            "vulnerability scan incomplete for {dependencies} (result truncated, or a version or \
+             tag lookup unresolved; set GITHUB_TOKEN/GITLAB_TOKEN to avoid rate-limited tag \
+             lookups)"
+        ),
+        CoverageGap::UnqueryableRepository => format!(
+            "vulnerability data not checked for {dependencies} (bound to a repository that cannot \
+             be queried)"
+        ),
+        CoverageGap::QueryFailed => {
+            format!("vulnerability data unavailable for {dependencies} (OSV query failed)")
+        }
+        CoverageGap::LockAlternativesUnchecked => return None,
+    })
 }
 
 fn dependency_count(count: usize) -> String {
@@ -1092,20 +1089,20 @@ fn unlocked_keys(parse_result: &dyn ParsedManifest, vuln_keys: &VulnKeys) -> Has
 /// `dependency_name`. Keeping the two lookups apart makes that impossible regardless of
 /// range values, not just unlikely in practice.
 struct DependencyIndex<'a> {
-    by_name_range: HashMap<Range, &'a dyn Dependency>,
-    by_version_range: HashMap<Range, &'a dyn Dependency>,
+    by_name_range: HashMap<Range, Vec<&'a dyn Dependency>>,
+    by_version_range: HashMap<Range, Vec<&'a dyn Dependency>>,
 }
 
 impl<'a> DependencyIndex<'a> {
     fn build(parse_result: &'a dyn deps_core::ParseResult) -> Self {
-        let mut by_name_range = HashMap::new();
-        let mut by_version_range = HashMap::new();
+        let mut by_name_range: HashMap<_, Vec<_>> = HashMap::new();
+        let mut by_version_range: HashMap<_, Vec<_>> = HashMap::new();
         for dep in parse_result.dependencies() {
-            if !dep.name_range_is_synthetic() {
-                by_name_range.insert(dep.name_range(), dep);
+            if dep.name_span() != deps_core::NameSpan::Synthetic {
+                by_name_range.entry(dep.name_range()).or_default().push(dep);
             }
             if let Some(version_range) = dep.version_range() {
-                by_version_range.insert(version_range, dep);
+                by_version_range.entry(version_range).or_default().push(dep);
             }
         }
         Self {
@@ -1114,14 +1111,26 @@ impl<'a> DependencyIndex<'a> {
         }
     }
 
-    /// Looks up the dependency a diagnostic's `range` is anchored to, preferring a
-    /// name-range match (diagnostics anchored at `resolved.version_range` still resolve via
-    /// the version-range map when no name-range entry matches the same coordinates).
-    fn lookup(&self, range: Range) -> Option<&'a dyn Dependency> {
-        self.by_name_range
-            .get(&range)
-            .or_else(|| self.by_version_range.get(&range))
-            .copied()
+    /// The dependency `diagnostic` is about: its subject when it names one, otherwise the
+    /// declaration at its range (name ranges first, then version ranges). A range shared by
+    /// different packages identifies none of them.
+    fn lookup(&self, diagnostic: &Diagnostic) -> Option<&'a dyn Dependency> {
+        if let Some(subject) = diagnostic.subject() {
+            return self
+                .by_name_range
+                .get(&subject.name_range())?
+                .iter()
+                .copied()
+                .find(|dep| subject.matches(*dep));
+        }
+        let candidates = self
+            .by_name_range
+            .get(&diagnostic.range)
+            .or_else(|| self.by_version_range.get(&diagnostic.range))?;
+        let (last, rest) = candidates.split_last()?;
+        rest.iter()
+            .all(|dep| dep.name() == last.name())
+            .then_some(*last)
     }
 }
 
@@ -1183,7 +1192,7 @@ fn to_finding(
     vuln_keys: &VulnKeys,
     cached_versions: &deps_core::CachedVersionsMap,
 ) -> CheckFinding {
-    let dep = dep_index.lookup(diagnostic.range);
+    let dep = dep_index.lookup(&diagnostic);
     let advisory_url = diagnostic
         .code_description
         .as_ref()
@@ -1191,7 +1200,7 @@ fn to_finding(
     let facts = if let DiagnosticKind::Advisory(id) = diagnostic.kind() {
         dep.and_then(|dep| {
             // Deliberately narrower than resolve_scan_outcome: None on synthetic ranges, no further fallback.
-            if dep.name_range_is_synthetic() {
+            if dep.name_span() == deps_core::NameSpan::Synthetic {
                 return None;
             }
             let dependency_key = deps_core::osv::vuln_key_for(dep, Some(vuln_keys), formatter);
@@ -1627,6 +1636,48 @@ mod tests {
             },
             uri: "file:///project/manifest.toml".parse().expect("valid URI"),
         })
+    }
+
+    /// #2522: dependencies sharing one range never get each other's name.
+    #[test]
+    fn findings_of_dependencies_sharing_a_range_keep_their_own_names() {
+        struct SharedRange(Vec<NamedFixtureDep>, url::Url);
+
+        impl deps_core::ParseResult for SharedRange {
+            fn dependencies(&self) -> Vec<&dyn deps_core::Dependency> {
+                self.0.iter().map(|dep| dep as &dyn Dependency).collect()
+            }
+            fn workspace_root(&self) -> Option<&Path> {
+                None
+            }
+            fn uri(&self) -> &url::Url {
+                &self.1
+            }
+        }
+
+        let named = |name: &str| NamedFixtureDep {
+            name: PackageName::new(name),
+            requirement: None,
+        };
+        let parse_result = SharedRange(
+            vec![named("Serilog"), named("Newtonsoft.Json")],
+            "file:///project/app.csproj".parse().expect("valid URI"),
+        );
+        let dep_index = DependencyIndex::build(&parse_result);
+        let name_of = |diagnostic: &Diagnostic| {
+            dep_index
+                .lookup(diagnostic)
+                .map(|dep| dep.name().as_str().to_owned())
+        };
+        let anonymous = diagnostic_with(DiagnosticKind::Unsatisfiable, "no match");
+
+        for dep in &parse_result.0 {
+            assert_eq!(
+                name_of(&anonymous.clone().with_subject(dep)).as_deref(),
+                Some(dep.name.as_str())
+            );
+        }
+        assert_eq!(name_of(&anonymous), None);
     }
 
     /// Regression test (issue #1077 tester must-fix #2): every other SARIF test hand-builds a
@@ -2109,6 +2160,24 @@ mod tests {
                 "vulnerability data not checked for 1 dependency (bound to a repository that cannot be queried)"
             )
         );
+    }
+
+    /// #2487: every gap class counts as unchecked and is reported on exactly one stderr line.
+    #[test]
+    fn every_coverage_gap_is_counted_and_reported_once() {
+        for gap in CoverageGap::ALL {
+            let mut coverage = OsvCoverage::default();
+            *coverage.slot(gap) = 1;
+            let mut total = OsvCoverage::default();
+            total.add(&coverage);
+
+            assert_eq!(total.unchecked(), 1, "{gap:?}");
+            assert_ne!(
+                total.note().is_some(),
+                total.lock_alternatives_warning().is_some(),
+                "{gap:?}"
+            );
+        }
     }
 
     #[test]

@@ -540,7 +540,7 @@ struct CatalogEntry {
     #[serde(default)]
     listed: Option<bool>,
     /// A malformed object reads as absent, so one bad entry never aborts the walk.
-    #[serde(default, deserialize_with = "lenient_deprecation")]
+    #[serde(default, deserialize_with = "deps_core::serde_lenient::or_default")]
     deprecation: Option<CatalogDeprecation>,
 }
 
@@ -580,24 +580,6 @@ impl NuGetDeprecationReason {
             Self::Other | Self::Unknown => None,
         }
     }
-}
-
-fn lenient_deprecation<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<CatalogDeprecation>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Lenient {
-        Valid(CatalogDeprecation),
-        Malformed(serde::de::IgnoredAny),
-    }
-    Ok(match Option::<Lenient>::deserialize(deserializer)? {
-        Some(Lenient::Valid(found)) => Some(found),
-        Some(Lenient::Malformed(_)) | None => None,
-    })
 }
 
 impl CatalogDeprecation {

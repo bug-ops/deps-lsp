@@ -803,13 +803,11 @@ pub fn not_found_or(
     registry: &'static str,
     also_not_found: &[u16],
 ) -> DepsError {
-    match err {
-        DepsError::HttpStatus { status, .. }
-            if status == 404 || also_not_found.contains(&status) =>
-        {
+    match err.http_status() {
+        Some(status) if status == 404 || also_not_found.contains(&status) => {
             DepsError::not_found_at_endpoint(package, registry)
         }
-        other => other,
+        Some(_) | None => err,
     }
 }
 

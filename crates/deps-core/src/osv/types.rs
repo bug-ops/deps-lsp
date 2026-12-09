@@ -2183,8 +2183,25 @@ pub enum CoverageGap {
     PrivateRegistry,
     /// The scan could not complete for a dependency it should have covered.
     ScanIncomplete,
+    /// The dependency is bound to a repository that cannot be queried.
+    UnqueryableRepository,
     /// The OSV.dev query for the dependency failed (network error, timeout, server error).
     QueryFailed,
+    /// Not every lock-file entry satisfying the requirement was checked.
+    LockAlternativesUnchecked,
+}
+
+impl CoverageGap {
+    /// Every gap in declaration order, so `ALL[gap as usize] == gap` and a consumer can keep
+    /// one counter per gap.
+    pub const ALL: [Self; 6] = [
+        Self::UnverifiedRegistry,
+        Self::PrivateRegistry,
+        Self::ScanIncomplete,
+        Self::UnqueryableRepository,
+        Self::QueryFailed,
+        Self::LockAlternativesUnchecked,
+    ];
 }
 
 impl SkipReason {
@@ -2200,11 +2217,11 @@ impl SkipReason {
             Self::UnverifiedRegistrySource => Some(CoverageGap::UnverifiedRegistry),
             Self::PrivateRegistrySource => Some(CoverageGap::PrivateRegistry),
             Self::QueryFailed => Some(CoverageGap::QueryFailed),
+            Self::UnresolvedRepositorySource => Some(CoverageGap::UnqueryableRepository),
+            Self::LockAlternativesUnchecked => Some(CoverageGap::LockAlternativesUnchecked),
             Self::Truncated
-            | Self::UnresolvedRepositorySource
             | Self::CanonicalNameUnconfirmed
             | Self::SiblingTagsUnknown
-            | Self::LockAlternativesUnchecked
             | Self::UnevaluableAdvisoryRange => Some(CoverageGap::ScanIncomplete),
             Self::NoConcreteVersion => match lock {
                 LockPresence::Found => Some(CoverageGap::ScanIncomplete),
@@ -2504,7 +2521,7 @@ mod skip_reason_unchecked_reason_tests {
 
         assert_eq!(
             reason.coverage_gap(LockPresence::Absent),
-            Some(CoverageGap::ScanIncomplete)
+            Some(CoverageGap::UnqueryableRepository)
         );
         assert!(reason.unchecked_reason().is_some());
         assert!(reason.is_structural());
@@ -2583,6 +2600,14 @@ mod skip_reason_unchecked_reason_tests {
         }
     }
 
+    /// #2487: consumers index their counters by `gap as usize`.
+    #[test]
+    fn coverage_gap_all_is_in_declaration_order() {
+        for (index, gap) in CoverageGap::ALL.into_iter().enumerate() {
+            assert_eq!(gap as usize, index, "{gap:?}");
+        }
+    }
+
     /// #1727: unknown candidate sibling tags are transient and never storable as structural.
     #[test]
     fn sibling_tags_unknown_is_transient() {
@@ -2593,14 +2618,17 @@ mod skip_reason_unchecked_reason_tests {
 
     /// #1981: an unchecked lock alternative is transient and trips the strict gate.
     #[test]
-    fn lock_alternatives_unchecked_is_a_scan_incomplete_gap() {
+    fn lock_alternatives_unchecked_is_its_own_gap() {
         use super::{CoverageGap, LockPresence};
 
         let reason = SkipReason::LockAlternativesUnchecked;
         assert!(!reason.is_structural());
         assert_eq!(reason.as_str(), "lock-alternatives-unchecked");
         for lock in [LockPresence::Found, LockPresence::Absent] {
-            assert_eq!(reason.coverage_gap(lock), Some(CoverageGap::ScanIncomplete));
+            assert_eq!(
+                reason.coverage_gap(lock),
+                Some(CoverageGap::LockAlternativesUnchecked)
+            );
         }
     }
 
@@ -3151,7 +3179,7 @@ where
         // A synthetic `name_range()` is not a stable per-dependency position — every such
         // dependency would share the same key, each insertion evicting the last. Excluding
         // them here falls through to `apply_vulnerability_rule`'s own name-based fallback.
-        .filter(|(dep, _)| !dep.name_range_is_synthetic())
+        .filter(|(dep, _)| dep.name_span() != crate::NameSpan::Synthetic)
         .map(|(dep, (name, signature))| {
             let ambiguous = distinct_signatures_by_name
                 .get(name.as_str())

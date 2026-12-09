@@ -64,19 +64,7 @@ pub(crate) async fn reparse_open_documents(
         .map(|entry| (entry.key().clone(), entry.value().ecosystem))
         .collect();
     let in_scope = crate::config::uris_in_scope(&scope, candidates).await;
-    let affected: Vec<(Uri, String, Option<i32>, OpenEpoch)> = in_scope
-        .iter()
-        .filter_map(|uri| {
-            state.documents.get(uri).map(|entry| {
-                (
-                    uri.clone(),
-                    entry.content.clone(),
-                    entry.version,
-                    entry.open_epoch(),
-                )
-            })
-        })
-        .collect();
+    let affected = open_snapshots(&state, &in_scope);
 
     // #590's watched-config path previously sent only the inlay-hint/code-lens refresh
     // below, never `workspace/diagnostic/refresh` — an omission, not a design choice: a
@@ -114,7 +102,59 @@ pub(crate) async fn reparse_open_documents(
         affected.len()
     );
 
-    for (uri, content, version, epoch) in affected {
+    commit_reparses(affected, refetch, reason, &state, &client, &config).await;
+
+    forget_routing_failures(&state, refetch);
+
+    // Detached, capability-gated, timeout-bounded (issue #493 precedent): see
+    // `ServerState::spawn_refresh_requests` for rationale.
+    state.spawn_refresh_requests(&client);
+}
+
+/// Reparses the documents in `uris` that are still open, as [`reparse_open_documents`] does for
+/// a scope; the caller requests the client refreshes.
+pub(crate) async fn reparse_documents(
+    uris: &[Uri],
+    refetch: RefetchPolicy,
+    reason: &'static str,
+    state: &Arc<ServerState>,
+    client: &Client,
+    config: &Arc<RwLock<DepsConfig>>,
+) {
+    let snapshots = open_snapshots(state, uris);
+    commit_reparses(snapshots, refetch, reason, state, client, config).await;
+}
+
+/// What a reparse needs from an open document, copied out of the `documents` map.
+type OpenSnapshot = (Uri, String, Option<i32>, OpenEpoch);
+
+fn open_snapshots<'a>(
+    state: &ServerState,
+    uris: impl IntoIterator<Item = &'a Uri>,
+) -> Vec<OpenSnapshot> {
+    uris.into_iter()
+        .filter_map(|uri| {
+            state.documents.get(uri).map(|entry| {
+                (
+                    uri.clone(),
+                    entry.content.clone(),
+                    entry.version,
+                    entry.open_epoch(),
+                )
+            })
+        })
+        .collect()
+}
+
+async fn commit_reparses(
+    snapshots: Vec<OpenSnapshot>,
+    refetch: RefetchPolicy,
+    reason: &'static str,
+    state: &Arc<ServerState>,
+    client: &Client,
+    config: &Arc<RwLock<DepsConfig>>,
+) {
+    for (uri, content, version, epoch) in snapshots {
         match commit_document_change(
             uri.clone(),
             content,
@@ -122,9 +162,9 @@ pub(crate) async fn reparse_open_documents(
             CommitGuard::SameOpenAndVersion { epoch, version },
             ParseTrigger::Config,
             refetch,
-            Arc::clone(&state),
+            Arc::clone(state),
             client.clone(),
-            Arc::clone(&config),
+            Arc::clone(config),
         )
         .await
         {
@@ -143,12 +183,6 @@ pub(crate) async fn reparse_open_documents(
             Err(e) => tracing::error!("failed to reparse {:?} after {reason}: {}", uri, e),
         }
     }
-
-    forget_routing_failures(&state, refetch);
-
-    // Detached, capability-gated, timeout-bounded (issue #493 precedent): see
-    // `ServerState::spawn_refresh_requests` for rationale.
-    state.spawn_refresh_requests(&client);
 }
 
 /// Empties the interactive-fetch failure memo once a routing change has been applied (#1830).

@@ -9,7 +9,7 @@ use crate::config::DepsConfig;
 use crate::handlers::diagnostics;
 use deps_core::lsp_helpers::EcosystemFormatter;
 use deps_core::policy_config::FetchTimeout;
-use deps_core::{Ecosystem, GossipFindings, NormalizedName, PackageKey, ParseResult};
+use deps_core::{Dependency, Ecosystem, GossipFindings, NormalizedName, PackageKey, ParseResult};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -31,17 +31,37 @@ fn public_registry_keys(
         .collect()
 }
 
-/// Restricts `findings` to the names `parse_result` declares from a public registry.
+/// The names `parse_result` declares from a public registry and from nowhere else (#2515).
+///
+/// Findings are keyed and read by name alone, so a name that any declaration sources privately
+/// holds none at all.
+pub(super) fn publicly_sourced_names(
+    parse_result: &dyn ParseResult,
+    formatter: &dyn EcosystemFormatter,
+) -> HashSet<NormalizedName> {
+    // ASSUMPTION: a name declared both publicly and privately loses its public findings too.
+    let (public, private): (Vec<_>, Vec<_>) = parse_result
+        .dependencies()
+        .into_iter()
+        .partition(|dep| formatter.source_is_public_registry_content(&dep.source()));
+    let normalized =
+        |dep: &dyn Dependency| PackageKey::new(dep.name(), formatter).normalized().clone();
+    let private: HashSet<NormalizedName> = private.into_iter().map(normalized).collect();
+    public
+        .into_iter()
+        .map(normalized)
+        .filter(|name| !private.contains(name))
+        .collect()
+}
+
+/// Restricts `findings` to [`publicly_sourced_names`].
 fn findings_for_document(
     findings: &HashMap<NormalizedName, GossipFindings>,
     parse_result: Option<&dyn ParseResult>,
     formatter: &dyn EcosystemFormatter,
 ) -> HashMap<NormalizedName, GossipFindings> {
     parse_result.map_or_default(|parse_result| {
-        let public: HashSet<NormalizedName> = public_registry_keys(parse_result, formatter)
-            .iter()
-            .map(|key| key.normalized().clone())
-            .collect();
+        let public = publicly_sourced_names(parse_result, formatter);
         findings
             .iter()
             .filter(|(name, _)| public.contains(*name))
@@ -62,10 +82,8 @@ fn findings_for_document(
 /// `fetch_typosquat_signals`) — this function only owns the document guard, staleness
 /// check, and merge.
 ///
-/// Checks `content` only, not `resolved_versions_generation` — a GOSSIP finding depends
-/// only on declared package *names* (`gossip_findings_batch` is package-scoped, not
-/// version-scoped), mirroring `run_typosquat_prefetch`'s identical reasoning for the
-/// typosquat signal.
+/// No staleness stamp: a finding depends only on declared package *names*, so the merge
+/// filters by what the document declares when the result lands.
 ///
 /// **Not** joined before the main diagnostics publish (mirrors `run_typosquat_prefetch`'s
 /// NFR-001-driven design): the caller (`spawn_gossip_prefetch_and_republish`) lets the main
@@ -87,10 +105,8 @@ pub(crate) async fn run_gossip_prefetch(
         return false;
     }
 
-    let Some((content_snapshot, parse_result)) =
-        super::prefetch_support::document_prefetch_snapshot(&state, &uri, |doc, _| {
-            doc.content.clone()
-        })
+    let Some(((), parse_result)) =
+        super::prefetch_support::document_prefetch_snapshot(&state, &uri, |_, _| ())
     else {
         return false;
     };
@@ -116,33 +132,15 @@ pub(crate) async fn run_gossip_prefetch(
     }
 
     if let Some(mut doc) = state.documents.get_mut(&uri) {
-        let findings = if doc.content == content_snapshot {
-            findings
-        } else {
-            // Security/impl-critic review S1: don't drop the whole result just because the
-            // document was edited mid-fetch — filter it down to only names still actually
-            // declared in the document's *current* (already re-parsed) content, and merge
-            // those. Safe because `GossipFindings` is keyed by package name and every read
-            // site (`gossip_cooldown_for`) re-validates the exact version match at read
-            // time (FR-008) regardless — an intervening edit that doesn't remove the
-            // dependency doesn't invalidate the fetched data's correctness. Dropping
-            // everything here (the original design) combined with the in-flight
-            // skip-and-defer behavior in `DepsDevClient::gossip_findings_batch` could
-            // otherwise leave a document with zero GOSSIP data indefinitely: an
-            // open-triggered prefetch claims all names, a change-triggered prefetch racing
-            // it skips those already-claimed names and merges nothing, and the original
-            // prefetch then finishes only to drop its own (otherwise-good) result here.
-            let filtered =
-                findings_for_document(&findings, doc.parse_result(), ecosystem.formatter());
-            if filtered.is_empty() {
-                tracing::debug!(
-                    "dropping stale GOSSIP pre-fetch result: no still-declared names survive \
-                     the content-change filter"
-                );
-                return false;
-            }
-            filtered
-        };
+        // A result overtaken by an edit is not dropped whole: findings are package-scoped and
+        // every read re-validates the version (FR-008), so the names still declared keep
+        // theirs. Dropping it could leave a document without GOSSIP data indefinitely, since a
+        // racing prefetch skips the names this one had claimed (security/impl-critic S1).
+        let findings = findings_for_document(&findings, doc.parse_result(), ecosystem.formatter());
+        if findings.is_empty() {
+            tracing::debug!("no GOSSIP finding applies to the document");
+            return false;
+        }
 
         // Security/impl-critic review M3: only report a change (triggering the caller's
         // diagnostics republish) when the merge actually adds new or different data — a
@@ -287,9 +285,14 @@ async fn run_gossip_mismatch_refetch(
             continue;
         }
 
-        let dep_count = diagnostics::document_dependency_count(&state, &doc_uri);
-        diagnostics::publish_document_diagnostics(&state, &client, &doc_uri, &config, dep_count)
-            .await;
+        diagnostics::publish_document_diagnostics(
+            &state,
+            &client,
+            &doc_uri,
+            &config,
+            diagnostics::CeilingBasis::WholeDocument,
+        )
+        .await;
     }
 }
 

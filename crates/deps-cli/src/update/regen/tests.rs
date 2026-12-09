@@ -465,9 +465,9 @@ fn test_update_exit_code_only_failed_lockfile_raises_to_execution_error() {
             "x".to_string(),
             CurrentVersion::Unknown,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
                     deps_core::edit::UnplannableReason::NoOpRewrite,
-                ),
+                )),
                 target: None,
             },
             vec![],

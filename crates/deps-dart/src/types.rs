@@ -1,5 +1,6 @@
 //! Domain types for Dart/Pub dependencies.
 
+use deps_core::NameSpan;
 use deps_core::position::Range;
 
 /// A single dependency declaration parsed from a `pubspec.yaml`.
@@ -8,8 +9,9 @@ use deps_core::position::Range;
 pub struct DartDependency {
     /// Package name.
     pub name: deps_core::PackageName,
-    /// Document range of the package name, for hover/diagnostic positioning.
-    pub name_range: Range,
+    /// Where the package name is written. [`NameSpan::Synthetic`] only for a dependency
+    /// resolved by replaying a whole section's container-anchor alias (issue #905).
+    pub name_span: NameSpan,
     /// Version requirement, if the manifest specifies one.
     pub version_req: Option<deps_core::VersionReq>,
     /// Document range of the version requirement string.
@@ -17,16 +19,7 @@ pub struct DartDependency {
     /// Which `pubspec.yaml` section this dependency was declared under.
     pub section: DependencySection,
     /// Where this dependency resolves from (registry, git, path, etc.).
-    pub source: DependencySource,
-    /// Dart-specific Git sub-path (e.g., `path: packages/pkg` inside a repo).
-    /// Only meaningful when `source` is `DependencySource::Git`.
-    pub git_path: Option<String>,
-    /// Whether `name_range` is a synthetic placeholder (typically `Range::default()`) rather
-    /// than a real position — `true` only for a dependency resolved by replaying a whole
-    /// `dependencies:`/`environment:` section's buffered container-anchor alias (issue #905;
-    /// see `crate::parser`'s module docs). Exposed via
-    /// [`deps_core::Dependency::name_range_is_synthetic`].
-    pub name_range_is_synthetic: bool,
+    pub source: DartSource,
 }
 
 /// Which `pubspec.yaml` top-level section a dependency was declared under.
@@ -43,6 +36,55 @@ pub enum DependencySection {
 }
 
 pub use deps_core::parser::DependencySource;
+
+/// A pub dependency's source, plus the Git sub-path only a Git source can carry.
+///
+/// # Examples
+///
+/// ```
+/// use deps_dart::types::{DartSource, DependencySource};
+///
+/// let git = DartSource::git("https://example.com/r.git".into(), None, Some("pkg".into()));
+/// assert_eq!(git.git_path(), Some("pkg"));
+/// assert_eq!(DartSource::from(DependencySource::Registry).git_path(), None);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DartSource {
+    source: DependencySource,
+    git_path: Option<String>,
+}
+
+impl DartSource {
+    /// A Git source, optionally pointing at a package below the repository root.
+    #[must_use]
+    pub const fn git(url: String, rev: Option<String>, path: Option<String>) -> Self {
+        Self {
+            source: DependencySource::Git { url, rev },
+            git_path: path,
+        }
+    }
+
+    /// The ecosystem-neutral source.
+    #[must_use]
+    pub const fn dependency_source(&self) -> &DependencySource {
+        &self.source
+    }
+
+    /// The sub-path of the package inside its Git repository.
+    #[must_use]
+    pub fn git_path(&self) -> Option<&str> {
+        self.git_path.as_deref()
+    }
+}
+
+impl From<DependencySource> for DartSource {
+    fn from(source: DependencySource) -> Self {
+        Self {
+            source,
+            git_path: None,
+        }
+    }
+}
 
 /// A single published version of a Dart/Pub package.
 #[non_exhaustive]
@@ -151,9 +193,7 @@ impl PackageInfo {
     }
 }
 
-// Not `impl_dependency!`: this type overrides `name_range_is_synthetic`, which the macro's
-// field-name-substitution pattern has no arm for (only one ecosystem currently needs it — see
-// that method's own docs on `Dependency`).
+// Not `impl_dependency!`: that macro has no arm for a synthetic name.
 impl deps_core::Dependency for DartDependency {
     fn name(&self) -> &deps_core::PackageName {
         &self.name
@@ -168,7 +208,7 @@ impl deps_core::Dependency for DartDependency {
     }
 
     fn name_range(&self) -> Range {
-        self.name_range
+        self.name_span.located().unwrap_or_default()
     }
 
     fn version_requirement(&self) -> Option<&deps_core::VersionReq> {
@@ -180,11 +220,11 @@ impl deps_core::Dependency for DartDependency {
     }
 
     fn source(&self) -> deps_core::parser::DependencySource {
-        self.source.clone()
+        self.source.dependency_source().clone()
     }
 
-    fn name_range_is_synthetic(&self) -> bool {
-        self.name_range_is_synthetic
+    fn name_span(&self) -> NameSpan {
+        self.name_span
     }
 }
 
@@ -194,13 +234,11 @@ impl deps_core::lsp_helpers::ProbeDependency for DartDependency {
     fn probe(name: deps_core::PackageName, source: deps_core::parser::DependencySource) -> Self {
         Self {
             name,
-            name_range: Range::default(),
+            name_span: NameSpan::Located(Range::default()),
             version_req: None,
             version_range: None,
             section: DependencySection::default(),
-            source,
-            git_path: None,
-            name_range_is_synthetic: false,
+            source: source.into(),
         }
     }
 
@@ -218,13 +256,11 @@ mod tests {
     fn test_dep(source: DependencySource) -> DartDependency {
         DartDependency {
             name: "flutter_bloc".into(),
-            name_range: Range::new(Position::new(5, 2), Position::new(5, 14)),
+            name_span: NameSpan::Located(Range::new(Position::new(5, 2), Position::new(5, 14))),
             version_req: Some("^8.1.0".into()),
             version_range: Some(Range::new(Position::new(5, 16), Position::new(5, 22))),
             section: DependencySection::Dependencies,
-            source,
-            git_path: None,
-            name_range_is_synthetic: false,
+            source: source.into(),
         }
     }
 
@@ -405,13 +441,11 @@ mod tests {
         use deps_core::Dependency;
         let dep = DartDependency {
             name: "test".into(),
-            name_range: Range::default(),
+            name_span: NameSpan::Located(Range::default()),
             version_req: None,
             version_range: None,
             section: DependencySection::Dependencies,
-            source: DependencySource::Registry,
-            git_path: None,
-            name_range_is_synthetic: false,
+            source: DependencySource::Registry.into(),
         };
         assert!(dep.version_requirement().is_none());
         assert!(dep.version_range().is_none());

@@ -55,6 +55,7 @@ enum ParseContext {
     Properties,
     Repositories,
     Repository,
+    Parent,
 }
 
 /// Which kind of coordinate-carrying element is being parsed.
@@ -67,14 +68,47 @@ enum DeclarationElement {
 /// The group Maven assumes for a `<plugin>` that declares none.
 const DEFAULT_PLUGIN_GROUP_ID: &str = "org.apache.maven.plugins";
 
+/// A coordinate a `pom.xml` declares for itself or for its `<parent>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectCoordinate {
+    GroupId,
+    ArtifactId,
+    Version,
+}
+
+impl ProjectCoordinate {
+    const ALL: [Self; 3] = [Self::GroupId, Self::ArtifactId, Self::Version];
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.tag() == tag)
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::GroupId => "groupId",
+            Self::ArtifactId => "artifactId",
+            Self::Version => "version",
+        }
+    }
+
+    /// Whether Maven takes the parent's value when the project declares none.
+    const fn is_inherited(self) -> bool {
+        match self {
+            Self::GroupId | Self::Version => true,
+            Self::ArtifactId => false,
+        }
+    }
+}
+
 /// The element outside a dependency or plugin whose text is being read.
 enum ScalarTarget {
     Property(String),
     RepositoryUrl,
-    RootCoordinate(String),
+    ProjectCoordinate(ProjectCoordinate),
+    ParentCoordinate(ProjectCoordinate),
 }
 
-/// The open property, repository `url` or root coordinate element and its accumulated text.
+/// The open property, repository `url` or coordinate element and its accumulated text.
 #[derive(Default)]
 struct Scalar {
     target: Option<ScalarTarget>,
@@ -226,6 +260,9 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
     // (#1503): properties referenced by a repository URL may be declared anywhere in the
     // document relative to the `<repositories>` block.
     let mut repository_urls: Vec<String> = Vec::new();
+    let mut parent_coordinates: Vec<(ProjectCoordinate, String)> = Vec::new();
+    // Number of open elements: 1 inside `<project>` itself.
+    let mut open_depth = 0_usize;
 
     loop {
         let pos = reader.buffer_position();
@@ -238,6 +275,8 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 let tag = e.local_name().as_ref().to_string();
                 let ctx = context_stack.last().cloned().unwrap_or(ParseContext::Root);
                 let ctx_is_plugin = ctx == ParseContext::Plugin;
+                let is_project_child = open_depth == 1;
+                open_depth += 1;
 
                 match (ctx, tag.as_str()) {
                     (ParseContext::Root, "dependencies") => {
@@ -295,8 +334,18 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                             }
                         }
                     }
-                    (ParseContext::Root, tag @ ("version" | "groupId" | "artifactId")) => {
-                        scalar.begin(Some(ScalarTarget::RootCoordinate(tag.to_string())));
+                    (ParseContext::Root, "parent") if is_project_child => {
+                        context_stack.push(ParseContext::Parent);
+                    }
+                    (ParseContext::Parent, field) => {
+                        scalar.begin(
+                            ProjectCoordinate::from_tag(field).map(ScalarTarget::ParentCoordinate),
+                        );
+                    }
+                    (ParseContext::Root, field) if is_project_child => {
+                        if let Some(coordinate) = ProjectCoordinate::from_tag(field) {
+                            scalar.begin(Some(ScalarTarget::ProjectCoordinate(coordinate)));
+                        }
                     }
                     _ => {}
                 }
@@ -345,6 +394,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                 }
             }
             Event::End(ref e) => {
+                open_depth = open_depth.saturating_sub(1);
                 match scalar.finish() {
                     Some((ScalarTarget::Property(key), value)) => {
                         deps_core::interpolation::insert_bounded(
@@ -355,13 +405,16 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                         );
                     }
                     Some((ScalarTarget::RepositoryUrl, value)) => repository_urls.push(value),
-                    Some((ScalarTarget::RootCoordinate(tag), value)) => {
+                    Some((ScalarTarget::ProjectCoordinate(coordinate), value)) => {
                         deps_core::interpolation::insert_bounded(
                             &mut properties,
-                            format!("project.{tag}"),
+                            format!("project.{}", coordinate.tag()),
                             value,
                             "maven property",
                         );
+                    }
+                    Some((ScalarTarget::ParentCoordinate(coordinate), value)) => {
+                        parent_coordinates.push((coordinate, value));
                     }
                     None => {}
                 }
@@ -398,7 +451,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                                 invalid_budget
                                     .record_with(&mut invalid_declarations, || occurrence);
                             } else if let Some(maven_dep) =
-                                finalize_dep(dep, element, content, &line_table, &properties)
+                                finalize_dep(dep, element, content, &line_table)
                             {
                                 dependencies.extend(budget.admit(AccumulatedDep {
                                     dep: maven_dep,
@@ -418,7 +471,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
                     | (ParseContext::Repositories, "repositories") => {
                         context_stack.pop();
                     }
-                    (ParseContext::Repository, "repository") => {
+                    (ParseContext::Repository, "repository") | (ParseContext::Parent, "parent") => {
                         context_stack.pop();
                     }
                     _ => {}
@@ -429,8 +482,11 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
         }
     }
 
-    // After the whole document: `<properties>` may follow the dependencies using them.
-    resolve_name_properties(
+    add_coordinate_properties(&mut properties, parent_coordinates);
+
+    // After the whole document: properties and the project's own coordinates may follow the
+    // dependencies using them.
+    resolve_dependency_properties(
         &mut dependencies,
         &properties,
         &mut invalid_budget,
@@ -570,16 +626,50 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
     })
 }
 
-/// Substitutes `${...}` in `groupId`/`artifactId`. A coordinate that stays unresolved is
-/// dropped and reported, so it is never looked up unexpanded and does not pass as checked
-/// (#2440).
-fn resolve_name_properties(
+/// Adds `project.parent.*`, the inherited `project.*` fallbacks and the legacy `pom.*`
+/// aliases, never replacing a value the document declares itself (#2523).
+fn add_coordinate_properties(
+    properties: &mut HashMap<String, PropertyValue>,
+    parent_coordinates: Vec<(ProjectCoordinate, String)>,
+) {
+    for (coordinate, value) in parent_coordinates {
+        let Ok(value) = PropertyValue::new(value) else {
+            continue;
+        };
+        let tag = coordinate.tag();
+        if coordinate.is_inherited() {
+            properties
+                .entry(format!("project.{tag}"))
+                .or_insert_with(|| value.clone());
+        }
+        properties
+            .entry(format!("project.parent.{tag}"))
+            .or_insert(value);
+    }
+    for coordinate in ProjectCoordinate::ALL {
+        let tag = coordinate.tag();
+        if let Some(value) = properties.get(&format!("project.{tag}")).cloned() {
+            properties.entry(format!("pom.{tag}")).or_insert(value);
+        }
+    }
+}
+
+/// Substitutes `${...}` in `version`, `systemPath`, `groupId` and `artifactId`. A coordinate
+/// that stays unresolved is dropped and reported, so it is never looked up unexpanded and does
+/// not pass as checked (#2440).
+fn resolve_dependency_properties(
     dependencies: &mut Vec<AccumulatedDep>,
     properties: &HashMap<String, PropertyValue>,
     invalid_budget: &mut deps_core::InvalidDeclarationBudget,
     invalid_declarations: &mut Vec<deps_core::InvalidDeclarationOccurrence>,
 ) {
     dependencies.retain_mut(|AccumulatedDep { dep, .. }| {
+        if let Some(version) = &dep.version_req {
+            dep.version_req = Some(resolve_properties(version.as_ref(), properties).into());
+        }
+        if let deps_core::parser::DependencySource::Path { path } = &mut dep.source {
+            *path = resolve_properties(path, properties);
+        }
         if !package_name_is_unexpanded_template(dep.name.as_str()) {
             return true;
         }
@@ -670,7 +760,6 @@ fn finalize_dep(
     element: DeclarationElement,
     content: &str,
     line_table: &LineOffsetTable,
-    properties: &HashMap<String, PropertyValue>,
 ) -> Option<MavenDependency> {
     let group_id = match (dep.group_id, element) {
         (Some(group_id), _) => group_id,
@@ -720,7 +809,7 @@ fn finalize_dep(
         dep.system_path
             .as_deref()
             .map(|path| deps_core::parser::DependencySource::Path {
-                path: resolve_properties(path, properties),
+                path: path.to_owned(),
             })
             .unwrap_or(deps_core::parser::DependencySource::Registry)
     } else {
@@ -731,9 +820,7 @@ fn finalize_dep(
         let (start, end) = v.span();
         deps_core::IndirectVersion::classify(content.get(start..end)?, v.value())
     });
-    let version_req = dep
-        .version
-        .map(|v| resolve_properties(v.value(), properties));
+    let version_req = dep.version.map(FieldText::into_value);
 
     Some(MavenDependency {
         group_id,
@@ -814,6 +901,62 @@ deps_core::impl_parse_result!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names_and_versions(xml: &str) -> Vec<(String, Option<String>)> {
+        parse_pom_xml(xml, &test_uri())
+            .unwrap()
+            .dependencies
+            .into_iter()
+            .map(|d| {
+                (
+                    d.name.as_str().to_owned(),
+                    d.version_req.map(|v| v.as_ref().to_owned()),
+                )
+            })
+            .collect()
+    }
+
+    /// #2523: the project's own coordinate wins over `<parent>`'s in either order.
+    #[test]
+    fn own_coordinates_win_over_parent() {
+        let own = "<groupId>own.group</groupId><version>2</version>";
+        let parent = "<parent><groupId>parent.group</groupId><artifactId>p</artifactId><version>1</version></parent>";
+        let deps = "<dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>a</artifactId><version>${project.version}</version></dependency></dependencies>";
+        for xml in [
+            format!("<project>{own}{parent}{deps}</project>"),
+            format!("<project>{parent}{own}{deps}</project>"),
+            format!("<project>{parent}{deps}{own}</project>"),
+        ] {
+            assert_eq!(
+                names_and_versions(&xml),
+                [("own.group:a".to_owned(), Some("2".to_owned()))],
+                "{xml}"
+            );
+        }
+    }
+
+    /// #2523: `project.parent.*`, `pom.*` and the inherited fallback.
+    #[test]
+    fn parent_coordinates_resolve() {
+        let xml = "<project><parent><groupId>parent.group</groupId><artifactId>p</artifactId><version>1</version></parent><artifactId>app</artifactId><dependencies>\
+<dependency><groupId>${project.parent.groupId}</groupId><artifactId>a</artifactId><version>${project.parent.version}</version></dependency>\
+<dependency><groupId>${pom.groupId}</groupId><artifactId>${pom.artifactId}</artifactId><version>${pom.version}</version></dependency>\
+</dependencies></project>";
+        assert_eq!(
+            names_and_versions(xml),
+            [
+                ("parent.group:a".to_owned(), Some("1".to_owned())),
+                ("parent.group:app".to_owned(), Some("1".to_owned())),
+            ]
+        );
+    }
+
+    /// #2523: a nested `<groupId>` is not the project's own.
+    #[test]
+    fn nested_group_id_is_not_a_project_coordinate() {
+        let xml = "<project><groupId>own.group</groupId><build><extensions><extension><groupId>ext.group</groupId></extension></extensions></build><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>a</artifactId></dependency></dependencies></project>";
+        assert_eq!(names_and_versions(xml), [("own.group:a".to_owned(), None)]);
+    }
 
     /// #2440: names resolve from `<properties>`, declared before or after their use.
     #[test]

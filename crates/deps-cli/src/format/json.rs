@@ -1344,7 +1344,9 @@ mod tests {
     fn test_update_to_document_strips_ansi_from_target_and_reason() {
         let mut item = update_item(crate::update::Outcome::Skipped {
             reason: crate::update::SkipReason::NotSafelyEditable(
-                deps_core::edit::UnplannableReason::LatestFlaggedByOsv,
+                crate::update::NotEditable::Unplannable(
+                    deps_core::edit::UnplannableReason::LatestFlaggedByOsv,
+                ),
             ),
             target: Some(deps_core::ConcreteVersion::from("1.2.0\x1B[31m")),
         });

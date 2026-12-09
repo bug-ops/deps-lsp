@@ -64,7 +64,7 @@ fn include(refs: &[&str]) -> GitlabCiParseResult {
     let content: String = std::iter::once("include:\n".to_string())
         .chain(
             refs.iter()
-                .map(|r| format!("  - project: org/proj\n    ref: {r}\n    file: a.yml\n")),
+                .map(|r| format!("  - project: org/proj\n    ref: {r}\n")),
         )
         .collect();
     let uri = deps_core::test_util::test_uri("/repo/.gitlab-ci.yml");
@@ -403,4 +403,36 @@ async fn concurrent_documents_asking_the_same_question_send_one_request() {
 
     one.assert_async().await;
     assert_eq!(ra.issued + rb.issued + rc.issued, 1);
+}
+
+/// #2485: an update is withheld only when the target ref answers 404 for the included file.
+#[tokio::test]
+async fn update_is_withheld_only_when_the_included_file_is_gone() {
+    for status in [404, 200, 500] {
+        let mut server = mockito::Server::new_async().await;
+        let fx = fixture(&server);
+        let file = server
+            .mock("GET", "/api/v4/projects/org%2Fproj/repository/files/a.yml")
+            .match_query(mockito::Matcher::UrlEncoded("ref".into(), "v1.0.0".into()))
+            .with_status(status)
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let mut parsed = on_mock(&fx, include(&["v0.9.0"]));
+        parsed.dependencies[0].called_paths = vec![crate::types::CalledPath::File(
+            deps_core::github::RepoPath::parse("a.yml").unwrap(),
+        )];
+
+        probe(&fx, &parsed).await;
+
+        file.assert_async().await;
+        assert_eq!(
+            fx.eco
+                .formatter
+                .target_lacks_called_path(&parsed.dependencies[0], &ConcreteVersion::new("v1.0.0")),
+            status == 404,
+            "{status}"
+        );
+    }
 }

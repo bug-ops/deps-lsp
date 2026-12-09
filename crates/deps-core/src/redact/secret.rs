@@ -213,16 +213,35 @@ impl From<Redacted> for ApiToken {
     }
 }
 
-impl std::fmt::Debug for ApiToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ApiToken(***)")
-    }
-}
+crate::impl_redacted_fmt!(ApiToken);
 
-impl std::fmt::Display for ApiToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
+/// Implements `Debug` as `TypeName(***)` and `Display` as `***` for a type that holds a secret,
+/// so no wrapper can forget one of the two or derive a leaking one.
+///
+/// # Examples
+///
+/// ```
+/// struct Token(#[expect(dead_code, reason = "never read in the example")] String);
+/// deps_core::impl_redacted_fmt!(Token);
+///
+/// let token = Token("hunter2".into());
+/// assert_eq!(format!("{token:?} {token}"), "Token(***) ***");
+/// ```
+#[macro_export]
+macro_rules! impl_redacted_fmt {
+    ($($secret:ident),+ $(,)?) => {$(
+        impl ::std::fmt::Debug for $secret {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str(concat!(stringify!($secret), "(***)"))
+            }
+        }
+
+        impl ::std::fmt::Display for $secret {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str("***")
+            }
+        }
+    )+};
 }
 
 /// The scheme of an [`AuthorizationValue`].

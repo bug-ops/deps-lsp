@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::types::NuGetFeedRoute;
+use deps_core::config_dedupe::OperatorFiles;
 use deps_core::config_trust::{self, EnvPath, EnvVarSyntax, OperatorEnvVar, OperatorPath};
 use deps_core::net_policy::{
     BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, IndexUrlError, OperatorRegistries,
@@ -315,17 +316,7 @@ impl NuGetAuth {
     }
 }
 
-impl std::fmt::Debug for NuGetAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NuGetAuth(***)")
-    }
-}
-
-impl std::fmt::Display for NuGetAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
+deps_core::impl_redacted_fmt!(NuGetAuth);
 
 /// A `<packageSourceCredentials>` `Username`/`ClearTextPassword` literal, held **pre-%ENV_VAR%-
 /// expansion** (issue #561, FR-002) — redacted everywhere except [`resolve_with_context`]'s final pass,
@@ -357,17 +348,7 @@ impl RedactedSecret {
     }
 }
 
-impl std::fmt::Debug for RedactedSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RedactedSecret(***)")
-    }
-}
-
-impl std::fmt::Display for RedactedSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
+deps_core::impl_redacted_fmt!(RedactedSecret);
 
 /// A present-but-unusable `<add>` entry — an invalid URL, a policy-blocked host, a
 /// disabled/credentialed source, or an unsupported protocol/local-feed value.
@@ -1737,11 +1718,7 @@ pub fn resolve_with_context(
     user_profile_config: Option<&OperatorPath>,
     user_profile_sources: &AtomicToggle<UserProfileSources>,
 ) -> NuGetConfig {
-    let ancestors = collect_config_ancestors(
-        manifest_dir,
-        config_cache,
-        user_profile_config.map(OperatorPath::as_path),
-    );
+    let ancestors = collect_config_ancestors(manifest_dir, config_cache, user_profile_config);
     let operator = user_profile_config
         .zip(
             ancestors
@@ -1785,11 +1762,8 @@ fn user_profile_registries(path: &OperatorPath, file: &RawNuGetConfigFile) -> Op
 }
 
 /// Walks `manifest_dir`'s ancestor directories collecting each `NuGet.Config` found (FR-001),
-/// then resolves the user-profile-tier file, if any, dropping it when it is the same file
-/// (by canonicalized path) as one already found in the repo walk — a user-profile candidate
-/// reachable at both tiers is treated as `Repo` (lower trust wins) rather than loaded a
-/// second time under the higher-trust tier. A `canonicalize` failure on the user-profile
-/// candidate itself drops it entirely (fail closed).
+/// then adds the user-profile-tier file, if any. A walked file that is the user-profile one is
+/// read at the user tier only (see [`deps_core::config_dedupe`]).
 ///
 /// Returns the merged chain in leaf-to-root discovery order with the user-profile file
 /// appended last, so reversing it (as [`accumulate_config_tiers`] does) processes the
@@ -1797,34 +1771,27 @@ fn user_profile_registries(path: &OperatorPath, file: &RawNuGetConfigFile) -> Op
 fn collect_config_ancestors(
     manifest_dir: &Path,
     config_cache: &NuGetConfigCache,
-    user_profile_config: Option<&Path>,
+    user_profile_config: Option<&OperatorPath>,
 ) -> Vec<(ConfigTier, Arc<RawNuGetConfigFile>)> {
+    let operator_files = OperatorFiles::new(user_profile_config);
     let mut repo_ancestors: Vec<Arc<RawNuGetConfigFile>> = Vec::new();
-    let mut repo_paths: Vec<PathBuf> = Vec::new();
 
     for dir in deps_core::fs_probe::config_ancestors(manifest_dir) {
         for name in CONFIG_FILENAMES {
             let candidate: PathBuf = dir.join(name);
             if deps_core::fs_probe::is_file(&candidate) {
-                if let Some(parsed) = config_cache.get_or_parse(&candidate) {
+                if !operator_files.claims(&candidate)
+                    && let Some(parsed) = config_cache.get_or_parse(&candidate)
+                {
                     repo_ancestors.push(parsed);
-                    repo_paths.push(candidate);
                 }
                 break;
             }
         }
     }
 
-    let user_profile_file: Option<Arc<RawNuGetConfigFile>> = user_profile_config.and_then(|upc| {
-        let canon = std::fs::canonicalize(upc).ok()?;
-        let is_repo_dup = repo_paths
-            .iter()
-            .any(|p| std::fs::canonicalize(p).ok().as_deref() == Some(canon.as_path()));
-        if is_repo_dup {
-            return None;
-        }
-        config_cache.get_or_parse(&canon)
-    });
+    let user_profile_file =
+        user_profile_config.and_then(|path| config_cache.get_or_parse(path.as_path()));
 
     let mut ancestors: Vec<(ConfigTier, Arc<RawNuGetConfigFile>)> = repo_ancestors
         .into_iter()
@@ -4610,6 +4577,28 @@ mod tests {
             "matching-URL repo entry must receive the user-profile credential"
         );
         assert_eq!(chains[0].hops[0].slot.as_deref(), Some("corpfeed"));
+    }
+
+    /// #2475: a user-profile file that the ancestor walk also reaches stays in the user tier,
+    /// so its credential still binds.
+    #[test]
+    fn test_user_profile_reached_by_walk_keeps_user_tier() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_config(root.path(), CORP_CRED_USER_PROFILE);
+        let user_profile = root.path().join("NuGet.Config");
+        let config = resolve_ctx(
+            &repo,
+            &NuGetConfigCache::new(),
+            &all_policy(),
+            Some(&user_profile),
+            UserProfileSources::Enabled,
+        );
+
+        let chains = config.resolved_chains();
+        assert_eq!(chains.len(), 1);
+        assert!(chains[0].hops[0].auth.is_some());
     }
 
     /// SC-006: same-origin-different-path repo entry must fail closed as `HasCredentials` —

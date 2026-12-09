@@ -1,71 +1,40 @@
-//! Whether the path a `uses:` value calls still exists at the ref an update would write (#2410).
-//!
-//! A reusable workflow or subdirectory action may be gone from the host repository's newer
-//! releases. The probe pass asks the contents API; the formatter withholds the edit only on an
-//! authoritative `404`, so a rate limit or an offline run never blocks an update.
+//! The GitHub side of the called-path check (#2410): the contents-API source for
+//! [`deps_core::lsp_helpers::PathEvidence`], and the releases older-target questions are built
+//! from (#2422).
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
+use deps_core::ecosystem::BoxFuture;
 use deps_core::github::{GithubTagsClient, RepoPath};
 use deps_core::lsp_helpers::{
-    EVIDENCE_STORE_CAPACITY, EvidenceStore, MAX_COMPLETION_VERSIONS, ProbeEffect, ProbeRef,
-    ProbeReport, compare_tags, run_bounded,
+    EVIDENCE_STORE_CAPACITY, EvidenceStore, MAX_COMPLETION_VERSIONS, PathSource, ProbeRef,
+    compare_tags,
 };
-use deps_core::rate_limit::ProbeAllowance;
-use deps_core::{ConcreteVersion, DepsError, NormalizedName, PackageName, RefreshSender};
+use deps_core::{ConcreteVersion, NormalizedName, PackageName, Result};
 
 use crate::types::GithubActionsVersion;
 
-const PATH_EVIDENCE_TTL: Duration = Duration::from_mins(15);
+/// A question about a path in an `owner/repo`.
+pub(crate) type PathQuestion = deps_core::lsp_helpers::PathQuestion<PackageName>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathPresence {
-    Present,
-    Absent,
-}
+/// The GitHub contents API as a [`PathSource`].
+pub(crate) struct ContentsApi<'a>(pub(crate) &'a GithubTagsClient);
 
-/// One "does `path` exist at `target`" question.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PathQuestion {
-    pub(crate) repository: NormalizedName,
-    pub(crate) package: PackageName,
-    pub(crate) path: RepoPath,
-    pub(crate) target: ProbeRef,
-}
-
-type PathKey = (NormalizedName, RepoPath, ProbeRef);
-
-impl PathQuestion {
-    fn key(&self) -> PathKey {
-        (
-            self.repository.clone(),
-            self.path.clone(),
-            self.target.clone(),
-        )
+impl PathSource<PackageName> for ContentsApi<'_> {
+    fn fetch_path<'a>(
+        &'a self,
+        package: &'a PackageName,
+        path: &'a RepoPath,
+        target: &'a ProbeRef,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.0
+                .fetch_path_at_ref(package.as_str(), path, target)
+                .await
+                .map(drop)
+        })
     }
-}
-
-/// One contents request; `None` when the answer proves nothing.
-// A named function, not a closure: see `deps-core`'s probe pass on higher-ranked inference.
-async fn ask<'a>(
-    client: &GithubTagsClient,
-    question: &'a PathQuestion,
-) -> (&'a PathQuestion, Option<PathPresence>) {
-    let result = client
-        .fetch_path_at_ref(question.package.as_str(), &question.path, &question.target)
-        .await;
-    let presence = match result {
-        Ok(_) | Err(DepsError::ResponseTooLarge { .. }) => Some(PathPresence::Present),
-        Err(DepsError::HttpStatus { status: 404, .. }) => Some(PathPresence::Absent),
-        Err(error) => {
-            tracing::debug!(%error, "path probe inconclusive");
-            None
-        }
-    };
-    (question, presence)
 }
 
 /// One published release, as the older-target window needs it.
@@ -75,46 +44,23 @@ struct Release {
     prerelease: bool,
 }
 
-/// The stored answers, filled by the registry's probe pass and read by the formatter, and the
-/// newest releases of every fetched repository.
-pub(crate) struct PathEvidence {
-    answers: EvidenceStore<PathKey, PathPresence>,
+/// The path answers and the newest releases of every fetched repository.
+#[derive(Debug)]
+pub(crate) struct PathHistory {
+    pub(crate) paths: deps_core::lsp_helpers::PathEvidence,
     releases: EvidenceStore<NormalizedName, Arc<[Release]>>,
 }
 
-impl Default for PathEvidence {
+impl Default for PathHistory {
     fn default() -> Self {
         Self {
-            answers: EvidenceStore::new(EVIDENCE_STORE_CAPACITY, Some(PATH_EVIDENCE_TTL)),
+            paths: deps_core::lsp_helpers::PathEvidence::default(),
             releases: EvidenceStore::new(EVIDENCE_STORE_CAPACITY, None),
         }
     }
 }
 
-impl std::fmt::Debug for PathEvidence {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PathEvidence")
-            .field("entries", &self.answers.len())
-            .field("repositories", &self.releases.len())
-            .finish()
-    }
-}
-
-impl PathEvidence {
-    /// Whether the forge answered that `path` does not exist at `target`.
-    pub(crate) fn is_absent(
-        &self,
-        repository: &NormalizedName,
-        path: &RepoPath,
-        target: &str,
-    ) -> bool {
-        ProbeRef::parse(target).is_some_and(|target| {
-            self.answers
-                .get(&(repository.clone(), path.clone(), target))
-                == Some(PathPresence::Absent)
-        })
-    }
-
+impl PathHistory {
     /// Keeps the newest stable releases and the newest prereleases of `newest_first`.
     pub(crate) fn record_releases(
         &self,
@@ -163,46 +109,5 @@ impl PathEvidence {
             .take(MAX_COMPLETION_VERSIONS)
             .map(|release| release.version.clone())
             .collect()
-    }
-
-    /// Asks every question without a fresh answer, one permit each, and announces once every
-    /// repository that gained an absent path.
-    pub(crate) async fn probe(
-        &self,
-        questions: &[PathQuestion],
-        client: &GithubTagsClient,
-        allowance: &ProbeAllowance,
-        announce: &RefreshSender,
-    ) -> ProbeReport {
-        let mut report = ProbeReport::default();
-        let mut changed = HashSet::new();
-        let mut requests = Vec::new();
-        for question in questions {
-            if self.answers.get_fresh(&question.key()).is_some() {
-                continue;
-            }
-            if allowance.try_acquire().is_none() {
-                report.skipped_over_budget += 1;
-                continue;
-            }
-            requests.push(ask(client, question));
-        }
-        for (question, presence) in run_bounded(requests).await {
-            report.issued += 1;
-            let Some(presence) = presence else {
-                report.inconclusive += 1;
-                continue;
-            };
-            if self.answers.insert(question.key(), presence) && presence == PathPresence::Absent {
-                changed.insert(&question.repository);
-            }
-        }
-        if !changed.is_empty() {
-            report.effect = ProbeEffect::Republish;
-        }
-        for repository in changed {
-            announce.send_probe_evidence(repository.clone());
-        }
-        report
     }
 }

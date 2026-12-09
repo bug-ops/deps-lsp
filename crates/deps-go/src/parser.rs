@@ -144,9 +144,10 @@ impl GoBlock {
 /// bytes) is reported in [`GoParseResult::invalid_declarations`]. A module target is then not
 /// applied, so the `require` is checked as declared; a path is cut short and still applies.
 ///
-/// A `replace` in the governing `go.work` overrides the file's own: the `require` is marked
-/// overridden and reported in [`GoParseResult::invalid_declarations`], because the replacement
-/// itself is not checked.
+/// A `replace` in the governing `go.work` overrides the file's own. A module replacement marks
+/// the `require` overridden and adds a [`GoDirective::WorkspaceTarget`] entry, so the version in
+/// the build is checked. A directory replacement has no version, so the `require` is reported in
+/// [`GoParseResult::invalid_declarations`] as not checked.
 ///
 /// Apart from that, only the file itself is read: a `go < 1.17` file that omits transitive requirements gets no
 /// target for their replacements, and an excluded `require` with an unversioned `replace` gets a
@@ -359,13 +360,14 @@ fn workspace_target<'a>(
             dep.version.as_ref().map(VersionReq::as_str),
         ),
         GoDirective::ReplaceTarget
+        | GoDirective::WorkspaceTarget
         | GoDirective::Replace
         | GoDirective::Exclude
         | GoDirective::Retract => None,
     }
 }
 
-/// Reports each `require` that `go.work` replaces as not checked.
+/// Reports each `require` that `go.work` replaces with a directory as not checked.
 fn report_workspace_replacements(
     dependencies: &[GoDependency],
     workspace: &WorkReplacements,
@@ -374,7 +376,7 @@ fn report_workspace_replacements(
 ) {
     for dep in dependencies
         .iter()
-        .filter(|dep| workspace_target(workspace, dep).is_some())
+        .filter(|dep| matches!(workspace_target(workspace, dep), Some(WorkTarget::Path(_))))
     {
         budget.record_with(occurrences, || deps_core::InvalidDeclarationOccurrence {
             range: dep.module_path_range,
@@ -404,12 +406,24 @@ fn route_sources(
             affected_ranges.push(dep.module_path_range);
         }
     };
+    let mut workspace_targets = Vec::new();
     for dep in dependencies.iter_mut() {
         match workspace_target(workspace, dep) {
             Some(WorkTarget::Path(path)) => {
                 dep.source = DependencySource::Path { path: path.clone() };
             }
-            Some(WorkTarget::Module { .. }) => route(dep),
+            Some(WorkTarget::Module { module, version }) => {
+                route(dep);
+                workspace_targets.push(GoDependency {
+                    module_path: PackageName::new(module.as_str()),
+                    module_path_range: dep.module_path_range,
+                    version: Some(VersionReq::new(version.as_str())),
+                    version_range: None,
+                    directive: GoDirective::WorkspaceTarget,
+                    indirect: dep.indirect,
+                    source: DependencySource::Registry,
+                });
+            }
             None => match replacements.in_effect(dep) {
                 Some((_, Replacement::Path(path_source))) => dep.source = path_source.clone(),
                 Some((_, Replacement::Module(_))) | None => route(dep),
@@ -417,14 +431,14 @@ fn route_sources(
         }
     }
     // A target is routed by its own module and never by another `replace`.
-    for target in targets_in_effect
+    let module_targets = targets_in_effect
         .into_iter()
         .filter_map(|index| replacements.module_target(index))
-    {
+        .map(ModuleTarget::to_dependency);
+    for mut dep in module_targets.chain(workspace_targets) {
         if budget.reject_if_exhausted() {
             continue;
         }
-        let mut dep = target.to_dependency();
         route(&mut dep);
         dependencies.extend(budget.admit(dep));
     }
@@ -1081,11 +1095,12 @@ mod tests {
             .iter()
             .map(|occurrence| occurrence.key.as_str())
             .collect();
-        assert_eq!(flagged, ["a.example/m", "a.example/p"]);
+        assert_eq!(flagged, ["a.example/p"]);
     }
 
+    /// #2518: the version the build uses is the one that gets checked.
     #[test]
-    fn test_require_replaced_by_go_work_is_reported_as_unchecked() {
+    fn test_go_work_module_replacement_is_checked() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("go.work"),
@@ -1098,13 +1113,21 @@ mod tests {
             &uri,
         );
 
-        let [occurrence] = result.invalid_declarations.as_slice() else {
-            panic!("expected one notice: {:?}", result.invalid_declarations);
+        assert!(result.invalid_declarations.is_empty());
+        let [require, _, target] = result.dependencies.as_slice() else {
+            panic!("expected one target entry: {:?}", result.dependencies);
         };
-        assert_eq!(occurrence.key, "github.com/gin-gonic/gin");
+        assert_eq!(target.directive, GoDirective::WorkspaceTarget);
+        assert_eq!(target.module_path.as_str(), "github.com/gin-gonic/gin");
         assert_eq!(
-            occurrence.reason,
-            deps_core::InvalidDeclarationReason::ReplacedByWorkspace
+            target.version.as_ref().map(VersionReq::as_str),
+            Some("v1.9.0")
+        );
+        assert_eq!(target.module_path_range, require.module_path_range);
+        assert_eq!(target.version_range, None);
+        assert_eq!(
+            deps_core::Dependency::rewrite_restriction(target),
+            Some(deps_core::RewriteRestriction::ReplacementPin)
         );
     }
     fn test_uri() -> Url {

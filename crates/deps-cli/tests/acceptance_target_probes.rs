@@ -12,7 +12,6 @@ use deps_cli::analyze::{AnalysisScope, ManifestAnalysis, analyze_manifest};
 use deps_cli::report::CheckContext;
 use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::{Outcome, SkipReason, UpdatePlan};
-use deps_core::edit::UnplannableReason;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::lsp_helpers::{ProbeEffect, ProbeTarget, ProbeTargets};
 use deps_core::osv::OsvClient;
@@ -189,7 +188,7 @@ fn assert_withheld(plan: &UpdatePlan) {
     std::assert_matches!(
         &item.outcome,
         Outcome::Skipped {
-            reason: SkipReason::NotSafelyEditable(UnplannableReason::CalledPathMissing),
+            reason: SkipReason::NotSafelyEditable(deps_cli::update::NotEditable::CalledPathMissing),
             ..
         }
     );

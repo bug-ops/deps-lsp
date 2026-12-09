@@ -1121,7 +1121,7 @@ where
     // dependencies are dropped here rather than skipped in each consumer.
     let keyed_deps: Vec<(&P::Dep, PackageKey)> = deps
         .iter()
-        .filter(|dep| !dep.name_range_is_synthetic())
+        .filter(|dep| dep.name_span() != crate::NameSpan::Synthetic)
         .map(|dep| (dep, PackageKey::new(dep.name(), formatter)))
         .collect();
 
@@ -1156,6 +1156,7 @@ where
         };
 
         let start = diagnostics.len();
+        let fetch_start = fetch_failed.len();
         let vulnerable_in_use = apply_dependency_rules(
             &mut diagnostics,
             &mut fetch_failed,
@@ -1169,12 +1170,24 @@ where
                 .collect();
             diagnostics.extend(kept);
         }
+        let emitted = diagnostics.iter_mut().skip(start).chain(
+            fetch_failed
+                .iter_mut()
+                .skip(fetch_start)
+                .map(|entry| &mut entry.diagnostic),
+        );
+        for diagnostic in emitted {
+            diagnostic.set_subject(*dep);
+        }
     }
 
     push_collapsed_fetch_failures(&mut diagnostics, fetch_failed, uri);
     // Constraints of one Poetry array share a name range, so name-anchored rules repeat.
     let mut seen = std::collections::HashSet::new();
-    diagnostics.retain(|d| seen.insert((d.range, d.message().to_owned())));
+    diagnostics.retain(|d| {
+        let name = d.subject().map(|subject| subject.name().clone());
+        seen.insert((d.range, d.message().to_owned(), name))
+    });
     diagnostics
 }
 

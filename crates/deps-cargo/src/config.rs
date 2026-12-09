@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use toml_span::value::Table;
 
+use deps_core::config_dedupe::OperatorFiles;
 use deps_core::config_trust::{
     EnvPath, OperatorEnvName, OperatorEnvValue, OperatorEnvVar, OperatorPath,
 };
@@ -89,17 +90,7 @@ impl AuthToken {
     }
 }
 
-impl std::fmt::Debug for AuthToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AuthToken(***)")
-    }
-}
-
-impl std::fmt::Display for AuthToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
+deps_core::impl_redacted_fmt!(AuthToken);
 
 /// Where a [`ResolvedRegistryEntry`] came from.
 ///
@@ -199,11 +190,7 @@ impl OperatorCredential {
     }
 }
 
-impl std::fmt::Debug for OperatorCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OperatorCredential(***)")
-    }
-}
+deps_core::impl_redacted_fmt!(OperatorCredential);
 
 /// How requests against a [`RegistryIndex`] authenticate.
 ///
@@ -1074,17 +1061,13 @@ fn load_tiers(
     config_cache: &ConfigFileCache,
 ) -> LoadedTiers {
     let cargo_home_path = cargo_home_config_path.map(OperatorPath::as_path);
-    // Under the default layout, `~/.cargo/config.toml` is also found by the workspace-tier
-    // walk — uncompared, it'd double-count as workspace-tier, winning over the real
-    // `$CARGO_HOME` tier and silently dropping its token. Canonicalizing also catches a
-    // symlinked `$CARGO_HOME`.
-    let cargo_home_canonical = cargo_home_path.and_then(|p| std::fs::canonicalize(p).ok());
+    // The default layout puts `~/.cargo/config.toml` in the walk too: see
+    // `deps_core::config_dedupe` for why it stays in the operator tier.
+    let operator_files = OperatorFiles::new(cargo_home_config_path);
 
     let workspace = workspace_config_paths
         .iter()
-        .filter(|path| {
-            std::fs::canonicalize(path).ok().as_deref() != cargo_home_canonical.as_deref()
-        })
+        .filter(|path| !operator_files.claims(path))
         .filter_map(|path| config_cache.get_or_parse_workspace(path))
         .collect();
 

@@ -4,7 +4,9 @@
 //! source positions for LSP operations.
 
 use crate::config::{DeclaredNpmRegistry, NpmConfig, NpmParseContext};
-use crate::types::{NpmDependency, NpmDependencyOrigin, NpmDependencySection};
+use crate::types::{
+    NpmDependency, NpmDependencyOrigin, NpmDependencySection, OverrideSelector, OverrideValue,
+};
 use deps_core::Result;
 use deps_core::json_ast::{JsonAst, JsonSection};
 use deps_core::json_helpers::{
@@ -223,6 +225,28 @@ pub fn parse_package_json_with_context(
         ));
     }
 
+    let mut overrides = OverrideSink {
+        content,
+        line_table: &line_table,
+        dependencies: &mut dependencies,
+        budget: &mut budget,
+    };
+    if let Some(entries) = root.get("overrides").and_then(Value::as_object) {
+        let positions = ast.as_ref().and_then(|ast| ast.section("overrides"));
+        overrides.nested(entries, positions.as_ref(), &mut Vec::new());
+    }
+    if let Some(entries) = root.get("resolutions").and_then(Value::as_object) {
+        let positions = ast.as_ref().and_then(|ast| ast.section("resolutions"));
+        for (key, value) in string_valued_entries(entries) {
+            overrides.push(
+                OverrideSelector::parse_resolution(key),
+                key,
+                value,
+                positions.as_ref(),
+            );
+        }
+    }
+
     // Fast path: a manifest with no `catalog:` reference pays one string check per dependency and
     // no filesystem calls. `apply` always runs once this fires, even if `load` returns `None`.
     // Decided before the catalog entries below join `dependencies`: only references resolve.
@@ -273,6 +297,77 @@ pub fn parse_package_json_with_context(
         #[cfg(feature = "lsp-responses")]
         top_level_catalog_shadowed,
     })
+}
+
+/// Collects the literal `overrides`/`resolutions` entries as dependencies, like the
+/// `pnpm-workspace.yaml` overrides (#2455).
+struct OverrideSink<'a> {
+    content: &'a str,
+    line_table: &'a LineOffsetTable,
+    dependencies: &'a mut Vec<NpmDependency>,
+    budget: &'a mut deps_core::DependencyBudget,
+}
+
+impl OverrideSink<'_> {
+    /// Walks an `overrides` object whose keys apply under `parents`.
+    fn nested(
+        &mut self,
+        entries: &serde_json::Map<String, Value>,
+        positions: Option<&JsonSection<'_>>,
+        parents: &mut Vec<(deps_core::PackageName, Option<deps_core::VersionReq>)>,
+    ) {
+        for (key, value) in entries {
+            match value {
+                Value::String(value) => self.push(
+                    OverrideSelector::parse_nested(parents, key),
+                    key,
+                    value,
+                    positions,
+                ),
+                Value::Object(children) => {
+                    let Some(parent) = OverrideSelector::parse_segment(key) else {
+                        continue;
+                    };
+                    let positions = positions.and_then(|section| section.object_section(key));
+                    parents.push(parent);
+                    self.nested(children, positions.as_ref(), parents);
+                    parents.pop();
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {}
+            }
+        }
+    }
+
+    /// Adds one entry. `catalog:` values are resolved by the catalog pass, `$name` and `-`
+    /// carry no version of their own.
+    fn push(
+        &mut self,
+        target: Option<(deps_core::PackageName, OverrideSelector)>,
+        key: &str,
+        value: &str,
+        positions: Option<&JsonSection<'_>>,
+    ) {
+        let Some((name, selector)) = target else {
+            return;
+        };
+        if value.is_empty() || OverrideValue::classify(value) != OverrideValue::Range {
+            return;
+        }
+        let (name_range, range) = positions
+            .and_then(|section| section.position(key, self.content, self.line_table))
+            .unwrap_or_default();
+        crate::workspace::push_dependency(
+            self.dependencies,
+            self.budget,
+            name,
+            Some(name_range),
+            crate::workspace::EntryValue::Text {
+                text: value.to_owned(),
+                range,
+            },
+            NpmDependencyOrigin::Override { selector },
+        );
+    }
 }
 
 /// The directory `.npmrc` and `pnpm-workspace.yaml` discovery walks up from, or `None` for a
@@ -2545,7 +2640,12 @@ mod tests {
 }"#;
 
         let result = parse_package_json(json, &test_uri()).unwrap();
-        assert_eq!(result.dependencies.len(), 1);
+        // `nested-only` is an override entry, never a member of the top-level section.
+        assert_eq!(result.dependencies.len(), 2);
+        assert_matches!(
+            result.dependencies[1].origin,
+            NpmDependencyOrigin::Override { .. }
+        );
 
         let express = &result.dependencies[0];
         assert_eq!(express.name, "express");
@@ -2788,5 +2888,51 @@ mod tests {
                 Some(range)
             );
         }
+    }
+
+    /// #2455: literal `overrides` (nested too) and `resolutions` are checked.
+    #[test]
+    fn test_literal_overrides_and_resolutions_are_dependencies() {
+        let json = r#"{
+  "dependencies": { "foo": "1.0.0" },
+  "overrides": {
+    "minimatch": "3.0.0",
+    "bar@^2": { ".": "2.1.0", "baz": "npm:qux@1.0.0" },
+    "kept": "$foo",
+    "ref": "catalog:"
+  },
+  "resolutions": { "**/json5": "1.0.0", "a/@scope/b@npm:^1": "1.2.0" }
+}"#;
+        let uri = deps_core::test_util::test_uri("/test/package.json");
+        let result = parse_package_json(json, &uri).unwrap();
+
+        let mut found: Vec<_> = result
+            .dependencies
+            .iter()
+            .filter(|dep| matches!(dep.origin, NpmDependencyOrigin::Override { .. }))
+            .map(|dep| {
+                let name = deps_core::Dependency::name(dep).as_str();
+                let requirement = dep.version_req.as_ref().unwrap().as_str();
+                let range = dep.version_range.unwrap();
+                let line = json.lines().nth(range.start.line as usize).unwrap();
+                let text = line
+                    .get(range.start.character as usize..range.end.character as usize)
+                    .unwrap();
+                assert!(text.ends_with(requirement), "{name}: {text}");
+                format!("{name}@{requirement}")
+            })
+            .collect();
+        found.sort();
+
+        assert_eq!(
+            found,
+            [
+                "@scope/b@1.2.0",
+                "bar@2.1.0",
+                "json5@1.0.0",
+                "minimatch@3.0.0",
+                "qux@1.0.0",
+            ]
+        );
     }
 }

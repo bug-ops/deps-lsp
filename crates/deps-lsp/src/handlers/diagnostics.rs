@@ -9,6 +9,7 @@ use crate::document::{
 use deps_core::policy_config::{
     FetchConcurrency, FetchTimeout, GossipChecks, OsvChecks, TyposquatChecks,
 };
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -73,14 +74,39 @@ pub(crate) fn loading_ceiling(
     Duration::from_secs(worst_case_secs).clamp(MIN_LOADING_CEILING, MAX_LOADING_CEILING)
 }
 
+/// What a publish sizes its [`loading_ceiling`] from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CeilingBasis {
+    /// Every dependency the document declares: the caller does not know the size of a fetch
+    /// that may be in flight.
+    WholeDocument,
+    /// The packages of the caller's own fetch.
+    FetchBatch(NonZeroUsize),
+    /// The caller fetched nothing.
+    NoFetch,
+}
+
+impl CeilingBasis {
+    /// The basis of a fetch of `packages` packages.
+    pub(crate) fn fetch_batch(packages: usize) -> Self {
+        NonZeroUsize::new(packages).map_or(Self::NoFetch, Self::FetchBatch)
+    }
+
+    fn dependency_count(self, state: &ServerState, uri: &Uri) -> usize {
+        match self {
+            Self::WholeDocument => document_dependency_count(state, uri),
+            Self::FetchBatch(packages) => packages.get(),
+            Self::NoFetch => 0,
+        }
+    }
+}
+
 /// Returns the number of dependencies declared in `uri`'s currently loaded parse result, or
 /// `0` if the document isn't loaded or has no parse result yet.
 ///
-/// Shared by every call site that needs [`loading_ceiling`]'s conservative, manifest-wide
-/// `dep_count` upper bound (see that function's doc comment) rather than a specific fetch
-/// batch's real size — currently [`handle_diagnostics`] and the lock-file-change diagnostics
-/// refresh in `server.rs`.
-pub(crate) fn document_dependency_count(state: &ServerState, uri: &Uri) -> usize {
+/// The conservative, manifest-wide upper bound [`loading_ceiling`] takes when the real fetch
+/// batch size is unknown ([`CeilingBasis::WholeDocument`]).
+fn document_dependency_count(state: &ServerState, uri: &Uri) -> usize {
     state
         .with_document(uri, |doc| {
             doc.parse_result().map_or(0, |p| p.dependencies().len())
@@ -235,16 +261,16 @@ const MAX_PUBLISH_ATTEMPTS: u32 = 8;
 /// The currency check, the claim on the document's publish order and the send all happen under
 /// one config read guard, so no config apply can slip in between them.
 ///
-/// `dep_count` varies per call site: a manifest-wide count for a fresh open or a lockfile-change
-/// refresh, or a fetch-batch size for a change-path refresh that only fetched a subset of
-/// dependencies — see [`loading_ceiling`]'s doc for why this matters.
+/// `basis` states what the loading ceiling is sized from — see [`loading_ceiling`]'s doc for why
+/// this matters.
 pub(crate) async fn publish_document_diagnostics(
     state: &Arc<ServerState>,
     client: &Client,
     uri: &Uri,
     config: &RwLock<DepsConfig>,
-    dep_count: usize,
+    basis: CeilingBasis,
 ) {
+    let dep_count = basis.dependency_count(state, uri);
     publish_with(state, client, uri, config, |snapshot| async move {
         let ceiling = loading_ceiling(
             snapshot.fetch_timeout,
@@ -454,7 +480,7 @@ pub async fn handle_diagnostics(
     // read (#1815); the pull path has no separately captured severities to mix in.
     let snapshot = DiagnosticsSnapshot::capture(&state, uri, &full_config).await;
 
-    let dep_count = document_dependency_count(&state, uri);
+    let dep_count = CeilingBasis::WholeDocument.dependency_count(&state, uri);
     let ceiling = loading_ceiling(
         snapshot.fetch_timeout,
         dep_count,
@@ -805,6 +831,20 @@ mod tests {
             loading_ceiling(secs(50), 0, conc(20)),
             Duration::from_secs(120)
         );
+    }
+
+    #[test]
+    fn a_ceiling_basis_names_its_dependency_count() {
+        let state = ServerState::new();
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
+        let count = |basis: CeilingBasis| basis.dependency_count(&state, &uri);
+
+        assert_eq!(CeilingBasis::fetch_batch(0), CeilingBasis::NoFetch);
+        assert_eq!(count(CeilingBasis::fetch_batch(7)), 7);
+        assert_eq!(count(CeilingBasis::NoFetch), 0);
+        assert_eq!(count(CeilingBasis::WholeDocument), 0, "untracked document");
     }
 
     /// Issue #636 critic S1: an unbounded ceiling would reinstate issue #632's

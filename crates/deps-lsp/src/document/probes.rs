@@ -15,11 +15,12 @@ use dashmap::DashMap;
 use deps_core::lsp_helpers::ProbePhase;
 use deps_core::{Ecosystem, EcosystemId, RefreshEvent, RefreshEvents};
 use deps_engine::probe::run_background_probes;
-use tokio::sync::{RwLock, broadcast::error::RecvError};
+use tokio::sync::RwLock;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
 use tracing::Instrument;
 
+use super::refresh_window::{Batch, Channel, next_window};
 use super::state::{ServerState, spawn_supervised};
 use super::tag_refresh::{COALESCE_WINDOW, RefreshedRepos, affected_documents};
 use crate::config::DepsConfig;
@@ -105,7 +106,7 @@ impl SlotGuard {
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.state.probe_slots.0.remove(&self.uri);
+            self.state.tables.probe_slots.0.remove(&self.uri);
         }
     }
 }
@@ -116,7 +117,8 @@ impl Drop for SlotGuard {
 /// references a repository whose tag index just refreshed. Returns immediately; offline,
 /// nothing is spawned.
 pub(crate) fn spawn_background_probes(state: &Arc<ServerState>, uri: &Uri) {
-    if state.network_mode().is_offline() || state.probe_slots.claim(uri) == Claim::Coalesced {
+    if state.network_mode().is_offline() || state.tables.probe_slots.claim(uri) == Claim::Coalesced
+    {
         return;
     }
     let mut guard = SlotGuard {
@@ -130,7 +132,7 @@ pub(crate) fn spawn_background_probes(state: &Arc<ServerState>, uri: &Uri) {
         async move {
             loop {
                 run_pass(&guard.state, &guard.uri).await;
-                if guard.state.probe_slots.finish(&guard.uri) == Finish::Done {
+                if guard.state.tables.probe_slots.finish(&guard.uri) == Finish::Done {
                     guard.disarm();
                     break;
                 }
@@ -186,26 +188,9 @@ async fn drain_probe_events<Fut>(
 ) where
     Fut: Future<Output = ()>,
 {
-    loop {
-        let mut batch = ProbeBatch::default();
-        match events.recv().await {
-            Ok(event) => batch.add(event),
-            Err(RecvError::Lagged(_)) => batch.lagged(),
-            Err(RecvError::Closed) => return,
-        }
-        let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
-        let mut closed = false;
-        loop {
-            match tokio::time::timeout_at(deadline, events.recv()).await {
-                Err(_elapsed) => break,
-                Ok(Ok(event)) => batch.add(event),
-                Ok(Err(RecvError::Lagged(_))) => batch.lagged(),
-                Ok(Err(RecvError::Closed)) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
+    while let Some((batch, channel)) =
+        next_window(&mut events, COALESCE_WINDOW, ProbeBatch::default).await
+    {
         for uri in affected_documents(state, ecosystem, &batch.tag_index) {
             probe(&uri);
         }
@@ -217,7 +202,7 @@ async fn drain_probe_events<Fut>(
         if republished {
             after();
         }
-        if closed {
+        if channel == Channel::Closed {
             return;
         }
     }
@@ -238,11 +223,15 @@ impl Default for ProbeBatch {
     }
 }
 
-impl ProbeBatch {
+impl Batch for ProbeBatch {
     fn add(&mut self, event: RefreshEvent) {
         match event {
-            RefreshEvent::TagIndex(repository) => self.tag_index.add(repository),
-            RefreshEvent::ProbeEvidence(repository) => self.evidence.add(repository),
+            RefreshEvent::TagIndex(repository) => {
+                RefreshedRepos::add(&mut self.tag_index, repository);
+            }
+            RefreshEvent::ProbeEvidence(repository) => {
+                RefreshedRepos::add(&mut self.evidence, repository);
+            }
             RefreshEvent::ReparseOpenDocuments { .. } => {}
         }
     }
@@ -250,6 +239,10 @@ impl ProbeBatch {
     fn lagged(&mut self) {
         self.tag_index = RefreshedRepos::All;
         self.evidence = RefreshedRepos::All;
+    }
+
+    fn is_empty(&self) -> bool {
+        Batch::is_empty(&self.tag_index) && Batch::is_empty(&self.evidence)
     }
 }
 
@@ -271,9 +264,12 @@ pub(crate) async fn run_probe_listener(
             let client = client.clone();
             let config = Arc::clone(&config);
             async move {
-                let dep_count = diagnostics::document_dependency_count(&state, &uri);
                 diagnostics::publish_document_diagnostics(
-                    &state, &client, &uri, &config, dep_count,
+                    &state,
+                    &client,
+                    &uri,
+                    &config,
+                    diagnostics::CeilingBasis::WholeDocument,
                 )
                 .await;
             }
@@ -331,7 +327,7 @@ mod tests {
     async fn a_panicking_task_releases_its_slot() {
         let state = Arc::new(ServerState::new());
         let a = uri("/a.yml");
-        assert_eq!(state.probe_slots.claim(&a), Claim::Started);
+        assert_eq!(state.tables.probe_slots.claim(&a), Claim::Started);
         let guard = SlotGuard {
             state: Arc::clone(&state),
             uri: a.clone(),
@@ -343,7 +339,7 @@ mod tests {
         })
         .await;
         assert!(joined.is_err());
-        assert_eq!(state.probe_slots.claim(&a), Claim::Started);
+        assert_eq!(state.tables.probe_slots.claim(&a), Claim::Started);
     }
 
     async fn open_stub_document(state: &ServerState, path: &str) -> (Uri, Arc<TestTier3Ecosystem>) {
@@ -412,7 +408,7 @@ mod tests {
         spawn_background_probes(&state, &a);
 
         assert_eq!(
-            state.probe_slots.claim(&a),
+            state.tables.probe_slots.claim(&a),
             Claim::Started,
             "slot was never taken"
         );

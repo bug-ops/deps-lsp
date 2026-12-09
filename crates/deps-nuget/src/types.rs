@@ -42,6 +42,8 @@ pub struct NuGetDependency {
     /// dependency is one of several candidates for the same package, so a bulk update must
     /// not collapse them into one version. Per-position actions may still rewrite it.
     pub(crate) rewrite_restriction: Option<deps_core::RewriteRestriction>,
+    /// Whether the version range holds the version text.
+    pub(crate) version_site: VersionSite,
     /// Whether this entry is governed by Central Package Management (`Central`) or direct
     /// per-file versioning (`Direct`).
     pub(crate) management: PackageManagement,
@@ -83,7 +85,48 @@ const _: fn(NuGetFeedRoute) = |route| match route {
     }
 };
 
+/// Where the text of a dependency's version is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionSite {
+    /// At the dependency's own version range.
+    Literal,
+    /// Not there: the range only anchors findings.
+    Elsewhere,
+    /// Nowhere in any manifest: the requirement is a lock file's resolved version.
+    LockFile,
+}
+
 impl NuGetDependency {
+    /// A package the manifest does not declare itself; the caller anchors it.
+    pub(crate) fn inherited(name: &str, requirement: &str) -> Self {
+        Self {
+            name: name.into(),
+            name_range: Range::default(),
+            version_requirement: Some(requirement.into()),
+            version_range: None,
+            source: deps_core::parser::DependencySource::Registry,
+            feed_route: None,
+            rewrite_restriction: None,
+            version_site: VersionSite::LockFile,
+            management: PackageManagement::Inherited,
+            indirect_version: None,
+        }
+    }
+
+    /// Anchors the version findings of a dependency whose version text is not editable here
+    /// (shared by an `Include` list, or in another file) on its own name range. Findings are
+    /// told apart by range, and [`VersionSite::Elsewhere`] keeps every writer off the span.
+    pub(crate) fn report_on_name(&mut self) {
+        if self.version_site == VersionSite::Literal {
+            self.version_site = VersionSite::Elsewhere;
+        }
+        self.version_range = self
+            .version_requirement
+            .is_some()
+            .then_some(self.name_range);
+        self.indirect_version = None;
+    }
+
     /// How the `NuGet.Config` feed configuration routed this dependency, or `None` when it
     /// stayed on plain public nuget.org.
     #[must_use]
@@ -120,7 +163,18 @@ impl deps_core::Dependency for NuGetDependency {
     }
 
     fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
-        self.rewrite_restriction
+        use deps_core::RewriteRestriction;
+        match (self.version_site, self.rewrite_restriction) {
+            // A superseded version is not even checked, wherever it is written.
+            (
+                VersionSite::Elsewhere | VersionSite::LockFile,
+                Some(RewriteRestriction::VersionSelector),
+            )
+            | (VersionSite::Literal, _) => self.rewrite_restriction,
+            (VersionSite::Elsewhere | VersionSite::LockFile, _) => {
+                Some(RewriteRestriction::VersionElsewhere)
+            }
+        }
     }
 
     fn supports_single_file_rename(&self) -> bool {
@@ -269,6 +323,7 @@ impl deps_core::lsp_helpers::ProbeDependency for NuGetDependency {
             source,
             feed_route: None,
             rewrite_restriction: None,
+            version_site: crate::types::VersionSite::Literal,
             management: PackageManagement::Direct,
             indirect_version: None,
         }
@@ -300,6 +355,7 @@ mod tests {
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            version_site: crate::types::VersionSite::Literal,
             management: PackageManagement::Direct,
             indirect_version: None,
         }
@@ -331,6 +387,7 @@ mod tests {
             source: deps_core::parser::DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            version_site: crate::types::VersionSite::Literal,
             management: PackageManagement::Direct,
             indirect_version: None,
         };

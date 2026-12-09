@@ -7,7 +7,9 @@ use super::diff::{DeclaredRequirements, DependencyDiff, preserve_cache, reload_r
 use super::fetch::{
     fetch_failure_toast, fetch_registry_versions_for_change, merge_registry_fetch_result,
 };
-use super::gossip_prefetch::{run_gossip_prefetch, spawn_gossip_mismatch_refetch_if_needed};
+use super::gossip_prefetch::{
+    publicly_sourced_names, run_gossip_prefetch, spawn_gossip_mismatch_refetch_if_needed,
+};
 use super::loader::{MAX_FILE_SIZE, load_document_from_disk};
 use super::osv_scan::{
     OsvScanResult, osv_scan_plan_is_stale, rescan_osv_if_tag_index_now_warm, run_license_prefetch,
@@ -44,7 +46,6 @@ use deps_engine::classify::resolved::{
 use deps_engine::probe::{PreFetchDecision, pre_fetch_decision};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tower_lsp_server::Client;
@@ -401,7 +402,14 @@ async fn run_document_open_background_task(
             "manifest rejected by its parser, aborting fetch"
         );
         tracing::debug!(reason = %failure.message, "manifest parse failure reason");
-        diagnostics::publish_document_diagnostics(&state, &client, &uri, &config, 0).await;
+        diagnostics::publish_document_diagnostics(
+            &state,
+            &client,
+            &uri,
+            &config,
+            diagnostics::CeilingBasis::NoFetch,
+        )
+        .await;
         return;
     }
 
@@ -522,7 +530,7 @@ async fn run_document_open_background_task(
             fetch_timeout: diagnostics_snapshot.fetch_timeout,
             osv_task,
             license_task,
-            dep_count,
+            ceiling: diagnostics::CeilingBasis::fetch_batch(dep_count),
         },
     )
     .await;
@@ -681,7 +689,7 @@ struct FetchTail<'a> {
     fetch_timeout: FetchTimeout,
     osv_task: Option<JoinHandle<Option<OsvScanResult>>>,
     license_task: Option<JoinHandle<()>>,
-    dep_count: usize,
+    ceiling: diagnostics::CeilingBasis,
 }
 
 /// The tail of a task whose registry fetch just committed: refreshes the GOSSIP mismatch
@@ -744,7 +752,7 @@ async fn publish_after_prefetches(tail: FetchTail<'_>) {
         fetch_timeout,
         osv_task,
         license_task,
-        dep_count,
+        ceiling,
     } = tail;
 
     // Kick off inlay hint / code lens refresh as soon as loading completes, so
@@ -783,7 +791,7 @@ async fn publish_after_prefetches(tail: FetchTail<'_>) {
     await_license_prefetch(license_task).await;
 
     // Publish diagnostics (may be slower, runs after hints are already visible)
-    diagnostics::publish_document_diagnostics(state, client, uri, config, dep_count).await;
+    diagnostics::publish_document_diagnostics(state, client, uri, config, ceiling).await;
 
     // Any fetch that ran populated the tag index the probes need.
     spawn_background_probes(state, uri);
@@ -846,7 +854,7 @@ async fn apply_pre_fetch_reparse(
     // Taken once the probe has decided: every input announced before now is reflected in what
     // this document parses to from here on, so the re-parse listener need not redo it. Not
     // taken when skipped: nothing was probed, so an offline run must not look like one.
-    state.pre_fetch_stamps.insert(uri.clone(), Instant::now());
+    state.stamp_pre_fetch(uri);
     if matches!(decision, PreFetchDecision::Keep(_)) {
         return None;
     }
@@ -1083,6 +1091,20 @@ async fn parse_and_commit(
     (report.diff, selection_context_changed)
 }
 
+/// Drops carried-over GOSSIP findings of a dependency this commit re-sourced away from a public
+/// registry (#2515). A manifest that failed to parse keeps them for the next one that does.
+fn retain_public_gossip_findings(doc: &mut DocumentState, ecosystem: &dyn Ecosystem) {
+    let Some(public) = doc
+        .parse_result()
+        .map(|parsed| publicly_sourced_names(parsed, ecosystem.formatter()))
+    else {
+        return;
+    };
+    doc.signals
+        .gossip_findings
+        .retain(|name, _| public.contains(name));
+}
+
 /// Builds the new `DocumentState` from the parsed manifest (or a parse-result-less
 /// placeholder when parsing failed), diffs it against the entry it replaces, carries over cache
 /// entries the previous state already held, prunes/invalidates the entries the diff says are
@@ -1186,6 +1208,7 @@ fn commit_parsed_document(
 
     // Prune stale cache entries for packages no longer declared under any spelling.
     doc_state.signals.prune_removed(&diff.removed);
+    retain_public_gossip_findings(&mut doc_state, ecosystem);
 
     // A version-only edit (name unchanged, requirement changed) invalidates
     // any yanked finding recorded against the dependency's *old* version —
@@ -1989,7 +2012,7 @@ async fn run_document_change_task(
             fetch_timeout: config.diagnostics.fetch_timeout,
             osv_task,
             license_task,
-            dep_count: 0,
+            ceiling: diagnostics::CeilingBasis::NoFetch,
         })
         .await;
         return;
@@ -2049,7 +2072,7 @@ async fn run_document_change_task(
             fetch_timeout: config.diagnostics.fetch_timeout,
             osv_task,
             license_task,
-            dep_count,
+            ceiling: diagnostics::CeilingBasis::fetch_batch(dep_count),
         },
     )
     .await;
@@ -2215,9 +2238,12 @@ where
         async move {
             let changed = prefetch.await;
             if changed {
-                let dep_count = diagnostics::document_dependency_count(&state, &uri);
                 diagnostics::publish_document_diagnostics(
-                    &state, &client, &uri, &config, dep_count,
+                    &state,
+                    &client,
+                    &uri,
+                    &config,
+                    diagnostics::CeilingBasis::WholeDocument,
                 )
                 .await;
             }
@@ -2423,9 +2449,12 @@ pub(crate) async fn trigger_osv_rescan_for_open_documents(
                 )
                 .await;
                 state.spawn_refresh_requests(&client);
-                let dep_count = diagnostics::document_dependency_count(&state, &uri);
                 diagnostics::publish_document_diagnostics(
-                    &state, &client, &uri, &config, dep_count,
+                    &state,
+                    &client,
+                    &uri,
+                    &config,
+                    diagnostics::CeilingBasis::WholeDocument,
                 )
                 .await;
             }
@@ -2474,9 +2503,12 @@ pub(crate) async fn trigger_license_prefetch_for_open_documents(
             async move {
                 run_license_prefetch(uri.clone(), Arc::clone(&state), ecosystem, fetch_timeout)
                     .await;
-                let dep_count = diagnostics::document_dependency_count(&state, &uri);
                 diagnostics::publish_document_diagnostics(
-                    &state, &client, &uri, &config, dep_count,
+                    &state,
+                    &client,
+                    &uri,
+                    &config,
+                    diagnostics::CeilingBasis::WholeDocument,
                 )
                 .await;
             }
@@ -6277,7 +6309,7 @@ mod pre_fetch_tests {
         );
         assert_eq!(state.with_document(&uri, |doc| doc.version), Some(Some(3)));
         assert!(
-            state.pre_fetch_stamps.contains_key(&uri),
+            state.tables.pre_fetch_stamps.contains_key(&uri),
             "the re-parse listener must be able to tell this document is current"
         );
     }
@@ -6297,7 +6329,7 @@ mod pre_fetch_tests {
         );
         assert_eq!(ecosystem.probe_calls(), [ProbePhase::PreFetch]);
         assert_eq!(ecosystem.parse_count(), parses_before);
-        assert!(state.pre_fetch_stamps.contains_key(&uri));
+        assert!(state.tables.pre_fetch_stamps.contains_key(&uri));
     }
 
     #[tokio::test]
@@ -6314,7 +6346,7 @@ mod pre_fetch_tests {
                 .is_none()
         );
         assert!(ecosystem.probe_calls().is_empty());
-        assert!(!state.pre_fetch_stamps.contains_key(&uri));
+        assert!(!state.tables.pre_fetch_stamps.contains_key(&uri));
     }
 
     #[tokio::test]

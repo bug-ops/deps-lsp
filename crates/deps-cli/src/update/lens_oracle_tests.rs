@@ -361,7 +361,9 @@ async fn held_poetry_multiple_constraints_are_reported_as_not_safely_editable() 
         assert_matches!(
             item.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                reason: SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::MultipleConstraints
+                ),
                 ..
             },
             "{item:?}"
@@ -462,7 +464,7 @@ bar = "^1.0"
     assert_matches!(
         plan.items[1].outcome,
         Outcome::Skipped {
-            reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+            reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::MultipleConstraints),
             ..
         },
         "{plan:?}"
@@ -478,7 +480,9 @@ async fn poetry_multiple_constraints_are_not_written_by_the_security_planner() {
         assert_matches!(
             item.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                reason: SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::MultipleConstraints
+                ),
                 ..
             },
             "{item:?}"
@@ -651,7 +655,9 @@ async fn flagged_latest_of_poetry_multiple_constraints_is_reported_as_flagged() 
         assert_matches!(
             row.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::LatestFlaggedByOsv),
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
+                    UnplannableReason::LatestFlaggedByOsv
+                )),
                 target: None,
             },
             "{row:?}"
@@ -672,7 +678,7 @@ async fn held_poetry_multiple_constraints_name_their_constraint_and_target() {
         assert_matches!(
             &row.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::MultipleConstraints),
                 target: Some(target),
             } if target.as_str() == "3.0.0",
             "{row:?}"
@@ -732,7 +738,9 @@ async fn ignore_rule_of_a_poetry_multiple_constraint_uses_the_real_update_kind()
         assert_matches!(
             row.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                reason: SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::MultipleConstraints
+                ),
                 ..
             },
             "{row:?}"
@@ -806,7 +814,7 @@ fn assert_foo_rows_unplannable(plan: &UpdatePlan, reason: UnplannableReason) {
             Outcome::Skipped {
                 reason: SkipReason::NotSafelyEditable(found),
                 target: None,
-            } if found == reason,
+            } if found == crate::update::NotEditable::Unplannable(reason),
             "{row:?}"
         );
     }
@@ -853,7 +861,7 @@ fn assert_hash_pin_row(plan: &UpdatePlan, target: &str) {
     assert_eq!(
         item.outcome,
         Outcome::Skipped {
-            reason: SkipReason::NotSafelyEditable(UnplannableReason::HashPinned),
+            reason: SkipReason::NotSafelyEditable(crate::update::NotEditable::HashPinned),
             target: Some(ConcreteVersion::new(target)),
         }
     );

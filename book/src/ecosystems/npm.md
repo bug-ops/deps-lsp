@@ -16,6 +16,10 @@ Yarn — all three read the same `package.json` format.
 `optionalDependencies`, tracking each entry's exact key/value byte span for accurate
 hover/diagnostic/completion positioning.
 
+Literal versions in `overrides` (nested objects and the `"."` key included) and in Yarn
+`resolutions` are checked too. Values such as `$name` and `-` carry no version of their own and
+are skipped. `pnpm.overrides` inside `package.json` is not read.
+
 A `peerDependencies` range lists the host versions your package supports, not a version it
 installs. Bulk updates therefore report an outdated peer range and never rewrite it: `deps-cli
 update` prints it as `skipped` (a peer requirement lists the host versions the package supports;
@@ -50,18 +54,24 @@ top-level `registry=` override) resolves to a private/custom registry through
 dependency gets — instead of showing no version data, or (before this feature)
 silently checking the wrong (public) registry.
 
-**Resolution**: `.npmrc` is read from a two-tier hierarchy — the project tier
+**Resolution**: besides [environment variables](#registry-environment-variables), `.npmrc` is
+read from a two-tier hierarchy — the project tier
 (walked from the opened `package.json`'s directory up to the filesystem root,
 closest directory winning; a deliberate superset of npm's own project-root-only
 read, chosen for monorepo ergonomics and mirroring Cargo's `.cargo/config.toml`
 discovery — see [Cargo](cargo.md#customprivate-registries)) and the user tier
-(`~/.npmrc`). The global tier (`$PREFIX/etc/npmrc`) is not read. A
+(`~/.npmrc`). A private registry from any source (environment, project or user file) beats a
+public npmjs entry, however near that entry is; among private routes the environment wins, then
+the nearest directory, then your user files. So a project `registry=https://registry.npmjs.org/`
+does not override a private mirror in your `~/.npmrc`. The public registry is recognized by its
+parsed `https` URL, as `registry.npmjs.org` or `registry.yarnpkg.com`. The global tier (`$PREFIX/etc/npmrc`) is not read. A
 `@scope:registry=` entry always takes precedence over a top-level `registry=`
 override for a dependency in that scope. Scope keys are matched byte-exact, with
 no case folding, matching npm's own lookup. A `${VAR}`-style placeholder in
-either key's value is expanded from this LSP server's own process environment;
-an undefined variable makes the whole entry invalid (same outcome as an invalid
-URL, below). `deps-lsp` watches `.npmrc` for external changes (e.g. a `git
+either key's value is expanded from this LSP server's own process environment
+only in your user configuration (`~/.npmrc`); there, an undefined variable makes
+the whole entry invalid (same outcome as an invalid URL, below). A project
+`.npmrc` value with a placeholder is rejected as invalid, never expanded. `deps-lsp` watches `.npmrc` for external changes (e.g. a `git
 checkout`) and reparses every open `package.json` to refresh pushed
 diagnostics, rather than waiting for that document's own next edit.
 
@@ -117,8 +127,20 @@ it lives.
   public package name does not apply to a same-named private package) and its
   relative-age ("published N days ago") hover suffix.
 - The Yarn v1 `.yarnrc` file is not read.
-- Registry routing set through environment variables, such as `YARN_NPM_REGISTRY_SERVER`, is not
-  read, so a scope routed only that way is still looked up on npmjs.
+- `NPM_CONFIG_USERCONFIG` is not read.
+
+### Registry Environment Variables
+
+These variables set the default registry: `npm_config_registry`, `NPM_CONFIG_REGISTRY`,
+`pnpm_config_registry`, `PNPM_CONFIG_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `YARN_REGISTRY` and
+`BUN_CONFIG_REGISTRY`. `npm_config_@scope:registry` (or the `NPM_CONFIG_` spelling) routes one
+scope. Deno `npm:` imports follow the same rules.
+
+These variables only route: their URLs get the same trust as a project `.npmrc`, so the
+[reachability policy](#customprivate-registries) applies. For a private host named only in the
+environment, either declare the same URL in your `~/.npmrc`, or set
+`registries.workspace_registries` to `"all"` and list the host in
+[`DEPS_LSP_PRIVATE_REGISTRY_HOSTS`](../configuration.md#private-registry-allowlist).
 
 ## Registry Routes from Yarn, pnpm and Bun Config
 
@@ -144,9 +166,9 @@ npmScopes:
 - In a project, these files count as project configuration, so a URL containing `${VAR}` is
   rejected.
 - When the files in one directory disagree, a private registry wins over the public one.
-- `~/.yarnrc.yml` and `~/.bunfig.toml` are your user configuration. Project settings override them,
-  and `~/.npmrc` comes first among them. A private route in one of them still wins over a public
-  npmjs entry in `~/.npmrc`.
+- `~/.yarnrc.yml` and `~/.bunfig.toml` are your user configuration. A private project route
+  overrides them, and `~/.npmrc` comes first among them. A private route in one of them wins over
+  a public npmjs entry in `~/.npmrc` or in the project.
 - Among the files in your home directory, only `~/.npmrc`, `~/.yarnrc.yml` and `~/.bunfig.toml` are
   trusted as user configuration. Routes in `~/bunfig.toml` and `~/pnpm-workspace.yaml` still count,
   but with project trust: no `${VAR}` expansion, and the reachability policy applies.
@@ -397,7 +419,7 @@ the `workspaces` object.
 }
 ```
 
-A catalog reference is also resolved in the top-level `overrides` and `resolutions` of any `package.json` that is read, including a workspace member's (Bun and Yarn), for example `"resolutions": { "lodash": "catalog:legacy" }`. Only a string value directly under `overrides` or `resolutions` is resolved; a literal version or a value inside a nested `overrides` object is ignored. These entries then behave like the other catalog references.
+A catalog reference is also resolved in the top-level `overrides` and `resolutions` of any `package.json` that is read, including a workspace member's (Bun and Yarn), for example `"resolutions": { "lodash": "catalog:legacy" }`. These entries then behave like the other catalog references.
 
 A member `package.json` then writes `"react": "catalog:"` or `"left-pad": "catalog:legacy"`, and gets the
 same hover, diagnostics, completion and inlay hints as a literal range.

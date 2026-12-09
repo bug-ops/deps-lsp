@@ -1,7 +1,7 @@
 //! `go.work` replacements that override a module's own `go.mod` (#2498).
 //!
-//! A replaced requirement is marked as overridden, but its replacement is not checked, so the
-//! caller also reports it.
+//! A module replacement is checked as the version in the build; a directory replacement has no
+//! version, so the caller reports the requirement as not checked.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

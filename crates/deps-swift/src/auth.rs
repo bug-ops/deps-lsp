@@ -155,17 +155,7 @@ impl SwiftRegistryAuth {
     }
 }
 
-impl std::fmt::Debug for SwiftRegistryAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SwiftRegistryAuth(***)")
-    }
-}
-
-impl std::fmt::Display for SwiftRegistryAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
+deps_core::impl_redacted_fmt!(SwiftRegistryAuth);
 
 /// The process-wide Keychain store and the live setting that gates it.
 #[derive(Debug, Clone)]

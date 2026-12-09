@@ -512,9 +512,7 @@ fn split_requirement_options(text: &str) -> (&str, bool) {
 
     for token in text.split_whitespace() {
         if token.starts_with("--") {
-            // SAFETY-free pointer arithmetic: `token` is a genuine subslice of
-            // `text` produced by `split_whitespace`, so this offset is valid.
-            let offset = token.as_ptr() as usize - text.as_ptr() as usize;
+            let offset = text.substr_range(token).map_or_default(|range| range.start);
             #[expect(
                 clippy::string_slice,
                 reason = "`token` is a subslice of `text`, so its offset is a char boundary"

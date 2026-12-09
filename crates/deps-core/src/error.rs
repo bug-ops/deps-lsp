@@ -452,7 +452,12 @@ pub enum DepsError {
     /// 1 KiB of a `403` body to tell the two apart. Everything else treats it exactly like
     /// [`Self::HttpStatus`] with `status: 403`; a registry client may read it as "this index
     /// does not carry the package".
+    ///
+    /// `#[non_exhaustive]` on the variant itself: only `deps-core`'s cache builds it, since a
+    /// registry client changes control flow on it. Read the status through
+    /// [`Self::http_status`] so both `403` variants are seen.
     #[error("HTTP 403 Forbidden for {url} (object store AccessDenied)")]
+    #[non_exhaustive]
     ObjectStoreAccessDenied {
         /// URL that was requested — stored redacted.
         url: RedactedUrl,
@@ -830,6 +835,30 @@ impl std::fmt::Debug for DepsError {
 }
 
 impl DepsError {
+    /// The status of a non-success registry response: [`Self::HttpStatus`]'s own, or `403` for
+    /// [`Self::ObjectStoreAccessDenied`].
+    ///
+    /// `None` for every other variant, including [`Self::RateLimited`]: throttling is not an
+    /// answer about the requested resource, so it must not be read as its status.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::DepsError;
+    ///
+    /// let error = DepsError::HttpStatus { url: "https://example.com/a".into(), status: 404 };
+    /// assert_eq!(error.http_status(), Some(404));
+    /// assert_eq!(DepsError::RecentlyFailed.http_status(), None);
+    /// ```
+    #[must_use]
+    pub const fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus { status, .. } => Some(*status),
+            Self::ObjectStoreAccessDenied { .. } => Some(403),
+            _ => None,
+        }
+    }
+
     /// Constructs a [`Self::RateLimited`] error.
     ///
     /// The only way to build this `#[non_exhaustive]` variant from outside this crate (#1295
@@ -1367,6 +1396,21 @@ mod tests {
     use crate::net_policy::{HostClass, WorkspaceRegistryAccess};
     use std::assert_matches;
     use std::error::Error as StdError;
+
+    /// #2488: both `403` shapes report the same status.
+    #[test]
+    fn object_store_access_denied_reports_status_403() {
+        let denied = DepsError::ObjectStoreAccessDenied {
+            url: "https://example.com/simple/pkg/".into(),
+        };
+        let forbidden = DepsError::HttpStatus {
+            url: "https://example.com/simple/pkg/".into(),
+            status: 403,
+        };
+
+        assert_eq!(denied.http_status(), Some(403));
+        assert_eq!(forbidden.http_status(), Some(403));
+    }
 
     #[test]
     fn test_error_display() {

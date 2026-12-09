@@ -1,7 +1,8 @@
 //! `.gitlab-ci.yml`-syntax parser using `yaml-rust2`'s event-driven
 //! (`MarkedEventReceiver`) API.
 //!
-//! Tracks the top-level `include:` key's value and, within it, each entry's
+//! Tracks the value of the top-level `include:` key and of every job's `trigger: include:`
+//! (child and dynamic pipelines) and, within it, each entry's
 //! `project:`/`ref:`/`component:`/`template:`/`remote:`/`local:` keys — `template:`,
 //! `remote:` and a `local:` key (or a bare-string `include:` list item, GitLab's `local:`
 //! shorthand) are recognized and skipped gracefully (spec FR-003); `image:`/`services:`
@@ -31,9 +32,10 @@ use crate::host::{
     is_valid_path_segment,
 };
 use crate::types::{
-    EndpointKind, GitlabCiDependency, GitlabCiParseResult, GitlabRoute, HostRef, IncludeKind,
-    PinStyle,
+    CalledPath, EndpointKind, GitlabCiDependency, GitlabCiParseResult, GitlabRoute, HostRef,
+    IncludeKind, PinStyle,
 };
+use deps_core::github::RepoPath;
 use deps_core::lsp_helpers::{
     CommentSlot, CommentStyle, CommitSha, LineOffsetTable, MarkedScalar, ShaPinTail,
     byte_span_to_range, comment_slot_after, is_plain_null, is_tag_shaped, marker_byte_offset,
@@ -41,10 +43,12 @@ use deps_core::lsp_helpers::{
 };
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::parser::DependencySource;
-use deps_core::yaml_anchor::{AnchorLimits, ScalarAnchorTable};
+use deps_core::yaml_anchor::{
+    AnchorLimits, ContainerAnchorRecorder, MAX_REPLAY_DEPTH, RecordedContainers, ScalarAnchorTable,
+};
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
 use deps_core::{DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use url::Url;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
@@ -58,60 +62,18 @@ const MAX_HOSTS_PER_DOCUMENT: usize = 8;
 /// `$CI_SERVER_FQDN`-relative `component:` include with no configured instance host.
 const CI_SERVER_FQDN: &str = "$CI_SERVER_FQDN";
 
-/// Maximum character length of one anchored scalar's text recorded into
-/// [`GitlabCiReceiver::anchors`] (spec FR-002/NFR-003). An anchor exceeding this degrades
-/// to the table-miss path (FR-005) — today's existing, safe behavior — rather than being
-/// recorded truncated.
-const MAX_ANCHOR_VALUE_CHARS: usize = 512;
-
-/// Maximum number of distinct anchor ids recorded into [`GitlabCiReceiver::anchors`] (spec
-/// FR-002/NFR-003), mirroring this crate's own `MAX_TAG_INDEX_ENTRIES` precedent
-/// (`registry.rs:92`). An anchor pushing the table past this bound degrades to the
-/// table-miss path (FR-005) the same as [`MAX_ANCHOR_VALUE_CHARS`].
-const MAX_ANCHOR_TABLE_ENTRIES: usize = 256;
-
-/// Bound on [`GitlabCiReceiver::event_log`]'s length (spec 058 critic M2) — bounds the
-/// *memory* cost of a mapping-shaped container-anchor recording (one clone per event
-/// while any anchor is open), a distinct concern from [`MAX_REPLAYED_EVENTS`]'s *CPU x
-/// fanout* bound on replay dispatch. The two constants coincide in value only by
-/// convenience, not derivation — do not assume raising one implies raising the other.
-/// Tripping this stops recording (never truncates a range mid-recording, which would
-/// replay an unbalanced event prefix — see [`GitlabCiReceiver::record_event`]).
-const MAX_RECORDED_EVENTS: usize = 20_000;
-
-/// Secondary, cheap guard against unbounded replay recursion (spec 058 critic M1) — a
-/// linear merge chain (`&a_n { <<: *a_(n-1) }`) costs only 2 budget units per nesting
-/// level, so [`MAX_REPLAYED_EVENTS`] alone permits far deeper recursion than any
-/// legitimate template chain needs; this is the cheap secondary bound
-/// [`crate::parser`]'s own NFR-002 explicitly permits, never the primary one.
-const MAX_REPLAY_DEPTH: usize = 32;
-
-/// Stream-scoped ceiling on total events dispatched through
-/// [`GitlabCiReceiver::replay_anchor`] (spec FR-026) — the primary resource bound for
-/// mapping-shaped container-anchor replay, decremented once per dispatched event and
-/// checked before each dispatch, shared across every replay (nested or repeated) for the
-/// whole parse. Deliberately never reset at a document boundary (spec FR-029): a
-/// pathological document earlier in a multi-document `spec:`-header stream also safely
-/// disables replay for the rest of the stream, rather than letting each document spend
-/// its own budget.
-const MAX_REPLAYED_EVENTS: usize = 20_000;
-
-/// Bound on [`GitlabCiReceiver::container_anchors`]'s entry count (critic L1) — mirrors
-/// [`MAX_ANCHOR_TABLE_ENTRIES`]'s own precedent for the sibling scalar-anchor table. Without
-/// this, an *empty* mapping anchor (`.a: &a {}`) finalizes a zero-length `event_log` range —
-/// contributing nothing towards [`MAX_RECORDED_EVENTS`] — so a flood of them grows
-/// `container_anchors` unboundedly even though the event-log bound never trips (measured:
-/// 150,000 empty anchors allocate ~19 MiB of map entries alone). A new anchor id beyond this
-/// cap is simply never finalized into the table — the same "degrades to a table miss"
-/// behavior [`MAX_ANCHOR_TABLE_ENTRIES`] already produces for the scalar-anchor case.
-const MAX_CONTAINER_ANCHOR_ENTRIES: usize = 256;
-
 /// What a frame means for include-entry extraction purposes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameRole {
-    /// The document's root mapping — scanned only for a top-level `include:` key.
+    /// The document's root mapping — scanned for a top-level `include:` key and for jobs.
     Root,
-    /// The value of a top-level `include:` key, when it is a sequence of entries.
+    /// One job's body — scanned only for a `trigger:` key.
+    Job,
+    /// A job's `trigger:` mapping — scanned only for an `include:` key (child pipelines).
+    Trigger,
+    /// The `Sequence` value of an entry's `file:` key.
+    FileList,
+    /// The value of an `include:` key, when it is a sequence of entries.
     IncludeValue,
     /// One include entry mapping — either a `include:`'s single-mapping form, or one
     /// mapping item inside an [`FrameRole::IncludeValue`] sequence. Its direct scalar keys
@@ -147,12 +109,15 @@ enum PendingKey {
     #[default]
     None,
     Include,
+    Job,
+    Trigger,
     Project,
     Ref,
     Component,
     Template,
     Remote,
     Local,
+    File,
     /// `<<:` (or a quoted `"<<":`/`'<<':`, FR-006 — matched on text alone, never gated on
     /// scalar style) — a merge key, produced by [`key_for`] for [`FrameRole::IncludeEntry`]
     /// and [`FrameRole::MergeSource`] alike.
@@ -178,13 +143,24 @@ enum PendingKey {
 /// `test_alias_key_resolving_to_local_suppresses_the_whole_entry`).
 fn key_for(role: FrameRole, text: &str) -> PendingKey {
     match role {
-        FrameRole::Root => {
-            if text == "include" {
-                PendingKey::Include
+        FrameRole::Root => match text {
+            "include" => PendingKey::Include,
+            // Global keywords whose mappings are never jobs.
+            "default" | "spec" | "stages" | "variables" | "workflow" => PendingKey::None,
+            _ => PendingKey::Job,
+        },
+        FrameRole::Job => {
+            if text == "trigger" {
+                PendingKey::Trigger
             } else {
                 PendingKey::None
             }
         }
+        FrameRole::Trigger => match text {
+            "include" => PendingKey::Include,
+            "<<" => PendingKey::Merge,
+            _ => PendingKey::None,
+        },
         // spec 058 FR-008: `MergeSource` shares `IncludeEntry`'s key table — including
         // `<<:` itself — so a merge nested inside a merged template (a transitive merge
         // chain) resolves instead of degrading to `Irrelevant`.
@@ -195,12 +171,14 @@ fn key_for(role: FrameRole, text: &str) -> PendingKey {
             "template" => PendingKey::Template,
             "remote" => PendingKey::Remote,
             "local" => PendingKey::Local,
+            "file" => PendingKey::File,
             "<<" => PendingKey::Merge,
             _ => PendingKey::None,
         },
-        FrameRole::IncludeValue | FrameRole::MergeSequence | FrameRole::Irrelevant => {
-            PendingKey::None
-        }
+        FrameRole::IncludeValue
+        | FrameRole::MergeSequence
+        | FrameRole::FileList
+        | FrameRole::Irrelevant => PendingKey::None,
     }
 }
 
@@ -294,11 +272,13 @@ struct RawEntry {
     project: Option<RawField>,
     ref_field: Option<RawField>,
     component: Option<RawField>,
+    /// The `file:` value(s); only their text matters, nothing ever rewrites them.
+    files: Vec<String>,
     has_template: bool,
     has_remote: bool,
     has_local: bool,
     /// Set when a replay contributing to this entry (directly, or through a merge fold)
-    /// was cut off by [`MAX_REPLAYED_EVENTS`] (spec 058 critic S2) — the entry is
+    /// was cut off by `MAX_REPLAYED_EVENTS` (spec 058 critic S2) — the entry is
     /// untrustworthy (a plausible-looking wrong version is worse than none, per P0) and
     /// [`GitlabCiReceiver::pop_container`]'s `IncludeEntry` arm discards it instead of
     /// pushing it to `entries`. Propagated unconditionally by [`fold_merged`], before and
@@ -377,6 +357,9 @@ fn fold_merged(target: &mut RawEntry, merged: RawEntry, mode: FoldMode) {
     }
     // FR-013: distinct keys, never in conflict with project/ref/component, so there is no
     // precedence question — combined the same way under both fold modes.
+    if !merged.files.is_empty() && (mode == FoldMode::Overwrite || target.files.is_empty()) {
+        target.files = merged.files;
+    }
     target.has_template |= merged.has_template;
     target.has_remote |= merged.has_remote;
     target.has_local |= merged.has_local;
@@ -388,25 +371,8 @@ fn fold_merged(target: &mut RawEntry, merged: RawEntry, mode: FoldMode) {
 /// [`RawEntry`] under construction).
 type Stack = FrameStack<FrameRole, PendingKey, RawEntry>;
 
-/// Tracks one mapping-shaped anchor while its subtree streams past, so its extent within
-/// [`GitlabCiReceiver::event_log`] can be recorded on its closing event — see
-/// [`GitlabCiReceiver::container_anchors`]. Mirrors `deps-dart`'s shipped `RecordingFrame`
-/// (`crates/deps-dart/src/parser.rs`, #910), minus its `kind` field: spec FR-002 records
-/// mapping-shaped anchors only, so there is no second kind to distinguish.
-struct RecordingFrame {
-    anchor_id: usize,
-    /// Net count of `MappingStart`/`SequenceStart` minus `MappingEnd`/`SequenceEnd` events
-    /// seen since this frame opened — reaches `0` exactly when this frame's own closing
-    /// event arrives (YAML containers are well-nested, so the innermost open frame's
-    /// `depth` is always the one to check).
-    depth: usize,
-    /// Index into `event_log` of the first event *inside* this container (i.e. right after
-    /// its own `MappingStart`, which is not itself replayed).
-    start: usize,
-}
-
-/// Collects every `include:` entry's raw field values, gated to exactly the top-level
-/// `include:` key's subtree — reachable via a literal `include:` scalar key or, since #942,
+/// Collects every `include:` entry's raw field values, gated to exactly the subtree of the
+/// top-level `include:` or a job's `trigger: include:` — reachable via a literal `include:` scalar key or, since #942,
 /// an alias key whose resolved anchor text is `"include"` (see [`key_for`]).
 struct GitlabCiReceiver {
     stack: Stack,
@@ -418,7 +384,7 @@ struct GitlabCiReceiver {
     /// Anchor id -> anchored scalar text plus its own style/tag, built during this same
     /// event-stream pass (spec FR-001). Not scoped to `include:` — an anchor can be defined
     /// anywhere in the document (e.g. at the document root) and aliased later inside
-    /// `include:`. Bounded by [`MAX_ANCHOR_VALUE_CHARS`]/[`MAX_ANCHOR_TABLE_ENTRIES`]
+    /// `include:`. Bounded by [`AnchorLimits::DOCUMENT`]
     /// (FR-002); never reset between this crate's multi-document `spec:`-header parses,
     /// since a cross-document alias id collision is already a whole-document load error in
     /// `yaml-rust2` before this code runs (spec Data Model). The style/tag metadata (mirrors
@@ -426,34 +392,11 @@ struct GitlabCiReceiver {
     /// the value-position arm) lets `Event::Alias` re-check [`is_plain_null`] against the
     /// anchor's own definition, matching a literal `Event::Scalar`'s handling (#1029).
     anchors: ScalarAnchorTable<(TScalarStyle, Option<Tag>)>,
-    /// Every event seen on the live pass while at least one [`RecordingFrame`] is open, in
-    /// document order — the single backing store [`Self::container_anchors`]' ranges index
-    /// into (spec 058 FR-001). Bounded by [`MAX_RECORDED_EVENTS`] (critic M2); stays empty
-    /// for a document with no mapping-shaped anchor at all. Stream-scoped: never cleared at
-    /// a document boundary, since a `container_anchors` range from an earlier document
-    /// stays valid (a cross-document alias id collision is already a whole-document parse
-    /// error before this code runs).
-    event_log: Vec<(Event, Marker)>,
-    /// Mapping-shaped anchors' extents within [`Self::event_log`], keyed by anchor id (spec
-    /// FR-001/FR-002) — populated **only** for [`FrameKind::Mapping`] anchors, which is the
-    /// sole and complete mechanism by which #917 (sequence-shaped container anchors) stays
-    /// out of scope. Finalized by [`Self::record_event`] on each anchored mapping's closing
-    /// event; resolved by [`Self::replay_anchor`].
-    container_anchors: HashMap<usize, std::ops::Range<usize>>,
-    /// Currently-open [`RecordingFrame`]s, one per anchored mapping whose closing event has
-    /// not yet arrived — LIFO by nesting. Per-document: cleared at
-    /// `Event::DocumentStart`/`Event::DocumentEnd` so an unbalanced document can never leak
-    /// an open frame into the next document's depth accounting.
-    recording: Vec<RecordingFrame>,
-    /// Latched `true` once [`MAX_RECORDED_EVENTS`] trips (critic M2) — stops
-    /// [`Self::event_log`] from growing further and prevents any *new* anchor recording
-    /// from starting; existing, already-finalized [`Self::container_anchors`] entries stay
-    /// valid and replayable regardless. Stream-scoped, matching `event_log`/
-    /// `container_anchors` — a trip in one document also disables recording for the rest of
-    /// the stream, the same safe-side trade [`Self::replay_disabled`] makes for replay.
-    recording_disabled: bool,
+    /// Mapping-shaped anchors only (#917 keeps sequence anchors out of scope), recorded on
+    /// the live pass and bounded by the shared recorder.
+    recorder: ContainerAnchorRecorder,
     /// Nesting depth of container-anchor replay (see [`Self::replay_anchor`]) — `0` on the
-    /// live event stream. Guards both [`Self::event_log`]/[`Self::recording`] mutation
+    /// live event stream. Guards [`Self::recorder`] observation
     /// (FR-003/NFR-005: an anchor whose definition is encountered while replaying another
     /// anchor is never (re-)recorded) and, via [`Self::alias_site`], whether a captured
     /// field is alias-derived.
@@ -466,16 +409,6 @@ struct GitlabCiReceiver {
     /// fixed. Every field captured while this is `Some` is built from it instead of the
     /// live event's own marker, and is alias-derived (`RawField::Alias`).
     alias_site: Option<Marker>,
-    /// Stream-scoped [`MAX_REPLAYED_EVENTS`] budget (spec FR-026), decremented once per
-    /// event dispatched inside [`Self::replay_anchor`]'s loop and checked before each
-    /// dispatch — shared across every replay (nested or repeated) in the whole parse, so a
-    /// fanout-driven blow-up is capped flat regardless of shape.
-    replay_budget: usize,
-    /// Latched `true` on budget exhaustion (spec FR-027/FR-029) — once set, every
-    /// subsequent `Event::Alias` for the rest of the stream is routed through the ordinary
-    /// scalar-table path with no further replay attempt, so both the successful and
-    /// abandoned paths converge on identical, well-defined parent state.
-    replay_disabled: bool,
 }
 
 impl GitlabCiReceiver {
@@ -485,18 +418,10 @@ impl GitlabCiReceiver {
             entries: Vec::new(),
             include_key: None,
             misshapen: Vec::new(),
-            anchors: ScalarAnchorTable::new(AnchorLimits::bounded(
-                MAX_ANCHOR_VALUE_CHARS,
-                MAX_ANCHOR_TABLE_ENTRIES,
-            )),
-            event_log: Vec::new(),
-            container_anchors: HashMap::new(),
-            recording: Vec::new(),
-            recording_disabled: false,
+            anchors: ScalarAnchorTable::new(AnchorLimits::DOCUMENT),
+            recorder: ContainerAnchorRecorder::new(RecordedContainers::Mappings),
             replay_depth: 0,
             alias_site: None,
-            replay_budget: MAX_REPLAYED_EVENTS,
-            replay_disabled: false,
         }
     }
 
@@ -522,12 +447,22 @@ impl GitlabCiReceiver {
                 _ => FrameRole::Irrelevant,
             },
             Some(parent) => match (*parent.role(), *parent.pending_key(), kind) {
-                (FrameRole::Root, PendingKey::Include, FrameKind::Sequence) => {
-                    FrameRole::IncludeValue
-                }
-                (FrameRole::Root, PendingKey::Include, FrameKind::Mapping) => {
+                (FrameRole::Root, PendingKey::Job, FrameKind::Mapping) => FrameRole::Job,
+                (FrameRole::Job, PendingKey::Trigger, FrameKind::Mapping)
+                | (FrameRole::Trigger, PendingKey::Merge, FrameKind::Mapping) => FrameRole::Trigger,
+                (
+                    FrameRole::Root | FrameRole::Trigger,
+                    PendingKey::Include,
+                    FrameKind::Sequence,
+                ) => FrameRole::IncludeValue,
+                (FrameRole::Root | FrameRole::Trigger, PendingKey::Include, FrameKind::Mapping) => {
                     FrameRole::IncludeEntry
                 }
+                (
+                    FrameRole::IncludeEntry | FrameRole::MergeSource,
+                    PendingKey::File,
+                    FrameKind::Sequence,
+                ) => FrameRole::FileList,
                 (
                     FrameRole::IncludeEntry | FrameRole::MergeSource,
                     PendingKey::Merge,
@@ -565,7 +500,7 @@ impl GitlabCiReceiver {
             return;
         }
         match (*top.role(), *top.pending_key()) {
-            (FrameRole::Root, PendingKey::Include) => {
+            (FrameRole::Root | FrameRole::Trigger, PendingKey::Include) => {
                 self.misshapen
                     .push(self.include_key.clone().unwrap_or_else(|| value.clone()));
             }
@@ -627,59 +562,16 @@ impl GitlabCiReceiver {
                     );
                 }
             }
-            FrameRole::Root | FrameRole::IncludeValue | FrameRole::Irrelevant => {}
-        }
-    }
-
-    /// Appends every event to [`Self::event_log`], and finalizes the innermost open
-    /// [`RecordingFrame`] into [`Self::container_anchors`] when its closing event arrives.
-    /// Called for every event on the live (non-replay) pass, before that event's normal
-    /// dispatch — mirrors `deps-dart`'s shipped `record_event` (#910), plus the
-    /// [`MAX_RECORDED_EVENTS`] bound (critic M2).
-    fn record_event(&mut self, event: &Event, marker: Marker) {
-        if matches!(event, Event::MappingEnd | Event::SequenceEnd)
-            && let Some(frame) = self.recording.pop_if(|frame| frame.depth == 0)
-        {
-            // Critic L1: capped independently of `MAX_RECORDED_EVENTS` — an empty mapping
-            // anchor contributes a zero-length range and never trips that bound.
-            if self.container_anchors.len() < MAX_CONTAINER_ANCHOR_ENTRIES {
-                self.container_anchors
-                    .insert(frame.anchor_id, frame.start..self.event_log.len());
-            }
-        }
-
-        if !self.recording.is_empty() {
-            if self.event_log.len() >= MAX_RECORDED_EVENTS {
-                // Critic M2: truncating mid-recording (simply stopping the push below,
-                // without also clearing `recording`) would let a still-open
-                // `RecordingFrame` finalize a range whose slice is an *unbalanced* event
-                // prefix — replaying that would desync the stack, reintroducing C1's
-                // failure class through a different door. Abandoning every open recording
-                // and latching `recording_disabled` is what makes this a safe cap:
-                // already-finalized `container_anchors` entries index into a fully
-                // recorded, balanced prefix and stay valid and replayable regardless.
-                tracing::debug!(
-                    open_recordings = self.recording.len(),
-                    "gitlab-ci: container-anchor event_log exceeded MAX_RECORDED_EVENTS \
-                     ({MAX_RECORDED_EVENTS}); disabling further anchor recording for this stream"
-                );
-                self.recording.clear();
-                self.recording_disabled = true;
-            } else {
-                self.event_log.push((event.clone(), marker));
-            }
-        }
-
-        let is_start = matches!(event, Event::MappingStart(..) | Event::SequenceStart(..));
-        let is_end = matches!(event, Event::MappingEnd | Event::SequenceEnd);
-        if is_start || is_end {
-            for frame in &mut self.recording {
-                if is_start {
-                    frame.depth += 1;
-                } else {
-                    frame.depth -= 1;
+            FrameRole::FileList => {
+                if let Some(top) = self.stack.top_mut() {
+                    top.payload.files = frame.payload.files;
                 }
             }
+            FrameRole::Root
+            | FrameRole::Job
+            | FrameRole::Trigger
+            | FrameRole::IncludeValue
+            | FrameRole::Irrelevant => {}
         }
     }
 
@@ -703,10 +595,10 @@ impl GitlabCiReceiver {
         // exists to prevent. Only an anchor id that genuinely IS a recorded container
         // anchor (i.e., would otherwise have been a legitimate replay attempt) may poison
         // anything when blocked.
-        let Some(range) = self.container_anchors.get(&anchor_id).cloned() else {
+        if self.recorder.kind(anchor_id).is_none() {
             return false;
-        };
-        if self.replay_disabled || self.replay_depth >= MAX_REPLAY_DEPTH {
+        }
+        if self.recorder.replay_disabled() || self.replay_depth >= MAX_REPLAY_DEPTH {
             // Critic M1 (ruled): without this, a `<<:` that cannot even attempt replay
             // (already-latched `replay_disabled`, or a merge chain deep enough to trip
             // `MAX_REPLAY_DEPTH`) would silently contribute nothing while the entry still
@@ -726,20 +618,16 @@ impl GitlabCiReceiver {
         // never be replayed, closing the hole structurally rather than relying on
         // `yaml-rust2`'s own per-document anchor-name-table reset to make the shape
         // unreachable (see `test_bare_alias_at_document_root_yields_zero_dependencies_overall`).
+        // A job aliased as a whole was already read at its definition.
         if matches!(
             self.child_role(FrameKind::Mapping),
-            FrameRole::Irrelevant | FrameRole::Root
+            FrameRole::Irrelevant | FrameRole::Root | FrameRole::Job
         ) {
             return false;
         }
-        let Some(slice) = self.event_log.get(range) else {
-            debug_assert!(
-                false,
-                "container_anchors[{anchor_id}] range is out of bounds for event_log"
-            );
+        let Some((_, events)) = self.recorder.replay(anchor_id) else {
             return false;
         };
-        let events: Vec<(Event, Marker)> = slice.to_vec();
 
         let depth_before = self.stack.depth();
         let outermost = self.replay_depth == 0;
@@ -752,11 +640,10 @@ impl GitlabCiReceiver {
 
         let mut abandoned = false;
         for (event, event_marker) in events {
-            if self.replay_budget == 0 {
+            if !self.recorder.spend() {
                 abandoned = true;
                 break;
             }
-            self.replay_budget -= 1;
             self.on_event(event, event_marker);
         }
 
@@ -770,7 +657,6 @@ impl GitlabCiReceiver {
             while self.stack.depth() > depth_before {
                 self.stack.pop();
             }
-            self.replay_disabled = true;
             // Critic S2: poison the surviving parent frame so an entry interrupted
             // mid-replay degrades to 0 records for itself, not a partial/wrong one.
             if let Some(parent) = self.stack.top_mut() {
@@ -786,37 +672,132 @@ impl GitlabCiReceiver {
         debug_assert_eq!(self.stack.depth(), depth_before);
         true
     }
+
+    // Spec FR-003/FR-004/FR-005 (FR-003's key-position `pending_key` amended by
+    // #942): unlike a literal scalar, an alias's `awaiting_key` transition depends
+    // on position alone (key vs. value) and is unconditional regardless of a table
+    // hit — closing the pre-existing `? *k` key-position desync (US-003/EC-004/
+    // EC-005): a key-position alias previously left the frame awaiting a key,
+    // silently misreading the entry's next real scalar as a key instead of a value.
+    // The *value* assigned to `pending_key` on a hit (#942) and the value-position
+    // *capture* (FR-004) both additionally depend on a value-table hit. Spec 058
+    // FR-030: this key-position arm is untouched by the container-anchor handling
+    // added to the other two positions below.
+    fn on_alias(&mut self, id: usize, marker: Marker) {
+        match self.stack.scalar_position() {
+            ScalarPosition::Outside => {
+                // Spec 058 FR-004: `- *tpl`/`include: *tpl` (a whole-entry alias) fires
+                // here — the live top is a `Sequence` (or the stack is empty at a
+                // document-root bare alias), never a `Mapping` awaiting a value.
+                if !self.replay_anchor(id, marker) {
+                    if let Some(top) = self.stack.top_mut()
+                        && *top.role() == FrameRole::FileList
+                        && let Some((text, _)) = self.anchors.get(id)
+                    {
+                        top.payload.files.push(text.to_string());
+                    }
+                    if let Some(top) = self.stack.top_mut()
+                        && *top.role() == FrameRole::MergeSequence
+                    {
+                        // Critic M4, site 2: an unresolvable/non-mapping anchor aliased
+                        // as a `<<: [..]` member poisons the sequence the same as a
+                        // literal scalar member does.
+                        top.payload.merge_poison = true;
+                    }
+                    self.stack.consume_value();
+                }
+            }
+            ScalarPosition::Key => {
+                // Table hit resolves the alias's text the same way a scalar key would
+                // (`key_for`); a table miss (e.g. a container anchor) falls through to
+                // `PendingKey::None`, matching `key_for`'s own catch-all for an
+                // unrecognized text key. Either way `awaiting_key` is flipped
+                // unconditionally by `observe_key` — the load-bearing half of this
+                // transition — so this alone doesn't desync the mapping regardless of a
+                // table hit or miss.
+                let role = self.stack.top_role_or(FrameRole::Irrelevant);
+                let key = self
+                    .anchors
+                    .get(id)
+                    .map_or(PendingKey::None, |(text, _)| key_for(role, text));
+                self.stack.observe_key(key);
+            }
+            ScalarPosition::Value => {
+                // Spec 058 FR-004: `- <<: *tpl` (a merge key) and a nested container
+                // alias inside a replayed template both fire here — try the
+                // container-anchor replay first; a table miss/ineligible replay falls
+                // through to today's scalar-anchor lookup unchanged.
+                if self.replay_anchor(id, marker) {
+                    return;
+                }
+                if let Some(top) = self.stack.top_mut()
+                    && matches!(
+                        *top.role(),
+                        FrameRole::IncludeEntry | FrameRole::MergeSource
+                    )
+                    && let Some((text, (style, tag))) = self.anchors.get(id)
+                {
+                    debug_assert_eq!(self.alias_site.is_some(), self.replay_depth > 0);
+                    // Re-checks `is_plain_null` against the *anchor's own* style/tag
+                    // (mirrors the null-filtering approach used in deps-dart's
+                    // `on_alias`, applied here to the value-position arm, #1029) — the
+                    // literal `Event::Scalar` arm above already filters a null-like plain
+                    // scalar
+                    // before it ever becomes a `RawField`, but that check happens at the
+                    // anchor's definition site, not at each alias resolving it, so
+                    // without re-running it here a null-like scalar anchor aliased here
+                    // (`.pin: &pin ~` then `ref: *pin`) would resolve to
+                    // `Some(Alias{text: "~"})` instead of being treated as absent like
+                    // the literal arm treats a direct null.
+                    let field = if is_plain_null(*style, tag.as_ref(), text) {
+                        None
+                    } else {
+                        let (line, col) = match self.alias_site {
+                            // FR-017: a nested scalar-anchor alias resolved while a
+                            // container replay is active still takes the *outermost*
+                            // marker, not this inner alias's own — see critic S1.
+                            Some(outer) => (outer.line(), outer.col()),
+                            None => (marker.line(), marker.col()),
+                        };
+                        Some(RawField::Alias {
+                            text: text.to_string(),
+                            line,
+                            col,
+                        })
+                    };
+                    match *top.pending_key() {
+                        PendingKey::Project => top.payload.project = field,
+                        PendingKey::Ref => top.payload.ref_field = field,
+                        PendingKey::Component => top.payload.component = field,
+                        PendingKey::File => {
+                            top.payload.files =
+                                field.into_iter().map(RawField::into_text).collect();
+                        }
+                        // FR-004 scopes the capture to project/ref/component only — a
+                        // `template:`/`remote:`/`local:` alias (or an unrecognized key,
+                        // or `<<:`, EC-006) is left uncaptured, matching FR-005's
+                        // "capture nothing" default for every other pending key.
+                        PendingKey::Template
+                        | PendingKey::Remote
+                        | PendingKey::Local
+                        | PendingKey::None
+                        | PendingKey::Include
+                        | PendingKey::Job
+                        | PendingKey::Trigger
+                        | PendingKey::Merge => {}
+                    }
+                }
+                self.stack.consume_value();
+            }
+        }
+    }
 }
 
 impl MarkedEventReceiver for GitlabCiReceiver {
     fn on_event(&mut self, event: Event, marker: Marker) {
-        // FR-003/NFR-005: guards both `event_log` appends and starting a new recording — an
-        // anchor whose definition is encountered *while replaying* another anchor is never
-        // (re-)recorded; it was already fully recorded during its own earlier live
-        // definition, by YAML's forward-reference-only parse order.
+        // A container met while replaying was already recorded at its own definition.
         if self.replay_depth == 0 {
-            self.record_event(&event, marker);
-            // FR-002: only a `Mapping`-kind anchor is ever recorded — the sole and complete
-            // mechanism by which #917 (sequence-shaped container anchors) stays out of
-            // scope; there is no separate runtime check that could be deleted or bypassed.
-            if let Event::MappingStart(id, _) = &event
-                && *id != 0
-                && !self.recording_disabled
-            {
-                self.recording.push(RecordingFrame {
-                    anchor_id: *id,
-                    depth: 0,
-                    // `event_log.len()` here is exactly the index the first *inner* event
-                    // will land at, regardless of whether this is a nested anchor (where
-                    // `record_event` above just appended this container's own `Start` event,
-                    // because an *outer* recording was already open) or the outermost one
-                    // (where `recording` was empty when `record_event` ran above, so its own
-                    // `Start` event was never appended at all) — either way, `event_log`'s
-                    // current length is the boundary this container's own replay must start
-                    // from, not before it.
-                    start: self.event_log.len(),
-                });
-            }
+            self.recorder.observe(&event, marker);
         }
         match event {
             Event::MappingStart(..) => self.push_container(FrameKind::Mapping, marker),
@@ -842,10 +823,12 @@ impl MarkedEventReceiver for GitlabCiReceiver {
                     // a scalar member of an open `<<: [..]` sequence poisons it — Psych
                     // discards the whole sequence's contribution on one non-mapping member.
                     ScalarPosition::Outside => {
-                        if let Some(top) = self.stack.top_mut()
-                            && *top.role() == FrameRole::MergeSequence
-                        {
-                            top.payload.merge_poison = true;
+                        if let Some(top) = self.stack.top_mut() {
+                            match *top.role() {
+                                FrameRole::MergeSequence => top.payload.merge_poison = true,
+                                FrameRole::FileList => top.payload.files.push(value),
+                                _ => {}
+                            }
                         }
                     }
                     ScalarPosition::Key => {
@@ -866,6 +849,15 @@ impl MarkedEventReceiver for GitlabCiReceiver {
                             // S1 invariant: an active replay always carries an outermost
                             // alias marker, and vice versa.
                             debug_assert_eq!(self.alias_site.is_some(), self.replay_depth > 0);
+                            if *top.pending_key() == PendingKey::File {
+                                top.payload.files = if is_plain_null(style, tag.as_ref(), &value) {
+                                    Vec::new()
+                                } else {
+                                    vec![value]
+                                };
+                                self.stack.consume_value();
+                                return;
+                            }
                             // FR-015/FR-016: a plain-styled empty/null-like scalar is never
                             // written as a value (never `Some("")`) — assigning `None`
                             // unconditionally is also the positional write of absence a
@@ -892,128 +884,26 @@ impl MarkedEventReceiver for GitlabCiReceiver {
                                 PendingKey::Template => top.payload.has_template = true,
                                 PendingKey::Remote => top.payload.has_remote = true,
                                 PendingKey::Local => top.payload.has_local = true,
-                                PendingKey::None | PendingKey::Include | PendingKey::Merge => {}
+                                PendingKey::None
+                                | PendingKey::File
+                                | PendingKey::Include
+                                | PendingKey::Job
+                                | PendingKey::Trigger
+                                | PendingKey::Merge => {}
                             }
                         }
                         self.stack.consume_value();
                     }
                 }
             }
-            // Spec FR-003/FR-004/FR-005 (FR-003's key-position `pending_key` amended by
-            // #942): unlike a literal scalar, an alias's `awaiting_key` transition depends
-            // on position alone (key vs. value) and is unconditional regardless of a table
-            // hit — closing the pre-existing `? *k` key-position desync (US-003/EC-004/
-            // EC-005): a key-position alias previously left the frame awaiting a key,
-            // silently misreading the entry's next real scalar as a key instead of a value.
-            // The *value* assigned to `pending_key` on a hit (#942) and the value-position
-            // *capture* (FR-004) both additionally depend on a value-table hit. Spec 058
-            // FR-030: this key-position arm is untouched by the container-anchor handling
-            // added to the other two positions below.
-            Event::Alias(id) => match self.stack.scalar_position() {
-                ScalarPosition::Outside => {
-                    // Spec 058 FR-004: `- *tpl`/`include: *tpl` (a whole-entry alias) fires
-                    // here — the live top is a `Sequence` (or the stack is empty at a
-                    // document-root bare alias), never a `Mapping` awaiting a value.
-                    if !self.replay_anchor(id, marker) {
-                        if let Some(top) = self.stack.top_mut()
-                            && *top.role() == FrameRole::MergeSequence
-                        {
-                            // Critic M4, site 2: an unresolvable/non-mapping anchor aliased
-                            // as a `<<: [..]` member poisons the sequence the same as a
-                            // literal scalar member does.
-                            top.payload.merge_poison = true;
-                        }
-                        self.stack.consume_value();
-                    }
-                }
-                ScalarPosition::Key => {
-                    // Table hit resolves the alias's text the same way a scalar key would
-                    // (`key_for`); a table miss (e.g. a container anchor) falls through to
-                    // `PendingKey::None`, matching `key_for`'s own catch-all for an
-                    // unrecognized text key. Either way `awaiting_key` is flipped
-                    // unconditionally by `observe_key` — the load-bearing half of this
-                    // transition — so this alone doesn't desync the mapping regardless of a
-                    // table hit or miss.
-                    let role = self.stack.top_role_or(FrameRole::Irrelevant);
-                    let key = self
-                        .anchors
-                        .get(id)
-                        .map_or(PendingKey::None, |(text, _)| key_for(role, text));
-                    self.stack.observe_key(key);
-                }
-                ScalarPosition::Value => {
-                    // Spec 058 FR-004: `- <<: *tpl` (a merge key) and a nested container
-                    // alias inside a replayed template both fire here — try the
-                    // container-anchor replay first; a table miss/ineligible replay falls
-                    // through to today's scalar-anchor lookup unchanged.
-                    if self.replay_anchor(id, marker) {
-                        return;
-                    }
-                    if let Some(top) = self.stack.top_mut()
-                        && matches!(
-                            *top.role(),
-                            FrameRole::IncludeEntry | FrameRole::MergeSource
-                        )
-                        && let Some((text, (style, tag))) = self.anchors.get(id)
-                    {
-                        debug_assert_eq!(self.alias_site.is_some(), self.replay_depth > 0);
-                        // Re-checks `is_plain_null` against the *anchor's own* style/tag
-                        // (mirrors the null-filtering approach used in deps-dart's
-                        // `on_alias`, applied here to the value-position arm, #1029) — the
-                        // literal `Event::Scalar` arm above already filters a null-like plain
-                        // scalar
-                        // before it ever becomes a `RawField`, but that check happens at the
-                        // anchor's definition site, not at each alias resolving it, so
-                        // without re-running it here a null-like scalar anchor aliased here
-                        // (`.pin: &pin ~` then `ref: *pin`) would resolve to
-                        // `Some(Alias{text: "~"})` instead of being treated as absent like
-                        // the literal arm treats a direct null.
-                        let field = if is_plain_null(*style, tag.as_ref(), text) {
-                            None
-                        } else {
-                            let (line, col) = match self.alias_site {
-                                // FR-017: a nested scalar-anchor alias resolved while a
-                                // container replay is active still takes the *outermost*
-                                // marker, not this inner alias's own — see critic S1.
-                                Some(outer) => (outer.line(), outer.col()),
-                                None => (marker.line(), marker.col()),
-                            };
-                            Some(RawField::Alias {
-                                text: text.to_string(),
-                                line,
-                                col,
-                            })
-                        };
-                        match *top.pending_key() {
-                            PendingKey::Project => top.payload.project = field,
-                            PendingKey::Ref => top.payload.ref_field = field,
-                            PendingKey::Component => top.payload.component = field,
-                            // FR-004 scopes the capture to project/ref/component only — a
-                            // `template:`/`remote:`/`local:` alias (or an unrecognized key,
-                            // or `<<:`, EC-006) is left uncaptured, matching FR-005's
-                            // "capture nothing" default for every other pending key.
-                            PendingKey::Template
-                            | PendingKey::Remote
-                            | PendingKey::Local
-                            | PendingKey::None
-                            | PendingKey::Include
-                            | PendingKey::Merge => {}
-                        }
-                    }
-                    self.stack.consume_value();
-                }
-            },
+            Event::Alias(id) => self.on_alias(id, marker),
             Event::DocumentStart | Event::DocumentEnd => {
                 // A GitLab CI **component** file's `spec:` header form is multi-document
                 // (`spec: … \n--- \n job:`); resetting here stops document 1's nesting from
                 // mis-scoping document 2's top-level `include:` in either direction.
                 self.stack.clear();
-                // Cheap insurance (architect's multi-document hygiene note): an anchored
-                // mapping should never remain open across a document boundary. `event_log`/
-                // `container_anchors`/`replay_budget`/`replay_disabled`/`recording_disabled`
-                // stay stream-scoped (critic M3) — only `stack` and `recording` reset here.
-                debug_assert!(self.recording.is_empty());
-                self.recording.clear();
+                // Recorded containers and the replay budget stay stream-scoped (critic M3).
+                self.recorder.end_document();
             }
             Event::Nothing | Event::StreamStart | Event::StreamEnd => {}
         }
@@ -1296,6 +1186,7 @@ fn build_project_dependency(
     instance_host: &GitlabInstanceHost,
     project_field: &RawField,
     ref_field: Option<RawField>,
+    files: &[String],
 ) -> std::result::Result<(GitlabCiDependency, Option<(String, GitlabRoute)>), Rejection> {
     if !is_valid_gitlab_coordinate(project_field.text()) {
         warn_rejected_value(
@@ -1386,6 +1277,11 @@ fn build_project_dependency(
             pin,
             comment_slot,
             project_path: project_field.text().to_owned(),
+            called_paths: files
+                .iter()
+                .filter_map(|file| RepoPath::parse(file.trim_start_matches('/')))
+                .map(CalledPath::File)
+                .collect(),
         },
         route,
     ))
@@ -1476,6 +1372,13 @@ fn build_component_dependency(
         )
     };
 
+    let called_paths = RepoPath::parse(&format!("templates/{component_name}.yml"))
+        .zip(RepoPath::parse(&format!(
+            "templates/{component_name}/template.yml"
+        )))
+        .map(|(flat, nested)| CalledPath::Template { flat, nested })
+        .into_iter()
+        .collect();
     let host = resolve_component_host(host_expr, policy, instance_host, admitted_origins);
     let name = host_qualified_name(&host, &project_path, Some(component_name));
     let (source, route) = build_source_and_route(&host, EndpointKind::Releases);
@@ -1495,6 +1398,7 @@ fn build_component_dependency(
             pin: Some(pin),
             comment_slot,
             project_path,
+            called_paths,
         },
         route,
     ))
@@ -1602,6 +1506,7 @@ fn build_dependency(
             instance_host,
             &project_field,
             entry.ref_field,
+            &entry.files,
         )
         .map_err(|why| (why, IncludeKind::Project, project_field))
     } else {
@@ -1774,6 +1679,9 @@ mod tests {
     use deps_core::lsp_helpers::CommentSlot;
     use deps_core::net_policy::WorkspaceRegistryAccess;
     use deps_core::position::Range;
+    use deps_core::yaml_anchor::{
+        MAX_ANCHOR_TABLE_ENTRIES, MAX_ANCHOR_VALUE_CHARS, MAX_CONTAINER_ANCHOR_ENTRIES,
+    };
     use std::assert_matches;
     use std::sync::{Arc, RwLock};
 
@@ -1831,6 +1739,134 @@ mod tests {
         ] {
             assert!(invalid_includes(content).is_empty(), "{content}");
         }
+    }
+
+    fn pins(content: &str) -> Vec<(String, String)> {
+        let (policy, host) = ctx();
+        parse_gitlab_ci_yaml(content, &test_uri(), &policy, &host)
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str().to_owned(),
+                    d.version_req
+                        .as_ref()
+                        .map(|v| v.as_str().to_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_trigger_include_pins_are_read() {
+        let content = "job:
+  trigger:
+    include:
+      - project: group/a
+        ref: v1.1.0
+        file: c.yml
+      - local: child.yml
+other:
+  trigger:
+    include:
+      project: group/b
+      ref: v2.0.0
+      file: c.yml
+";
+
+        assert_eq!(
+            pins(content),
+            [
+                ("group/a".to_owned(), "v1.1.0".to_owned()),
+                ("group/b".to_owned(), "v2.0.0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_trigger_include_through_alias_and_hidden_job() {
+        let content = ".t: &t
+  include:
+    - project: group/a
+      ref: v1.0.0
+job:
+  trigger: *t
+";
+
+        assert_eq!(pins(content), [("group/a".to_owned(), "v1.0.0".to_owned())]);
+    }
+
+    #[test]
+    fn test_include_nested_elsewhere_in_a_job_or_global_keyword_is_ignored() {
+        let content = "variables:
+  trigger:
+    include:
+      project: group/a
+      ref: v1
+job:
+  include:
+    project: group/b
+    ref: v1
+  script:
+    trigger:
+      include:
+        project: group/c
+        ref: v1
+";
+
+        assert!(pins(content).is_empty());
+    }
+
+    #[test]
+    fn test_aliased_job_is_not_read_twice() {
+        let content = ".a: &a
+  trigger:
+    include:
+      project: group/a
+      ref: v1.0.0
+job: *a
+";
+
+        assert_eq!(pins(content).len(), 1);
+    }
+
+    #[test]
+    fn test_called_paths_of_files_and_components() {
+        let (policy, host) = ctx();
+        let content = ".base: &base
+  file: [/ci/a.yml, $VAR/b.yml]
+include:
+  - project: group/a
+    ref: v1.0.0
+    file: /templates/build.yml
+  - project: group/b
+    ref: v1.0.0
+    <<: *base
+  - component: gitlab.com/group/proj/lint@1.0.0
+";
+        let parsed = parse_gitlab_ci_yaml(content, &test_uri(), &policy, &host).unwrap();
+        let paths: Vec<Vec<&str>> = parsed
+            .dependencies
+            .iter()
+            .map(|dep| {
+                dep.called_paths
+                    .iter()
+                    .flat_map(CalledPath::candidates)
+                    .map(RepoPath::as_str)
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            paths,
+            [
+                vec!["templates/build.yml"],
+                vec!["ci/a.yml"],
+                vec!["templates/lint.yml", "templates/lint/template.yml"],
+            ]
+        );
     }
 
     #[test]
@@ -3224,7 +3260,7 @@ mod tests {
         );
     }
 
-    /// Critic S2: a document engineered to exceed [`MAX_REPLAYED_EVENTS`] via a fanned-out
+    /// Critic S2: a document engineered to exceed `MAX_REPLAYED_EVENTS` via a fanned-out
     /// merge chain (7 anchors, each merging the previous one 4 times — the critic's own
     /// measured recipe for ~17-70k dispatched events from a few hundred bytes) must
     /// degrade only the entry that touches the pathological alias — to **0 records for

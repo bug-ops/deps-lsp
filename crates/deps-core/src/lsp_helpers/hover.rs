@@ -423,8 +423,8 @@ pub(crate) fn find_hovered_dependency<D: Dependency>(deps: &[D], position: Posit
         // #905: `position_in_range` is inclusive on both ends, so without this guard hovering
         // the document's first character (a synthetic `name_range()`'s `Range::default()`
         // sentinel) would match whichever synthetic-range dependency lists first.
-        let on_name =
-            !d.name_range_is_synthetic() && position_in_range(position.into(), d.name_range());
+        let on_name = d.name_span() != crate::NameSpan::Synthetic
+            && position_in_range(position.into(), d.name_range());
         // `!version_range_is_synthetic_empty` gate (#1161 M1 code-review follow-up, second
         // round): Maven's empty `<version></version>` gives `version_range()` a real,
         // zero-width position purely so completion can locate the dependency there, with no

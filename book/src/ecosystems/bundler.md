@@ -23,7 +23,10 @@ rubygems.org page; an outdated requirement gets an inlay hint and a diagnostic w
 `path:`) are recognized identically.
 
 Several statements on one line (`gem "a"; gem "b"`, or a one-line `group :test do ... end`) are
-each read. Text inside heredocs and `=begin`/`=end` comments is ignored. A `gem` call whose name is
+each read. A `{ ... }` block after a call with parentheses is read like `do ... end`. Text inside heredocs and
+`=begin`/`=end` comments is ignored, as is everything after `__END__`. Text inside a multi-line string
+is ignored only when the string opens after `=`, `(`, `,`, `+` or `<<` with no `/`, `%` or `?` earlier on
+that line; otherwise (after `puts "`, for example) it is read as code, and updates can rewrite it. A `gem` call whose name is
 not a string literal is
 [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations).
 

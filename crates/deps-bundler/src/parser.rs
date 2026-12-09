@@ -3,7 +3,7 @@
 //! Parses Gemfile files by matching regexes against the statements the `lexer` module yields,
 //! to extract dependencies with precise LSP positions.
 
-use crate::lexer::lex;
+use crate::lexer::{StatementKind, lex};
 use crate::types::{BundlerDependency, DependencyGroup, DependencySource, GemRequire, SourceScope};
 use deps_core::Result;
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
@@ -183,6 +183,34 @@ fn parse_source_block_start(line: &str) -> Option<&str> {
         Some(source)
     } else {
         None
+    }
+}
+
+/// Opens the block of a `call(...) {` statement, classified like its `do` form.
+fn open_brace_block(call: &str, blocks: &mut BlockStack) {
+    let call = call.trim();
+    let arguments = |method: &str| {
+        call.strip_prefix(method)?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')
+            .map(str::trim)
+    };
+    if let Some(url) = arguments("source").and_then(|argument| {
+        let literal = deps_core::quote_scan::read_string_literal(
+            argument,
+            0,
+            deps_core::quote_scan::ScanSyntax::Ruby,
+        )?;
+        argument
+            .starts_with(['\'', '"'])
+            .then(|| argument.get(literal.content))?
+    }) {
+        blocks.open_source(SourceBlockUrl(url.to_string()));
+    } else if let Some(symbols) = arguments("group") {
+        blocks.open_group(parse_group_symbols(symbols));
+    } else {
+        blocks.open_other();
     }
 }
 
@@ -954,11 +982,30 @@ pub fn parse_gemfile(content: &str, doc_uri: &Url) -> Result<BundlerParseResult>
         deps_core::MAX_DEPENDENCIES_PER_DOCUMENT,
     );
 
-    for span in &lexed.statements {
-        let line_start = span.start;
-        let Some(line) = lexed.text.get(span.clone()) else {
+    for statement in &lexed.statements {
+        let line_start = statement.span.start;
+        let Some(line) = lexed.text.get(statement.span.clone()) else {
             continue;
         };
+
+        if statement.kind != StatementKind::Code {
+            if let Some(pending) = pending_gem.take() {
+                dependencies.extend(budget.admit(finalize_pending_gem(
+                    pending,
+                    content,
+                    &line_table,
+                    source_url.as_deref(),
+                    blocks.current_source(),
+                    blocks.current_group(),
+                )));
+            }
+            if statement.kind == StatementKind::BraceOpen {
+                open_brace_block(line, &mut blocks);
+            } else {
+                blocks.close();
+            }
+            continue;
+        }
 
         // A continuation line of a still-open multi-line `gem` call (#991) — must be checked
         // before every other line-level pattern below, since its content usually belongs to
@@ -1990,6 +2037,85 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// #2511: brace blocks are read like `do ... end`, and the data section is not code.
+    /// #2511: a block opens after any call, as with `do`, `git_source` names included.
+    /// #2511: a quote inside a regex, `%w[]` or `?'` must not hide the lines up to the next
+    /// quote.
+    #[test]
+    fn test_stray_quotes_hide_no_gems() {
+        let uri = deps_core::test_util::test_uri("/p/Gemfile");
+        for stray in [
+            "NAME = /don't/",
+            "WORDS = %w[don't]",
+            "x = y =~ /'/",
+            "c = ?'",
+            "RE = /('|x)/",
+        ] {
+            let content = format!("{stray}\ngem 'a'\nz = 1 # the devs' choice\ngem 'b'\n");
+            let result = parse_gemfile(&content, &uri).unwrap();
+            let names: Vec<_> = result
+                .dependencies
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect();
+            assert_eq!(names, ["a", "b"], "{stray}");
+        }
+    }
+
+    #[test]
+    fn test_brace_blocks_after_any_call() {
+        let uri = deps_core::test_util::test_uri("/p/Gemfile");
+        for content in [
+            "github(\"rails/rails\") { gem 'a' }\ngem 'z'\n",
+            "corp(\"a/b\") {\n  gem 'a'\n}\ngem 'z'\n",
+            "github \"rails/rails\" do gem 'a' end\ngem 'z'\n",
+            "gem('a') { }\ngem 'z'\n",
+            "gem 'a',\n  install_if: ->(x) { x },\n  require: false\ngem 'z'\n",
+        ] {
+            let result = parse_gemfile(content, &uri).unwrap();
+            let names: Vec<_> = result
+                .dependencies
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect();
+            assert_eq!(names, ["a", "z"], "{content}");
+        }
+    }
+
+    #[test]
+    fn test_brace_blocks_and_end_marker() {
+        let content = "source 'https://rubygems.org'
+platforms(:ruby) { gem 'a', '1.0.0' }
+source('https://gems.corp') {
+  gem 'b', '1.0.0'
+}
+gem 'c', '1.0.0'
+x = \"
+gem 'in-string', '1.0.0'
+\"
+__END__
+gem 'devise', '1.0.0'
+";
+        let uri = deps_core::test_util::test_uri("/p/Gemfile");
+
+        let result = parse_gemfile(content, &uri).unwrap();
+
+        let found: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str(),
+                    matches!(
+                        d.source,
+                        deps_core::parser::DependencySource::CustomRegistry { .. }
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(found, [("a", false), ("b", true), ("c", false)]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Maven & Gradle
 
-Gradle resolves coordinates against the same Maven Central registry client Maven uses (falling
-back to the Gradle Plugin Portal for a group ID not found there), so most of Maven's behavior —
+Gradle resolves coordinates against the same Maven Central registry client Maven uses (adding
+the Gradle Plugin Portal for plugin markers only), so most of Maven's behavior —
 version comparison, range matching, freshness — applies identically to both ecosystems. This
 chapter documents them together; ecosystem-specific notes are called out where they diverge.
 
@@ -43,12 +43,19 @@ Hovering over `commons-lang3` or `3.14.0` queries **Maven Central**
 release and recent version history. A `groupId` under `androidx.*`, `com.google.firebase.*`,
 `com.google.android.*`, `com.google.gms.*`, or `com.android.*` resolves against **Google
 Maven** (`dl.google.com/dl/android/maven2`) instead — Google does not mirror these artifacts
-to Maven Central. Any group ID not found on Maven Central also falls back to the **Gradle
-Plugin Portal** (`plugins.gradle.org/m2`), which is how a coordinate that is really a Gradle
-plugin (declared as a plain dependency, not a `plugins {}` block) still resolves. Completion
+to Maven Central. The **Gradle Plugin Portal** (`plugins.gradle.org/m2`) is queried only by
+Gradle, and only for a plugin marker (`<id>:<id>.gradle.plugin`); a `pom.xml` never reaches it.
+A marker's versions are combined from Maven Central and the portal. A repository without the
+marker is skipped, but any other failure fails the whole lookup, so a portal outage also affects
+plugins that Maven Central has. A library published only on the portal (a `buildscript` `classpath`
+artifact, say) is reported as unknown. Completion
 for `<groupId>`/`<artifactId>`/`<version>` uses Maven Central's Solr search API
 (`search.maven.org/solrsearch`). Maven has no lock file — the version written in `pom.xml` (or
 resolved through a `${property}` reference, see below) is always the "in-use" version.
+
+Inside a `pom.xml`, `${project.parent.groupId}`, `${project.parent.version}` and the `pom.*`
+aliases resolve too. `<parent>` coordinates are kept apart from the project's own, and supply
+`project.groupId` and `project.version` only when the project declares none.
 
 **Gradle** manifests are `build.gradle` (Groovy DSL), `build.gradle.kts` (Kotlin DSL),
 `settings.gradle`/`settings.gradle.kts` (for `pluginManagement {}` dependencies), and
@@ -84,6 +91,19 @@ dependencies {
 }
 ```
 
+Plugin versions are checked as well, through each plugin's marker artifact: in the top-level
+`plugins {}` block of a build script or settings file, in `pluginManagement { plugins {} }`, and
+in a version catalog's `[plugins]` section.
+
+```kotlin
+plugins {
+    kotlin("jvm") version "1.9.22"
+    id("com.github.ben-manes.versions") version "0.51.0"
+}
+```
+
+A plugin version that is not a literal is reported as not checked.
+
 Comments (`//` and `/* */`) are ignored in Groovy, Kotlin and `settings.gradle(.kts)` files, so
 a commented-out dependency, repository or plugin never shows up in hover or diagnostics. A
 `platform(...)` wrapper is looked through, and a call that cannot be read is reported as an invalid
@@ -105,21 +125,27 @@ dependencies.implementation 'org.apache.commons:commons-text:1.11.0'
 
 `create(...)`, `testFixtures(...)` and `kotlin(...)` arguments are read too. An argument that might
 hold a coordinate but cannot be read (`ext.x`, `Deps.junit`, a bare variable) is reported as not
-checked. Local references such as `project(":core")` or a `libs.*` catalog accessor stay silent.
+checked. Local references such as `project(":core")` or a version catalog accessor stay silent.
 
 A variable in a group or artifact name is resolved from the script's string variables and
 `gradle.properties` in Gradle, and from `<properties>` in Maven. A name that cannot be resolved is
 reported as not checked instead of being looked up.
 
-A custom configuration nested in another closure inside `dependencies` (such as an `if` block) is
-not read.
+Custom configurations are also read inside control flow (such as an `if` block) and
+`constraints {}`. A call without parentheses such as `myConf dep` is reported as not checked.
 
-A property chain such as `deps.log4j` is treated as a version catalog accessor, and is not
-reported, when `deps` is not declared in the same script. This includes values defined in a parent
-or applied script (`apply from:`), in `buildSrc`, or through `extra["deps"]`/`ext.set(...)`. Chains
-rooted at `libs`, `projects`, `*Libs`, `sourceSets`, `configurations`, `layout` or `android` are
-not reported either, unless the same script fills that name with its own values (a list, map or
-string literal, such as `ext.libs = [...]`).
+A property chain such as `libs.guava` stays silent when its root is a version catalog or an object
+of the build:
+
+- a catalog declared by the nearest settings file, or the default `gradle/libs.versions.toml`;
+- without a readable settings file, `libs` and any `*Libs`;
+- `projects`, `sourceSets`, `configurations`, `layout` and `android`;
+- `compose`, only when the script applies `org.jetbrains.compose` (in `plugins {}`, directly or
+  through a catalog `alias(...)`, without `apply false`, or with `apply plugin`). A plugin applied
+  by another script is not seen.
+
+Any other chain, such as `deps.log4j` defined in a parent or applied script, is reported as not
+checked.
 
 ```toml
 # gradle/libs.versions.toml
@@ -268,6 +294,12 @@ their own `content {}` filter, e.g. Android's canonical `google { content {
 includeGroupByRegex("androidx.*") } }`) are never reclassified this way, since they are
 themselves registry-shaped (the exception is `exclusiveContent` with `mavenLocal()`, below). A `content {}` restriction declared inside a `buildscript {}`
 block (plugin resolution) never affects the project's own `dependencies {}` classification.
+Versioned plugins are governed by the filters of `pluginManagement { repositories {} }` in the
+root settings file instead; scripts that the settings file applies are not read for this.
+If that block lists repositories but none of `mavenCentral()`, `google()`, `gradlePluginPortal()`
+or `jcenter()` (outside `exclusiveContent`), no plugin is looked up publicly. A public repository
+written as a `maven { url ... }` counts as private here. Without the block, plugins are looked up
+as usual.
 
 `includeGroupAndSubgroups("com.acme")` matches the group `com.acme` and every group below it, such
 as `com.acme.tools`. When several restrictions match one dependency, the literal filters
@@ -324,7 +356,10 @@ repositories {
 - A catalog whose declaring settings files could not all be searched or read claims every
   dependency, unless it is the root build's `gradle/libs.versions.toml` or that build declares it.
 - A symlinked or unreadable directory in the area searched for those settings files counts as not
-  searched. Without a `.git` directory, that area can include sibling projects.
+  searched. Without a `.git` directory, a symlinked direct sibling of the catalog's project is
+  read through the link, and the lookup is incomplete if its settings cannot be read. A sibling
+  directory that is merely unreadable is ignored, so an unrelated neighbour does not block every
+  lookup. This is a known gap, tracked in #2543.
 - Past a per-file limit (64 filter regexes or 512 filters, 1 KiB per regex, 1 MiB compiled, 2 KiB
   per repository URL), what cannot be evaluated or kept is treated as unknown, not as public.
 
@@ -404,8 +439,8 @@ through:
   `com.google.android.*`/`com.google.gms.*`/`com.android.*` group IDs) — the listing 404s
   for every artifact, so no extra request is even attempted; `published_at()` is always
   `None` and the version list itself is unaffected.
-- **Gradle Plugin Portal** (`plugins.gradle.org`, the fallback for a group ID not found on
-  Maven Central) — the listing has no date column; same result as above.
+- **Gradle Plugin Portal** (`plugins.gradle.org`, queried alongside Maven Central for Gradle
+  plugin markers) — the listing has no date column; same result as above.
 
 This is intentional graceful degradation (US-003), not a bug. Go's coverage is partial too (see
 [Release Dates and the Freshness Cooldown](go.md#release-dates-and-the-freshness-cooldown)).
@@ -415,7 +450,7 @@ This is intentional graceful degradation (US-003), not a bug. Go's coverage is p
 Gradle dependencies get the same deps.dev signals as Maven, through deps.dev's `maven` system:
 OpenSSF Scorecard and build provenance on hover, plus deprecation, the opt-in typosquat
 similarity check, and the opt-in GOSSIP cooldown/low-usage signals. Library coordinates,
-version-catalog `libraries`, and `pluginManagement` plugin markers
+version-catalog `libraries`, and plugin markers
 (`<id>:<id>.gradle.plugin`) are looked up; dependencies whose name contains an unresolved
 `$variable` placeholder are skipped, and a plugin deps.dev does not index shows nothing (no
 warning).

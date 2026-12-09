@@ -156,3 +156,43 @@ async fn commit_reports_a_refetch_requested_after_its_parse() {
 
     assert_eq!(report.escalation, Some(requested));
 }
+
+/// #2515: findings are read by name, so a commit that sources a name privately, wholly or in
+/// part, must drop them.
+#[cfg(feature = "cargo")]
+#[tokio::test]
+async fn a_commit_drops_gossip_findings_of_a_privately_sourced_name() {
+    let public = "[dependencies]\nserde = \"1\"\n";
+    let serde = deps_core::NormalizedName::for_test("serde");
+    for (edited, kept) in [
+        ("[dependencies]\nserde = \"1.0\"\n", true),
+        (
+            "[dependencies]\nserde = { git = \"https://example.com/serde\" }\n",
+            false,
+        ),
+        (
+            "[dependencies]\nserde = \"1\"\nfork = { package = \"serde\", git = \"https://example.com/serde\" }\n",
+            false,
+        ),
+    ] {
+        let state = ServerState::new();
+        let (uri, ecosystem) = open(&state, "/test/Cargo.toml", public).await;
+        state
+            .documents
+            .get_mut(&uri)
+            .expect("tracked")
+            .signals
+            .gossip_findings
+            .insert(
+                serde.clone(),
+                deps_core::test_util::stub_gossip_findings("1.0.0", None),
+            );
+
+        parse_and_commit(&state, &uri, &ecosystem, edited).await;
+
+        let held = state
+            .with_document(&uri, |doc| doc.signals.gossip_findings.contains_key(&serde))
+            .expect("tracked");
+        assert_eq!(held, kept, "{edited}");
+    }
+}

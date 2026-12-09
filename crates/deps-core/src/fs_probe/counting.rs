@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Tally {
     stats: AtomicUsize,
     reads: AtomicUsize,
+    listings: AtomicUsize,
 }
 
 thread_local! {
@@ -22,6 +23,8 @@ pub struct ProbeCounts {
     pub stats: usize,
     /// Content reads.
     pub reads: usize,
+    /// Directory listings.
+    pub listings: usize,
 }
 
 /// A private tally of the probes made on the threads it is attached to.
@@ -60,6 +63,7 @@ impl ProbeHandle {
         ProbeCounts {
             stats: self.0.stats.load(Ordering::SeqCst),
             reads: self.0.reads.load(Ordering::SeqCst),
+            listings: self.0.listings.load(Ordering::SeqCst),
         }
     }
 }
@@ -114,6 +118,10 @@ pub(super) fn record_stat() {
 
 pub(super) fn record_read() {
     record(|tally| &tally.reads);
+}
+
+pub(super) fn record_listing() {
+    record(|tally| &tally.listings);
 }
 
 #[cfg(test)]
