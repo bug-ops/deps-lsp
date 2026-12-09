@@ -188,12 +188,14 @@ impl OperatorPath {
     /// use deps_core::config_trust::OperatorPath;
     /// use std::path::Path;
     ///
-    /// let file = OperatorPath::for_test("/home/me/.npmrc");
-    /// let home = OperatorPath::for_test("/home/me");
-    /// let abs = OperatorPath::declared_in(&file, "/opt/npm", Some(&home)).unwrap();
-    /// assert_eq!(abs.as_path(), Path::new("/opt/npm"));
+    /// let root = if cfg!(windows) { r"C:\home\me" } else { "/home/me" };
+    /// let file = OperatorPath::for_test(Path::new(root).join(".npmrc"));
+    /// let home = OperatorPath::for_test(root);
+    /// let abs_path = if cfg!(windows) { r"C:\opt\npm" } else { "/opt/npm" };
+    /// let abs = OperatorPath::declared_in(&file, abs_path, Some(&home)).unwrap();
+    /// assert_eq!(abs.as_path(), Path::new(abs_path));
     /// let tilde = OperatorPath::declared_in(&file, "~/npm", Some(&home)).unwrap();
-    /// assert_eq!(tilde.as_path(), Path::new("/home/me/npm"));
+    /// assert_eq!(tilde.as_path(), Path::new(root).join("npm"));
     /// assert!(OperatorPath::declared_in(&file, "rel/npm", Some(&home)).is_none());
     /// ```
     #[must_use]
