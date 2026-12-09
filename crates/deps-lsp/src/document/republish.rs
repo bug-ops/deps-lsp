@@ -99,8 +99,14 @@ pub(crate) async fn republish_documents(
     skip: Option<&ReparseScope>,
 ) {
     for uri in republish_targets(state, skip).await {
-        let dep_count = diagnostics::document_dependency_count(state, &uri);
-        diagnostics::publish_document_diagnostics(state, client, &uri, config, dep_count).await;
+        diagnostics::publish_document_diagnostics(
+            state,
+            client,
+            &uri,
+            config,
+            diagnostics::CeilingBasis::WholeDocument,
+        )
+        .await;
     }
 }
 

@@ -335,7 +335,7 @@ fn test_update_exit_code_every_outcome_variant_keeps_its_pre_change_code() {
         ("skip-overlaps",          skipped(SkipReason::OverlapsAnotherEdit),                 EXIT_CLEAN),
         ("skip-freshness",         skipped(SkipReason::WithinFreshnessCooldown),             EXIT_CLEAN),
         ("skip-native-cooldown",   skipped(SkipReason::WithinNativeCooldown),                EXIT_CLEAN),
-        ("skip-not-safely-editable", skipped(SkipReason::NotSafelyEditable(UnplannableReason::UnsafeLatestVersion)), EXIT_POLICY_VIOLATION),
+        ("skip-not-safely-editable", skipped(SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(UnplannableReason::UnsafeLatestVersion))), EXIT_POLICY_VIOLATION),
     ];
     for (label, outcome, expected) in rows {
         let run = run_of(vec![item("dep", "1.0.0", outcome)], clean_lockfile());

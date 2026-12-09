@@ -718,18 +718,6 @@ pub enum UnplannableReason {
     /// version is never distinguishable from a flagged one at write time, so neither is ever
     /// planned.
     LatestUnverified,
-    /// The dependency's [`Dependency::rewrite_restriction`] is set: one of several constraints
-    /// of one package, so no single rewrite is safe. Reported by `deps-cli update` for an
-    /// [`UpdateCandidate::ReportOnly`] row with [`ReportOnlyReason::MultipleConstraints`]; a flagged, unverified or unsafe
-    /// `latest` is reported under its own reason instead.
-    MultipleConstraints,
-    /// The file or directory the dependency calls inside its repository does not exist at the
-    /// target tag ([`ReportOnlyReason::CalledPathMissing`]).
-    CalledPathMissing,
-    /// The requirement is hash-pinned ([`ReportOnlyReason::HashPinned`]).
-    HashPinned,
-    /// The requirement is an inline alias ([`ReportOnlyReason::InlineAlias`]).
-    InlineAlias,
 }
 
 impl UnplannableReason {
@@ -754,11 +742,7 @@ impl UnplannableReason {
             Self::UnsafeLatestVersion
             | Self::NoOpRewrite
             | Self::LatestFlaggedByOsv
-            | Self::LatestUnverified
-            | Self::MultipleConstraints
-            | Self::CalledPathMissing
-            | Self::HashPinned
-            | Self::InlineAlias => false,
+            | Self::LatestUnverified => false,
         }
     }
 }
@@ -789,6 +773,9 @@ pub enum ReportOnlyReason {
     HashPinned,
     /// An inline alias ([`RewriteRestriction::InlineAlias`]).
     InlineAlias,
+    /// The version is not written at this declaration
+    /// ([`RewriteRestriction::VersionElsewhere`]).
+    VersionElsewhere,
 }
 
 impl ReportOnlyReason {
@@ -814,6 +801,7 @@ impl ReportOnlyReason {
             RewriteRestriction::PeerRange => Some(Self::PeerRange),
             RewriteRestriction::HashPinned => Some(Self::HashPinned),
             RewriteRestriction::InlineAlias => Some(Self::InlineAlias),
+            RewriteRestriction::VersionElsewhere => Some(Self::VersionElsewhere),
             RewriteRestriction::VersionSelector | RewriteRestriction::ReplacementPin => None,
         }
     }
@@ -1814,6 +1802,9 @@ pub enum VulnFixSkip {
     HashPinned,
     /// The declaration is a [`RewriteRestriction::InlineAlias`], which no writer rewrites.
     InlineAlias,
+    /// A rewrite is needed, but the version is not written at this declaration
+    /// ([`RewriteRestriction::VersionElsewhere`]), so no writer touches it.
+    VersionElsewhere,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -2339,7 +2330,9 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
         Some(
             RewriteRestriction::OneOfMultipleConstraints
             | RewriteRestriction::ReplacementPin
-            | RewriteRestriction::PeerRange,
+            | RewriteRestriction::PeerRange
+            // Refused only once a rewrite turns out to be needed, below.
+            | RewriteRestriction::VersionElsewhere,
         )
         | None => {}
     }
@@ -2402,6 +2395,10 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
     }
 
     let key = PackageKey::new(dep.name(), formatter);
+    if dep.rewrite_restriction() == Some(RewriteRestriction::VersionElsewhere) {
+        return Err(VulnFixSkip::VersionElsewhere);
+    }
+
     Ok(PlannedUpdate {
         key,
         name_range: dep.name_range(),

@@ -18,6 +18,18 @@ include:
   - component: gitlab.com/my-group/my-component/my-module@1.0
 ```
 
+Both forms are read in the top-level `include:` and in a job's `trigger: include:` (child and
+dynamic pipelines):
+
+```yaml
+child-pipeline:
+  trigger:
+    include:
+      - project: 'my-group/my-project'
+        ref: v1.2.0
+        file: '/templates/child.yml'
+```
+
 A `project:`/`ref:` include resolves against that project's git tags (GitLab's
 `GET /projects/:id/repository/tags` API); a `component:` include resolves against the
 project's **published releases** (`GET /projects/:id/releases`) — a CI/CD Catalog component
@@ -29,6 +41,18 @@ Pinning](../cross-ecosystem/ci-pinning.md).
 
 A file that is not valid YAML publishes a `parse-error` diagnostic at the document start, and
 `deps-cli check` prints a `failed to parse` warning for it.
+
+## Updates Never Drop an Included File
+
+A newer ref can lack what you include. Before a tag or SHA pin is moved, `deps-lsp` checks that the
+`file:` entries, or the component's template (`templates/<name>.yml` or
+`templates/<name>/template.yml`), exist at the target ref:
+
+- `deps-cli update` checks the exact version it is about to write.
+- The editor checks the latest release. Older targets are not checked ahead of time.
+
+An update is withheld only when GitLab answers `404`. A rate limit, a timeout or an offline run
+does not block it.
 
 ## Malformed Includes
 

@@ -85,10 +85,13 @@ A `replace` that is in effect for no `require` (a dead one) has no findings on e
 
 ### `go.work` replacements
 
-If a `go.work` that `use`s your module replaces a required module, the `require` line is reported as
-`is replaced by go.work` and counts as not checked. That requirement is neither scanned nor
-rewritten, and the replacing version is not scanned either. A `go.work` replacement takes
-precedence over a `replace` in `go.mod`.
+A `go.work` that `use`s your module can replace a required module, and takes precedence over a
+`replace` in `go.mod`. The `require` version is then neither scanned nor rewritten.
+
+- **Replaced by another module version:** that version is the one checked, with findings on the
+  module path of the `require` line. It is never rewritten from `go.mod`.
+- **Replaced by a directory:** there is no version to check, so the line is reported as
+  `is replaced by go.work` and counts as not checked.
 
 ```text
 replace example.com/lib v1.2.0 => ../lib              // only when go.mod requires v1.2.0

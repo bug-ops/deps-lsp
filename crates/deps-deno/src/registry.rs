@@ -901,6 +901,22 @@ mod tests {
         };
     }
 
+    /// #2510: a pre-release-only package still exists under a wildcard requirement.
+    #[test]
+    fn test_select_latest_matching_wildcard_prerelease_only() {
+        let registry = DenoRegistry::new(Arc::new(HttpCache::new()));
+        let versions: Vec<Box<dyn Version>> =
+            vec![Box::new(JsrVersion::available("1.0.0-rc.1".into()))];
+        for req in ["*", ""] {
+            let picked = registry.select_latest_matching(
+                &versions,
+                &VersionReq::new(req),
+                &deps_core::SelectionContext::default(),
+            );
+            assert_eq!(picked, Some(0));
+        }
+    }
+
     #[test]
     fn test_parse_search_response_prefixes_name_with_scheme_and_maps_github_repo() {
         let json = r#"{

@@ -40,7 +40,10 @@ requirement whose casing is not known (for example after a rate limit, or for a 
 tags), an advisory found under the written name is reported, but an empty result is "not checked",
 never clean, and `deps-cli check --fail-on unchecked` fails on it. Set `GITHUB_TOKEN` to avoid rate
 limits. `branch:` and `revision:` pins are non-registry `Git` sources: they do not fail that gate.
-Dependencies replaced by a registry identity are still queried with the casing from the manifest.
+The same rule applies to a GitHub dependency
+[replaced by a registry identity](#replacing-source-control-with-a-registry-issue-1757): no tags are
+fetched for its source repository, so an empty result is "not checked" unless another declaration of
+that repository confirmed the casing.
 
 ## Package Registries (SE-0292)
 

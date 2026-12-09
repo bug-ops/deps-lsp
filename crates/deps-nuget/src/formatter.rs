@@ -411,6 +411,12 @@ impl OsvNaming for NuGetFormatter {}
 impl DependencyFormatter for NuGetFormatter {
     type Dep = NuGetDependency;
 
+    /// A package known from the lock file only is checked at that very version: the
+    /// name-keyed lock lookup would show the newest of several target frameworks instead.
+    fn manifest_requirement_is_resolved_version(&self, dep: &NuGetDependency) -> bool {
+        dep.version_site == crate::types::VersionSite::LockFile
+    }
+
     /// A dependency on a plain feed chain, whether it dropped nuget.org (`<clear/>`,
     /// `<remove key="nuget.org"/>`) or merely adds a feed, is an unverified mirror whose skipped
     /// OSV scan is reported (#1947, #2372); `<packageSourceMapping>` groups are
@@ -786,6 +792,7 @@ mod tests {
             source: DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            version_site: crate::types::VersionSite::Literal,
             management: crate::types::PackageManagement::Direct,
             indirect_version: None,
         };
@@ -1144,6 +1151,7 @@ mod tests {
             source: DependencySource::Registry,
             feed_route: None,
             rewrite_restriction: None,
+            version_site: crate::types::VersionSite::Literal,
             management: crate::types::PackageManagement::Direct,
             indirect_version: None,
         };
@@ -1269,6 +1277,7 @@ mod tests {
             source: DependencySource::Registry,
             feed_route,
             rewrite_restriction: None,
+            version_site: crate::types::VersionSite::Literal,
             management: crate::types::PackageManagement::Direct,
             indirect_version: None,
         };

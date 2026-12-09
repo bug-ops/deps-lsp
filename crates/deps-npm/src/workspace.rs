@@ -1028,7 +1028,7 @@ pub(crate) fn push_catalog_entries(
 }
 
 /// Appends one dependency for a positioned workspace-file entry.
-fn push_dependency(
+pub(crate) fn push_dependency(
     dependencies: &mut Vec<NpmDependency>,
     budget: &mut deps_core::DependencyBudget,
     name: deps_core::PackageName,

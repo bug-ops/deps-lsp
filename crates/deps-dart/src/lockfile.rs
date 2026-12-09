@@ -1,5 +1,6 @@
 //! pubspec.lock file parsing.
 
+use crate::parser::DEFAULT_PUB_SOURCE;
 use deps_core::error::{DepsError, Result};
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
@@ -68,11 +69,15 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
             };
 
             let source_type = entry["source"].as_str().unwrap_or("hosted");
+            // SDK packages (flutter, sky_engine) have no version on any registry.
+            if source_type == "sdk" {
+                continue;
+            }
             let source = match source_type {
                 "hosted" => {
                     let url = entry["description"]["url"]
                         .as_str()
-                        .unwrap_or("https://pub.dev")
+                        .unwrap_or(DEFAULT_PUB_SOURCE)
                         .to_string();
                     ResolvedSource::Registry { url }
                 }
@@ -98,11 +103,9 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
                     ResolvedSource::Path { path }
                 }
                 _ => ResolvedSource::Registry {
-                    url: "https://pub.dev".to_string(),
+                    url: DEFAULT_PUB_SOURCE.to_string(),
                 },
             };
-
-            let version = version.trim_matches('"').to_string();
 
             packages.insert(ResolvedPackage::new(name.to_string(), version, source));
         }
@@ -114,6 +117,23 @@ pub fn parse_pubspec_lock(content: &str) -> Result<ResolvedPackages> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sdk_entries_are_not_resolved_packages() {
+        let lock = "packages:
+  flutter:
+    source: sdk
+    version: \"0.0.0\"
+  http:
+    source: hosted
+    version: \"1.0.0\"
+";
+
+        let packages = parse_pubspec_lock(lock).unwrap();
+
+        assert!(packages.version("flutter").is_none());
+        assert_eq!(packages.version("http"), Some("1.0.0"));
+    }
 
     /// #1240: a duplicate mapping key whose name is credential-shaped must not leak the
     /// credential into the parse error's `Display` text, which reaches `tracing::warn!`.

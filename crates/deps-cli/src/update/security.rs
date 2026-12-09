@@ -527,7 +527,7 @@ fn classify_vulnerable_dependency(
             dep,
             current,
             crate::update::SkipReason::NotSafelyEditable(
-                deps_core::edit::UnplannableReason::MultipleConstraints,
+                crate::update::NotEditable::MultipleConstraints,
             ),
             &version_native,
             fix.advisory_ids,
@@ -548,7 +548,7 @@ fn classify_vulnerable_dependency(
             dep,
             current,
             crate::update::SkipReason::NotSafelyEditable(
-                deps_core::edit::UnplannableReason::CalledPathMissing,
+                crate::update::NotEditable::CalledPathMissing,
             ),
             &version_native,
             fix.advisory_ids,
@@ -557,9 +557,7 @@ fn classify_vulnerable_dependency(
         Err(VulnFixSkip::HashPinned) => declined_fix_item(
             dep,
             current,
-            crate::update::SkipReason::NotSafelyEditable(
-                deps_core::edit::UnplannableReason::HashPinned,
-            ),
+            crate::update::SkipReason::NotSafelyEditable(crate::update::NotEditable::HashPinned),
             &version_native,
             fix.advisory_ids,
             ignore_rule_overridden,
@@ -567,8 +565,16 @@ fn classify_vulnerable_dependency(
         Err(VulnFixSkip::InlineAlias) => declined_fix_item(
             dep,
             current,
+            crate::update::SkipReason::NotSafelyEditable(crate::update::NotEditable::InlineAlias),
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
+        Err(VulnFixSkip::VersionElsewhere) => declined_fix_item(
+            dep,
+            current,
             crate::update::SkipReason::NotSafelyEditable(
-                deps_core::edit::UnplannableReason::InlineAlias,
+                crate::update::NotEditable::VersionElsewhere,
             ),
             &version_native,
             fix.advisory_ids,

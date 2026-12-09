@@ -16,6 +16,7 @@ use crate::handlers::code_lens::{UpdateAllInput, UpdateAllPolicy, update_all_edi
 use crate::handlers::{
     code_actions, code_lens, completion, diagnostics, document_link, hover, inlay_hints,
 };
+use deps_core::DependencySetSource;
 use deps_core::edit::UpdateScope;
 use deps_core::gradle_layout::GradleSettingsFile;
 use deps_core::lsp_helpers::exemption::{
@@ -1221,13 +1222,12 @@ impl Backend {
                         }
                     );
 
-                    let dep_count = diagnostics::document_dependency_count(&state, &rescan_uri);
                     diagnostics::publish_document_diagnostics(
                         &state,
                         &client,
                         &rescan_uri,
                         &config,
-                        dep_count,
+                        diagnostics::CeilingBasis::WholeDocument,
                     )
                     .await;
                 },
@@ -1242,15 +1242,12 @@ impl Backend {
             return;
         }
 
-        // Computed per URI (#636): each affected document can produce a different
-        // ceiling, so it can't be hoisted out of the loop.
-        let dep_count = diagnostics::document_dependency_count(&self.state, &uri);
         diagnostics::publish_document_diagnostics(
             &self.state,
             &self.client,
             &uri,
             &self.config,
-            dep_count,
+            diagnostics::CeilingBasis::WholeDocument,
         )
         .await;
     }
@@ -1299,9 +1296,26 @@ impl Backend {
             refreshes.len()
         );
 
+        let affected: Vec<Uri> = refreshes.iter().map(|(uri, _)| uri.clone()).collect();
         for (uri, load) in refreshes {
             self.refresh_document_after_lockfile_change(uri, &ecosystem_impl, load)
                 .await;
+        }
+
+        // The refresh above moved resolved versions only (#2519).
+        match ecosystem_impl.dependency_set_source() {
+            DependencySetSource::Manifest => {}
+            DependencySetSource::ManifestAndLockfile => {
+                crate::document::reparse::reparse_documents(
+                    &affected,
+                    crate::document::RefetchPolicy::Diff,
+                    "lock file change",
+                    &self.state,
+                    &self.client,
+                    &self.config,
+                )
+                .await;
+            }
         }
 
         // Detached, capability-gated, timeout-bounded (#493): see
@@ -3952,6 +3966,87 @@ let package = Package(
              of elapsed loading time — if the ceiling were computed once outside the loop \
              (reusing whichever document's dependency count ran first) both documents would \
              reach the same verdict instead of diverging"
+        );
+    }
+
+    /// #2519: the NuGet lock file adds undeclared direct packages to a project's dependencies,
+    /// so a restore must re-parse the open project, not only move resolved versions.
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn test_handle_lockfile_change_reparses_lock_only_dependencies() {
+        use crate::document::DocumentState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("app.csproj");
+        let lockfile_path = dir.path().join("packages.lock.json");
+        let content = r#"<Project Sdk="Microsoft.NET.Sdk"></Project>"#;
+        let lock = |name: &str| {
+            format!(
+                r#"{{"version":1,"dependencies":{{"net8.0":{{"{name}":{{"type":"Direct","requested":"[1.0.0, )","resolved":"1.0.0"}}}}}}}}"#
+            )
+        };
+        std::fs::write(&manifest_path, content).unwrap();
+        std::fs::write(&lockfile_path, lock("Before.Restore.Package")).unwrap();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend
+            .state
+            .cache
+            .set_offline(deps_core::NetworkMode::Offline);
+        let uri = Uri::from_file_path(&manifest_path).unwrap();
+        let ecosystem = backend
+            .state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::NuGet)
+            .unwrap();
+        let parsed = Arc::clone(&ecosystem)
+            .parse_manifest(
+                content,
+                &crate::lsp_types_interop::from_lsp_uri(&uri).unwrap(),
+            )
+            .await
+            .unwrap();
+        backend.state.update_document(
+            uri.clone(),
+            DocumentState::new_from_parse_result(
+                deps_core::EcosystemId::NuGet,
+                content.to_string(),
+                parsed,
+            ),
+        );
+        let names = || {
+            backend
+                .state
+                .with_document(&uri, |doc| {
+                    doc.parse_result()
+                        .unwrap()
+                        .dependencies()
+                        .iter()
+                        .map(|dep| dep.name().as_str().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        assert_eq!(names(), ["Before.Restore.Package"]);
+
+        std::fs::write(&lockfile_path, lock("Restored")).unwrap();
+        backend.state.lockfile_cache.invalidate(&lockfile_path);
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::NuGet)
+            .await;
+
+        assert_eq!(names(), ["Restored"]);
+
+        std::fs::remove_file(&lockfile_path).unwrap();
+        backend.state.lockfile_cache.invalidate(&lockfile_path);
+        backend
+            .handle_lockfile_change(&lockfile_path, deps_core::EcosystemId::NuGet)
+            .await;
+
+        assert!(
+            names().is_empty(),
+            "lock-only packages go with the lock file"
         );
     }
 

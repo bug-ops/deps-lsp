@@ -13,7 +13,7 @@
 //!
 //! Scalar YAML anchors are tracked directly (see the receiver's own `anchors` field); a whole
 //! anchored mapping/sequence is additionally buffered and replayed through the normal event
-//! dispatch on alias resolution (see `container_anchors`, `RecordingFrame`), so `dependencies:
+//! dispatch on alias resolution (see `deps_core::yaml_anchor::ContainerAnchorRecorder`), so `dependencies:
 //! *shared_map` (aliasing an entire `dependencies:` section) and `environment: *shared_env`
 //! (aliasing the whole `environment:` mapping) resolve correctly, alongside a scalar alias
 //! into `environment: sdk:` directly (`sdk: *shared_version`).
@@ -29,18 +29,21 @@
 //! then the dependency still appears (its name is real, literal text) but with no
 //! version/source info — see `test_aliased_dependency_to_unresolvable_anchor_still_present`.
 
-use crate::types::{DartDependency, DependencySection, DependencySource};
+use crate::types::{DartDependency, DartSource, DependencySection, DependencySource};
+use deps_core::NameSpan;
 use deps_core::lsp_helpers::{
     CoreSchemaType, LineOffsetTable, MarkedScalar, is_core_schema_tag, is_plain_null,
 };
 use deps_core::position::Range;
-use deps_core::yaml_anchor::{AnchorLimits, ScalarAnchorTable};
+use deps_core::yaml_anchor::{
+    AnchorLimits, ContainerAnchorRecorder, MAX_REPLAY_DEPTH, RecordedContainers, ScalarAnchorTable,
+};
 use deps_core::yaml_walk::{FrameKind, FrameStack, ScalarPosition};
 use deps_core::{
     DependencyBudget, DepsError, InvalidDeclarationBudget, InvalidDeclarationOccurrence,
     InvalidDeclarationReason, Result,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use url::Url;
 use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
@@ -143,7 +146,7 @@ enum FrameRole {
 
 /// Which key (if any) a fixed-vocabulary mapping frame is currently awaiting the value for.
 /// Not used by [`FrameRole::DependencySectionValue`], whose keys are arbitrary dependency
-/// names rather than a fixed set — see [`FramePayload::pending_dep_name`].
+/// names rather than a fixed set — see [`FramePayload::Section`].
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum PendingKey {
     #[default]
@@ -255,7 +258,7 @@ struct RawDependency {
     section: DependencySection,
     name: MarkedScalar,
     /// Whether `name` was captured while replaying a buffered container-anchor subtree (see
-    /// [`PubspecReceiver::container_anchors`]) rather than from the live event stream — if so,
+    /// [`PubspecReceiver::recorder`]) rather than from the live event stream — if so,
     /// `name`'s marker points at the anchor's own definition site, not this occurrence, so
     /// [`build_dependency`] must not resolve a range from it (same rationale as
     /// [`FieldValue::Unpositioned`]).
@@ -263,44 +266,60 @@ struct RawDependency {
     value: RawDependencyValue,
 }
 
-/// Per-frame accumulated state — the [`deps_core::yaml_walk::FrameStack`] generic
-/// `payload`, carrying everything a frame's role means beyond the walker's own
-/// structural kind/key-toggling mechanics.
+/// What recognized keys of a dependency mapping have said about its validity.
 #[derive(Default)]
-struct FramePayload {
-    /// `Root` only: the last key read, anchoring a report about a wrong-typed section.
-    root_key: Option<MarkedScalar>,
-    /// Which section this frame belongs to — set on a [`FrameRole::DependencySectionValue`]
-    /// frame when it is created; read back from the parent frame when a child
-    /// [`FrameRole::DependencyEntryValue`] finalizes.
-    section: Option<DependencySection>,
-    /// `DependencySectionValue` only: the dependency name just read as a key, awaiting its
-    /// value.
-    pending_dep_name: Option<MarkedScalar>,
-    /// `DependencyEntryValue` only: the name carried down from the parent
-    /// `DependencySectionValue` frame at push time, used to finalize on `MappingEnd`.
-    dep_name: Option<MarkedScalar>,
-    /// `DependencyEntryValue` only: fields accumulated so far.
+struct Validity {
+    /// A recognized key received a `NullLike` scalar/alias, keeping `{version: ~}` valid
+    /// while `{}` and `{bogus: 1}` remain invalid.
+    saw_dep_key: bool,
+    /// A recognized key received an invalid scalar, wrong-shaped child container, invalid
+    /// child mapping, closed-container alias, or unrecorded alias.
+    saw_bad_field: bool,
+}
+
+#[derive(Default)]
+struct EntryFields {
+    /// Carried down from the section frame at push time, used to finalize on `MappingEnd`.
+    name: Option<MarkedScalar>,
     version: Option<FieldValue>,
     git: Option<Box<RawGitValue>>,
     path: Option<FieldValue>,
     sdk: Option<FieldValue>,
     hosted: Option<Box<RawHostedValue>>,
-    /// `GitValue` only: fields accumulated so far.
-    git_url: Option<FieldValue>,
-    git_ref: Option<FieldValue>,
-    git_path: Option<FieldValue>,
-    /// `HostedValue` only: fields accumulated so far.
-    hosted_name: Option<FieldValue>,
-    hosted_url: Option<FieldValue>,
-    /// `DependencyEntryValue | GitValue | HostedValue` only: whether at least one
-    /// recognized key received a `NullLike` scalar/alias (keeping e.g. `{version: ~}` valid
-    /// while `{}` and `{bogus: 1}` remain invalid).
-    saw_dep_key: bool,
-    /// `DependencyEntryValue | GitValue | HostedValue` only: whether a recognized key
-    /// received an invalid scalar, wrong-shaped child container, invalid child mapping,
-    /// closed-container alias, or unrecorded alias.
-    saw_bad_field: bool,
+    validity: Validity,
+}
+
+#[derive(Default)]
+struct GitFields {
+    url: Option<FieldValue>,
+    rev: Option<FieldValue>,
+    path: Option<FieldValue>,
+    validity: Validity,
+}
+
+#[derive(Default)]
+struct HostedFields {
+    name: Option<FieldValue>,
+    url: Option<FieldValue>,
+    validity: Validity,
+}
+
+/// Per-frame accumulated state, one variant per role that accumulates any.
+#[derive(Default)]
+enum FramePayload {
+    /// Environment and irrelevant frames.
+    #[default]
+    Empty,
+    /// The last root key read, anchoring a report about a wrong-typed section.
+    Root(Option<MarkedScalar>),
+    Section {
+        section: DependencySection,
+        /// The dependency name just read as a key, awaiting its value.
+        pending_name: Option<MarkedScalar>,
+    },
+    Entry(Box<EntryFields>),
+    Git(Box<GitFields>),
+    Hosted(Box<HostedFields>),
 }
 
 /// Classification of a YAML scalar (direct or aliased) for dependency value parsing.
@@ -344,29 +363,67 @@ enum AliasResolution {
 }
 
 impl FramePayload {
-    /// Assigns `value` to whichever field `key` designates — the single point where
-    /// `on_scalar`'s (`FieldValue::Positioned`) and `on_alias`'s
-    /// (`FieldValue::Unpositioned`) otherwise-identical `DependencyEntryValue`/`GitValue`/
-    /// `HostedValue` field dispatch converge, differing only in which `FieldValue`
-    /// constructor the caller passes in. Every role's keys are handled unconditionally since a frame's `pending_key`
-    /// only ever holds a key valid for its own role — an unrecognized key (`PendingKey::None`
-    /// or a root/environment key that reached here by construction error) is a silent no-op.
+    fn for_role(role: FrameRole, section: Option<DependencySection>) -> Self {
+        match role {
+            FrameRole::Root => Self::Root(None),
+            FrameRole::DependencySectionValue => Self::Section {
+                section: section.unwrap_or_default(),
+                pending_name: None,
+            },
+            FrameRole::DependencyEntryValue => Self::Entry(Box::default()),
+            FrameRole::GitValue => Self::Git(Box::default()),
+            FrameRole::HostedValue => Self::Hosted(Box::default()),
+            FrameRole::EnvironmentValue | FrameRole::Irrelevant => Self::Empty,
+        }
+    }
+
+    fn root_key_mut(&mut self) -> Option<&mut Option<MarkedScalar>> {
+        match self {
+            Self::Root(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn pending_name_mut(&mut self) -> Option<&mut Option<MarkedScalar>> {
+        match self {
+            Self::Section { pending_name, .. } => Some(pending_name),
+            _ => None,
+        }
+    }
+
+    fn validity_mut(&mut self) -> Option<&mut Validity> {
+        match self {
+            Self::Entry(entry) => Some(&mut entry.validity),
+            Self::Git(git) => Some(&mut git.validity),
+            Self::Hosted(hosted) => Some(&mut hosted.validity),
+            Self::Empty | Self::Root(_) | Self::Section { .. } => None,
+        }
+    }
+
+    fn mark_bad(&mut self) {
+        if let Some(validity) = self.validity_mut() {
+            validity.saw_bad_field = true;
+        }
+    }
+
+    /// Assigns `value` to the field `key` names; a key foreign to this role is a no-op.
     fn assign_field(&mut self, key: PendingKey, value: FieldValue) {
-        match key {
-            PendingKey::EntryVersion => self.version = Some(value),
-            PendingKey::EntryGit => self.git = Some(Box::new(RawGitValue::Scalar(value))),
-            PendingKey::EntryPath => self.path = Some(value),
-            PendingKey::EntrySdk => self.sdk = Some(value),
-            PendingKey::EntryHosted => self.hosted = Some(Box::new(RawHostedValue::Scalar(value))),
-            PendingKey::GitUrl => self.git_url = Some(value),
-            PendingKey::GitRef => self.git_ref = Some(value),
-            PendingKey::GitPath => self.git_path = Some(value),
-            PendingKey::HostedName => self.hosted_name = Some(value),
-            PendingKey::HostedUrl => self.hosted_url = Some(value),
-            PendingKey::None
-            | PendingKey::Environment
-            | PendingKey::Section(_)
-            | PendingKey::EnvSdk => {}
+        match (self, key) {
+            (Self::Entry(entry), PendingKey::EntryVersion) => entry.version = Some(value),
+            (Self::Entry(entry), PendingKey::EntryGit) => {
+                entry.git = Some(Box::new(RawGitValue::Scalar(value)));
+            }
+            (Self::Entry(entry), PendingKey::EntryPath) => entry.path = Some(value),
+            (Self::Entry(entry), PendingKey::EntrySdk) => entry.sdk = Some(value),
+            (Self::Entry(entry), PendingKey::EntryHosted) => {
+                entry.hosted = Some(Box::new(RawHostedValue::Scalar(value)));
+            }
+            (Self::Git(git), PendingKey::GitUrl) => git.url = Some(value),
+            (Self::Git(git), PendingKey::GitRef) => git.rev = Some(value),
+            (Self::Git(git), PendingKey::GitPath) => git.path = Some(value),
+            (Self::Hosted(hosted), PendingKey::HostedName) => hosted.name = Some(value),
+            (Self::Hosted(hosted), PendingKey::HostedUrl) => hosted.url = Some(value),
+            _ => {}
         }
     }
 
@@ -380,26 +437,13 @@ impl FramePayload {
             return;
         }
         match classified {
-            ScalarClassification::NullLike => self.saw_dep_key = true,
-            ScalarClassification::UsableString(text) => self.assign_field(key, make_field(text)),
-            ScalarClassification::Unsupported => self.saw_bad_field = true,
-        }
-    }
-}
-
-/// Distinguishes why an invalid notice was recorded before mapping to [`InvalidDeclarationReason`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InvalidDeclarationKind {
-    WrongSection,
-    UnsupportedDependencyValue,
-}
-
-impl InvalidDeclarationKind {
-    const fn reason(self) -> InvalidDeclarationReason {
-        match self {
-            Self::WrongSection | Self::UnsupportedDependencyValue => {
-                InvalidDeclarationReason::UnsupportedValue
+            ScalarClassification::NullLike => {
+                if let Some(validity) = self.validity_mut() {
+                    validity.saw_dep_key = true;
+                }
             }
+            ScalarClassification::UsableString(text) => self.assign_field(key, make_field(text)),
+            ScalarClassification::Unsupported => self.mark_bad(),
         }
     }
 }
@@ -407,7 +451,6 @@ impl InvalidDeclarationKind {
 struct InvalidEntry {
     scalar: MarkedScalar,
     is_replay: bool,
-    kind: InvalidDeclarationKind,
 }
 
 /// Records the root's section key when its value, not being a mapping or null, is about to be
@@ -421,7 +464,7 @@ fn report_wrong_typed_section(
     if matches!(pending, PendingKey::Section(_))
         && let Some(key) = key.take()
     {
-        invalid.record(key, false, InvalidDeclarationKind::WrongSection);
+        invalid.record(key, false);
     }
 }
 
@@ -440,12 +483,11 @@ impl InvalidDeclarations {
         }
     }
 
-    fn record(&mut self, scalar: MarkedScalar, is_replay: bool, kind: InvalidDeclarationKind) {
-        self.entries.extend(self.budget.admit_with(|| InvalidEntry {
-            scalar,
-            is_replay,
-            kind,
-        }));
+    fn record(&mut self, scalar: MarkedScalar, is_replay: bool) {
+        self.entries.extend(
+            self.budget
+                .admit_with(|| InvalidEntry { scalar, is_replay }),
+        );
     }
 
     fn into_occurrences(
@@ -453,20 +495,13 @@ impl InvalidDeclarations {
         content: &str,
         line_table: &LineOffsetTable,
     ) -> Vec<InvalidDeclarationOccurrence> {
-        let mut seen_replay: HashSet<(String, u8)> = HashSet::new();
+        let mut seen_replay: HashSet<String> = HashSet::new();
         let mut out = Vec::with_capacity(self.entries.len());
+        let reason = InvalidDeclarationReason::UnsupportedValue;
         for entry in self.entries {
-            let reason = entry.kind.reason();
-            let reason_tag = match reason {
-                InvalidDeclarationReason::MalformedCoordinate => 0,
-                InvalidDeclarationReason::MissingCoordinate => 1,
-                InvalidDeclarationReason::UnsupportedValue => 2,
-                InvalidDeclarationReason::UnresolvedImport => 3,
-                InvalidDeclarationReason::ReplacedByWorkspace => 4,
-            };
             if entry.is_replay {
                 let key = entry.scalar.into_text();
-                if !seen_replay.insert((key.clone(), reason_tag)) {
+                if !seen_replay.insert(key.clone()) {
                     continue;
                 }
                 // A replayed scalar's marker points at the anchor definition, not the alias
@@ -494,34 +529,6 @@ impl InvalidDeclarations {
 /// per-frame [`FramePayload`].
 type Stack = FrameStack<FrameRole, PendingKey, FramePayload>;
 
-/// Tracks one anchored mapping/sequence while its subtree streams past, so its extent within
-/// [`PubspecReceiver::event_log`] can be recorded on its closing event — see
-/// [`PubspecReceiver::container_anchors`].
-///
-/// Critic finding S2: an earlier version of this design gave each frame its own cloned
-/// `Vec<(Event, Marker)>`, appended to on every event via a loop over all open frames — O(open
-/// anchors) *clones* of every event, not just O(open anchors) integer increments, which
-/// measured ~150x memory and ~4x latency from 60 anchors nested around one large subtree.
-/// Storing only a `start` index into one flat, shared `event_log` makes recording O(1) per
-/// event regardless of how many anchors are concurrently open, and defers the one real clone
-/// (a slice-to-`Vec` copy) to actual replay — paid only for anchors that are ever aliased, and
-/// only once per alias occurrence, rather than once per event for every anchor whether or not
-/// it's ever used.
-struct RecordingFrame {
-    anchor_id: usize,
-    kind: FrameKind,
-    /// Net count of `MappingStart`/`SequenceStart` minus `MappingEnd`/`SequenceEnd` events seen
-    /// since this frame opened — reaches `0` exactly when this frame's own closing event
-    /// arrives (YAML containers are well-nested, so the innermost open frame's `depth` is
-    /// always the one to check).
-    depth: usize,
-    /// Index into `event_log` of the first event *inside* this container (i.e. right after its
-    /// own `MappingStart`/`SequenceStart`, which is not itself replayed — see
-    /// [`PubspecReceiver::on_alias`]'s replay branch, which calls `push_container`/
-    /// `pop_container` directly for the boundary).
-    start: usize,
-}
-
 /// Collects every dependency's raw field values from the event stream, gated to exactly the
 /// three top-level dependency sections' subtrees (plus `environment: sdk:`).
 struct PubspecReceiver {
@@ -538,31 +545,11 @@ struct PubspecReceiver {
     /// [`FieldValue::Unpositioned`] for why. An alias can only refer to an anchor already
     /// seen earlier in the document (a YAML parse-order requirement), so this is always
     /// populated by the time an `Alias` event needing it arrives. Populated only for
-    /// *scalar* anchors — a mapping/sequence-valued anchor is recorded in
-    /// `container_anchors` instead. Unbounded (spec 056 §8 "Ask First" reserves cap changes
-    /// to a deliberate, separate decision; this crate's own table was already unbounded
-    /// before #942's extraction) — safe because the sum of all anchored scalar texts is
-    /// bounded by the source file itself, on top of `check_yaml_expansion`'s 32 MB gate.
+    /// *scalar* anchors — a mapping/sequence-valued anchor is recorded in `recorder` instead.
     anchors: ScalarAnchorTable<(TScalarStyle, Option<Tag>)>,
-    /// Every event seen on the live pass while at least one [`RecordingFrame`] is open, in
-    /// document order — the single backing store `container_anchors`' ranges index into. See
-    /// [`RecordingFrame`]'s docs (critic finding S2) for why this is one flat, append-only log
-    /// rather than a per-anchor buffer. Stays empty for a document with no anchors at all
-    /// (critic finding S2-residual): [`Self::record_event`] only appends while `recording` is
-    /// non-empty, so a document that never opens an anchor never touches this field.
-    event_log: Vec<(Event, Marker)>,
-    /// Mapping/sequence-shaped anchors' extents within `event_log`, keyed by anchor id,
-    /// finalized (via [`Self::record_event`]) when each anchored container's closing event
-    /// arrives. Resolved on `Event::Alias` by replaying the indexed slice through the normal
-    /// `on_event`/`push_container`/`pop_container` dispatch — see [`Self::on_alias`]. Only
-    /// populated on the live (non-replay) pass; a nested anchor inside an anchored subtree is
-    /// always fully recorded before any alias referencing the outer anchor can fire, by YAML's
-    /// own forward-reference-only parse order, so replay never needs to record further.
-    container_anchors: HashMap<usize, (FrameKind, std::ops::Range<usize>)>,
-    /// Currently-open [`RecordingFrame`]s, one per anchored container whose closing event has
-    /// not yet arrived — a stack in practice (LIFO by nesting), stored as a `Vec` so every
-    /// still-open ancestor frame's `depth` can be updated in one pass per event.
-    recording: Vec<RecordingFrame>,
+    /// Mapping and sequence anchors, recorded on the live pass and replayed by
+    /// [`Self::on_alias`].
+    recorder: ContainerAnchorRecorder,
     /// Nesting depth of container-anchor replay (see [`Self::on_alias`]) — `0` on the live
     /// event stream. A counter, not a `bool`, as cheap insurance against a chained container
     /// alias nesting one replay inside another — though replay is currently only entered from
@@ -584,10 +571,8 @@ impl PubspecReceiver {
             entries: Vec::new(),
             sdk: None,
             invalid_declarations: InvalidDeclarations::new(cap),
-            anchors: ScalarAnchorTable::new(AnchorLimits::UNBOUNDED),
-            event_log: Vec::new(),
-            container_anchors: HashMap::new(),
-            recording: Vec::new(),
+            anchors: ScalarAnchorTable::new(AnchorLimits::DOCUMENT),
+            recorder: ContainerAnchorRecorder::new(RecordedContainers::All),
             replay_depth: 0,
             budget: DependencyBudget::new(cap),
         }
@@ -624,43 +609,6 @@ impl PubspecReceiver {
         }));
     }
 
-    /// Appends every event to [`Self::event_log`], and finalizes the innermost open
-    /// [`RecordingFrame`] into [`Self::container_anchors`] when its closing event arrives.
-    /// Called for every event on the live (non-replay) pass, before that event's normal
-    /// dispatch. O(1) plus O(open anchors) cheap integer `depth` updates per event — see
-    /// [`RecordingFrame`]'s docs for why this no longer clones event data per open frame.
-    fn record_event(&mut self, event: &Event, marker: Marker) {
-        if matches!(event, Event::MappingEnd | Event::SequenceEnd)
-            && let Some(frame) = self.recording.pop_if(|frame| frame.depth == 0)
-        {
-            // `event_log.len()` here is the about-to-be-occupied index of the closing event,
-            // so this range covers exactly the events strictly between the container's own
-            // start and end — matching what `on_alias`'s replay branch expects.
-            self.container_anchors.insert(
-                frame.anchor_id,
-                (frame.kind, frame.start..self.event_log.len()),
-            );
-        }
-
-        // Only logged while an anchor is being recorded, so an anchor-free document never
-        // touches `event_log` — O(1) space for the common case.
-        if !self.recording.is_empty() {
-            self.event_log.push((event.clone(), marker));
-        }
-
-        let is_start = matches!(event, Event::MappingStart(..) | Event::SequenceStart(..));
-        let is_end = matches!(event, Event::MappingEnd | Event::SequenceEnd);
-        if is_start || is_end {
-            for frame in &mut self.recording {
-                if is_start {
-                    frame.depth += 1;
-                } else {
-                    frame.depth -= 1;
-                }
-            }
-        }
-    }
-
     /// Determines the role (and, for a dependency section, which one) a new child container
     /// should have, given the current top-of-stack frame.
     ///
@@ -686,7 +634,15 @@ impl PubspecReceiver {
                     }
                     _ => {}
                 },
-                FrameRole::DependencySectionValue if top.payload.pending_dep_name.is_some() => {
+                FrameRole::DependencySectionValue
+                    if matches!(
+                        top.payload,
+                        FramePayload::Section {
+                            pending_name: Some(_),
+                            ..
+                        }
+                    ) =>
+                {
                     return (FrameRole::DependencyEntryValue, None);
                 }
                 FrameRole::DependencyEntryValue if *top.pending_key() == PendingKey::EntryGit => {
@@ -733,11 +689,7 @@ impl PubspecReceiver {
                 );
             }
             ScalarClassification::Unsupported => {
-                self.invalid_declarations.record(
-                    name,
-                    is_replay,
-                    InvalidDeclarationKind::UnsupportedDependencyValue,
-                );
+                self.invalid_declarations.record(name, is_replay);
             }
         }
     }
@@ -750,8 +702,8 @@ impl PubspecReceiver {
                 tag.as_ref(),
             ));
         }
-        if let Some((kind, _)) = self.container_anchors.get(&anchor_id) {
-            return AliasResolution::Container(*kind);
+        if let Some(kind) = self.recorder.kind(anchor_id) {
+            return AliasResolution::Container(kind);
         }
         AliasResolution::Unrecorded
     }
@@ -769,34 +721,29 @@ impl PubspecReceiver {
             && let Some(top) = stack.top_mut()
         {
             let pending = *top.pending_key();
-            report_wrong_typed_section(pending, &mut top.payload.root_key, invalid_declarations);
+            if let Some(key) = top.payload.root_key_mut() {
+                report_wrong_typed_section(pending, key, invalid_declarations);
+            }
         }
 
-        let mut payload = FramePayload {
-            section: new_section,
-            ..FramePayload::default()
-        };
+        let mut payload = FramePayload::for_role(new_role, new_section);
 
         if let Some(top) = stack.top_mut() {
             match *top.role() {
                 FrameRole::DependencySectionValue => {
-                    if let Some(name) = top.payload.pending_dep_name.take() {
-                        if new_role == FrameRole::DependencyEntryValue {
-                            payload.dep_name = Some(name);
+                    if let Some(name) = top.payload.pending_name_mut().and_then(Option::take) {
+                        if let FramePayload::Entry(entry) = &mut payload {
+                            entry.name = Some(name);
                         } else {
                             // Sequences (and other non-mapping containers) are invalid
                             // dependency values and must not consume `self.budget`.
-                            invalid_declarations.record(
-                                name,
-                                is_replay,
-                                InvalidDeclarationKind::UnsupportedDependencyValue,
-                            );
+                            invalid_declarations.record(name, is_replay);
                         }
                     }
                 }
                 FrameRole::DependencyEntryValue | FrameRole::GitValue | FrameRole::HostedValue => {
                     if *top.pending_key() != PendingKey::None && new_role == FrameRole::Irrelevant {
-                        top.payload.saw_bad_field = true;
+                        top.payload.mark_bad();
                     }
                 }
                 FrameRole::Root | FrameRole::EnvironmentValue | FrameRole::Irrelevant => {}
@@ -818,74 +765,74 @@ impl PubspecReceiver {
             budget,
             ..
         } = self;
-        match *frame.role() {
-            FrameRole::DependencyEntryValue => {
-                if let Some(name) = frame.payload.dep_name
+        match frame.payload {
+            FramePayload::Entry(fields) => {
+                let EntryFields {
+                    name,
+                    version,
+                    git,
+                    path,
+                    sdk,
+                    hosted,
+                    validity,
+                } = *fields;
+                if let Some(name) = name
                     && let Some(parent) = stack.top()
-                    && *parent.role() == FrameRole::DependencySectionValue
+                    && let FramePayload::Section { section, .. } = parent.payload
                 {
-                    let has_dep_field = frame.payload.version.is_some()
-                        || frame.payload.git.is_some()
-                        || frame.payload.path.is_some()
-                        || frame.payload.sdk.is_some()
-                        || frame.payload.hosted.is_some()
-                        || frame.payload.saw_dep_key;
-                    if !frame.payload.saw_bad_field && has_dep_field {
-                        let section = parent.payload.section;
-                        Self::push_entry(entries, budget, section, name, is_replay, || {
+                    let has_dep_field = version.is_some()
+                        || git.is_some()
+                        || path.is_some()
+                        || sdk.is_some()
+                        || hosted.is_some()
+                        || validity.saw_dep_key;
+                    if !validity.saw_bad_field && has_dep_field {
+                        Self::push_entry(entries, budget, Some(section), name, is_replay, || {
                             RawDependencyValue::Entry {
-                                version: frame.payload.version,
-                                git: frame.payload.git,
-                                path: frame.payload.path,
-                                sdk: frame.payload.sdk,
-                                hosted: frame.payload.hosted,
+                                version,
+                                git,
+                                path,
+                                sdk,
+                                hosted,
                             }
                         });
                     } else {
-                        invalid_declarations.record(
-                            name,
-                            is_replay,
-                            InvalidDeclarationKind::UnsupportedDependencyValue,
-                        );
+                        invalid_declarations.record(name, is_replay);
                     }
                 }
             }
-            FrameRole::GitValue => {
+            FramePayload::Git(git) => {
                 if let Some(parent) = stack.top_mut()
-                    && *parent.role() == FrameRole::DependencyEntryValue
+                    && let FramePayload::Entry(entry) = &mut parent.payload
                 {
-                    if !frame.payload.saw_bad_field && frame.payload.git_url.is_some() {
-                        parent.payload.git = Some(Box::new(RawGitValue::Map {
-                            url: frame.payload.git_url,
-                            rev: frame.payload.git_ref,
-                            path: frame.payload.git_path,
+                    if !git.validity.saw_bad_field && git.url.is_some() {
+                        entry.git = Some(Box::new(RawGitValue::Map {
+                            url: git.url,
+                            rev: git.rev,
+                            path: git.path,
                         }));
                     } else {
-                        parent.payload.saw_bad_field = true;
+                        entry.validity.saw_bad_field = true;
                     }
                 }
             }
-            FrameRole::HostedValue => {
+            FramePayload::Hosted(hosted) => {
                 if let Some(parent) = stack.top_mut()
-                    && *parent.role() == FrameRole::DependencyEntryValue
+                    && let FramePayload::Entry(entry) = &mut parent.payload
                 {
-                    if !frame.payload.saw_bad_field
-                        && (frame.payload.hosted_url.is_some()
-                            || frame.payload.hosted_name.is_some())
+                    if !hosted.validity.saw_bad_field
+                        && (hosted.url.is_some() || hosted.name.is_some())
                     {
-                        parent.payload.hosted = Some(Box::new(RawHostedValue::Map {
-                            name: frame.payload.hosted_name,
-                            url: frame.payload.hosted_url,
+                        entry.hosted = Some(Box::new(RawHostedValue::Map {
+                            name: hosted.name,
+                            url: hosted.url,
                         }));
                     } else {
-                        parent.payload.saw_bad_field = true;
+                        entry.validity.saw_bad_field = true;
                     }
                 }
             }
-            FrameRole::Root
-            | FrameRole::EnvironmentValue
-            | FrameRole::DependencySectionValue
-            | FrameRole::Irrelevant => {}
+            FramePayload::Empty | FramePayload::Root(_) | FramePayload::Section { .. } => {}
         }
     }
 
@@ -907,17 +854,22 @@ impl PubspecReceiver {
             ScalarPosition::Key => {
                 let role = self.stack.top_role_or(FrameRole::Irrelevant);
                 if role == FrameRole::DependencySectionValue {
-                    if let Some(top) = self.stack.top_mut() {
-                        top.payload.pending_dep_name =
-                            Some(MarkedScalar::new(value, style, marker));
+                    if let Some(name) = self
+                        .stack
+                        .top_mut()
+                        .and_then(|top| top.payload.pending_name_mut())
+                    {
+                        *name = Some(MarkedScalar::new(value, style, marker));
                     }
                     self.stack.observe_key(PendingKey::None);
                 } else {
                     let key = key_for(role, &value);
-                    if role == FrameRole::Root
-                        && let Some(top) = self.stack.top_mut()
+                    if let Some(key) = self
+                        .stack
+                        .top_mut()
+                        .and_then(|top| top.payload.root_key_mut())
                     {
-                        top.payload.root_key = Some(MarkedScalar::new(value, style, marker));
+                        *key = Some(MarkedScalar::new(value, style, marker));
                     }
                     self.stack.observe_key(key);
                 }
@@ -940,20 +892,20 @@ impl PubspecReceiver {
                 let mut section_entry = None;
                 match *top.role() {
                     FrameRole::DependencySectionValue => {
-                        section_entry = top
-                            .payload
-                            .pending_dep_name
-                            .take()
-                            .map(|name| (top.payload.section, name));
+                        if let FramePayload::Section {
+                            section,
+                            pending_name,
+                        } = &mut top.payload
+                        {
+                            section_entry = pending_name.take().map(|name| (Some(*section), name));
+                        }
                     }
                     FrameRole::Root => {
                         if !matches!(classified, ScalarClassification::NullLike) {
                             let pending = *top.pending_key();
-                            report_wrong_typed_section(
-                                pending,
-                                &mut top.payload.root_key,
-                                invalid_declarations,
-                            );
+                            if let Some(key) = top.payload.root_key_mut() {
+                                report_wrong_typed_section(pending, key, invalid_declarations);
+                            }
                         }
                     }
                     FrameRole::EnvironmentValue => {
@@ -985,6 +937,34 @@ impl PubspecReceiver {
         }
     }
 
+    /// Dispatches a recorded subtree as if it were written in place of its alias, within the
+    /// recorder's replay budget.
+    fn replay_container(&mut self, kind: FrameKind, events: Vec<(Event, Marker)>) {
+        debug_assert!(!self.stack.is_complex_key_position());
+        let depth_before = self.stack.depth();
+        // Pushed before `replay_depth` rises so a wrong-typed-section notice on the live root
+        // key (`dependencies: *seq`) keeps its source range.
+        self.push_container(kind);
+        self.replay_depth += 1;
+        let mut complete = true;
+        for (event, marker) in events {
+            if !self.recorder.spend() {
+                complete = false;
+                break;
+            }
+            self.on_event(event, marker);
+        }
+        if complete {
+            self.pop_container();
+        } else {
+            // Raw pops: a half-replayed entry must not be finalized.
+            while self.stack.depth() > depth_before {
+                self.stack.pop();
+            }
+        }
+        self.replay_depth -= 1;
+    }
+
     fn on_alias(&mut self, anchor_id: usize, marker: &Marker) {
         match self.stack.scalar_position() {
             ScalarPosition::Outside => {}
@@ -1001,18 +981,23 @@ impl PubspecReceiver {
                 let role = self.stack.top_role_or(FrameRole::Irrelevant);
                 match (role, resolved) {
                     (FrameRole::DependencySectionValue, Some((text, style))) => {
-                        if let Some(top) = self.stack.top_mut() {
-                            top.payload.pending_dep_name =
-                                Some(MarkedScalar::new(text, style, marker));
+                        if let Some(name) = self
+                            .stack
+                            .top_mut()
+                            .and_then(|top| top.payload.pending_name_mut())
+                        {
+                            *name = Some(MarkedScalar::new(text, style, marker));
                         }
                         self.stack.observe_key(PendingKey::None);
                     }
                     (_, Some((text, style))) => {
                         let key = key_for(role, &text);
-                        if role == FrameRole::Root
-                            && let Some(top) = self.stack.top_mut()
+                        if let Some(key) = self
+                            .stack
+                            .top_mut()
+                            .and_then(|top| top.payload.root_key_mut())
                         {
-                            top.payload.root_key = Some(MarkedScalar::new(text, style, marker));
+                            *key = Some(MarkedScalar::new(text, style, marker));
                         }
                         self.stack.observe_key(key);
                     }
@@ -1025,27 +1010,11 @@ impl PubspecReceiver {
                 // `compute_child_role` routes it as a live start event would.
                 let role = self.stack.top_role_or(FrameRole::Irrelevant);
                 if role == FrameRole::Root
-                    && let Some((kind, range)) = self.container_anchors.get(&anchor_id).cloned()
+                    && !self.recorder.replay_disabled()
+                    && self.replay_depth < MAX_REPLAY_DEPTH
+                    && let Some((kind, events)) = self.recorder.replay(anchor_id)
                 {
-                    let Some(slice) = self.event_log.get(range) else {
-                        debug_assert!(
-                            false,
-                            "container_anchors[{anchor_id}] range is out of bounds for event_log"
-                        );
-                        return;
-                    };
-                    let events: Vec<(Event, Marker)> = slice.to_vec();
-                    debug_assert!(!self.stack.is_complex_key_position());
-                    // Push the root's child container BEFORE incrementing `replay_depth` so
-                    // any wrong-typed-section notice on the live root key (`dependencies: *seq`)
-                    // keeps its source range rather than being treated as replayed.
-                    self.push_container(kind);
-                    self.replay_depth += 1;
-                    for (event, event_marker) in events {
-                        self.on_event(event, event_marker);
-                    }
-                    self.pop_container();
-                    self.replay_depth -= 1;
+                    self.replay_container(kind, events);
                     return;
                 }
 
@@ -1064,8 +1033,13 @@ impl PubspecReceiver {
                 let mut scalar_for_section = None;
                 match *top.role() {
                     FrameRole::DependencySectionValue => {
-                        if let Some(name) = top.payload.pending_dep_name.take() {
-                            let section = top.payload.section;
+                        if let FramePayload::Section {
+                            section,
+                            pending_name,
+                        } = &mut top.payload
+                            && let Some(name) = pending_name.take()
+                        {
+                            let section = Some(*section);
                             match resolution {
                                 AliasResolution::Scalar(classified) => {
                                     section_entry = Some((section, name));
@@ -1076,11 +1050,7 @@ impl PubspecReceiver {
                                 }
                                 AliasResolution::Container(FrameKind::Sequence)
                                 | AliasResolution::Unrecorded => {
-                                    invalid_declarations.record(
-                                        name,
-                                        is_replay,
-                                        InvalidDeclarationKind::UnsupportedDependencyValue,
-                                    );
+                                    invalid_declarations.record(name, is_replay);
                                 }
                             }
                         }
@@ -1099,7 +1069,7 @@ impl PubspecReceiver {
                             }
                             AliasResolution::Container(_) | AliasResolution::Unrecorded => {
                                 if key != PendingKey::None {
-                                    top.payload.saw_bad_field = true;
+                                    top.payload.mark_bad();
                                 }
                             }
                         }
@@ -1117,11 +1087,9 @@ impl PubspecReceiver {
                             && !matches!(classified, ScalarClassification::NullLike)
                         {
                             let pending = *top.pending_key();
-                            report_wrong_typed_section(
-                                pending,
-                                &mut top.payload.root_key,
-                                invalid_declarations,
-                            );
+                            if let Some(key) = top.payload.root_key_mut() {
+                                report_wrong_typed_section(pending, key, invalid_declarations);
+                            }
                         }
                     }
                     FrameRole::Irrelevant => {}
@@ -1138,29 +1106,9 @@ impl PubspecReceiver {
 
 impl MarkedEventReceiver for PubspecReceiver {
     fn on_event(&mut self, event: Event, marker: Marker) {
-        // Buffer every event into any open container-anchor recording, only on the live event
-        // stream — a nested anchor inside a replayed subtree was already recorded during its
-        // own earlier live definition (YAML's forward-reference-only parse order).
+        // A container met while replaying was already recorded at its own definition.
         if self.replay_depth == 0 {
-            self.record_event(&event, marker);
-            if let Event::MappingStart(id, _) | Event::SequenceStart(id, _) = &event
-                && *id != 0
-            {
-                let kind = if matches!(event, Event::MappingStart(..)) {
-                    FrameKind::Mapping
-                } else {
-                    FrameKind::Sequence
-                };
-                self.recording.push(RecordingFrame {
-                    anchor_id: *id,
-                    kind,
-                    depth: 0,
-                    // `record_event` above already appended this container's own `Start`
-                    // event to `event_log`, so its length here is exactly the index the
-                    // first *inner* event will land at.
-                    start: self.event_log.len(),
-                });
-            }
+            self.recorder.observe(&event, marker);
         }
         match event {
             Event::MappingStart(..) => self.push_container(FrameKind::Mapping),
@@ -1172,14 +1120,17 @@ impl MarkedEventReceiver for PubspecReceiver {
             Event::Alias(anchor) => self.on_alias(anchor, &marker),
             // A `pubspec.yaml` is a single document (`Parser::load(_, false)` stops after the
             // first anyway), but reset defensively rather than assume.
-            Event::DocumentStart | Event::DocumentEnd => self.stack.clear(),
+            Event::DocumentStart | Event::DocumentEnd => {
+                self.stack.clear();
+                self.recorder.end_document();
+            }
             Event::Nothing | Event::StreamStart | Event::StreamEnd => {}
         }
     }
 }
 
 /// pub's implicit default package source.
-const DEFAULT_PUB_SOURCE: &str = "https://pub.dev";
+pub(crate) const DEFAULT_PUB_SOURCE: &str = "https://pub.dev";
 
 /// pub's legacy default source alias — still accepted as an explicit `hosted:` value.
 const LEGACY_PUB_SOURCE: &str = "https://pub.dartlang.org";
@@ -1204,19 +1155,12 @@ fn build_dependency(
     line_table: &LineOffsetTable,
     raw: RawDependency,
 ) -> DartDependency {
-    // `name_range` is a required (non-`Option`) field on `DartDependency`, unlike
-    // `version_range` — a miss here (vanishingly rare for a real dependency name) falls back
-    // to `Range::default()`, same as before this fix; only the *optional* fields computed via
-    // `FieldValue::range` below propagate a genuine `None`. A replay-derived name (see
-    // `RawDependency::name_is_replay`) always forces `Range::default()`, bypassing the lookup
-    // entirely — its marker points at the container anchor's own definition site, which would
-    // otherwise resolve to a real-but-wrong (and, across multiple aliases, duplicate) range.
-    let name_range = if raw.name_is_replay {
-        Range::default()
+    // A replayed name's marker points at the anchor's definition, not at this occurrence.
+    let name_span = if raw.name_is_replay {
+        NameSpan::Synthetic
     } else {
-        raw.name.range(content, line_table).unwrap_or_default()
+        NameSpan::Located(raw.name.range(content, line_table).unwrap_or_default())
     };
-    let name_range_is_synthetic = raw.name_is_replay;
     let name = raw.name.into_text();
 
     match raw.value {
@@ -1224,13 +1168,11 @@ fn build_dependency(
             let version_range = ver_field.range(content, line_table);
             DartDependency {
                 name: name.into(),
-                name_range,
+                name_span,
                 version_req: Some(ver_field.into_text().into()),
                 version_range,
                 section: raw.section,
-                source: DependencySource::Registry,
-                git_path: None,
-                name_range_is_synthetic,
+                source: DependencySource::Registry.into(),
             }
         }
         RawDependencyValue::Entry {
@@ -1247,19 +1189,13 @@ fn build_dependency(
                 }
                 None => (None, None),
             };
-            let (source, git_path) = match git.map(|boxed| *boxed) {
-                Some(RawGitValue::Scalar(url_field)) => (
-                    DependencySource::Git {
-                        url: url_field.into_text(),
-                        rev: None,
-                    },
-                    None,
-                ),
-                Some(RawGitValue::Map { url, rev, path }) => (
-                    DependencySource::Git {
-                        url: url.map_or_else(String::new, FieldValue::into_text),
-                        rev: rev.map(FieldValue::into_text),
-                    },
+            let source = match git.map(|boxed| *boxed) {
+                Some(RawGitValue::Scalar(url_field)) => {
+                    DartSource::git(url_field.into_text(), None, None)
+                }
+                Some(RawGitValue::Map { url, rev, path }) => DartSource::git(
+                    url.map_or_else(String::new, FieldValue::into_text),
+                    rev.map(FieldValue::into_text),
                     path.map(FieldValue::into_text),
                 ),
                 // `hosted:` declares a non-default pub registry — no client this LSP can
@@ -1269,7 +1205,7 @@ fn build_dependency(
                 // name to pub.dev.
                 None => match hosted.map(|boxed| *boxed) {
                     Some(RawHostedValue::Scalar(url_field)) => {
-                        (classify_hosted_url(url_field.into_text()), None)
+                        classify_hosted_url(url_field.into_text()).into()
                     }
                     Some(RawHostedValue::Map {
                         name: hosted_name,
@@ -1293,45 +1229,37 @@ fn build_dependency(
                         } else {
                             DependencySource::CustomRegistry { url: url_text }
                         };
-                        (source, None)
+                        source.into()
                     }
                     None => match (path, sdk) {
-                        (Some(path), _) => (
-                            DependencySource::Path {
-                                path: path.into_text(),
-                            },
-                            None,
-                        ),
-                        (None, Some(sdk)) => (
-                            DependencySource::Sdk {
-                                sdk: sdk.into_text(),
-                            },
-                            None,
-                        ),
-                        (None, None) => (DependencySource::Registry, None),
+                        (Some(path), _) => DependencySource::Path {
+                            path: path.into_text(),
+                        }
+                        .into(),
+                        (None, Some(sdk)) => DependencySource::Sdk {
+                            sdk: sdk.into_text(),
+                        }
+                        .into(),
+                        (None, None) => DependencySource::Registry.into(),
                     },
                 },
             };
             DartDependency {
                 name: name.into(),
-                name_range,
+                name_span,
                 version_req,
                 version_range,
                 section: raw.section,
                 source,
-                git_path,
-                name_range_is_synthetic,
             }
         }
         RawDependencyValue::Unresolved => DartDependency {
             name: name.into(),
-            name_range,
+            name_span,
             version_req: None,
             version_range: None,
             section: raw.section,
-            source: DependencySource::Registry,
-            git_path: None,
-            name_range_is_synthetic,
+            source: DependencySource::Registry.into(),
         },
     }
 }
@@ -1403,6 +1331,7 @@ deps_core::impl_parse_result!(
 )]
 mod tests {
     use super::*;
+    use deps_core::Dependency;
 
     use std::assert_matches;
 
@@ -1415,6 +1344,21 @@ mod tests {
     }
 
     /// #2204: a section that is not a mapping is reported once; an empty one stays silent.
+    /// #2473: repeated section aliases are bounded by the shared replay budget.
+    #[test]
+    fn test_section_alias_replay_is_bounded() {
+        let content = format!(
+            "x: &deps\n  p: {{version: 1.0.0, junk: [{}]}}\n{}",
+            "x,".repeat(9_000),
+            "dependencies: *deps\n".repeat(3)
+        );
+        let uri = deps_core::test_util::test_uri("/p/pubspec.yaml");
+
+        let result = parse_pubspec_yaml(&content, &uri).unwrap();
+
+        assert_eq!(result.dependencies.len(), 2);
+    }
+
     #[test]
     fn test_wrong_typed_sections_are_reported() {
         let cases: [(&str, &[&str]); 5] = [
@@ -1471,7 +1415,10 @@ dev_dependencies:
             result.dependencies[0].section,
             DependencySection::DevDependencies
         );
-        assert_matches!(result.dependencies[0].source, DependencySource::Sdk { .. });
+        assert_matches!(
+            result.dependencies[0].source.dependency_source(),
+            DependencySource::Sdk { .. }
+        );
     }
 
     #[test]
@@ -1487,7 +1434,7 @@ dependencies:
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
                 assert_eq!(rev, &Some("main".into()));
@@ -1495,8 +1442,8 @@ dependencies:
             _ => panic!("Expected Git source"),
         }
         assert_eq!(
-            result.dependencies[0].git_path,
-            Some("packages/my_pkg".into())
+            result.dependencies[0].source.git_path(),
+            Some("packages/my_pkg")
         );
     }
 
@@ -1509,7 +1456,10 @@ dependencies:
     path: ../local_pkg
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_matches!(result.dependencies[0].source, DependencySource::Path { .. });
+        assert_matches!(
+            result.dependencies[0].source.dependency_source(),
+            DependencySource::Path { .. }
+        );
     }
 
     #[test]
@@ -1583,7 +1533,7 @@ dependencies:
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].version_req, Some("^1.0.0".into()));
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://custom-registry.example.com");
             }
@@ -1608,7 +1558,7 @@ dependencies:
         assert_eq!(result.dependencies.len(), 1);
         assert_eq!(result.dependencies[0].name, "custom_pkg");
         assert_eq!(result.dependencies[0].version_req, Some("^1.0.0".into()));
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://custom-registry.example.com");
             }
@@ -1629,7 +1579,7 @@ dependencies:
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://custom-registry.example.com");
             }
@@ -1649,7 +1599,10 @@ dependencies:
     hosted: https://custom-registry.example.com
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_matches!(result.dependencies[0].source, DependencySource::Git { .. });
+        assert_matches!(
+            result.dependencies[0].source.dependency_source(),
+            DependencySource::Git { .. }
+        );
     }
 
     /// Security/functional regression (impl-critic S3): an explicit `hosted:` value naming the
@@ -1666,7 +1619,10 @@ dependencies:
     version: ^6.0.0
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].source, DependencySource::Registry);
+        assert_eq!(
+            result.dependencies[0].source.dependency_source(),
+            &DependencySource::Registry
+        );
     }
 
     /// The legacy `pub.dartlang.org` alias for the public registry must also classify as
@@ -1680,7 +1636,10 @@ dependencies:
     hosted: https://pub.dartlang.org
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].source, DependencySource::Registry);
+        assert_eq!(
+            result.dependencies[0].source.dependency_source(),
+            &DependencySource::Registry
+        );
     }
 
     /// The map form of `hosted:` must apply the same public-registry normalization as the
@@ -1695,7 +1654,10 @@ dependencies:
       url: https://pub.dev
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].source, DependencySource::Registry);
+        assert_eq!(
+            result.dependencies[0].source.dependency_source(),
+            &DependencySource::Registry
+        );
     }
 
     /// The map form's `name` matching the manifest key is the common, correct case for an
@@ -1711,7 +1673,10 @@ dependencies:
       url: https://pub.dev
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].source, DependencySource::Registry);
+        assert_eq!(
+            result.dependencies[0].source.dependency_source(),
+            &DependencySource::Registry
+        );
     }
 
     /// Regression (impl-critic N3): a `hosted:` map whose `name` differs from the manifest
@@ -1730,7 +1695,7 @@ dependencies:
       url: https://pub.dev
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::CustomRegistry { url } => {
                 assert_eq!(url, "https://pub.dev");
             }
@@ -1749,7 +1714,10 @@ dependencies:
     hosted: https://pub.dev/
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert_eq!(result.dependencies[0].source, DependencySource::Registry);
+        assert_eq!(
+            result.dependencies[0].source.dependency_source(),
+            &DependencySource::Registry
+        );
     }
 
     #[test]
@@ -1761,14 +1729,14 @@ dependencies:
     git: https://github.com/user/repo.git
 ";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::Git { url, rev } => {
                 assert_eq!(url, "https://github.com/user/repo.git");
                 assert!(rev.is_none());
             }
             _ => panic!("Expected Git source"),
         }
-        assert!(result.dependencies[0].git_path.is_none());
+        assert!(result.dependencies[0].source.git_path().is_none());
     }
 
     #[test]
@@ -1777,7 +1745,7 @@ dependencies:
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
         let dep = &result.dependencies[0];
         // Name should be on line 2 (0-indexed)
-        assert_eq!(dep.name_range.start.line, 2);
+        assert_eq!(dep.name_range().start.line, 2);
     }
 
     #[test]
@@ -1806,9 +1774,9 @@ dependencies:
             .find(|d| d.name.as_ref() == "café")
             .expect("café dependency should be parsed");
 
-        assert_eq!(dep.name_range.start.line, 1);
-        assert_eq!(dep.name_range.start.character, 2); // "  " indent
-        assert_eq!(dep.name_range.end.character, 6); // indent + "café" (4 UTF-16 units)
+        assert_eq!(dep.name_range().start.line, 1);
+        assert_eq!(dep.name_range().start.character, 2); // "  " indent
+        assert_eq!(dep.name_range().end.character, 6); // indent + "café" (4 UTF-16 units)
     }
 
     #[test]
@@ -1863,7 +1831,7 @@ dependencies:
             .unwrap();
         assert_eq!(provider.version_req, Some("^6.0.0".into()));
         assert_eq!(http.version_req, Some("^1.0.0".into()));
-        assert_ne!(provider.name_range, http.name_range);
+        assert_ne!(provider.name_range(), http.name_range());
     }
 
     #[test]
@@ -2049,7 +2017,7 @@ dependencies:
     fn test_aliased_whole_dependencies_section_resolves_all_entries() {
         // Issue #905: an alias to a whole mapping (`dependencies: *shared_deps`) is now
         // reconstructed by buffering the anchor's subtree and replaying it through the normal
-        // event dispatch on `Event::Alias` — see `PubspecReceiver::container_anchors`.
+        // event dispatch on `Event::Alias` — see `PubspecReceiver::recorder`.
         let yaml = "shared_deps: &shared_deps\n  http: ^1.0.0\n  logging: ^1.1.0\ndependencies: *shared_deps\n";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 2);
@@ -2073,26 +2041,25 @@ dependencies:
         // ranges the moment the same anchor is aliased twice — see the test below).
         assert!(http.version_range.is_none());
         assert!(logging.version_range.is_none());
-        assert_eq!(http.name_range, Range::default());
-        assert_eq!(logging.name_range, Range::default());
+        assert_eq!(http.name_range(), Range::default());
+        assert_eq!(logging.name_range(), Range::default());
 
-        // Critic finding S1: `name_range_is_synthetic()` is the hook `deps-core`'s shared
+        // Critic finding S1: `name_span` is the hook `deps-core`'s shared
         // diagnostics/hover code checks before trusting `name_range()` as a real, unique
         // per-dependency position — must be `true` for every replay-derived dependency here.
         use deps_core::Dependency;
-        assert!(http.name_range_is_synthetic());
-        assert!(logging.name_range_is_synthetic());
+        assert_eq!(http.name_span, NameSpan::Synthetic);
+        assert_eq!(logging.name_span, NameSpan::Synthetic);
     }
 
     #[test]
     fn test_live_dependency_name_range_is_not_synthetic() {
         // Counterpart to the assertion above: an ordinary, non-aliased dependency's
-        // `name_range_is_synthetic()` must stay `false` — only replay-derived dependencies
+        // `name_span` must stay `false` — only replay-derived dependencies
         // opt into the synthetic-range convention.
-        use deps_core::Dependency;
         let yaml = "dependencies:\n  http: ^1.0.0\n";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
-        assert!(!result.dependencies[0].name_range_is_synthetic());
+        assert_ne!(result.dependencies[0].name_span, NameSpan::Synthetic);
     }
 
     #[test]
@@ -2154,7 +2121,7 @@ dependencies:
 
     #[test]
     fn test_nested_anchor_inside_an_aliased_mapping_still_resolves() {
-        // Proves the `RecordingFrame::depth` bookkeeping: a scalar anchor defined *inside* the
+        // Proves the recorder's depth bookkeeping: a scalar anchor defined *inside* the
         // whole-section anchor's own subtree, and aliased again inside that same subtree, must
         // still resolve correctly once the whole section is itself aliased and replayed.
         let yaml = "shared_deps: &shared_deps\n  http: &http_version ^1.0.0\n  logging: *http_version\ndependencies: *shared_deps\n";
@@ -2259,7 +2226,7 @@ dependencies:
         assert!(a.version_req.is_none());
         assert!(a.version_range.is_none());
         assert_eq!(b.version_req, Some("^2.0.0".into()));
-        assert_eq!(b.name_range.start.line, 2);
+        assert_eq!(b.name_range().start.line, 2);
     }
 
     #[test]
@@ -2274,7 +2241,10 @@ dependencies:
         let dep = &result.dependencies[0];
         assert!(dep.version_req.is_none());
         assert!(dep.version_range.is_none());
-        assert_matches!(dep.source, DependencySource::Path { .. });
+        assert_matches!(
+            dep.source.dependency_source(),
+            DependencySource::Path { .. }
+        );
     }
 
     #[test]
@@ -2411,11 +2381,11 @@ flutter:
     #[test]
     fn test_deeply_nested_anchors_resolve_dependency_position_correctly() {
         // Critic finding S2: an earlier design cloned every event into every currently-open
-        // anchored container's own buffer (a loop over all open `RecordingFrame`s, each
+        // anchored container's own buffer (a loop over all open recording frames, each
         // appending a clone), so N concurrently-open (nested) anchors wrapping the same inner
         // content multiplied both time and memory by N — measured ~150x memory and ~4x
         // latency from 60 anchors wrapped around a 480 KB payload, none of them ever aliased.
-        // Recording via one flat, shared `event_log` (see `RecordingFrame`'s docs) makes this
+        // Recording via one flat, shared event log (see the recorder's docs) makes this
         // O(1) per event regardless of how many anchors are concurrently open. Scaling behavior
         // is observed (not gated) via `cargo bench -p deps-dart` (`benches/dart_benchmarks.rs`,
         // `anchor_nesting` group) rather than a wall-clock assertion here, which was flaky
@@ -2440,7 +2410,7 @@ flutter:
         assert_eq!(shallow_dep.name.as_ref(), "http");
         assert_eq!(shallow_dep.version_req, Some("^1.0.0".into()));
         assert_eq!(
-            shallow_dep.name_range.start.line,
+            shallow_dep.name_range().start.line,
             u32::try_from(SHALLOW_DEPTH + INNER_LINES + 2).unwrap()
         );
         assert!(shallow_dep.version_range.is_some());
@@ -2449,7 +2419,7 @@ flutter:
         assert_eq!(deep_dep.name.as_ref(), "http");
         assert_eq!(deep_dep.version_req, Some("^1.0.0".into()));
         assert_eq!(
-            deep_dep.name_range.start.line,
+            deep_dep.name_range().start.line,
             u32::try_from(DEEP_DEPTH + INNER_LINES + 2).unwrap()
         );
         assert!(deep_dep.version_range.is_some());
@@ -2482,13 +2452,13 @@ flutter:
         let first = &large_result.dependencies[0];
         assert_eq!(first.name.as_ref(), "dep_00000");
         assert_eq!(first.version_req, Some("^1.0.0".into()));
-        assert_eq!(first.name_range.start.line, 2);
+        assert_eq!(first.name_range().start.line, 2);
 
         let last = &large_result.dependencies[LARGE - 1];
         assert_eq!(last.name.as_ref(), format!("dep_{:05}", LARGE - 1));
         assert_eq!(last.version_req, Some(format!("^1.{}.0", LARGE - 1).into()));
         assert_eq!(
-            last.name_range.start.line,
+            last.name_range().start.line,
             u32::try_from(LARGE + 1).unwrap()
         );
         assert!(last.version_range.is_some());
@@ -2527,13 +2497,13 @@ flutter:
         let first = &large_result.dependencies[0];
         assert_eq!(first.name.as_ref(), "dep_00000");
         assert_eq!(first.version_req, Some("^1.0.0".into()));
-        assert_eq!(first.name_range.start.line, 2);
+        assert_eq!(first.name_range().start.line, 2);
 
         let last = &large_result.dependencies[LARGE - 1];
         assert_eq!(last.name.as_ref(), format!("dep_{:05}", LARGE - 1));
         assert_eq!(last.version_req, Some(format!("^1.{}.0", LARGE - 1).into()));
         assert_eq!(
-            last.name_range.start.line,
+            last.name_range().start.line,
             u32::try_from(LARGE + 1).unwrap()
         );
         assert!(last.version_range.is_some());
@@ -2560,9 +2530,9 @@ flutter:
             .find(|d| d.name.as_ref() == "build_runner")
             .unwrap();
 
-        assert_eq!(dev_dep.name_range.start.line, 2);
+        assert_eq!(dev_dep.name_range().start.line, 2);
         assert_eq!(dev_dep.version_req, Some("^2.4.0".into()));
-        assert_eq!(dep.name_range.start.line, 4);
+        assert_eq!(dep.name_range().start.line, 4);
         assert_eq!(dep.version_req, Some("^1.0.0".into()));
     }
 
@@ -2590,7 +2560,10 @@ flutter:
 
         assert_eq!(dependencies_entry.version_req, Some("^1.0.0".into()));
         assert_eq!(overrides_entry.version_req, Some("^2.0.0".into()));
-        assert_ne!(dependencies_entry.name_range, overrides_entry.name_range);
+        assert_ne!(
+            dependencies_entry.name_range(),
+            overrides_entry.name_range()
+        );
         assert_ne!(
             dependencies_entry.version_range,
             overrides_entry.version_range
@@ -2660,7 +2633,7 @@ flutter:
         let yaml = "dependencies:\n  local_pkg:\n    git:\n    path: ../local\n";
         let result = parse_pubspec_yaml(yaml, &test_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
-        match &result.dependencies[0].source {
+        match &result.dependencies[0].source.dependency_source() {
             DependencySource::Path { path } => assert_eq!(path, "../local"),
             other => panic!("expected Path source, got {other:?}"),
         }
@@ -2752,7 +2725,7 @@ flutter:
             "an empty `!!str`-tagged scalar must be absent, not Some(\"\")"
         );
         assert!(dep.version_range.is_none());
-        match &dep.source {
+        match &dep.source.dependency_source() {
             DependencySource::Path { path } => assert_eq!(path, "../local"),
             other => panic!("expected Path source, got {other:?}"),
         }

@@ -113,6 +113,7 @@ pub mod cache;
 pub mod cache_policy;
 #[cfg(feature = "lsp-responses")]
 pub mod completion;
+pub mod config_dedupe;
 /// Config-value trust tiers and `${VAR}`/`%VAR%` env-var interpolation (issue #1434).
 ///
 /// Shared by every ecosystem whose own config format supports it.
@@ -229,6 +230,7 @@ mod sealed;
 /// [`selection::SelectionContext`]/[`selection::StabilityFloor`]: manifest-scoped
 /// selection state (#1444).
 pub mod selection;
+pub mod serde_lenient;
 mod single_flight;
 pub mod star_glob;
 pub mod swr_store;
@@ -267,11 +269,12 @@ pub use detached_flight::{FlightEnd, FlightHandle, SingleFlight};
 pub use diagnostic::QUARANTINED_DIAGNOSTIC_CODE;
 pub use ecosystem::{
     BlockedRegistryOccurrence, BlockedSourceClass, ConfigOwner, ConfigReach, Dependency,
-    DependencyKind, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId, ExternalLock,
-    IndirectVersion, InvalidDeclarationOccurrence, InvalidDeclarationReason, LicenseSource,
-    OwnerReach, ParseResult, ParsedManifest, RegistryOccurrence, RejectedRegistryOccurrence,
-    RejectedSourceClass, RewriteRestriction, TypedEcosystem, UserHome, VersionOverride,
-    WatchedConfig, WatchedConfigEffect, normal_kind, parse_manifest_blocking, parse_manifest_now,
+    DependencyKind, DependencySetSource, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
+    ExternalLock, IndirectVersion, InvalidDeclarationOccurrence, InvalidDeclarationReason,
+    LicenseSource, NameSpan, OwnerReach, ParseResult, ParsedManifest, RegistryOccurrence,
+    RejectedRegistryOccurrence, RejectedSourceClass, RewriteRestriction, TypedEcosystem, UserHome,
+    VersionOverride, WatchedConfig, WatchedConfigEffect, normal_kind, parse_manifest_blocking,
+    parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{

@@ -43,14 +43,14 @@ impl ConfigurationName {
 pub enum GradleConfiguration {
     /// A build script's `dependencies { }` entry.
     Declared(ConfigurationName),
-    /// A settings file's `plugins { }` entry.
+    /// A `plugins { }` entry or a version catalog `[plugins]` entry.
     Plugin,
     /// A version catalog entry, which names no configuration.
     VersionCatalog,
 }
 
 impl GradleConfiguration {
-    /// The configuration word: `"plugin"` for a settings plugin, empty for a catalog entry.
+    /// The configuration word: `"plugin"` for a plugin, empty for a catalog entry.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {

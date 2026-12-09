@@ -19,6 +19,7 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::ecosystem::HoverDecorator;
+use deps_core::lockfile::LockFileProvider;
 #[cfg(feature = "lsp-responses")]
 use deps_core::lsp_helpers::{
     AuxiliaryLookup, FetchContext, InteractiveFetch, InteractiveFetchRequest,
@@ -53,6 +54,8 @@ use lsp::{VERSION_OPERATOR_CHARS, annotate_unlisted_versions};
 #[cfg(feature = "lsp-responses")]
 use std::collections::HashSet;
 
+const CENTRAL_PROPS: &str = "Directory.Packages.props";
+
 /// NuGet/.NET ecosystem implementation.
 ///
 /// Provides LSP functionality for `.csproj`/`.fsproj`/`.vbproj`, `Directory.Packages.props`,
@@ -62,7 +65,9 @@ pub struct NuGetEcosystem {
     formatter: NuGetFormatter,
     lockfile_provider: Arc<NuGetLockParser>,
     context: NuGetParseContext,
-    cpm_cache: deps_core::MtimeFileCache<Option<bool>>,
+    cpm_cache: deps_core::MtimeFileCache<Option<PackageManagement>>,
+    imports: crate::imports::ImportCache,
+    lock_cache: deps_core::MtimeFileCache<Vec<crate::lockfile::DirectPackage>>,
 }
 
 impl NuGetEcosystem {
@@ -92,6 +97,11 @@ impl NuGetEcosystem {
                 deps_core::DEFAULT_MAX_CACHED_FILES,
                 "nuget cpm",
             ),
+            imports: crate::imports::ImportCache::new(),
+            lock_cache: deps_core::MtimeFileCache::new(
+                deps_core::DEFAULT_MAX_CACHED_FILES,
+                "nuget direct lock entries",
+            ),
         }
     }
 
@@ -106,42 +116,49 @@ impl NuGetEcosystem {
     fn resolve_management(
         &self,
         kind: NuGetManifestKind,
-        local_cpm: Option<bool>,
+        local_cpm: Option<PackageManagement>,
         project_dir: Option<&std::path::Path>,
     ) -> PackageManagement {
         match kind {
             NuGetManifestKind::PackagesConfig => PackageManagement::Direct,
             NuGetManifestKind::DirectoryPackagesProps => {
-                if local_cpm == Some(false) {
-                    PackageManagement::Direct
-                } else {
-                    PackageManagement::Central
-                }
+                local_cpm.unwrap_or(PackageManagement::Central)
             }
-            NuGetManifestKind::ProjectFile => match local_cpm {
-                Some(true) => PackageManagement::Central,
-                Some(false) => PackageManagement::Direct,
-                None => {
-                    let Some(dir) = project_dir else {
-                        return PackageManagement::Direct;
-                    };
-                    for ancestor in deps_core::fs_probe::config_ancestors(dir) {
-                        let candidate = ancestor.join("Directory.Packages.props");
-                        if let Some(cached) = self.cpm_cache.get_or_parse(
-                            &candidate,
-                            crate::parser::parse_manage_package_versions_centrally,
-                        ) {
-                            return if *cached == Some(true) {
-                                PackageManagement::Central
-                            } else {
-                                PackageManagement::Direct
-                            };
-                        }
-                    }
-                    PackageManagement::Direct
-                }
-            },
+            NuGetManifestKind::ProjectFile => local_cpm
+                .or_else(|| {
+                    deps_core::fs_probe::config_ancestors(project_dir?).find_map(|ancestor| {
+                        self.cpm_cache
+                            .get_or_parse(
+                                &ancestor.join("Directory.Packages.props"),
+                                crate::parser::parse_manage_package_versions_centrally,
+                            )
+                            .map(|cached| cached.unwrap_or(PackageManagement::Direct))
+                    })
+                })
+                .unwrap_or(PackageManagement::Direct),
         }
+    }
+
+    /// Adds the `Direct` entries of the project's lock file that nothing declares: packages
+    /// inherited through an import that cannot be followed, or from a file that is not
+    /// checked on its own (#2519).
+    fn add_locked_packages(&self, result: &mut NuGetParseResult, uri: &Url) {
+        let is_project = deps_core::lockfile::resolve_manifest_file_path(uri)
+            .and_then(|path| path.extension()?.to_str().map(str::to_ascii_lowercase))
+            .is_some_and(|extension| matches!(extension.as_str(), "csproj" | "fsproj" | "vbproj"));
+        if !is_project {
+            return;
+        }
+        let Some(lockfile) = self.lockfile_provider.locate_lockfile(uri) else {
+            return;
+        };
+        let Some(entries) = self
+            .lock_cache
+            .get_or_parse(&lockfile, crate::lockfile::direct_packages)
+        else {
+            return;
+        };
+        crate::imports::add_undeclared(result, &entries);
     }
 
     /// Dispatches to the manifest-kind-specific parser based on the URI's basename.
@@ -220,12 +237,26 @@ impl EcosystemBase for NuGetEcosystem {
     }
 
     fn watched_configs(&self) -> &[deps_core::WatchedConfig] {
-        const WATCHED: &[deps_core::WatchedConfig] = &[deps_core::WatchedConfig::new(
-            "Directory.Packages.props",
-            deps_core::WatchedConfigEffect::RewritesRequirements,
-            deps_core::ConfigReach::Subtree,
-        )];
+        const WATCHED: &[deps_core::WatchedConfig] = &[
+            deps_core::WatchedConfig::new(
+                CENTRAL_PROPS,
+                deps_core::WatchedConfigEffect::RewritesRequirements,
+                deps_core::ConfigReach::Subtree,
+            ),
+            deps_core::WatchedConfig::any_with_extension(
+                ".props",
+                deps_core::WatchedConfigEffect::RewritesRequirements,
+            ),
+            deps_core::WatchedConfig::any_with_extension(
+                ".targets",
+                deps_core::WatchedConfigEffect::RewritesRequirements,
+            ),
+        ];
         WATCHED
+    }
+
+    fn watched_config_changed(&self, path: &std::path::Path) -> bool {
+        path.ends_with(CENTRAL_PROPS) || self.imports.was_imported(path)
     }
 
     fn registry(&self) -> Arc<dyn Registry> {
@@ -234,6 +265,10 @@ impl EcosystemBase for NuGetEcosystem {
 
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
         Some(self.lockfile_provider.clone() as Arc<dyn deps_core::lockfile::LockFileProvider>)
+    }
+
+    fn dependency_set_source(&self) -> deps_core::DependencySetSource {
+        deps_core::DependencySetSource::ManifestAndLockfile
     }
 
     fn fallback_completion_prefix<'a>(
@@ -300,7 +335,8 @@ impl TypedEcosystem for NuGetEcosystem {
             // instead of silently walking a real ancestor directory derived from an
             // unguarded `to_file_path`.
             let manifest_path = deps_core::lockfile::resolve_manifest_file_path(uri);
-            crate::imports::follow_imports(&mut result, manifest_path.as_deref());
+            self.imports.follow(&mut result, manifest_path.as_deref());
+            self.add_locked_packages(&mut result, uri);
             let project_dir =
                 manifest_path.and_then(|path| path.parent().map(std::path::Path::to_path_buf));
             let management = self.resolve_management(
@@ -746,6 +782,49 @@ mod tests {
         assert_eq!(messages, vec!["Newer version available: 13.0.4"]);
     }
 
+    /// #2525: an `Include` list is reported outdated although its shared version cannot be
+    /// rewritten per package.
+    #[tokio::test]
+    async fn test_diagnostics_flag_outdated_include_list() {
+        let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let uri = deps_core::test_util::test_uri("/test/App.csproj");
+        let content = r#"<Project><ItemGroup><PackageReference Include="Newtonsoft.Json;Serilog" Version="13.0.3" /></ItemGroup></Project>"#;
+
+        let messages = diagnostic_messages(&eco, content, &uri, "13.0.4").await;
+        // Only the first name has cached versions here.
+        assert_eq!(
+            messages[0], "Newer version available: 13.0.4",
+            "{messages:?}"
+        );
+    }
+
+    /// #2519, #2521: a lock-only package of an unfollowable import is scanned, and an
+    /// imported file is watched.
+    #[tokio::test]
+    async fn test_parse_adds_locked_packages_and_watches_imports() {
+        let eco = NuGetEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("packages.lock.json"),
+            r#"{"dependencies":{"net8.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"}}}}"#,
+        )
+        .unwrap();
+        let uri = Url::from_file_path(dir.path().join("App.csproj")).unwrap();
+        let content = r#"<Project><Import Project="$(Dynamic)x.props" /><Import Project="common.props" Condition="false" /></Project>"#;
+
+        let parsed = eco.parse(content, &uri).await.unwrap();
+
+        assert_eq!(parsed.dependencies.len(), 1);
+        assert_eq!(
+            parsed.dependencies[0].version_requirement,
+            Some("[12.0.1]".into())
+        );
+        let common = dir.path().join("common.props");
+        assert!(eco.watched_config_changed(&common));
+        assert!(!eco.watched_config_changed(&dir.path().join("other.props")));
+        assert!(eco.watched_configs().iter().any(|c| c.matches(&common)));
+    }
+
     #[tokio::test]
     async fn test_diagnostics_silent_when_up_to_date() {
         let cache = Arc::new(deps_core::HttpCache::new());
@@ -1032,6 +1111,7 @@ mod tests {
                 source,
                 feed_route: None,
                 rewrite_restriction: None,
+                version_site: crate::types::VersionSite::Literal,
                 management: PackageManagement::Direct,
                 indirect_version: None,
             }
@@ -1075,6 +1155,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -1135,6 +1216,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -1165,6 +1247,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -1215,6 +1298,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -1269,6 +1353,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -1366,6 +1451,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -1422,6 +1508,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
 
@@ -2576,6 +2663,7 @@ mod tests {
                 source: DependencySource::Registry,
                 feed_route: None,
                 rewrite_restriction: None,
+                version_site: crate::types::VersionSite::Literal,
                 management: PackageManagement::Direct,
                 indirect_version: None,
             };
@@ -2588,6 +2676,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
             let position = Position::new(0, 1);
@@ -2648,6 +2737,7 @@ mod tests {
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
                 manage_package_versions_centrally: None,
+                root_range: deps_core::position::Range::default(),
                 imports: Vec::new(),
             };
             // #919: `detect_completion_context`'s literal-span guard requires `version_range`'s

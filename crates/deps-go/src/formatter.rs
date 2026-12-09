@@ -274,7 +274,7 @@ impl DependencyFormatter for GoFormatter {
         // version as resolved would fabricate a "current version" claim (#235 review).
         matches!(
             dep.directive,
-            GoDirective::Require | GoDirective::ReplaceTarget
+            GoDirective::Require | GoDirective::ReplaceTarget | GoDirective::WorkspaceTarget
         )
     }
 
@@ -285,6 +285,7 @@ impl DependencyFormatter for GoFormatter {
             }
             GoDirective::Require
             | GoDirective::ReplaceTarget
+            | GoDirective::WorkspaceTarget
             | GoDirective::Replace
             | GoDirective::Exclude
             | GoDirective::Retract => None,

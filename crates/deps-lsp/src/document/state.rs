@@ -28,8 +28,10 @@ use tokio::task::JoinHandle;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
 use tracing::Instrument;
+use uri_tables::UriTables;
 
 mod signals;
+mod uri_tables;
 
 pub use signals::PackageSignals;
 pub(crate) use signals::{PrefetchVisibility, SignalsSnapshot};
@@ -413,7 +415,7 @@ impl std::fmt::Debug for InFlightChange<'_> {
 impl Drop for InFlightChange<'_> {
     fn drop(&mut self) {
         if let dashmap::mapref::entry::Entry::Occupied(mut slot) =
-            self.state.in_flight_changes.entry(self.uri.clone())
+            self.state.tables.in_flight_changes.entry(self.uri.clone())
         {
             if *slot.get() <= 1 {
                 slot.remove();
@@ -428,6 +430,7 @@ impl Drop for OpenReservation<'_> {
     fn drop(&mut self) {
         // Epoch-matched, so a newer open's reservation for the same URI is left alone.
         self.state
+            .tables
             .opening
             .remove_if(&self.uri, |_, epoch| *epoch == self.epoch);
     }
@@ -1373,16 +1376,8 @@ impl SupersedingTaskRegistry {
 /// assert_eq!(state.document_count(), 0);
 /// ```
 pub struct ServerState {
-    /// Epochs reserved by an in-flight `didOpen` before its parse, so a `didChange` dispatched
-    /// concurrently with that open can capture the open it will land on (#2022); see
-    /// [`Self::reserve_open`].
-    opening: DashMap<Uri, OpenEpoch>,
-    /// Newest version the client announced per open document, recorded before the text is
-    /// parsed, so a command can tell that the committed document is about to be replaced (#2211).
-    received_versions: DashMap<Uri, ReceivedVersion>,
-    /// Number of `didOpen`/`didChange` handlers currently running per URI; see
-    /// [`Self::begin_received_change`].
-    in_flight_changes: DashMap<Uri, usize>,
+    /// The other URI-keyed tables; see [`UriTables`].
+    pub(crate) tables: UriTables,
     /// Open documents keyed by canonical `Uri` (issue #1086): every `server.rs`
     /// `LanguageServer` trait method runs [`crate::lsp_types_interop::canonicalize_uri`]
     /// on a request's `textDocument.uri` before it ever reaches this map, so two requests
@@ -1521,11 +1516,6 @@ pub struct ServerState {
     /// reparse, returned by that same function so the two facts can never independently
     /// drift. See [`crate::register_ecosystems`]'s doc.
     pub(crate) workspace_registry_ecosystems: Vec<EcosystemId>,
-    /// Single-flight state of the per-document background probe tasks (specs 086, 087).
-    pub(crate) probe_slots: super::probes::ProbeSlots,
-    /// When each document's pre-fetch probes last finished, so the re-parse listener skips a
-    /// document that already parsed with every probe input announced before then.
-    pub(crate) pre_fetch_stamps: dashmap::DashMap<Uri, std::time::Instant>,
     /// Cold start rate limiter
     pub cold_start_limiter: ColdStartLimiter,
     /// Background task handles, keyed by URI.
@@ -1599,21 +1589,10 @@ pub struct ServerState {
     republish: tokio::sync::Notify,
     /// Source of [`PublishTicket`]s, one per diagnostics generation attempt.
     publish_tickets: AtomicU64,
-    /// Newest ticket that published per document, so a generation that started earlier but
-    /// finishes later (and so may have read older signals) never overwrites a newer publish.
-    published: DashMap<Uri, PublishTicket>,
-    /// Per-document gate serializing a diagnostics publish's claim-to-send window against
-    /// `did_close`'s clearing publish, which follows the document's removal (#1938); see
-    /// [`Self::lock_publish`].
-    publish_gates: DashMap<Uri, Arc<tokio::sync::Mutex<()>>>,
     /// Flags tasks aborted through [`Self::tasks`] so their progress indicator ends quietly (#2001).
     abort_registry: Arc<crate::progress::AbortRegistry>,
     /// Source of [`RefetchEscalation`]s.
     refetch_escalation_ids: AtomicU64,
-    /// Full refetches requested for a document that no committed fetch has served yet, so an
-    /// aborted debounced task cannot lose one (#1994). Not part of `DocumentState`, which every
-    /// reparse commit replaces.
-    refetch_escalations: DashMap<Uri, RefetchEscalation>,
     /// Server-global source for [`PackageSignals::resolved_versions_generation`] (issue
     /// #1395 critic M10), drawn via [`Self::next_resolved_versions_generation`]. A
     /// per-document-instance counter that restarts at 0 on every `DocumentState` rebuild
@@ -1729,9 +1708,7 @@ impl ServerState {
         ));
 
         Self {
-            opening: DashMap::new(),
-            received_versions: DashMap::new(),
-            in_flight_changes: DashMap::new(),
+            tables: UriTables::default(),
             documents: DashMap::new(),
             cache,
             persistence_dir,
@@ -1760,8 +1737,6 @@ impl ServerState {
             freshness: RwLock::new(default_policy.freshness.to_freshness()),
             osv_checks: AtomicToggle::new(default_policy.osv_checks()),
             workspace_registry_ecosystems,
-            probe_slots: super::probes::ProbeSlots::default(),
-            pre_fetch_stamps: dashmap::DashMap::new(),
             cold_start_limiter,
             tasks: tokio::sync::RwLock::new(HashMap::new()),
             typosquat_tasks: SupersedingTaskRegistry::new(),
@@ -1777,11 +1752,8 @@ impl ServerState {
             config_epoch: ConfigEpochCell::default(),
             republish: tokio::sync::Notify::new(),
             publish_tickets: AtomicU64::new(0),
-            published: DashMap::new(),
-            publish_gates: DashMap::new(),
             abort_registry: Arc::default(),
             refetch_escalation_ids: AtomicU64::new(0),
-            refetch_escalations: DashMap::new(),
             resolved_versions_generation_source: AtomicU64::new(0),
         }
     }
@@ -2336,7 +2308,7 @@ impl ServerState {
     /// received change whose handler is no longer in flight.
     #[cfg(test)]
     pub(crate) fn record_received_version(&self, uri: &Uri, version: ReceivedVersion) {
-        self.received_versions.insert(uri.clone(), version);
+        self.tables.received_versions.insert(uri.clone(), version);
     }
 
     /// Records a version from `didOpen`/`didChange` and registers the calling handler as in
@@ -2351,8 +2323,12 @@ impl ServerState {
         uri: &Uri,
         version: ReceivedVersion,
     ) -> InFlightChange<'_> {
-        *self.in_flight_changes.entry(uri.clone()).or_insert(0) += 1;
-        self.received_versions.insert(uri.clone(), version);
+        *self
+            .tables
+            .in_flight_changes
+            .entry(uri.clone())
+            .or_insert(0) += 1;
+        self.tables.received_versions.insert(uri.clone(), version);
         InFlightChange {
             state: self,
             uri: uri.clone(),
@@ -2361,7 +2337,7 @@ impl ServerState {
 
     /// Drops the received version of a document the client closed.
     pub(crate) fn forget_received_version(&self, uri: &Uri) {
-        self.received_versions.remove(uri);
+        self.tables.received_versions.remove(uri);
     }
 
     /// Whether edits planned at `planned` still apply to the client's buffer: it is the same open,
@@ -2371,6 +2347,7 @@ impl ServerState {
         self.capture_open_epoch(uri) == Some(planned.epoch)
             && committed.flatten() == Some(planned.version)
             && self
+                .tables
                 .received_versions
                 .get(uri)
                 .is_none_or(|received| !planned.version.is_behind(*received))
@@ -2385,7 +2362,7 @@ impl ServerState {
             None => {
                 self.capture_open_epoch(uri) == Some(revision.epoch)
                     && self.with_document(uri, DocumentState::planned_version) == Some(None)
-                    && !self.received_versions.contains_key(uri)
+                    && !self.tables.received_versions.contains_key(uri)
             }
         }
     }
@@ -2406,7 +2383,7 @@ impl ServerState {
         };
         let settled = async {
             while !is_current() {
-                if !self.in_flight_changes.contains_key(uri) {
+                if !self.tables.in_flight_changes.contains_key(uri) {
                     // The commit lands before its guard drops, so a change that finished
                     // between the two checks above is seen only by this re-check.
                     return if is_current() {
@@ -2432,7 +2409,7 @@ impl ServerState {
     /// closed document (#2022).
     pub(crate) fn reserve_open(&self, uri: &Uri) -> OpenReservation<'_> {
         let epoch = self.next_open_epoch();
-        self.opening.insert(uri.clone(), epoch);
+        self.tables.opening.insert(uri.clone(), epoch);
         OpenReservation {
             state: self,
             uri: uri.clone(),
@@ -2448,7 +2425,8 @@ impl ServerState {
     /// overwritten by the disk content. The vacancy and `documents` checks run under the
     /// `opening` entry guard, so an open finishing concurrently is seen as one or the other.
     pub(crate) fn try_reserve_cold_start(&self, uri: &Uri) -> Option<OpenReservation<'_>> {
-        let dashmap::mapref::entry::Entry::Vacant(slot) = self.opening.entry(uri.clone()) else {
+        let dashmap::mapref::entry::Entry::Vacant(slot) = self.tables.opening.entry(uri.clone())
+        else {
             return None;
         };
         if self.documents.contains_key(uri) {
@@ -2512,7 +2490,7 @@ impl ServerState {
         mut state: DocumentState,
     ) -> bool {
         state.open_epoch = reservation.epoch;
-        let inserted = match self.opening.entry(reservation.uri.clone()) {
+        let inserted = match self.tables.opening.entry(reservation.uri.clone()) {
             dashmap::mapref::entry::Entry::Occupied(entry) if *entry.get() == reservation.epoch => {
                 self.documents.insert(reservation.uri.clone(), state);
                 entry.remove();
@@ -2534,7 +2512,7 @@ impl ServerState {
         self.documents
             .get(uri)
             .map(|doc| doc.open_epoch())
-            .or_else(|| self.opening.get(uri).map(|epoch| *epoch))
+            .or_else(|| self.tables.opening.get(uri).map(|epoch| *epoch))
             .or_else(|| self.documents.get(uri).map(|doc| doc.open_epoch()))
     }
 
@@ -2543,28 +2521,35 @@ impl ServerState {
     /// Returns `None` if no document exists at the given URI.
     #[tracing::instrument(skip_all, fields(uri = ?uri))]
     pub fn remove_document(&self, uri: &Uri) -> Option<(Uri, DocumentState)> {
-        // `opening` before `documents`, so [`Self::insert_opened`] either sees the reservation
-        // gone or has already inserted a document this removal then takes (#2036). Documents
-        // before the claim: [`Self::claim_publish`] re-checks the document after inserting, so a
-        // generation racing this close cannot leave an entry behind.
-        self.opening.remove(uri);
-        let removed = self.documents.remove(uri);
-        self.published.remove(uri);
-        self.refetch_escalations.remove(uri);
-        removed
+        // [`Self::claim_publish`] re-checks the document after inserting, so a generation racing
+        // this close cannot leave an entry behind.
+        self.tables.untrack(uri, || self.documents.remove(uri))
+    }
+
+    /// Records that `uri`'s pre-fetch probes just finished, unless its document is gone.
+    pub(crate) fn stamp_pre_fetch(&self, uri: &Uri) {
+        self.tables
+            .pre_fetch_stamps
+            .insert(uri.clone(), Instant::now());
+        // Checked after the insert, so a close racing the probe leaves no entry behind.
+        if !self.documents.contains_key(uri) {
+            self.tables.pre_fetch_stamps.remove(uri);
+        }
     }
 
     /// Records a request for a full registry refetch of `uri`, replacing any earlier one.
     pub(crate) fn escalate_refetch(&self, uri: &Uri) -> RefetchEscalation {
         let escalation =
             RefetchEscalation(self.refetch_escalation_ids.fetch_add(1, Ordering::SeqCst) + 1);
-        self.refetch_escalations.insert(uri.clone(), escalation);
+        self.tables
+            .refetch_escalations
+            .insert(uri.clone(), escalation);
         escalation
     }
 
     /// The full refetch still owed to `uri`, if no committed fetch has served it yet.
     pub(crate) fn pending_refetch_escalation(&self, uri: &Uri) -> Option<RefetchEscalation> {
-        self.refetch_escalations.get(uri).map(|entry| *entry)
+        self.tables.refetch_escalations.get(uri).map(|entry| *entry)
     }
 
     /// Drops `uri`'s pending escalation when its document is no longer tracked, so an
@@ -2572,13 +2557,14 @@ impl ServerState {
     /// behind. Call after the escalation was recorded.
     pub(crate) fn drop_refetch_escalation_if_untracked(&self, uri: &Uri) {
         if !self.documents.contains_key(uri) {
-            self.refetch_escalations.remove(uri);
+            self.tables.refetch_escalations.remove(uri);
         }
     }
 
     /// Marks `escalation` served; a no-op when a newer escalation replaced it meanwhile.
     pub(crate) fn clear_refetch_escalation(&self, uri: &Uri, escalation: RefetchEscalation) {
-        self.refetch_escalations
+        self.tables
+            .refetch_escalations
             .remove_if(uri, |_, pending| *pending == escalation);
     }
 
@@ -2590,7 +2576,7 @@ impl ServerState {
     /// Whether any generation has published `uri`'s diagnostics since it was last removed.
     #[cfg(test)]
     pub(crate) fn has_published(&self, uri: &Uri) -> bool {
-        self.published.contains_key(uri)
+        self.tables.published.contains_key(uri)
     }
 
     /// The registry [`crate::progress::start_registry_progress`] enrolls progress-holding tasks in.
@@ -2608,7 +2594,7 @@ impl ServerState {
             uri: uri.clone(),
             guard: None,
         };
-        let mutex = Arc::clone(&*self.publish_gates.entry(uri.clone()).or_default());
+        let mutex = Arc::clone(&*self.tables.publish_gates.entry(uri.clone()).or_default());
         gate.guard = Some(mutex.lock_owned().await);
         gate
     }
@@ -2616,20 +2602,22 @@ impl ServerState {
     /// Drops `uri`'s gate entry once nobody holds or awaits it, so the map does not grow with
     /// every document ever opened.
     fn prune_publish_gate(&self, uri: &Uri) {
-        self.publish_gates
+        self.tables
+            .publish_gates
             .remove_if(uri, |_, gate| Arc::strong_count(gate) == 1);
     }
 
     /// Number of live gate entries.
     #[cfg(test)]
     pub(crate) fn publish_gate_entries(&self) -> usize {
-        self.publish_gates.len()
+        self.tables.publish_gates.len()
     }
 
     /// Strong count of `uri`'s gate entry (map + holder + each waiter), if present.
     #[cfg(test)]
     pub(crate) fn publish_gate_strong_count(&self, uri: &Uri) -> Option<usize> {
-        self.publish_gates
+        self.tables
+            .publish_gates
             .get(uri)
             .map(|gate| Arc::strong_count(&gate))
     }
@@ -2642,7 +2630,8 @@ impl ServerState {
             return false;
         }
         let mut claimed = false;
-        self.published
+        self.tables
+            .published
             .entry(uri.clone())
             .and_modify(|newest| {
                 if *newest < ticket {
@@ -2657,7 +2646,9 @@ impl ServerState {
         if claimed && !self.documents.contains_key(uri) {
             // A document closed since the check keeps no claim, or the map would grow with
             // every closed URI.
-            self.published.remove_if(uri, |_, newest| *newest == ticket);
+            self.tables
+                .published
+                .remove_if(uri, |_, newest| *newest == ticket);
             return false;
         }
         claimed
@@ -2963,8 +2954,40 @@ mod open_epoch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use std::assert_matches;
+
+    /// #2481: removing a document ends exactly the tables whose lifetime is the document's.
+    #[tokio::test]
+    async fn removing_a_document_clears_every_table_it_owns() {
+        let state = ServerState::new();
+        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
+            "/test/Cargo.toml",
+        ));
+        let _reservation = state.reserve_open(&uri);
+        state.update_document(
+            uri.clone(),
+            DocumentState::new_without_parse_result(EcosystemId::Cargo, String::new()),
+        );
+        let _change = state.begin_received_change(&uri, ReceivedVersion::new(1));
+        assert!(state.claim_publish(&uri, state.next_publish_ticket()));
+        state.escalate_refetch(&uri);
+        state.stamp_pre_fetch(&uri);
+
+        state.remove_document(&uri);
+
+        assert!(!state.tables.opening.contains_key(&uri));
+        assert!(!state.tables.published.contains_key(&uri));
+        assert!(!state.tables.refetch_escalations.contains_key(&uri));
+        assert!(!state.tables.pre_fetch_stamps.contains_key(&uri));
+        assert!(state.tables.in_flight_changes.contains_key(&uri));
+        assert!(state.tables.received_versions.contains_key(&uri));
+
+        state.stamp_pre_fetch(&uri);
+        assert!(
+            !state.tables.pre_fetch_stamps.contains_key(&uri),
+            "a probe outliving the close leaves no entry"
+        );
+    }
 
     // =========================================================================
     // Generic tests (no feature flag required)
@@ -4695,9 +4718,9 @@ mod tests {
             let second = state.begin_received_change(&uri, ReceivedVersion::new(3));
 
             drop(first);
-            assert!(state.in_flight_changes.contains_key(&uri));
+            assert!(state.tables.in_flight_changes.contains_key(&uri));
             drop(second);
-            assert!(!state.in_flight_changes.contains_key(&uri));
+            assert!(!state.tables.in_flight_changes.contains_key(&uri));
         }
 
         #[tokio::test(start_paused = true)]

@@ -339,7 +339,7 @@ pub fn detect_completion_context(
     for dep in dependencies {
         // #905 S1: a synthetic name_range is not a real position — accepting a completion here
         // would insert text at a bogus range, so skip the dependency entirely.
-        if dep.name_range_is_synthetic() {
+        if dep.name_span() == crate::NameSpan::Synthetic {
             continue;
         }
 
@@ -349,7 +349,16 @@ pub fn detect_completion_context(
         // (closing quote, space before `=`), and widening the range to reach it would consume
         // that char on edit. `lsp_helpers::position_in_range` is already strict at `range.end`,
         // so no extra cancelling guard is needed on top of it (#1147).
-        if crate::lsp_helpers::position_in_range(position.into(), dep.name_range()) {
+        // The name range of a version-elsewhere declaration may only anchor findings, so it is
+        // completed only where it holds the name itself.
+        if crate::lsp_helpers::position_in_range(position.into(), dep.name_range())
+            && (dep.rewrite_restriction() != Some(crate::RewriteRestriction::VersionElsewhere)
+                || crate::lsp_helpers::slice_for_range(
+                    content,
+                    &crate::lsp_helpers::LineOffsetTable::new(content),
+                    dep.name_range(),
+                ) == dep.name().as_str())
+        {
             let prefix = extract_prefix(content, position, name_range);
             return CompletionContext::PackageName {
                 prefix,
@@ -2604,8 +2613,8 @@ mod tests {
             fn source(&self) -> crate::parser::DependencySource {
                 crate::parser::DependencySource::Registry
             }
-            fn name_range_is_synthetic(&self) -> bool {
-                true
+            fn name_span(&self) -> crate::NameSpan {
+                crate::NameSpan::Synthetic
             }
         }
 

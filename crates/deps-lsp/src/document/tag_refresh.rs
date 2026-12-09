@@ -19,7 +19,7 @@ use deps_core::lsp_helpers::EcosystemFormatter;
 use deps_core::{
     Dependency, Ecosystem, EcosystemId, NormalizedName, PackageKey, RefreshEvent, RefreshEvents,
 };
-use tokio::sync::{RwLock, broadcast::error::RecvError};
+use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
@@ -27,6 +27,7 @@ use tracing::Instrument;
 
 use super::listener_lifecycle::{AbortOnStop, ListenerLifecycle};
 use super::osv_scan::{RescanOutcome, rescan_osv_if_tag_index_now_warm};
+use super::refresh_window::{Batch, Channel, next_window};
 use super::state::{ServerState, spawn_supervised};
 use crate::config::DepsConfig;
 use crate::handlers::diagnostics::{self, DiagnosticsSnapshot};
@@ -66,6 +67,23 @@ impl RefreshedRepos {
                 .any(|dep| names.contains(PackageKey::new(dep.name(), formatter).normalized())),
             Self::All => true,
         }
+    }
+}
+
+impl Batch for RefreshedRepos {
+    fn add(&mut self, event: RefreshEvent) {
+        match event {
+            RefreshEvent::TagIndex(name) => Self::add(self, name),
+            RefreshEvent::ProbeEvidence(_) | RefreshEvent::ReparseOpenDocuments { .. } => {}
+        }
+    }
+
+    fn lagged(&mut self) {
+        *self = Self::All;
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Only(names) if names.is_empty())
     }
 }
 
@@ -165,35 +183,13 @@ async fn drain_refreshes<F, Fut>(
     F: Fn(Uri) -> Fut + Send + Sync,
     Fut: Future<Output = RescanOutcome> + Send + 'static,
 {
-    loop {
-        let mut pending = match refreshes.recv().await {
-            Ok(RefreshEvent::TagIndex(name)) => RefreshedRepos::Only(HashSet::from([name])),
-            Ok(RefreshEvent::ProbeEvidence(_) | RefreshEvent::ReparseOpenDocuments { .. }) => {
-                continue;
-            }
-            Err(RecvError::Lagged(_)) => RefreshedRepos::All,
-            Err(RecvError::Closed) => return,
-        };
-        let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
-        let mut closed = false;
-        loop {
-            match tokio::time::timeout_at(deadline, refreshes.recv()).await {
-                Err(_elapsed) => break,
-                Ok(Ok(RefreshEvent::TagIndex(name))) => pending.add(name),
-                Ok(Ok(
-                    RefreshEvent::ProbeEvidence(_) | RefreshEvent::ReparseOpenDocuments { .. },
-                )) => {}
-                Ok(Err(RecvError::Lagged(_))) => pending = RefreshedRepos::All,
-                Ok(Err(RecvError::Closed)) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
+    while let Some((pending, channel)) =
+        next_window(&mut refreshes, COALESCE_WINDOW, RefreshedRepos::none).await
+    {
         if sweep(state, ecosystem, &pending, &rescan).await {
             after_sweep();
         }
-        if closed {
+        if channel == Channel::Closed {
             return;
         }
     }
@@ -256,9 +252,12 @@ async fn run_listener(
                         snapshot.fetch_timeout,
                     ),
                     async {
-                        let dep_count = diagnostics::document_dependency_count(&state, &uri);
                         diagnostics::publish_document_diagnostics(
-                            &state, &client, &uri, &config, dep_count,
+                            &state,
+                            &client,
+                            &uri,
+                            &config,
+                            diagnostics::CeilingBasis::WholeDocument,
                         )
                         .await;
                     },

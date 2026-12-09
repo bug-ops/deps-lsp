@@ -21,7 +21,6 @@ use deps_cli::report::{
 use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::{Outcome, SkipReason, UpdatePlan, plan_updates};
 use deps_core::diagnostic::DiagnosticKind;
-use deps_core::edit::UnplannableReason;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::osv::OsvClient;
 use deps_core::policy_config::PolicyConfig;
@@ -448,7 +447,7 @@ async fn security_update_reports_a_fix_tag_without_the_called_path() {
     };
     std::assert_matches!(
         reason,
-        SkipReason::NotSafelyEditable(UnplannableReason::CalledPathMissing)
+        SkipReason::NotSafelyEditable(deps_cli::update::NotEditable::CalledPathMissing)
     );
     assert_eq!(
         target.as_ref().map(deps_core::ConcreteVersion::as_str),

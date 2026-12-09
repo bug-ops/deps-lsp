@@ -15,6 +15,7 @@ fn rewrite_restriction_predicates_for_every_variant() {
         (RewriteRestriction::PeerRange, (false, true, true)),
         (RewriteRestriction::HashPinned, (true, true, true)),
         (RewriteRestriction::InlineAlias, (true, true, true)),
+        (RewriteRestriction::VersionElsewhere, (true, true, true)),
     ] {
         assert_eq!(
             (

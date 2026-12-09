@@ -1,6 +1,6 @@
 //! GitHub Actions ecosystem formatter.
 
-use crate::path_probe::{PathEvidence, PathQuestion};
+use crate::path_probe::{PathHistory, PathQuestion};
 use crate::registry::RepositoryIndexes;
 #[cfg(doc)]
 use deps_core::lsp_helpers::TagIndex;
@@ -34,7 +34,7 @@ pub struct GithubActionsFormatter {
     /// probes, read synchronously by diagnostics, status and hover. Empty unless shared with
     /// the registry through [`Self::with_probe_stores`].
     pub(crate) probe_stores: Arc<ProbeStores>,
-    path_evidence: Arc<PathEvidence>,
+    path_evidence: Arc<PathHistory>,
     /// Which manifest family this formatter renders; decides the [`deps_core::EcosystemId`] every shared
     /// helper is keyed on and the comment spelling of a new SHA pin.
     pub(crate) flavor: GitTagsFlavor,
@@ -74,7 +74,7 @@ impl GithubActionsFormatter {
         Self {
             tag_index,
             probe_stores: Arc::new(ProbeStores::default()),
-            path_evidence: Arc::new(PathEvidence::default()),
+            path_evidence: Arc::new(PathHistory::default()),
             flavor: GitTagsFlavor::Actions,
         }
     }
@@ -95,7 +95,7 @@ impl GithubActionsFormatter {
     }
 
     /// Reads path evidence from the registry's probe pass.
-    pub(crate) fn with_path_evidence(mut self, path_evidence: Arc<PathEvidence>) -> Self {
+    pub(crate) fn with_path_evidence(mut self, path_evidence: Arc<PathHistory>) -> Self {
         self.path_evidence = path_evidence;
         self
     }
@@ -103,8 +103,11 @@ impl GithubActionsFormatter {
     /// Whether the path `gha_dep` calls is proven missing at `target`.
     fn calls_missing_path(&self, gha_dep: &GithubActionsDependency, target: &str) -> bool {
         gha_dep.called_path.as_ref().is_some_and(|path| {
-            self.path_evidence
-                .is_absent(&self.normalize_package_name(&gha_dep.name), path, target)
+            self.path_evidence.paths.is_absent(
+                &self.normalize_package_name(&gha_dep.name),
+                path,
+                target,
+            )
         })
     }
 
@@ -142,7 +145,7 @@ impl GithubActionsFormatter {
         deps_core::github::validate_owner_repo(gha_dep.name.as_str()).ok()?;
         Some(PathQuestion {
             repository: self.normalize_package_name(&gha_dep.name),
-            package: gha_dep.name.clone(),
+            locator: gha_dep.name.clone(),
             path,
             target: self.write_target(gha_dep, version)?,
         })
@@ -2410,7 +2413,7 @@ mod tests {
         let parsed = crate::parser::parse_workflow_yaml(&content, &uri).unwrap();
         assert_eq!(parsed.dependencies.len(), 2);
         for dep in deps_core::ParseResult::dependencies(&parsed) {
-            assert!(!dep.name_range_is_synthetic());
+            assert_ne!(dep.name_span(), deps_core::NameSpan::Synthetic);
         }
     }
 

@@ -24,7 +24,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Unlisted-version marker** — Hover flags a delisted/pulled version with `*(unlisted)*` in "Recent versions", enriched from the V3 registration hive on the hover path only
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
 - **Fallback completion** — Raw-text attribute-value extraction offers package-name completion even when the surrounding XML fails to parse
-- **Private/custom feed resolution** — `NuGet.Config` `<packageSources>`/`<clear/>`/`<disabledPackageSources>`/`<packageSourceCredentials>`/`<packageSourceMapping>`, merged across every in-repo ancestor config file, fail closed on a bad/disabled/credentialed entry rather than falling back to `api.nuget.org` (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/nuget.html#privatecustom-feeds))
+- **Private/custom feed resolution** — `NuGet.Config` `<packageSources>`/`<clear/>`/`<disabledPackageSources>`/`<packageSourceCredentials>`/`<packageSourceMapping>`, merged across every in-repo ancestor config file (your user-profile file stays in the user tier even when the walk reaches it), fail closed on a bad/disabled/credentialed entry rather than falling back to `api.nuget.org` (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/nuget.html#privatecustom-feeds))
 - **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 > [!IMPORTANT]

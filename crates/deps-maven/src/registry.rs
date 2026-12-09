@@ -150,9 +150,9 @@ fn is_google_group(group_id: &str) -> bool {
 /// `com.google.gms.*`, `com.android.*`) resolve against Google Maven, everything else
 /// against Maven Central.
 ///
-/// `metadata_urls` (this crate's own version-lookup routing) uses this as its primary
-/// base pick. `deps-gradle`'s independent tier-3 POM license fetch
-/// (`deps_gradle::license::fetch_license`) reuses this exact function rather than
+/// This is also the first base of this crate's own version-lookup routing. `deps-gradle`'s
+/// independent tier-3 POM license fetch (`deps_gradle::license::fetch_license`) reuses it
+/// rather than
 /// re-deriving the same routing rule as a local constant — a prior copy that only took
 /// the Maven-Central default branch is what caused issue #1479 (androidx/Firebase
 /// dependencies never getting a license).
@@ -172,37 +172,60 @@ fn is_google_group(group_id: &str) -> bool {
 /// );
 /// ```
 pub fn repo_base_for_group(group_id: &str) -> &'static str {
-    match MavenRoute::of(group_id) {
-        MavenRoute::Google => GOOGLE_MAVEN_BASE,
-        MavenRoute::Central => MAVEN_REPO_BASE,
+    if is_google_group(group_id) {
+        GOOGLE_MAVEN_BASE
+    } else {
+        MAVEN_REPO_BASE
     }
 }
 
-/// Which repositories serve a group's `maven-metadata.xml`: the single routing decision shared
-/// by [`metadata_urls`] and
+/// Whose default repositories a [`MavenCentralRegistry`] resolves against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildTool {
+    /// `pom.xml`: Maven does not resolve from the Gradle Plugin Portal by default.
+    Maven,
+    /// Gradle scripts and catalogs, whose plugins are published to the Plugin Portal.
+    Gradle,
+}
+
+/// Which repositories serve a coordinate's `maven-metadata.xml`: the single routing decision
+/// shared by [`metadata_urls`] and
 /// [`Registry::endpoint_for`](deps_core::Registry::endpoint_for), so they cannot drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MavenRoute {
     /// Google-hosted groups: Google Maven only, they are not mirrored elsewhere.
     Google,
-    /// Everything else: Maven Central, then the Gradle Plugin Portal as fallback.
+    /// Maven Central only.
     Central,
+    /// A Gradle plugin marker: the versions of Maven Central and the Gradle Plugin Portal
+    /// combined, since Central lacks the releases published before a plugin moved there.
+    ///
+    /// The portal has no post-quantum key exchange (#2447), so no other coordinate may reach it.
+    CentralAndPluginPortal,
+}
+
+/// Whether `group_id:artifact_id` is a Gradle plugin marker, `{id}:{id}.gradle.plugin`.
+fn is_plugin_marker(group_id: &str, artifact_id: &str) -> bool {
+    artifact_id.strip_suffix(".gradle.plugin") == Some(group_id)
 }
 
 impl MavenRoute {
-    fn of(group_id: &str) -> Self {
+    fn of(build_tool: BuildTool, group_id: &str, artifact_id: &str) -> Self {
         if is_google_group(group_id) {
             Self::Google
+        } else if build_tool == BuildTool::Gradle && is_plugin_marker(group_id, artifact_id) {
+            Self::CentralAndPluginPortal
         } else {
             Self::Central
         }
     }
 
-    /// The repository bases `get_metadata` tries, in order.
+    /// The repository bases `get_metadata` queries, all of them, in order.
     const fn bases(self) -> &'static [&'static str] {
         match self {
             Self::Google => &[GOOGLE_MAVEN_BASE],
-            Self::Central => &[MAVEN_REPO_BASE, GRADLE_PLUGIN_PORTAL_BASE],
+            Self::Central => &[MAVEN_REPO_BASE],
+            Self::CentralAndPluginPortal => &[MAVEN_REPO_BASE, GRADLE_PLUGIN_PORTAL_BASE],
         }
     }
 
@@ -212,9 +235,12 @@ impl MavenRoute {
             LazyLock::new(|| MavenRoute::Google.compute_endpoint());
         static CENTRAL: LazyLock<RegistryEndpoint> =
             LazyLock::new(|| MavenRoute::Central.compute_endpoint());
+        static PLUGIN: LazyLock<RegistryEndpoint> =
+            LazyLock::new(|| MavenRoute::CentralAndPluginPortal.compute_endpoint());
         match self {
             Self::Google => *GOOGLE,
             Self::Central => *CENTRAL,
+            Self::CentralAndPluginPortal => *PLUGIN,
         }
     }
 
@@ -365,11 +391,15 @@ fn attach_publish_times(versions: &mut [MavenVersion], times: &HashMap<String, P
     }
 }
 
-/// Registry client implementing [`deps_core::Registry`] for Maven, resolving artifacts
-/// against Maven Central, Google Maven, and the Gradle Plugin Portal in turn.
+/// Registry client implementing [`deps_core::Registry`] for Maven coordinates.
+///
+/// Google-hosted groups resolve against Google Maven, everything else against Maven Central.
+/// Only a client built with [`Self::for_gradle`] also tries the Gradle Plugin Portal, and
+/// only for plugin marker coordinates.
 #[derive(Clone)]
 pub struct MavenCentralRegistry {
     cache: Arc<HttpCache>,
+    build_tool: BuildTool,
     /// Query -> instant of its last unrecoverable live search failure (#282 gap 1).
     ///
     /// Checked at the top of `search`: a repeat call for the same query within
@@ -383,16 +413,48 @@ pub struct MavenCentralRegistry {
     /// Replaces [`MAVEN_REPO_BASE`] so a mock server can stand in for Maven Central.
     #[cfg(test)]
     central_base: Option<String>,
+    /// Replaces [`GRADLE_PLUGIN_PORTAL_BASE`] the same way.
+    #[cfg(test)]
+    portal_base: Option<String>,
 }
 
 impl MavenCentralRegistry {
-    /// Creates a client backed by the given shared HTTP cache.
+    /// Creates a client for `pom.xml` dependencies, backed by the given shared HTTP cache.
+    ///
+    /// It never contacts the Gradle Plugin Portal.
     pub fn new(cache: Arc<HttpCache>) -> Self {
+        Self::with_build_tool(cache, BuildTool::Maven)
+    }
+
+    /// Creates a client for Gradle dependencies and plugins.
+    ///
+    /// A plugin marker coordinate (`{id}:{id}.gradle.plugin`) missing from Maven Central is
+    /// also looked up on the Gradle Plugin Portal. Library coordinates are not, so private
+    /// names do not travel to that host (#2447).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_core::HttpCache;
+    /// use deps_maven::MavenCentralRegistry;
+    ///
+    /// let registry = MavenCentralRegistry::for_gradle(Arc::new(HttpCache::new()));
+    /// # let _ = registry;
+    /// ```
+    pub fn for_gradle(cache: Arc<HttpCache>) -> Self {
+        Self::with_build_tool(cache, BuildTool::Gradle)
+    }
+
+    fn with_build_tool(cache: Arc<HttpCache>, build_tool: BuildTool) -> Self {
         Self {
             cache,
+            build_tool,
             recent_search_failures: Arc::new(DashMap::new()),
             #[cfg(test)]
             central_base: None,
+            #[cfg(test)]
+            portal_base: None,
         }
     }
 
@@ -403,21 +465,31 @@ impl MavenCentralRegistry {
         self
     }
 
-    /// `url` with the Maven Central base swapped for the test override, if one is set.
+    /// Points the Plugin Portal base at `base` (a mock server) for tests.
     #[cfg(test)]
-    fn rebase_central(&self, url: String) -> String {
-        match (&self.central_base, url.strip_prefix(MAVEN_REPO_BASE)) {
-            (Some(base), Some(rest)) => format!("{base}{rest}"),
-            _ => url,
-        }
+    fn with_portal_base_for_test(mut self, base: String) -> Self {
+        self.portal_base = Some(base);
+        self
+    }
+
+    /// `url` with a repository base swapped for its test override, if one is set.
+    #[cfg(test)]
+    fn rebase_for_test(&self, url: String) -> String {
+        [
+            (&self.central_base, MAVEN_REPO_BASE),
+            (&self.portal_base, GRADLE_PLUGIN_PORTAL_BASE),
+        ]
+        .into_iter()
+        .find_map(|(base, real)| Some(format!("{}{}", base.as_ref()?, url.strip_prefix(real)?)))
+        .unwrap_or(url)
     }
 
     #[cfg(not(test))]
     #[expect(
         clippy::unused_self,
-        reason = "mirrors the test build, where the base can be overridden"
+        reason = "mirrors the test build, where the bases can be overridden"
     )]
-    const fn rebase_central(&self, url: String) -> String {
+    const fn rebase_for_test(&self, url: String) -> String {
         url
     }
 
@@ -444,57 +516,76 @@ impl MavenCentralRegistry {
         should_fetch_listing(base)
     }
 
-    /// Fetches and parses `maven-metadata.xml`, also returning the directory URL of
-    /// whichever repository base (Maven Central, Google Maven, or the Gradle Plugin
-    /// Portal fallback) actually served it — `metadata_urls`' bases differ per group, so
-    /// the winning base can only be known after the fetch succeeds, not guessed upfront.
+    /// Fetches and parses `maven-metadata.xml` from every repository of the coordinate's
+    /// route, combining their versions and keeping the highest `<release>` among them.
+    ///
+    /// A repository without the artifact (404) is skipped. Any other failure fails the
+    /// lookup: a partial list would report an existing version as unsatisfiable.
+    ///
+    /// Also returns the directory URL of the first repository that served the artifact.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     async fn get_metadata(
         &self,
         name: &str,
     ) -> Result<(Vec<MavenVersion>, Option<String>, Option<String>)> {
-        // Hoisted once (code-review S3): the loop below can redact `name` up to twice per
-        // retry hop plus once more on the final warn — a fixed, single redaction per call is
-        // both cheaper and immune to a future retry-count bump silently multiplying the cost.
+        // Hoisted once (code-review S3): the loop below can redact `name` more than once.
         let redacted_name = deps_core::net_policy::redact_declaration_key(name);
-        let urls: Vec<String> = metadata_urls(name)?
+        let urls: Vec<String> = metadata_urls(self.build_tool, name)?
             .into_iter()
-            .map(|url| self.rebase_central(url))
+            .map(|url| self.rebase_for_test(url))
             .collect();
         if urls.is_empty() {
             tracing::debug!(package = %redacted_name, "skipping: invalid groupId:artifactId format");
             return Ok((vec![], None, None));
         }
 
-        let mut last_err = None;
+        let mut versions: Vec<MavenVersion> = Vec::new();
+        let mut release = None;
+        let mut base = None;
+        let mut not_found = None;
         for url in &urls {
             match self.cache.get_cached(url).await {
                 Ok(data) => {
-                    let (versions, release) = parse_metadata_xml(&data)?;
-                    let base = url.strip_suffix("maven-metadata.xml").map(str::to_string);
-                    return Ok((versions, release, base));
+                    let (found, found_release) = parse_metadata_xml(&data)?;
+                    versions.extend(found);
+                    release = release
+                        .into_iter()
+                        .chain(found_release)
+                        .max_by(|a, b| compare_versions(a, b));
+                    base =
+                        base.or_else(|| url.strip_suffix("maven-metadata.xml").map(str::to_string));
                 }
                 Err(e) => {
                     tracing::debug!(
                         package = %redacted_name,
                         url = %RedactedUrl::new(url),
                         error = %e,
-                        "metadata fetch failed, trying next"
+                        "metadata fetch failed"
                     );
-                    last_err = Some(e);
+                    if !e.is_not_found() {
+                        tracing::warn!(package = %redacted_name, error = %e, "metadata lookup failed");
+                        return Err(e);
+                    }
+                    not_found = Some(e);
                 }
             }
         }
 
-        // `urls.is_empty()` was checked and returned on above, so the loop ran at least once
-        // and `last_err` is `Some` here.
-        #[expect(
-            clippy::expect_used,
-            reason = "`urls` is non-empty, so the loop ran and set `last_err`"
-        )]
-        let e = last_err.expect("urls is non-empty");
-        tracing::warn!(package = %redacted_name, error = %e, "all metadata URLs failed");
-        Err(e)
+        if base.is_none()
+            && let Some(e) = not_found
+        {
+            tracing::warn!(package = %redacted_name, error = %e, "all metadata URLs failed");
+            return Err(e);
+        }
+
+        if urls.len() > 1 {
+            versions.sort_by(|a, b| {
+                compare_versions(b.version.as_str(), a.version.as_str())
+                    .then_with(|| b.version.as_str().cmp(a.version.as_str()))
+            });
+            versions.dedup_by(|a, b| a.version.as_str() == b.version.as_str());
+        }
+        Ok((versions, release, base))
     }
 
     /// Fetches the directory listing at `base` (a Maven Central artifact directory URL,
@@ -577,7 +668,7 @@ impl MavenCentralRegistry {
     pub async fn get_latest_matching(&self, name: &str, req: &str) -> Result<Option<MavenVersion>> {
         let (versions, release, _base) = self.get_metadata(name).await?;
         // For Maven MVP: exact string match, or latest stable if req is empty/wildcard
-        if req.is_empty() || req == "*" {
+        if deps_core::is_existence_wildcard_str(req) {
             return Ok(pick_wildcard_latest(&versions, release.as_deref()));
         }
         Ok(versions.into_iter().find(|v| v.version == req))
@@ -847,8 +938,7 @@ where
 
 /// Returns ordered list of maven-metadata.xml URLs to try for the given package.
 ///
-/// Non-Google packages get two URLs: Maven Central (primary) and Gradle Plugin Portal (fallback).
-/// Google-hosted packages get only the Google Maven URL — they are not mirrored elsewhere.
+/// The bases are those of the coordinate's [`MavenRoute`].
 ///
 /// Returns `Ok(vec![])` (treated by [`MavenCentralRegistry::get_metadata`] as "no versions
 /// found") only for a malformed `groupId:artifactId` pair with no `:` separator.
@@ -861,8 +951,8 @@ where
 /// than folding it into the empty-URL-list case) keeps it distinguishable from a genuine
 /// 404, so hover correctly renders nothing for a rejected coordinate instead of a broken
 /// "package not found" section (#366).
-fn metadata_urls(name: &str) -> Result<Vec<String>> {
-    Ok(match route(name)? {
+fn metadata_urls(build_tool: BuildTool, name: &str) -> Result<Vec<String>> {
+    Ok(match route(build_tool, name)? {
         None => vec![],
         Some((route, coordinate_path)) => route
             .bases()
@@ -876,7 +966,7 @@ fn metadata_urls(name: &str) -> Result<Vec<String>> {
 ///
 /// `Ok(None)` for a name with no `:` separator; `Err(PackageNotFound)` for a coordinate
 /// [`maven_coordinate_path`] rejects (see [`metadata_urls`]).
-fn route(name: &str) -> Result<Option<(MavenRoute, String)>> {
+fn route(build_tool: BuildTool, name: &str) -> Result<Option<(MavenRoute, String)>> {
     let Some((group_id, artifact_id)) = name.split_once(':') else {
         return Ok(None);
     };
@@ -888,7 +978,8 @@ fn route(name: &str) -> Result<Option<(MavenRoute, String)>> {
         );
         return Err(DepsError::not_found_locally(name, REGISTRY));
     };
-    Ok(Some((MavenRoute::of(group_id), coordinate_path)))
+    let route = MavenRoute::of(build_tool, group_id, artifact_id);
+    Ok(Some((route, coordinate_path)))
 }
 
 /// Parses maven-metadata.xml to extract version list and the authoritative release version.
@@ -1177,12 +1268,13 @@ impl deps_core::Registry for MavenCentralRegistry {
         name: &deps_core::PackageName,
         _source: &DependencySource,
     ) -> RegistryEndpoint {
-        // Group-only routing: a coordinate `route` rejects fails locally, so it is not re-checked.
-        name.as_str()
-            .split_once(':')
-            .map_or(RegistryEndpoint::Unresolved, |(group_id, _)| {
-                MavenRoute::of(group_id).endpoint()
-            })
+        // A coordinate `route` rejects fails locally, so it is not re-checked.
+        name.as_str().split_once(':').map_or(
+            RegistryEndpoint::Unresolved,
+            |(group_id, artifact_id)| {
+                MavenRoute::of(self.build_tool, group_id, artifact_id).endpoint()
+            },
+        )
     }
 
     fn search_raw<'a>(
@@ -1217,7 +1309,7 @@ impl deps_core::Registry for MavenCentralRegistry {
         // one. This keeps `select_latest_matching` (no I/O, no side channel) agreeing with
         // hover's `is_stable()`-based pick whenever a stable version exists.
         let req_str = req.as_str();
-        if req_str.is_empty() || req_str == "*" {
+        if deps_core::is_existence_wildcard(req) {
             if versions.is_empty() {
                 return None;
             }
@@ -1379,29 +1471,132 @@ mod tests {
     // `formatter_conformance!`'s literal `package_url` pair list.
 
     #[test]
-    fn test_metadata_urls_central_has_two_urls() {
-        let urls = metadata_urls("org.apache.commons:commons-lang3").unwrap();
+    fn test_metadata_urls_library_never_reaches_plugin_portal() {
+        for build_tool in [BuildTool::Maven, BuildTool::Gradle] {
+            let urls = metadata_urls(build_tool, "org.apache.commons:commons-lang3").unwrap();
+            assert_eq!(urls.len(), 1);
+            assert!(urls[0].starts_with(MAVEN_REPO_BASE));
+        }
+    }
+
+    #[test]
+    fn test_metadata_urls_plugin_marker_by_build_tool() {
+        let name = "com.example.plug:com.example.plug.gradle.plugin";
+        assert_eq!(metadata_urls(BuildTool::Maven, name).unwrap().len(), 1);
+        let urls = metadata_urls(BuildTool::Gradle, name).unwrap();
         assert_eq!(urls.len(), 2);
-        assert_eq!(
-            urls[0],
-            "https://repo1.maven.org/maven2/org/apache/commons/commons-lang3/maven-metadata.xml"
+        assert!(urls[1].starts_with(GRADLE_PLUGIN_PORTAL_BASE));
+    }
+
+    #[test]
+    fn test_metadata_urls_foreign_marker_suffix_stays_on_central() {
+        let urls = metadata_urls(BuildTool::Gradle, "com.corp:internal.gradle.plugin").unwrap();
+        assert_eq!(urls.len(), 1);
+    }
+
+    /// Fetches the marker `a.b:a.b.gradle.plugin` from mocked Central and Plugin Portal,
+    /// each answering with a status and the versions of its metadata, the last one being
+    /// its `<release>`.
+    async fn marker_versions(
+        central: (usize, &[&str]),
+        portal: (usize, &[&str]),
+    ) -> Result<Vec<String>> {
+        let path = "/a/b/a.b.gradle.plugin/maven-metadata.xml";
+        let mut servers = Vec::new();
+        for (status, versions) in [central, portal] {
+            let list = versions.join("</version><version>");
+            let release = versions.last().copied().unwrap_or_default();
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", path)
+                .with_status(status)
+                .with_body(format!(
+                    "<metadata><versioning><release>{release}</release><versions><version>{list}</version></versions></versioning></metadata>"
+                ))
+                .create_async()
+                .await;
+            servers.push(server);
+        }
+        let registry = MavenCentralRegistry::for_gradle(Arc::new(HttpCache::new()))
+            .with_central_base_for_test(servers[0].url())
+            .with_portal_base_for_test(servers[1].url());
+        let found = registry.get_versions("a.b:a.b.gradle.plugin").await?;
+        Ok(found.iter().map(|v| v.version.to_string()).collect())
+    }
+
+    /// Central's marker metadata can start later than the Plugin Portal's.
+    #[tokio::test]
+    async fn test_plugin_marker_versions_are_merged() {
+        let found = marker_versions((200, &["1.7.0", "2.0.0"]), (200, &["1.5.0", "1.7.0"])).await;
+        assert_eq!(found.unwrap(), ["2.0.0", "1.7.0", "1.5.0"]);
+    }
+
+    /// An older `<release>` in one repository must not displace a newer one in the other.
+    #[tokio::test]
+    async fn test_plugin_marker_keeps_the_higher_release() {
+        let central_newer = marker_versions((200, &["2.0.0"]), (200, &["1.5.0"])).await;
+        assert_eq!(central_newer.unwrap(), ["2.0.0", "1.5.0"]);
+        let portal_newer = marker_versions((200, &["1.5.0"]), (200, &["2.0.0"])).await;
+        assert_eq!(portal_newer.unwrap(), ["2.0.0", "1.5.0"]);
+    }
+
+    #[tokio::test]
+    async fn test_plugin_marker_missing_from_one_repository() {
+        let portal_only = marker_versions((404, &[]), (200, &["1.0"])).await;
+        assert_eq!(portal_only.unwrap(), ["1.0"]);
+        let central_only = marker_versions((200, &["1.0"]), (404, &[])).await;
+        assert_eq!(central_only.unwrap(), ["1.0"]);
+    }
+
+    #[tokio::test]
+    async fn test_plugin_marker_partial_failure_is_an_error() {
+        assert!(
+            marker_versions((200, &["2.0.0"]), (500, &[]))
+                .await
+                .is_err()
         );
-        assert_eq!(
-            urls[1],
-            "https://plugins.gradle.org/m2/org/apache/commons/commons-lang3/maven-metadata.xml"
+        assert!(
+            marker_versions((500, &[]), (200, &["1.5.0"]))
+                .await
+                .is_err()
         );
+        let absent = marker_versions((404, &[]), (404, &[])).await;
+        assert!(absent.unwrap_err().is_not_found());
+    }
+
+    #[test]
+    fn test_select_latest_matching_wildcard_prerelease_only() {
+        use deps_core::{Registry, SelectionContext, VersionReq};
+
+        let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()));
+        let versions: Vec<Box<dyn deps_core::Version>> = vec![Box::new(MavenVersion {
+            version: "1.0.0-SNAPSHOT".into(),
+            published_at: None,
+        })];
+        for req in ["*", ""] {
+            let picked = registry.select_latest_matching(
+                &versions,
+                &VersionReq::new(req),
+                &SelectionContext::default(),
+            );
+            assert_eq!(picked, Some(0));
+        }
     }
 
     #[test]
     fn test_metadata_urls_google_has_one_url() {
-        let urls = metadata_urls("androidx.core:core-ktx").unwrap();
+        let urls = metadata_urls(BuildTool::Maven, "androidx.core:core-ktx").unwrap();
         assert_eq!(urls.len(), 1);
         assert_eq!(
             urls[0],
             "https://dl.google.com/dl/android/maven2/androidx/core/core-ktx/maven-metadata.xml"
         );
 
-        let urls = metadata_urls("com.google.firebase.crashlytics:firebase-crashlytics").unwrap();
+        let urls = metadata_urls(
+            BuildTool::Maven,
+            "com.google.firebase.crashlytics:firebase-crashlytics",
+        )
+        .unwrap();
         assert_eq!(urls.len(), 1);
         assert_eq!(
             urls[0],
@@ -1411,14 +1606,14 @@ mod tests {
 
     #[test]
     fn test_metadata_urls_no_colon() {
-        assert!(metadata_urls("bad").unwrap().is_empty());
+        assert!(metadata_urls(BuildTool::Maven, "bad").unwrap().is_empty());
     }
 
     /// #702: an empty `.`-separated groupId component (`com..evil`) must be rejected, not
     /// collapsed into an empty path segment (`com//evil`) by a naive `.replace('.', "/")`.
     #[test]
     fn test_metadata_urls_rejects_empty_group_component() {
-        assert_rejected_as_not_found(metadata_urls("com..evil:artifact"));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, "com..evil:artifact"));
     }
 
     /// #702: an all-dot groupId (`...`) splits into only empty components and must be
@@ -1426,7 +1621,7 @@ mod tests {
     /// is neither exactly `.` nor `..`.
     #[test]
     fn test_metadata_urls_rejects_all_dot_group() {
-        assert_rejected_as_not_found(metadata_urls("...:artifact"));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, "...:artifact"));
     }
 
     /// #702/M3: the shared helper must keep the existing 128-byte whole-string length cap,
@@ -1439,14 +1634,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join(".");
         assert!(long_group.len() > 128);
-        assert_rejected_as_not_found(metadata_urls(&format!("{long_group}:artifact")));
+        assert_rejected_as_not_found(metadata_urls(
+            BuildTool::Maven,
+            &format!("{long_group}:artifact"),
+        ));
     }
 
     /// #702: a dotless groupId (`junit`) is a normal, valid case — it splits to a single
     /// segment and must resolve exactly as before.
     #[test]
     fn test_metadata_urls_accepts_dotless_group() {
-        let urls = metadata_urls("junit:junit").unwrap();
+        let urls = metadata_urls(BuildTool::Maven, "junit:junit").unwrap();
         assert_eq!(
             urls[0],
             "https://repo1.maven.org/maven2/junit/junit/maven-metadata.xml"
@@ -1481,13 +1679,16 @@ mod tests {
     /// "not found" from a security-gated coordinate and return `None` for both.
     #[test]
     fn test_metadata_urls_rejects_path_traversal_artifact_id() {
-        assert_rejected_as_not_found(metadata_urls("com.example:../../../admin"));
+        assert_rejected_as_not_found(metadata_urls(
+            BuildTool::Maven,
+            "com.example:../../../admin",
+        ));
     }
 
     /// #349: same guard, but the traversal sits in the groupId segment instead.
     #[test]
     fn test_metadata_urls_rejects_path_traversal_group_id() {
-        assert_rejected_as_not_found(metadata_urls("../../../admin:artifact"));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, "../../../admin:artifact"));
     }
 
     /// M1 (impl-critic): a literal `..` artifactId is made only of otherwise-allowed
@@ -1499,15 +1700,15 @@ mod tests {
     /// be rejected outright like any other dot-segment gate in this PR.
     #[test]
     fn test_metadata_urls_rejects_literal_dot_dot_artifact_id() {
-        assert_rejected_as_not_found(metadata_urls("com.example:.."));
-        assert_rejected_as_not_found(metadata_urls("a:.."));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, "com.example:.."));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, "a:.."));
     }
 
     /// M1: same guard for a literal `.` artifactId/groupId.
     #[test]
     fn test_metadata_urls_rejects_literal_dot_segment() {
-        assert_rejected_as_not_found(metadata_urls("com.example:."));
-        assert_rejected_as_not_found(metadata_urls(".:artifact"));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, "com.example:."));
+        assert_rejected_as_not_found(metadata_urls(BuildTool::Maven, ".:artifact"));
     }
 
     /// #365 regression sweep: exercises the real production, self-gating `metadata_urls`
@@ -1517,7 +1718,7 @@ mod tests {
     fn test_metadata_urls_dot_segment_sweep() {
         deps_core::test_util::assert_dot_segment_gated_or_contained(
             |seg| {
-                metadata_urls(&format!("com.example:{seg}"))
+                metadata_urls(BuildTool::Maven, &format!("com.example:{seg}"))
                     .ok()
                     .and_then(|urls| urls.into_iter().next())
             },
@@ -1526,7 +1727,7 @@ mod tests {
         );
         deps_core::test_util::assert_dot_segment_gated_or_contained(
             |seg| {
-                metadata_urls(&format!("{seg}:artifact"))
+                metadata_urls(BuildTool::Maven, &format!("{seg}:artifact"))
                     .ok()
                     .and_then(|urls| urls.into_iter().next())
             },
@@ -1542,7 +1743,7 @@ mod tests {
     /// tests would still be caught here.
     #[test]
     fn test_metadata_urls_parsed_url_stays_within_maven2_prefix() {
-        let urls = metadata_urls("org.apache.commons:commons-lang3").unwrap();
+        let urls = metadata_urls(BuildTool::Maven, "org.apache.commons:commons-lang3").unwrap();
         let parsed = url::Url::parse(&urls[0]).unwrap();
         let segments: Vec<&str> = parsed.path_segments().unwrap().collect();
         assert_eq!(
@@ -3092,7 +3293,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires network access"]
     async fn test_live_gradle_plugin_portal_never_attaches_publish_times() {
-        let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()));
+        let registry = MavenCentralRegistry::for_gradle(Arc::new(HttpCache::new()));
         // The Gradle plugin marker artifact for `com.gradle.develocity` (404s on Maven
         // Central; verified `repo1` 404 / plugin portal 200 on 2026-08-24) — resolves only
         // via the Gradle Plugin Portal fallback.
@@ -3123,7 +3324,8 @@ mod endpoint_tests {
 
     /// The gate keys its breaker on `endpoint_for`, so a coordinate must get the endpoint of
     /// the repositories `get_metadata` tries for it: Google Maven alone for a Google group,
-    /// Central then the Plugin Portal otherwise, and nothing for a name without a group.
+    /// Central then the Plugin Portal for a Gradle plugin marker, Central alone otherwise, and
+    /// nothing for a name without a group.
     #[test]
     fn endpoint_for_follows_the_metadata_routing() {
         let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()));
@@ -3140,6 +3342,16 @@ mod endpoint_tests {
         );
         assert_eq!(
             central,
+            RegistryEndpoint::from_base_str(MAVEN_REPO_BASE, EgressTier::Baseline)
+        );
+        let marker = PackageName::new("a.b:a.b.gradle.plugin");
+        assert_eq!(
+            registry.endpoint_for(&marker, &DependencySource::Registry),
+            central
+        );
+        assert_eq!(
+            MavenCentralRegistry::for_gradle(Arc::new(HttpCache::new()))
+                .endpoint_for(&marker, &DependencySource::Registry),
             RegistryEndpoint::chain_from_strs([
                 (MAVEN_REPO_BASE, EgressTier::Baseline),
                 (GRADLE_PLUGIN_PORTAL_BASE, EgressTier::Baseline),

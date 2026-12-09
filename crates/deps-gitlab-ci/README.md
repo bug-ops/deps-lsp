@@ -19,6 +19,8 @@ provides parsing and registry integration for `.gitlab-ci.yml` and `.gitlab/ci/*
   `include: - component: host/org/proj/name@ref` (a CI/CD Catalog component pin, resolved
   against the **project releases** API — a component version *is* a Release, never a raw
   tag)
+- **Child pipelines** — pins under a job's `trigger: include:` are checked too
+- **Missing-file guard** — an update is withheld when the target ref lacks the included `file:` or component template
 - **Event-driven YAML parsing** — `yaml-rust2`'s `MarkedEventReceiver` API tracks every
   `include:` entry individually with its own position, correctly scoping the top-level
   `include:` key across the multi-document `spec:` header form GitLab CI component files use

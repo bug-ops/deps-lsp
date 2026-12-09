@@ -10,7 +10,6 @@ use deps_cli::analyze::{AnalysisScope, analyze_manifest};
 use deps_cli::report::CheckContext;
 use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::{CurrentVersion, Outcome, SkipReason, plan_updates};
-use deps_core::edit::UnplannableReason;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::{MapEnv, RegistryEnvironment};
 use deps_core::osv::OsvClient;
@@ -131,7 +130,7 @@ async fn multiple_constraint_rows_name_distinct_current_versions_and_the_target(
         assert_matches!(
             &row.outcome,
             Outcome::Skipped {
-                reason: SkipReason::NotSafelyEditable(UnplannableReason::MultipleConstraints),
+                reason: SkipReason::NotSafelyEditable(deps_cli::update::NotEditable::MultipleConstraints),
                 target: Some(target),
             } if format!("{target:?}").contains("3.0.0"),
             "the row names the available target: {row:?}"

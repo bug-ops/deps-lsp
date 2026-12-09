@@ -616,7 +616,9 @@ async fn test_describe_body_counts_the_items_that_could_not_be_updated() {
             "stuck",
             "1.0.0",
             skipped(SkipReason::NotSafelyEditable(
-                deps_core::edit::UnplannableReason::UnsafeLatestVersion,
+                crate::update::NotEditable::Unplannable(
+                    deps_core::edit::UnplannableReason::UnsafeLatestVersion,
+                ),
             )),
         )
     };

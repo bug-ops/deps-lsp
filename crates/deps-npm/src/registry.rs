@@ -34,14 +34,27 @@ const REGISTRY_BASE: &str = "https://registry.npmjs.org";
 #[doc(hidden)]
 pub const DEFAULT_REGISTRY_BASES: &[&str] = &[REGISTRY_BASE];
 
-/// Returns `true` when `url` is the public npm registry itself (#1953): an explicit
-/// `registry=https://registry.npmjs.org/` is public content, not an unverified mirror.
+/// Hosts serving the public registry; Yarn's default is a mirror of npmjs.
+const PUBLIC_REGISTRY_HOSTS: [&str; 2] = ["registry.npmjs.org", "registry.yarnpkg.com"];
+
+/// Returns `true` when `raw` names the public npm registry itself (#1953, #2509): an explicit
+/// `registry=https://registry.npmjs.org/` is public content, not a private route.
 ///
-/// Compares the already-validated, normalized form, so case, default port and trailing
-/// slashes cannot defeat or spoof the match; userinfo, `http` and query strings never validate
-/// to this value.
-pub(crate) fn is_public_registry_url(url: &crate::config::NpmRegistryIndex) -> bool {
-    url.as_str() == REGISTRY_BASE
+/// Compares the parsed URL, so case, a default port and trailing slashes cannot disguise it;
+/// userinfo, `http`, a path, a query or a fragment make it something else.
+pub(crate) fn is_public_registry(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| PUBLIC_REGISTRY_HOSTS.contains(&host.trim_end_matches('.')))
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path().trim_matches('/').is_empty()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 /// `Accept` header requesting the abbreviated packument format, which omits

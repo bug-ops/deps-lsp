@@ -51,16 +51,19 @@
 //! `specs/032-npm-npmrc-registry-support/plan.md` §1/§3/§6 for the design review this module
 //! implements.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::types::NpmRegistryEntry;
-use deps_core::config_trust::{self, ConfigTier, EnvVarSyntax, OperatorPath};
+use deps_core::config_dedupe::OperatorFiles;
+use deps_core::config_trust::{
+    self, ConfigTier, EnvVarSyntax, OperatorEnvName, OperatorEnvValue, OperatorPath,
+};
 use deps_core::net_policy::{
-    BlockedHost, BlockedHostReason, DeclaredRegistry, IndexUrlError, OperatorRegistries,
-    RedactedUrl, RegistryAccessPolicy, RegistryRejectionClassifier, RegistryRejectionReason,
-    RegistryUrlKind, RejectionOutcome, ValidatedRegistryUrl,
+    BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, IndexUrlError, OperatorRegistries,
+    ProcessEnv, RedactedUrl, RegistryAccessPolicy, RegistryRejectionClassifier,
+    RegistryRejectionReason, RegistryUrlKind, RejectionOutcome, ValidatedRegistryUrl,
 };
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
@@ -320,7 +323,7 @@ impl NpmConfig {
             .iter()
             .chain(self.scoped_registries.values())
             .filter_map(|result| result.as_ref().ok())
-            .filter(|index| !crate::registry::is_public_registry_url(index.url()))
+            .filter(|index| !crate::registry::is_public_registry(index.as_str()))
             .filter(|index| seen.insert(index.as_str().to_string()))
             .cloned()
             .collect()
@@ -338,7 +341,7 @@ fn route_from_result(
     entry: NpmRegistryEntry,
 ) -> (DependencySource, Option<NpmRegistryEntry>) {
     match result {
-        Ok(index) if crate::registry::is_public_registry_url(index.url()) => {
+        Ok(index) if crate::registry::is_public_registry(index.as_str()) => {
             (DependencySource::Registry, None)
         }
         Ok(index) => (
@@ -472,10 +475,6 @@ const HOME_PROJECT_FILES: [&str; 2] = ["bunfig.toml", "pnpm-workspace.yaml"];
 /// A parsed config file and the tier its values are trusted at.
 type TieredFile = (Arc<RawNpmrc>, ConfigTier);
 
-fn tiered(files: &[Arc<RawNpmrc>], tier: ConfigTier) -> Vec<TieredFile> {
-    files.iter().map(|file| (Arc::clone(file), tier)).collect()
-}
-
 fn default_routes(files: &[TieredFile]) -> impl Iterator<Item = (&String, ConfigTier)> + Clone {
     files
         .iter()
@@ -486,29 +485,14 @@ fn default_routes(files: &[TieredFile]) -> impl Iterator<Item = (&String, Config
 fn preferred<'a>(
     values: impl Iterator<Item = (&'a String, ConfigTier)> + Clone,
 ) -> Option<TieredRawValue> {
-    let is_public = |raw: &str| raw.trim_end_matches('/') == "https://registry.npmjs.org";
     values
         .clone()
-        .find(|(raw, _)| !is_public(raw))
+        .find(|(raw, _)| !crate::registry::is_public_registry(raw))
         .or_else(|| values.clone().next())
         .map(|(raw, tier)| TieredRawValue {
             raw: raw.clone(),
             tier,
         })
-}
-
-/// Adds the scopes `files` declare that no earlier directory did.
-fn merge_scopes(scoped: &mut HashMap<String, TieredRawValue>, files: &[TieredFile]) {
-    for scope in files.iter().flat_map(|(file, _)| file.scoped.keys()) {
-        let values = files
-            .iter()
-            .filter_map(|(file, tier)| Some((file.scoped.get(scope)?, *tier)));
-        if !scoped.contains_key(scope)
-            && let Some(value) = preferred(values)
-        {
-            scoped.insert(scope.clone(), value);
-        }
-    }
 }
 
 /// Expands and validates one raw `.npmrc` value, producing the [`NpmConfig`] entry FR-006's
@@ -729,8 +713,11 @@ impl NpmParseContext {
     }
 }
 
-/// Resolves `manifest_dir`'s `.npmrc` hierarchy (project tier, ancestor-walked, plus the
-/// user tier) into a merged [`NpmConfig`] (spec FR-002).
+/// Resolves `manifest_dir`'s registry routes (process environment, ancestor-walked project
+/// tier and user tier) into a merged [`NpmConfig`] (spec FR-002).
+///
+/// A private route from any of the three beats a public one; among private routes the
+/// environment wins, then the nearest directory, then the user files.
 ///
 /// # Examples
 ///
@@ -750,10 +737,16 @@ pub fn resolve(
     config_cache: &NpmConfigCache,
     policy: &RegistryAccessPolicy,
 ) -> NpmConfig {
-    resolve_with_home(manifest_dir, config_cache, policy, OperatorPath::home())
+    resolve_in(
+        manifest_dir,
+        config_cache,
+        policy,
+        OperatorPath::home(),
+        env_routes(&ProcessEnv),
+    )
 }
 
-/// [`resolve`], but taking the user-tier home directory explicitly.
+/// [`resolve`], but taking the user-tier home directory explicitly and reading no environment.
 ///
 /// Lets tests inject a fixture home directory. An [`OperatorPath`] cannot be built from a
 /// workspace path outside test builds, so this seam widens nothing in production.
@@ -764,77 +757,157 @@ pub fn resolve_with_home(
     policy: &RegistryAccessPolicy,
     home: Option<OperatorPath>,
 ) -> NpmConfig {
-    let user_npmrc_path = home.as_ref().map(|h| h.join(".npmrc"));
-    let home_canonical = home
-        .as_ref()
-        .and_then(|h| std::fs::canonicalize(h.as_path()).ok());
-    // M9: a project under `$HOME` would otherwise find `~/.npmrc` twice via the ancestor
-    // walk. Deduped by canonicalized path (catches symlinked homes too), mirroring
-    // `deps-cargo::config::load_tiers`.
-    let user_canonical = user_npmrc_path
-        .as_ref()
-        .and_then(|p| std::fs::canonicalize(p.as_path()).ok());
+    resolve_in(manifest_dir, config_cache, policy, home, Vec::new())
+}
 
-    let mut registry_raw: Option<TieredRawValue> = None;
-    let mut scoped_raw: HashMap<String, TieredRawValue> = HashMap::new();
+/// [`resolve_with_home`] with the routes of an environment.
+fn resolve_in(
+    manifest_dir: &Path,
+    config_cache: &NpmConfigCache,
+    policy: &RegistryAccessPolicy,
+    home: Option<OperatorPath>,
+    env: Vec<TieredFile>,
+) -> NpmConfig {
+    // The home directory's files rank with the user tier, read below, even when the walk
+    // reaches them (`deps_core::config_dedupe`).
+    let home_paths: Vec<OperatorPath> = home
+        .iter()
+        .flat_map(|home| {
+            USER_CONFIG_FILES
+                .into_iter()
+                .chain(HOME_PROJECT_FILES)
+                .map(|name| home.join(name))
+        })
+        .collect();
+    let operator_files = OperatorFiles::new(&home_paths);
+
+    let mut declared = env;
+    let mut operator = OperatorRegistries::default();
 
     // FR-002: deliberate superset of npm's own behavior (project-root `.npmrc` only) —
     // chosen for monorepo ergonomics, mirroring `deps-cargo`'s config.toml discovery.
     for dir in deps_core::fs_probe::config_ancestors(manifest_dir) {
-        // The home directory's files rank with the user tier, read below.
-        if home_canonical.is_some() && std::fs::canonicalize(dir).ok() == home_canonical {
-            continue;
-        }
-        let candidate = dir.join(".npmrc");
-        let is_user_tier_duplicate =
-            std::fs::canonicalize(&candidate).ok().as_deref() == user_canonical.as_deref();
-        let npmrc = (!is_user_tier_duplicate).then_some(candidate);
-        // The manager's own files are read beside `.npmrc` (#2451). Within one directory a
-        // private route beats a public one, so no name leaks when the files disagree.
-        let declared: Vec<Arc<RawNpmrc>> = crate::manager_config::FILE_NAMES
+        // The manager's own files are read beside `.npmrc` (#2451).
+        let walked = crate::manager_config::FILE_NAMES
             .iter()
-            .map(|name| dir.join(name))
-            .chain(npmrc)
-            .filter_map(|path| config_cache.get_or_parse(&path))
-            .collect();
-        let declared = tiered(&declared, ConfigTier::Project);
-        if registry_raw.is_none() {
-            registry_raw = preferred(default_routes(&declared));
-        }
-        merge_scopes(&mut scoped_raw, &declared);
+            .chain(&[".npmrc"])
+            .filter_map(|name| {
+                let path = dir.join(name);
+                let parsed = config_cache.get_or_parse(&path)?;
+                (!operator_files.claims(&path)).then_some(parsed)
+            })
+            .map(|file| (file, ConfigTier::Project));
+        declared.extend(walked);
     }
 
     // `~/.npmrc` first, then the managers' own user files: skipping them would send a name
     // they route privately to the public registry.
-    let mut operator = OperatorRegistries::default();
-    let mut home_files = Vec::new();
     if let Some(home) = &home {
         for name in USER_CONFIG_FILES {
             let path = home.join(name);
             if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
                 operator.extend(user_tier_registries(&path, &parsed));
-                home_files.push((parsed, ConfigTier::User));
+                declared.push((parsed, ConfigTier::User));
             }
         }
         // Not user files to Bun or pnpm: their routes still count, with project-tier trust.
         for name in HOME_PROJECT_FILES {
             if let Some(parsed) = config_cache.get_or_parse(home.join(name).as_path()) {
-                home_files.push((parsed, ConfigTier::Project));
+                declared.push((parsed, ConfigTier::Project));
             }
         }
     }
-    if registry_raw.is_none() {
-        registry_raw = preferred(default_routes(&home_files));
-    }
-    merge_scopes(&mut scoped_raw, &home_files);
+
+    // ASSUMPTION: managers read different files, so which one applies is unknown. A private
+    // route from any source therefore beats a public one, whatever its distance (#2509):
+    // sending a private name to npmjs is worse than asking an operator-declared mirror.
+    let scopes: BTreeSet<&String> = declared
+        .iter()
+        .flat_map(|(file, _)| file.scoped.keys())
+        .collect();
+    let scoped_registries = scopes
+        .into_iter()
+        .filter_map(|scope| {
+            let value = preferred(
+                declared
+                    .iter()
+                    .filter_map(|(file, tier)| Some((file.scoped.get(scope)?, *tier))),
+            )?;
+            let entry = resolve_entry(&value.raw, value.tier, &operator, policy);
+            Some((scope.clone(), entry))
+        })
+        .collect();
 
     NpmConfig {
-        registry: registry_raw.map(|v| resolve_entry(&v.raw, v.tier, &operator, policy)),
-        scoped_registries: scoped_raw
-            .into_iter()
-            .map(|(scope, v)| (scope, resolve_entry(&v.raw, v.tier, &operator, policy)))
-            .collect(),
+        registry: preferred(default_routes(&declared))
+            .map(|v| resolve_entry(&v.raw, v.tier, &operator, policy)),
+        scoped_registries,
     }
+}
+
+/// The environment variables of npm, pnpm, Yarn and Bun that set the default registry.
+const DEFAULT_REGISTRY_ENV: [&str; 7] = [
+    "npm_config_registry",
+    "NPM_CONFIG_REGISTRY",
+    "pnpm_config_registry",
+    "PNPM_CONFIG_REGISTRY",
+    "YARN_NPM_REGISTRY_SERVER",
+    "YARN_REGISTRY",
+    "BUN_CONFIG_REGISTRY",
+];
+
+/// The `npm_config_@scope:registry` variables, with the scope each one routes.
+fn scoped_env_names(env: &impl EnvSource) -> Vec<(String, OperatorEnvName)> {
+    ["npm_config_", "NPM_CONFIG_"]
+        .into_iter()
+        .flat_map(|prefix| {
+            OperatorEnvName::discovered(env, prefix, ":registry")
+                .into_iter()
+                .filter_map(move |name| {
+                    let scope = name
+                        .as_str()
+                        .strip_circumfix(prefix, ":registry")
+                        .filter(|scope| scope.starts_with('@'))?
+                        .to_owned();
+                    Some((scope, name))
+                })
+        })
+        .collect()
+}
+
+fn env_value(env: &impl EnvSource, name: &OperatorEnvName) -> Option<OperatorEnvValue> {
+    OperatorEnvValue::read(env, name).filter(|value| !value.as_str().is_empty())
+}
+
+/// The routes the process environment declares, one pseudo-file per variable, so that
+/// [`preferred`] ranks them like files, ahead of all of them.
+///
+/// Project tier, never operator-trusted: npm and pnpm export a project's `.npmrc` into these
+/// variables for every script, so the host policy has to apply to them.
+fn env_routes(env: &impl EnvSource) -> Vec<TieredFile> {
+    let defaults = DEFAULT_REGISTRY_ENV
+        .into_iter()
+        .map(|name| (None, OperatorEnvName::fixed(name)));
+    let scoped = scoped_env_names(env)
+        .into_iter()
+        .map(|(scope, name)| (Some(scope), name));
+    defaults
+        .chain(scoped)
+        .filter_map(|(scope, name)| {
+            let url = env_value(env, &name)?.as_str().to_owned();
+            let file = match scope {
+                Some(scope) => RawNpmrc {
+                    scoped: HashMap::from([(scope, url)]),
+                    ..RawNpmrc::default()
+                },
+                None => RawNpmrc {
+                    registry: Some(url),
+                    ..RawNpmrc::default()
+                },
+            };
+            Some((Arc::new(file), ConfigTier::Project))
+        })
+        .collect()
 }
 
 /// The registries one user-tier file declares, as the post-`${VAR}`-expansion URLs the classification
@@ -2133,8 +2206,8 @@ mod tests {
         assert_eq!(
             probes.stats,
             MAX_CONFIG_ANCESTOR_DEPTH * (crate::manager_config::FILE_NAMES.len() + 1)
-                + USER_CONFIG_FILES.len()
-                + HOME_PROJECT_FILES.len(),
+                // Each home file is resolved once for identity and statted once to read it.
+                + 2 * (USER_CONFIG_FILES.len() + HOME_PROJECT_FILES.len()),
             "expected one stat per config file per ancestor (capped at \
              MAX_CONFIG_ANCESTOR_DEPTH) plus one per user-tier file"
         );
@@ -2385,6 +2458,105 @@ mod tests {
                 config.resolve_source_for(&pkg("@other/lib")),
                 DependencySource::AlternateRegistry { index, .. } if index == "https://10.0.0.9",
                 "{name}"
+            );
+        }
+    }
+
+    /// #2509: a public `.npmrc` nearer to the manifest must not shadow a private route that
+    /// another manager reads.
+    #[test]
+    fn test_private_route_beats_nearer_public_one() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("pkg");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(
+            root.path().join(".yarnrc.yml"),
+            "npmRegistryServer: https://npm.corp.invalid\nnpmScopes:\n  corp:\n    npmRegistryServer: https://npm.corp.invalid\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join(".npmrc"),
+            "registry=https://registry.npmjs.org/\n@corp:registry=https://registry.npmjs.org/\n",
+        )
+        .unwrap();
+
+        let config = resolve_with_home(&package, &NpmConfigCache::new(), &all_policy(), None);
+
+        for name in ["lodash", "@corp/lib"] {
+            assert_matches!(
+                config.resolve_source_for(&pkg(name)),
+                DependencySource::AlternateRegistry { index, .. }
+                    if index == "https://npm.corp.invalid",
+                "{name}"
+            );
+        }
+    }
+
+    /// #2509: routes set only through environment variables.
+    #[test]
+    fn test_environment_routes_are_read_but_policy_gated() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".npmrc"),
+            "registry=https://registry.npmjs.org/\n",
+        )
+        .unwrap();
+        for var in DEFAULT_REGISTRY_ENV {
+            let env = MapEnv::new()
+                .with_var(var, "https://one.corp.example")
+                .with_var("npm_config_@corp:registry", "https://two.corp.example");
+            let resolve = |policy: RegistryAccessPolicy| {
+                resolve_in(
+                    dir.path(),
+                    &NpmConfigCache::new(),
+                    &policy,
+                    None,
+                    env_routes(&env),
+                )
+            };
+            let (open, closed) = (resolve(all_policy()), resolve(off_policy()));
+            for (name, expected) in [
+                ("lodash", "https://one.corp.example"),
+                ("@corp/lib", "https://two.corp.example"),
+            ] {
+                assert_matches!(
+                    open.resolve_source_for(&pkg(name)),
+                    DependencySource::AlternateRegistry { index, .. } if index == expected,
+                    "{var} {name}"
+                );
+                // #2509: a blocked host neither gets a request nor falls back to public.
+                assert_matches!(
+                    closed.resolve_source_for(&pkg(name)),
+                    DependencySource::CustomRegistry { .. },
+                    "{var} {name}"
+                );
+            }
+        }
+    }
+
+    /// #2509: no spelling of the public registry outranks a private mirror.
+    #[test]
+    fn test_public_spellings_are_public() {
+        for raw in [
+            "https://registry.npmjs.org",
+            "https://registry.npmjs.org//",
+            "https://registry.npmjs.org:443/",
+            "https://Registry.NPMJS.org./",
+            "https://registry.yarnpkg.com/",
+        ] {
+            let values = [
+                (raw.to_owned(), ConfigTier::Project),
+                ("https://npm.corp.invalid".to_owned(), ConfigTier::User),
+            ];
+            let chosen = preferred(values.iter().map(|(raw, tier)| (raw, *tier))).unwrap();
+            assert_eq!(chosen.raw, "https://npm.corp.invalid", "{raw}");
+            let config = top_level(raw, ConfigTier::User, &public_only_policy());
+            assert_eq!(
+                config.resolve_source_for(&pkg("lodash")),
+                DependencySource::Registry,
+                "{raw}"
             );
         }
     }

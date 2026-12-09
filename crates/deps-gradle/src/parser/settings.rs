@@ -1,165 +1,15 @@
 //! Parser for settings.gradle and settings.gradle.kts files.
 //!
-//! Extracts plugin declarations from `pluginManagement { plugins { } }` blocks.
+//! Extracts plugin declarations and the version catalogs the settings file declares.
 
-use crate::parser::mask::MaskedSource;
-use crate::parser::notation::Dsl;
-use crate::parser::{Block, BlockKeyword, GradleParseResult, LineOffsetTable, find_blocks};
+use crate::parser::mask::{Masked, MaskedSource};
+use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
+use crate::parser::plugins::{PluginScope, collect_plugins};
+use crate::parser::{
+    BlockKeyword, GradleParseResult, find_blocks, find_matching_brace, statement_end, word_ends,
+};
 use crate::settings_catalogs::{DeclaredCatalogFile, DeclaredCatalogs, MAX_DECLARED_CATALOGS};
-use crate::types::GradleDependency;
-use deps_core::lsp_helpers::byte_span_to_range;
-use deps_core::quote_scan::{CodeSpans, ScanSyntax, read_string_literal};
-use regex::Regex;
-use std::sync::LazyLock;
 use url::Url;
-
-/// Matches: id "plugin.id" version "1.0.0" (Groovy) or id("plugin.id") version "1.0.0" (Kotlin DSL)
-// Compile-time-constant pattern; a malformed literal is a build-visible programmer error,
-// not attacker-influenceable input.
-#[expect(clippy::expect_used, reason = "constant regex literal")]
-static RE_PLUGIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"id\s*\(?\s*['"]([^'"]+)['"]\s*\)?\s+version\s+['"]([^'"]+)['"]"#)
-        .expect("RE_PLUGIN")
-});
-
-/// Cursor over settings-file text that only stops on real code: bytes inside comments or string
-/// literals (other than a literal's opening quote) are never matched.
-struct SettingsCursor<'a> {
-    text: &'a str,
-    code: CodeSpans<'a>,
-    pos: usize,
-}
-
-impl<'a> SettingsCursor<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            text,
-            code: CodeSpans::new(text, ScanSyntax::Groovy),
-            pos: 0,
-        }
-    }
-
-    fn skip_whitespace(&mut self) {
-        while self
-            .text
-            .as_bytes()
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn eat_byte(&mut self, expected: u8) -> bool {
-        let matches = self.text.as_bytes().get(self.pos) == Some(&expected)
-            && self.code.is_code_byte(self.pos);
-        self.pos += usize::from(matches);
-        matches
-    }
-
-    fn eat_word(&mut self, word: &str) -> bool {
-        let matches = self.code.is_code_byte(self.pos)
-            && self
-                .text
-                .get(self.pos..)
-                .is_some_and(|rest| rest.starts_with(word))
-            && !self
-                .text
-                .as_bytes()
-                .get(self.pos + word.len())
-                .is_some_and(|b| is_identifier_byte(*b));
-        if matches {
-            self.pos += word.len();
-        }
-        matches
-    }
-
-    fn eat_string(&mut self) -> Option<&'a str> {
-        if !self.code.is_code_byte(self.pos) {
-            return None;
-        }
-        let literal = read_string_literal(self.text, self.pos, ScanSyntax::Groovy)?;
-        self.pos = literal.end;
-        self.text.get(literal.content)
-    }
-
-    /// Byte offset of the `}` closing the `{` at `open`, counting only code braces.
-    fn matching_brace(&self, open: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        for (index, byte) in self.text.as_bytes().iter().enumerate().skip(open) {
-            if !self.code.is_code_byte(index) {
-                continue;
-            }
-            match byte {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Whether `index` is real code and not the tail of a longer identifier.
-    fn word_starts_at(&self, index: usize) -> bool {
-        self.code.is_code_byte(index)
-            && !index
-                .checked_sub(1)
-                .and_then(|before| self.text.as_bytes().get(before))
-                .is_some_and(|b| is_identifier_byte(*b))
-    }
-}
-
-const fn is_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Body ranges of every top-level `versionCatalogs { ... }` code block in `text`.
-fn version_catalog_blocks(text: &str) -> Vec<std::ops::Range<usize>> {
-    const KEYWORD: &str = "versionCatalogs";
-    let mut cursor = SettingsCursor::new(text);
-    let mut blocks = Vec::new();
-    let mut search_from = 0;
-    while let Some(relative) = text.get(search_from..).and_then(|rest| rest.find(KEYWORD)) {
-        let start = search_from + relative;
-        search_from = start + KEYWORD.len();
-        if !cursor.word_starts_at(start) {
-            continue;
-        }
-        cursor.pos = search_from;
-        cursor.skip_whitespace();
-        let open = cursor.pos;
-        if !cursor.eat_byte(b'{') {
-            continue;
-        }
-        let Some(close) = cursor.matching_brace(open) else {
-            break;
-        };
-        blocks.push(open..close);
-        search_from = close;
-    }
-    blocks
-}
-
-/// Parses one `from(files("path"))` / `from files('path')` call starting at `from`.
-fn parse_from_files<'a>(cursor: &mut SettingsCursor<'a>, from: usize) -> Option<&'a str> {
-    cursor.pos = from;
-    cursor.eat_word("from").then_some(())?;
-    cursor.skip_whitespace();
-    cursor.eat_byte(b'(');
-    cursor.skip_whitespace();
-    cursor.eat_word("files").then_some(())?;
-    cursor.skip_whitespace();
-    cursor.eat_byte(b'(').then_some(())?;
-    cursor.skip_whitespace();
-    let path = cursor.eat_string()?;
-    cursor.skip_whitespace();
-    cursor.eat_byte(b')').then_some(path)
-}
 
 /// Catalog files a settings file declares inside its `versionCatalogs { }` blocks, capped at
 /// [`MAX_DECLARED_CATALOGS`].
@@ -167,20 +17,18 @@ fn parse_from_files<'a>(cursor: &mut SettingsCursor<'a>, from: usize) -> Option<
 /// Comments and string literals are not code, so a declaration inside one is ignored; a `from(`
 /// call may span lines; coordinate sources (`from("g:a:v")`) and unsafe paths are ignored.
 pub(crate) fn declared_catalog_files(content: &str, dsl: Dsl) -> DeclaredCatalogs {
-    const KEYWORD: &str = "from";
     // Kotlin block comments nest (#2413): comments are blanked per DSL before scanning.
     let masked = MaskedSource::new(content, dsl);
-    let content = masked.view().code;
+    let source = masked.view();
     let mut declared = DeclaredCatalogs::default();
-    let mut cursor = SettingsCursor::new(content);
-    'scan: for block in version_catalog_blocks(content) {
-        let body = content.get(block.clone()).unwrap_or_default();
-        for (relative, _) in body.match_indices(KEYWORD) {
-            let from = block.start + relative;
-            if !cursor.word_starts_at(from) {
-                continue;
-            }
-            let path = parse_from_files(&mut cursor, from).and_then(DeclaredCatalogFile::parse);
+    declare_catalog_names(source, &mut declared);
+    'scan: for block in find_blocks(source.structure, BlockKeyword::VersionCatalogs) {
+        let Some(close) = block.close else {
+            break;
+        };
+        let body = source.slice(block.open..close);
+        for end in word_ends(body.structure, "from") {
+            let path = files_argument(body.code, end).and_then(DeclaredCatalogFile::parse);
             if let Some(file) = path
                 && !declared.insert(file)
             {
@@ -197,79 +45,125 @@ pub(crate) fn declared_catalog_files(content: &str, dsl: Dsl) -> DeclaredCatalog
     declared
 }
 
-/// Byte ranges of the bodies of every `plugins { }` block inside a `pluginManagement { }` block.
-fn plugin_blocks(structure: &str) -> Vec<(usize, usize)> {
-    let body = |block: Block, len: usize| (block.open + 1, block.close.unwrap_or(len));
-    find_blocks(structure, BlockKeyword::PluginManagement)
-        .into_iter()
-        .flat_map(|management| {
-            let (start, end) = body(management, structure.len());
-            let inner = structure.get(start..end).unwrap_or_default();
-            find_blocks(inner, BlockKeyword::Plugins)
-                .into_iter()
-                .map(move |plugins| {
-                    let (from, to) = body(plugins, inner.len());
-                    (start + from, start + to)
-                })
-        })
-        .collect()
+/// Records the accessor names of the version catalogs the settings file declares, and the name
+/// it gives the default `gradle/libs.versions.toml` catalog.
+fn declare_catalog_names(source: Masked<'_>, declared: &mut DeclaredCatalogs) {
+    for end in word_ends(source.structure, "defaultLibrariesExtensionName") {
+        let rest = source.code.get(end..).unwrap_or_default().trim_start();
+        let rest = rest.strip_prefix(".set").unwrap_or(rest).trim_start();
+        let rest = rest.strip_prefix(['=', '(']).unwrap_or(rest).trim_start();
+        if let Some(name) = quoted(rest) {
+            declared.set_default_name(name);
+        }
+    }
+    for end in word_ends(source.structure, "versionCatalogs") {
+        let rest = source.structure.get(end..).unwrap_or_default().trim_start();
+        let at = source.structure.len() - rest.len();
+        let body = if rest.starts_with('{') {
+            let close = find_matching_brace(source.structure, at);
+            at + 1..close.unwrap_or(source.structure.len())
+        } else if rest.starts_with('.') {
+            at..source
+                .structure
+                .len()
+                .min(statement_end(source.structure, at + 1))
+        } else {
+            continue;
+        };
+        collect_catalog_names(source.slice(body), declared);
+    }
 }
 
-/// Parses `pluginManagement { plugins { ... } }` blocks from settings.gradle / settings.gradle.kts.
+fn collect_catalog_names(body: Masked<'_>, declared: &mut DeclaredCatalogs) {
+    for call in ["create", "register", "maybeCreate"] {
+        for end in word_ends(body.structure, call) {
+            let name = literal_arguments(body.code, end)
+                .and_then(|spans| body.code.get(spans.first()?.clone()));
+            if let Some(name) = name {
+                declared.insert_name(name);
+            }
+        }
+    }
+    // Groovy's `name { }` and Kotlin's `val name by creating`, directly inside the block.
+    let mut depth = 0usize;
+    let mut word_start = None;
+    let mut last_word = "";
+    let mut previous_word = "";
+    for (at, byte) in body.structure.bytes().chain(*b" ").enumerate() {
+        if is_name_byte(byte) {
+            word_start.get_or_insert(at);
+            continue;
+        }
+        if let Some(start) = word_start.take() {
+            let word = body.structure.get(start..at).unwrap_or_default();
+            if depth == 0 && matches!(word, "creating" | "registering") && last_word == "by" {
+                declared.insert_name(previous_word);
+            }
+            previous_word = last_word;
+            last_word = word;
+        }
+        match byte {
+            b'{' => {
+                if depth == 0 && !matches!(last_word, "creating" | "registering" | "") {
+                    let head = body.structure.get(..at).unwrap_or_default().trim_end();
+                    if head.ends_with(last_word) {
+                        declared.insert_name(last_word);
+                    }
+                }
+                depth += 1;
+            }
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
+/// The text of the string literal `value` starts with.
+fn quoted(value: &str) -> Option<&str> {
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    value.get(1..)?.split_once(quote).map(|(text, _)| text)
+}
+
+/// The path of `files("path")` following a `from` that ends at `after_from`, as in
+/// `from(files("path"))` or `from files('path')`.
+fn files_argument(code: &str, after_from: usize) -> Option<&str> {
+    let rest = code.get(after_from..)?.trim_start();
+    let rest = rest.strip_prefix('(').unwrap_or(rest).trim_start();
+    let rest = rest.strip_prefix("files")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let at = code.len() - rest.len();
+    match literal_arguments(code, at)?.as_slice() {
+        [path] => code.get(path.clone()),
+        _ => None,
+    }
+}
+
+/// Parses the `plugins { }` blocks of settings.gradle / settings.gradle.kts, both the top-level
+/// one and `pluginManagement`'s.
 ///
 /// Unrecognized statements are skipped.
 #[must_use]
 pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
-    let mut dependencies = Vec::new();
-    let line_table = LineOffsetTable::new(content);
-    let dsl = if uri.path().ends_with(".kts") {
-        Dsl::Kotlin
-    } else {
-        Dsl::Groovy
-    };
+    let dsl = Dsl::of_script(std::path::Path::new(uri.path()));
     let masked = MaskedSource::new(content, dsl);
-    let source = masked.view();
     let mut budget = deps_core::DependencyBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
-    let range_of = |start: usize, text: &str| {
-        byte_span_to_range(content, &line_table, start, start + text.len())
-    };
-
-    // The same block boundaries governance uses, found on `structure` (#2466).
-    for (body_start, body_end) in plugin_blocks(source.structure) {
-        let code = source.code.get(body_start..body_end).unwrap_or_default();
-        for caps in RE_PLUGIN.captures_iter(code) {
-            if budget.reject_if_exhausted() {
-                continue;
-            }
-            let (id_start, plugin_id) = caps.get(1).map_or((0, ""), |m| (m.start(), m.as_str()));
-            let (version_start, raw_version) =
-                caps.get(2).map_or((0, ""), |m| (m.start(), m.as_str()));
-            let version = raw_version.trim();
-            let leading_ws = raw_version.len() - raw_version.trim_start().len();
-
-            // Convention: pluginId -> group = pluginId, artifact = pluginId.gradle.plugin
-            let artifact_id = format!("{plugin_id}.gradle.plugin");
-            let name = format!("{plugin_id}:{artifact_id}");
-
-            dependencies.extend(budget.admit(GradleDependency {
-                name: name.into(),
-                name_range: range_of(body_start + id_start, plugin_id),
-                version_req: Some(version.to_string().into()),
-                version_range: Some(range_of(body_start + version_start + leading_ws, version)),
-                configuration: crate::types::GradleConfiguration::Plugin,
-                source: deps_core::parser::DependencySource::Registry,
-                lock_scope: deps_core::LockScope::Project,
-                indirect_version: None,
-            }));
-        }
-    }
-
-    GradleParseResult {
-        dependencies,
+    let mut result = GradleParseResult {
+        dependencies: Vec::new(),
         uri: uri.clone(),
-        dependency_truncation: budget.truncation(),
+        dependency_truncation: None,
         invalid_declarations: Vec::new(),
-    }
+    };
+    collect_plugins(
+        content,
+        masked.view(),
+        PluginScope::Settings,
+        &mut budget,
+        &mut result,
+    );
+    result.dependency_truncation = budget.truncation();
+    result
 }
 
 #[cfg(test)]
@@ -282,6 +176,37 @@ mod tests {
 
     fn declares(settings: &str, path: &str) -> bool {
         declared_catalog_files(settings, Dsl::Kotlin).contains(std::path::Path::new(path))
+    }
+
+    /// #2465: text inside a triple-quoted string is not a declaration.
+    #[test]
+    fn declarations_inside_a_triple_quoted_string_are_ignored() {
+        let settings = "val doc = \"\"\"\n \" versionCatalogs { create(\"x\") { from(files(\"ghost.toml\")) } }\n\"\"\"\n";
+
+        assert!(!declares(settings, "ghost.toml"));
+    }
+
+    /// #2442: a top-level `plugins { }` of a settings file declares plugins too.
+    #[test]
+    fn top_level_settings_plugins_are_read() {
+        let result = parse_settings(
+            "plugins {\n    id(\"a.b\") version \"1.0\"\n}\n",
+            &make_uri("settings.gradle.kts"),
+        );
+
+        assert_eq!(result.dependencies[0].name, "a.b:a.b.gradle.plugin");
+    }
+
+    #[test]
+    fn catalog_accessor_names_are_collected() {
+        let settings = "dependencyResolutionManagement {\n defaultLibrariesExtensionName.set(\"deps\")\n versionCatalogs {\n  create(\"one\") { }\n  two { from(files(\"x.toml\")) }\n  val three by creating { }\n }\n}\nversionCatalogs.register(\"four\")\n";
+        let declared = declared_catalog_files(settings, Dsl::Kotlin);
+
+        for name in ["one", "two", "three", "four"] {
+            assert!(declared.names().contains(name), "{name}");
+        }
+        assert_eq!(declared.default_name(), Some("deps"));
+        assert!(!declared.names().contains("from"));
     }
 
     /// #2466: the braces may sit on their own lines, or everything on one.

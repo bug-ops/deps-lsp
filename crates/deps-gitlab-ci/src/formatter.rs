@@ -5,17 +5,21 @@ use deps_core::lsp_helpers::{
     AheadProof, BoundedVersionReq, BranchEvidence, CandidateTagSource, CommentCheck, CommentSlot,
     CommitRewrite, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     GitPinView, NormalizeName, OsvNaming, PackageNaming, PackageRendering, PartialTagPolicy,
-    PinResolution, ProbeRef, ProbeStores, RequirementResolution, RequirementStatus, ShaPinComment,
-    ShaPinLookup, ShaPinTail, SourcePolicy, TagIndex, compare_tags, git_candidate_tag_source,
-    git_commit_rewrite, git_tag_replacement, requirement_contains_template_placeholder,
-    resolve_git_pin, sha_pin_rewrite, tag_pin_is_up_to_date, warn_rejected_value,
+    PathEvidence, PathQuestion, PinResolution, ProbeRef, ProbeStores, RequirementResolution,
+    RequirementStatus, ShaPinComment, ShaPinLookup, ShaPinTail, SourcePolicy, TagIndex,
+    compare_tags, git_candidate_tag_source, git_commit_rewrite, git_tag_replacement,
+    requirement_contains_template_placeholder, resolve_git_pin, sha_pin_rewrite,
+    tag_pin_is_up_to_date, warn_rejected_value,
 };
 use deps_core::parser::DependencySource;
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName};
 use std::sync::Arc;
 
 use crate::host::is_valid_gitlab_coordinate;
-use crate::types::{EndpointKind, GitlabCiDependency, GitlabRoute, IncludeKind, PinStyle};
+use crate::registry::FileLocator;
+use crate::types::{
+    CalledPath, EndpointKind, GitlabCiDependency, GitlabRoute, IncludeKind, PinStyle,
+};
 
 /// Formatter for GitLab CI ecosystem LSP responses.
 pub struct GitlabCiFormatter {
@@ -35,6 +39,7 @@ pub struct GitlabCiFormatter {
     /// synchronously by diagnostics, status and hover. Empty unless shared with the registry
     /// through [`Self::with_probe_stores`].
     pub(crate) probe_stores: Arc<ProbeStores>,
+    path_evidence: Arc<PathEvidence>,
 }
 
 impl GitlabCiFormatter {
@@ -48,7 +53,83 @@ impl GitlabCiFormatter {
             routes,
             tag_index,
             probe_stores: Arc::new(ProbeStores::default()),
+            path_evidence: Arc::new(PathEvidence::default()),
         }
+    }
+
+    /// Reads path evidence from the registry's probe pass.
+    pub(crate) fn with_path_evidence(mut self, path_evidence: Arc<PathEvidence>) -> Self {
+        self.path_evidence = path_evidence;
+        self
+    }
+
+    /// The ref an update of `gl_dep` to `version` would write, `None` when it writes none or
+    /// leaves the pin as it is.
+    fn write_target(
+        &self,
+        gl_dep: &GitlabCiDependency,
+        version: &ConcreteVersion,
+    ) -> Option<ProbeRef> {
+        gl_dep.version_range?;
+        let target = match &gl_dep.pin {
+            Some(PinStyle::Tag) => {
+                let written = gl_dep.version_req.as_ref()?.as_str();
+                let index = self.endpoint_index(gl_dep);
+                let target = git_tag_replacement(written, version, index.as_deref());
+                (target != written).then_some(target)?
+            }
+            Some(PinStyle::Sha { sha, .. }) => {
+                let (tag, commit) = self.release_commit_for(
+                    gl_dep.kind.endpoint(),
+                    &gl_dep.name,
+                    version.as_str(),
+                )?;
+                (commit != *sha).then(|| tag.as_str().to_string())?
+            }
+            Some(PinStyle::Partial | PinStyle::Latest | PinStyle::Branch) | None => return None,
+        };
+        ProbeRef::parse(&target)
+    }
+
+    /// The questions to ask before moving `gl_dep` to `version`.
+    pub(crate) fn path_questions(
+        &self,
+        gl_dep: &GitlabCiDependency,
+        version: &ConcreteVersion,
+    ) -> Vec<PathQuestion<FileLocator>> {
+        let DependencySource::AlternateRegistry { index, .. } = &gl_dep.source else {
+            return Vec::new();
+        };
+        let Some(host) = self.routes.get(index).map(|route| route.host().clone()) else {
+            return Vec::new();
+        };
+        let Some(target) = self.write_target(gl_dep, version) else {
+            return Vec::new();
+        };
+        let repository = self.normalize_package_name(&gl_dep.name);
+        gl_dep
+            .called_paths
+            .iter()
+            .flat_map(CalledPath::candidates)
+            .map(|path| PathQuestion {
+                repository: repository.clone(),
+                locator: (host.clone(), gl_dep.project_path.clone()),
+                path: path.clone(),
+                target: target.clone(),
+            })
+            .collect()
+    }
+
+    /// [`Self::path_questions`] for the project's latest release.
+    pub(crate) fn latest_path_questions(
+        &self,
+        gl_dep: &GitlabCiDependency,
+    ) -> Vec<PathQuestion<FileLocator>> {
+        self.probe_stores
+            .latest(&self.normalize_package_name(&gl_dep.name))
+            .map_or_default(|latest| {
+                self.path_questions(gl_dep, &ConcreteVersion::new(latest.tag.as_str()))
+            })
     }
 
     /// Reads probe evidence from `probe_stores`, the handle
@@ -548,6 +629,23 @@ impl DependencyFormatter for GitlabCiFormatter {
         }
     }
 
+    fn target_lacks_called_path(
+        &self,
+        gl_dep: &GitlabCiDependency,
+        version: &ConcreteVersion,
+    ) -> bool {
+        let Some(target) = self.write_target(gl_dep, version) else {
+            return false;
+        };
+        let repository = self.normalize_package_name(&gl_dep.name);
+        gl_dep.called_paths.iter().any(|called| {
+            called.candidates().all(|path| {
+                self.path_evidence
+                    .is_absent(&repository, path, target.as_str())
+            })
+        })
+    }
+
     fn commit_rewrite_for(
         &self,
         gl_dep: &GitlabCiDependency,
@@ -735,6 +833,7 @@ mod tests {
             pin,
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         }
     }
 

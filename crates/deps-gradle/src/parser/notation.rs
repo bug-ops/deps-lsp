@@ -9,10 +9,12 @@
 //! calls like any other.
 
 use crate::parser::mask::{Masked, MaskedSource};
+use crate::parser::plugins::{ComposePlugin, PluginScope, collect_plugins};
 use crate::parser::{
     BlockKeyword, GradleParseResult, LineOffsetTable, find_blocks, find_matching_brace,
     starts_inside_word, statement_end,
 };
+use crate::settings_catalogs::CatalogAccessors;
 use crate::types::{ConfigurationName, GradleConfiguration, GradleDependency};
 use deps_core::position::Range;
 use deps_core::{InvalidDeclarationOccurrence, InvalidDeclarationReason};
@@ -77,7 +79,7 @@ const fn is_ident_byte(byte: u8) -> bool {
 
 /// Whether `byte` can be part of a Groovy/Kotlin name: also `$` and non-ASCII letters, so
 /// `my_google` or `x$` is never read as ending in a shorter word.
-pub(super) const fn is_name_byte(byte: u8) -> bool {
+pub(crate) const fn is_name_byte(byte: u8) -> bool {
     is_ident_byte(byte) || byte == b'$' || !byte.is_ascii()
 }
 
@@ -336,6 +338,7 @@ enum CallEnd {
 struct ArgList {
     args: Vec<Arg>,
     end: CallEnd,
+    mode: Mode,
 }
 
 #[derive(Debug)]
@@ -348,6 +351,7 @@ struct Parser<'a> {
     src: &'a str,
     /// Names the script itself declares; see [`declared_names`].
     declared: &'a HashSet<&'a str>,
+    roots: LocalRoots<'a>,
     dsl: Dsl,
     lx: Lexer<'a>,
     /// Whether the call being read ran into the next statement or the end of its block (#2424).
@@ -412,6 +416,7 @@ impl<'a> Parser<'a> {
         ArgList {
             args,
             end: self.end,
+            mode,
         }
     }
 
@@ -525,8 +530,8 @@ impl<'a> Parser<'a> {
             }
         }
         let indexed = self.lx.peek().is_some_and(|t| self.text(&t.span) == "[");
-        let local =
-            !self.declared.contains(root) && is_local_reference(root, qualified, called || indexed);
+        let local = !self.declared.contains(root)
+            && is_local_reference(self.roots, root, qualified, called || indexed);
         self.skip_expression(mode, 0, 0);
         if local { Value::Local } else { Value::Opaque }
     }
@@ -582,8 +587,7 @@ const LOCAL_CALLS: [&str; 8] = [
 ];
 
 /// Objects of the build itself, never a coordinate.
-const LOCAL_ROOTS: [&str; 6] = [
-    "libs",
+const LOCAL_ROOTS: [&str; 5] = [
     "projects",
     "sourceSets",
     "configurations",
@@ -606,9 +610,20 @@ static RE_EXT_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)(?:^|[{;])\s*([A-Za-z_][A-Za-z0-9_]*)\s*=").expect("RE_EXT_NAME")
 });
 
-/// Whether `root` is the usual name of a catalog accessor or of an object of the build.
-fn is_accessor_root(root: &str) -> bool {
-    LOCAL_ROOTS.contains(&root) || root.ends_with("Libs")
+/// The names a script's property chains can start with without naming a coordinate.
+#[derive(Debug, Clone, Copy)]
+struct LocalRoots<'a> {
+    accessors: &'a CatalogAccessors,
+    compose: ComposePlugin,
+}
+
+impl LocalRoots<'_> {
+    /// Whether `root` names a version catalog of the project or an object of the build.
+    fn contains(self, root: &str) -> bool {
+        LOCAL_ROOTS.contains(&root)
+            || self.compose == ComposePlugin::Applied && root == "compose"
+            || self.accessors.contains(root)
+    }
 }
 
 /// How far past a declared name its initializer is looked for; bounds the work per declaration.
@@ -635,7 +650,7 @@ fn supplies_values(after_name: &str) -> bool {
 /// counts only when the script writes its values: `val libs = the<LibrariesForLibs>()` is still
 /// the catalog.
 // ASSUMPTION: names declared elsewhere (a parent or applied script, `buildSrc`) are not known.
-fn declared_names(structure: &str) -> HashSet<&str> {
+fn declared_names<'a>(structure: &'a str, roots: LocalRoots<'_>) -> HashSet<&'a str> {
     let ext_bodies = find_blocks(structure, BlockKeyword::Ext)
         .into_iter()
         .map(|block| {
@@ -649,7 +664,7 @@ fn declared_names(structure: &str) -> HashSet<&str> {
             pattern.captures_iter(text).filter_map(move |captures| {
                 let name = captures.get(1)?;
                 let counts =
-                    !is_accessor_root(name.as_str()) || supplies_values(text.get(name.end()..)?);
+                    !roots.contains(name.as_str()) || supplies_values(text.get(name.end()..)?);
                 counts.then_some(name.as_str())
             })
         })
@@ -657,18 +672,10 @@ fn declared_names(structure: &str) -> HashSet<&str> {
 }
 
 /// Whether an expression starting with `root` is a known non-registry reference: a local call,
-/// a build object, a `*Libs` catalog, or a plain property chain such as a custom catalog's
-/// `deps.junit`. Extra properties (`ext.x`) and constants (`Deps.junit`) may hold coordinates.
-fn is_local_reference(root: &str, qualified: bool, called: bool) -> bool {
-    if is_accessor_root(root) {
-        return true;
-    }
-    if !qualified {
-        return called && LOCAL_CALLS.contains(&root);
-    }
-    !called
-        && root.starts_with(|c: char| c.is_ascii_lowercase())
-        && !matches!(root, "ext" | "extra" | "project" | "rootProject")
+/// a build object or a declared version catalog. Any other property chain (`deps.junit` declared
+/// in another script, `ext.x`, `Deps.junit`) may hold a coordinate (#2526).
+fn is_local_reference(roots: LocalRoots<'_>, root: &str, qualified: bool, called: bool) -> bool {
+    roots.contains(root) || !qualified && called && LOCAL_CALLS.contains(&root)
 }
 
 /// A coordinate read from a dependency declaration, as byte spans into the scanned text.
@@ -937,9 +944,41 @@ struct Found {
 }
 
 /// Statement words that are never a configuration, whatever their arguments look like.
-const NOT_CONFIGURATIONS: [&str; 10] = [
+const NOT_CONFIGURATIONS: [&str; 20] = [
     "if", "for", "while", "switch", "when", "println", "print", "module", "exclude", "because",
+    "def", "val", "var", "return", "throw", "new", "assert", "check", "require", "int",
 ];
+
+/// Statement heads whose `{ }` still declares dependencies of the enclosing block.
+// ASSUMPTION: any other closure (`each`, `forEach`, a plugin's DSL) is not read for custom
+// configurations.
+const TRANSPARENT_BLOCKS: [&str; 10] = [
+    "if",
+    "else",
+    "for",
+    "while",
+    "switch",
+    "when",
+    "try",
+    "catch",
+    "finally",
+    "constraints",
+];
+
+/// Whether the paren-less arguments at `lx` are an expression rather than a declaration such as
+/// `type name = value`.
+fn ahead_is_not_assignment(lx: &Lexer<'_>, src: &str) -> bool {
+    let mut ahead = lx.clone();
+    while let Some(token) = ahead.next_token() {
+        if token.newline_before || matches!(token.kind, Kind::Semicolon | Kind::RBrace) {
+            break;
+        }
+        if src.get(token.span) == Some("=") {
+            return false;
+        }
+    }
+    true
+}
 
 fn is_identifier(name: &str) -> bool {
     name.bytes().next().is_some_and(is_ident_start) && name.bytes().all(is_ident_byte)
@@ -977,8 +1016,20 @@ struct Preceding<'a> {
     last: Option<Kind>,
     /// The two previous token texts.
     texts: [&'a str; 2],
-    /// `{ }` levels opened since the region began.
-    depth: usize,
+    /// The first token of the current statement.
+    head: &'a str,
+    /// One entry per `{ }` level opened since the region began.
+    braces: Vec<BlockBody>,
+    /// How many of them are [`BlockBody::Closure`].
+    closures: usize,
+}
+
+/// Whether statements inside a `{ }` still declare dependencies of the enclosing block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockBody {
+    /// Control flow or `constraints`.
+    Transparent,
+    Closure,
 }
 
 impl<'a> Preceding<'a> {
@@ -990,13 +1041,27 @@ impl<'a> Preceding<'a> {
             )
     }
 
-    fn push(&mut self, kind: Kind, text: &'a str) {
-        match kind {
-            Kind::LBrace => self.depth += 1,
-            Kind::RBrace => self.depth = self.depth.saturating_sub(1),
+    fn push(&mut self, token: &Token, text: &'a str) {
+        if self.starts_statement(token) {
+            self.head = text;
+        }
+        match token.kind {
+            Kind::LBrace => {
+                // `->` opens a `when` or `switch` arm.
+                let body = if TRANSPARENT_BLOCKS.contains(&self.head) || self.texts == ["-", ">"] {
+                    BlockBody::Transparent
+                } else {
+                    self.closures += 1;
+                    BlockBody::Closure
+                };
+                self.braces.push(body);
+            }
+            Kind::RBrace if self.braces.pop() == Some(BlockBody::Closure) => {
+                self.closures -= 1;
+            }
             _ => {}
         }
-        self.last = Some(kind);
+        self.last = Some(token.kind);
         self.texts = [self.texts[1], text];
     }
 }
@@ -1032,7 +1097,7 @@ impl Parser<'_> {
         parenthesized: bool,
     ) -> Option<Callee> {
         let starts = preceding.starts_statement(token);
-        let direct = starts && preceding.depth == 0;
+        let direct = starts && preceding.closures == 0;
         if token.kind == Kind::Str {
             let name = self.text(&token.content);
             if !starts || !is_identifier(name) {
@@ -1062,7 +1127,12 @@ impl Parser<'_> {
         let keyed = ahead
             .next_token()
             .is_some_and(|t| self.text(&t.span) == ":");
-        (parenthesized || first == Kind::Str || keyed)
+        // `myConf dep`: a name, not `Type x` or `x = y`, may hold a coordinate.
+        let bare = !parenthesized
+            && first == Kind::Ident
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && ahead_is_not_assignment(&self.lx, self.src);
+        (parenthesized || first == Kind::Str || keyed || bare)
             .then(|| Callee::Custom(ConfigurationName::declared(name)))
     }
 }
@@ -1082,6 +1152,7 @@ impl Literals<'_> {
 
     /// The configuration and outcomes of one call; `None` when it declares nothing.
     fn outcomes(&self, callee: Callee, call: ArgList) -> Option<(ConfigurationName, Vec<Outcome>)> {
+        let mode = call.mode;
         let mut args = call.args;
         let unclosed = call.end == CallEnd::Unclosed;
         let mut outcomes = Vec::new();
@@ -1114,8 +1185,22 @@ impl Literals<'_> {
                 }
             }
             Callee::Custom(configuration) => {
-                if unclosed
-                    || !(self.holds_coordinate(&args) || self.keyed(&args, "group").is_some())
+                if unclosed {
+                    return None;
+                }
+                let unreadable_name = matches!(
+                    args.as_slice(),
+                    [Arg {
+                        key: None,
+                        value: Value::Opaque
+                    }] // A capitalized parenthesized call is a constructor, not a configuration.
+                ) && (mode == Mode::Line
+                    || configuration
+                        .as_str()
+                        .starts_with(|c: char| c.is_ascii_lowercase()));
+                if !(unreadable_name
+                    || self.holds_coordinate(&args)
+                    || self.keyed(&args, "group").is_some())
                 {
                     return None;
                 }
@@ -1170,6 +1255,7 @@ fn apply_rich_version(source: Masked<'_>, open: usize, region_end: usize, declar
 fn scan_region(
     source: Masked<'_>,
     declared: &HashSet<&str>,
+    roots: LocalRoots<'_>,
     region: ByteRange<usize>,
     dsl: Dsl,
 ) -> Vec<Found> {
@@ -1178,6 +1264,7 @@ fn scan_region(
     let mut parser = Parser {
         src,
         declared,
+        roots,
         dsl,
         end: CallEnd::Closed,
         lx: Lexer::new(src, region.start, region.end),
@@ -1188,7 +1275,7 @@ fn scan_region(
     let mut found = Vec::new();
     while let Some(token) = parser.lx.next_token() {
         let call = parser.call_at(&token, &preceding);
-        preceding.push(token.kind, parser.text(&token.span));
+        preceding.push(&token, parser.text(&token.span));
         let Some((callee, call)) = call else {
             continue;
         };
@@ -1307,6 +1394,20 @@ fn dependency_regions(structure: &str) -> Vec<ByteRange<usize>> {
 /// [`GradleParseResult::invalid_declarations`] instead of being dropped silently.
 pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradleParseResult {
     let masked = MaskedSource::new(content, dsl);
+    let compose = ComposePlugin::of(masked.view(), |_| false);
+    let accessors = CatalogAccessors::Conventional;
+    parse_masked_build_script(content, uri, dsl, &masked, &accessors, compose)
+}
+
+/// [`parse_build_script`] over an already masked script, knowing the project's catalogs.
+pub(super) fn parse_masked_build_script(
+    content: &str,
+    uri: &Url,
+    dsl: Dsl,
+    masked: &MaskedSource,
+    accessors: &CatalogAccessors,
+    compose: ComposePlugin,
+) -> GradleParseResult {
     let source = masked.view();
     let table = LineOffsetTable::new(content);
     let range_of = |span: &ByteRange<usize>| {
@@ -1321,9 +1422,10 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
     let mut invalid_budget =
         deps_core::InvalidDeclarationBudget::new(deps_core::MAX_DEPENDENCIES_PER_DOCUMENT);
 
-    let declared = declared_names(source.structure);
+    let roots = LocalRoots { accessors, compose };
+    let declared = declared_names(source.structure, roots);
     for region in dependency_regions(source.structure) {
-        for found in scan_region(source, &declared, region, dsl) {
+        for found in scan_region(source, &declared, roots, region, dsl) {
             match found.outcome {
                 Outcome::Declared(declared) => {
                     if budget.reject_if_exhausted() {
@@ -1353,12 +1455,21 @@ pub(crate) fn parse_build_script(content: &str, uri: &Url, dsl: Dsl) -> GradlePa
         }
     }
 
-    GradleParseResult {
+    let mut result = GradleParseResult {
         dependencies,
         uri: uri.clone(),
-        dependency_truncation: budget.truncation(),
+        dependency_truncation: None,
         invalid_declarations,
-    }
+    };
+    collect_plugins(
+        content,
+        source,
+        PluginScope::Build,
+        &mut budget,
+        &mut result,
+    );
+    result.dependency_truncation = budget.truncation();
+    result
 }
 
 #[cfg(test)]
@@ -1585,7 +1696,6 @@ mod tests {
             "implementation(libs.junit)",
             "implementation(libs.findLibrary(\"junit\").get())",
             "implementation(testLibs.bundles.junit)",
-            "implementation(deps.junit)",
             "implementation(projects.core)",
             "implementation(platform(libs.bom))",
             "testImplementation(testFixtures(project(\":core\")))",
@@ -1598,6 +1708,90 @@ mod tests {
             assert!(result.dependencies.is_empty(), "{call}");
             assert!(result.invalid_declarations.is_empty(), "{call}");
         }
+    }
+
+    /// #2526: a chain rooted at a name declared elsewhere is reported unless it names a
+    /// catalog of the project.
+    #[test]
+    fn undeclared_chain_roots_are_reported() {
+        let content = "dependencies {\n implementation deps.log4j\n}\n";
+        let uri = deps_core::test_util::test_uri("/project/build.gradle");
+        assert_eq!(parsed(content, Dsl::Groovy).invalid_declarations.len(), 1);
+
+        let masked = MaskedSource::new(content, Dsl::Groovy);
+        let declared = CatalogAccessors::Declared(["deps".to_owned()].into());
+        let result = parse_masked_build_script(
+            content,
+            &uri,
+            Dsl::Groovy,
+            &masked,
+            &declared,
+            ComposePlugin::NotSeen,
+        );
+        assert!(result.invalid_declarations.is_empty());
+
+        let libs = "dependencies {\n implementation libs.log4j\n}\n";
+        let masked = MaskedSource::new(libs, Dsl::Groovy);
+        let none = CatalogAccessors::Declared(std::collections::BTreeSet::new());
+        let result = parse_masked_build_script(
+            libs,
+            &uri,
+            Dsl::Groovy,
+            &masked,
+            &none,
+            ComposePlugin::NotSeen,
+        );
+        assert_eq!(result.invalid_declarations.len(), 1);
+    }
+
+    /// #2513: custom configurations in control flow and `constraints` are read.
+    #[test]
+    fn custom_configurations_in_nested_blocks_are_read() {
+        for body in [
+            "if (project.hasProperty(\"x\")) {\n myConf 'g:a:1'\n }",
+            "if (a) { } else {\n myConf 'g:a:1'\n }",
+            "constraints {\n myConf 'g:a:1'\n }",
+            "for (x in y) {\n myConf('g:a:1')\n }",
+        ] {
+            let result = parsed(&format!("dependencies {{\n {body}\n}}\n"), Dsl::Groovy);
+            assert_eq!(coordinates(&result), [("g:a", Some("1"))], "{body}");
+        }
+        for body in [
+            "myConf dep",
+            "if (a) {\n myConf dep\n }",
+            "myConf(deps.log4j)",
+        ] {
+            let result = parsed(&format!("dependencies {{\n {body}\n}}\n"), Dsl::Groovy);
+            assert_eq!(result.invalid_declarations.len(), 1, "{body}");
+        }
+        let silent = "dependencies {\n String x = y\n def z = w\n components all\n x = y\n}\n";
+        let result = parsed(silent, Dsl::Groovy);
+        assert_eq!(result.invalid_declarations.len(), 1, "components all");
+    }
+
+    /// #2442: versioned plugins of a build script resolve through their marker artifact.
+    #[test]
+    fn build_script_plugins_are_read() {
+        let result = parsed(
+            "plugins {\n kotlin(\"jvm\") version \"1.5.0\"\n id(\"a.b\") version \"2.5.0\" apply false\n id(\"java\")\n alias(libs.plugins.x)\n id(\"c.d\") version libs.versions.x\n}\n",
+            Dsl::Kotlin,
+        );
+        assert_eq!(
+            coordinates(&result),
+            [
+                (
+                    "org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin",
+                    Some("1.5.0")
+                ),
+                ("a.b:a.b.gradle.plugin", Some("2.5.0")),
+            ]
+        );
+        assert_eq!(result.invalid_declarations.len(), 1);
+        let nested = parsed(
+            "subprojects { plugins { id 'a' version '1' } }\n",
+            Dsl::Groovy,
+        );
+        assert!(nested.dependencies.is_empty());
     }
 
     /// Repeated unclosed openers must not make the scan quadratic.
@@ -1631,6 +1825,37 @@ mod tests {
                 |content| parsed(content, Dsl::Groovy),
             );
             assert!(result.dependencies.is_empty());
+        }
+    }
+
+    #[test]
+    fn compose_is_a_build_object_only_with_its_plugin() {
+        for plugins in [
+            "plugins { id(\"org.jetbrains.compose\") version \"1.7.0\" }",
+            "plugins { id 'org.jetbrains.compose' }",
+            "apply plugin: 'org.jetbrains.compose'",
+            "apply(plugin = \"org.jetbrains.compose\")",
+        ] {
+            let content =
+                format!("{plugins}\ndependencies {{ implementation(compose.runtime) }}\n");
+            let result = parsed(&content, Dsl::Kotlin);
+            assert!(result.invalid_declarations.is_empty(), "{plugins}");
+        }
+    }
+
+    #[test]
+    fn compose_without_its_plugin_is_unchecked() {
+        for preamble in [
+            "ext.compose = [log4j: 'org.apache.logging.log4j:log4j-core:2.14.1']",
+            "",
+            "// apply plugin: 'org.jetbrains.compose'",
+            "def note = \"apply plugin: 'org.jetbrains.compose'\"",
+            "plugins { id 'org.jetbrains.compose' version '1.7.0' apply false }",
+            "plugins { id 'org.jetbrains.kotlin.plugin.compose' version '2.0.0' }",
+        ] {
+            let content = format!("{preamble}\ndependencies {{ implementation compose.log4j }}\n");
+            let result = parsed(&content, Dsl::Groovy);
+            assert_eq!(result.invalid_declarations.len(), 1, "{preamble}");
         }
     }
 }

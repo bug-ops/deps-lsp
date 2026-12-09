@@ -585,9 +585,11 @@ impl EcosystemRegistry {
                     matched.push(WatchedConfigMatch {
                         ecosystem: Arc::clone(ecosystem),
                         effect: config.effect(),
-                        owner: ConfigOwner::new(dir.to_path_buf(), config.reach())
+                        owner: ConfigOwner::new(dir.to_path_buf(), config.owner_reach())
                             .for_user_home(home),
                     });
+                    // The first entry is the most specific one.
+                    break;
                 }
             }
         }

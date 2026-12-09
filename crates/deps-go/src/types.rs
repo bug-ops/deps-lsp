@@ -35,6 +35,10 @@ pub enum GoDirective {
     /// Right side of a module replacement in effect for at least one `require`: the module and
     /// version the build uses
     ReplaceTarget,
+    /// Module and version a `go.work` replacement builds instead of a `require`. Anchored at the
+    /// module path of that `require`; its version is written in `go.work`, so it has no version
+    /// range in `go.mod`
+    WorkspaceTarget,
     /// Replacement directive
     Replace,
     /// Exclusion directive
@@ -49,7 +53,9 @@ impl GoDirective {
     const fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
         match self {
             Self::Require => None,
-            Self::ReplaceTarget => Some(deps_core::RewriteRestriction::ReplacementPin),
+            Self::ReplaceTarget | Self::WorkspaceTarget => {
+                Some(deps_core::RewriteRestriction::ReplacementPin)
+            }
             Self::OverriddenRequire(_) | Self::Replace | Self::Exclude | Self::Retract => {
                 Some(deps_core::RewriteRestriction::VersionSelector)
             }

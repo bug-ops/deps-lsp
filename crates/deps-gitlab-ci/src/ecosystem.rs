@@ -18,7 +18,7 @@ use deps_core::lsp_helpers::{
 };
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::{
-    EcosystemBase, HttpCache, ParsedView, Registry, Result, TypedEcosystem,
+    EcosystemBase, HttpCache, ParsedView, Registry, Result, TypedEcosystem, TypedParseResult,
     diagnostic::{Diagnostic, DiagnosticKind, Severity},
     lsp_helpers::{
         CommentCheck, CommitSha, FixAvailability, GitTagsPinning, GitlabInclude, MutableRefPin,
@@ -41,7 +41,7 @@ use crate::registry::{HostProbePlan, project_path_from_name};
 use crate::types::{
     EndpointKind, GitlabCiDependency, GitlabCiParseResult, HostRef, IncludeKind, PinStyle,
 };
-use deps_core::lsp_helpers::{ProbePhase, ProbePlan, ProbeReport};
+use deps_core::lsp_helpers::{NormalizeName, ProbePhase, ProbePlan, ProbeReport, ProbeTargets};
 use std::collections::HashMap;
 
 #[cfg(feature = "lsp-responses")]
@@ -178,7 +178,8 @@ impl GitlabCiEcosystem {
         let client = Arc::new(GitlabApiClient::new(cache));
         let registry = Arc::new(GitlabCiRegistry::new(client));
         let formatter = GitlabCiFormatter::new(registry.routes(), registry.tag_index())
-            .with_probe_stores(registry.probe_stores());
+            .with_probe_stores(registry.probe_stores())
+            .with_path_evidence(registry.path_evidence());
         Self {
             registry,
             formatter,
@@ -398,10 +399,41 @@ impl TypedEcosystem for GitlabCiEcosystem {
             .then(|| probe_plans(&self.registry, &self.formatter, parsed.dependencies_slice()))
             .filter(|plans| !plans.is_empty());
         Box::pin(async move {
-            match plans {
+            let report = match plans {
                 Some(plans) => self.registry.run_probes(&plans).await,
                 None => ProbeReport::default(),
+            };
+            if phase != ProbePhase::PostFetch {
+                return report;
             }
+            let questions = parsed
+                .own_dependencies()
+                .iter()
+                .flat_map(|dep| self.formatter.latest_path_questions(dep))
+                .collect();
+            report.merge(self.registry.run_path_probes(questions).await)
+        })
+    }
+
+    /// Path questions for exactly the versions about to be written (#2485).
+    fn target_probes<'a>(
+        &'a self,
+        parsed: ParsedView<'a, GitlabCiParseResult>,
+        targets: &'a ProbeTargets,
+    ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
+        Box::pin(async move {
+            let questions = parsed
+                .own_dependencies()
+                .iter()
+                .flat_map(|dep| {
+                    let package = self.formatter.normalize_package_name(&dep.name);
+                    targets
+                        .for_dependency(&package, &dep.name_range)
+                        .flat_map(|version| self.formatter.path_questions(dep, version))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            self.registry.run_path_probes(questions).await
         })
     }
 
@@ -1029,6 +1061,7 @@ mod tests {
             pin: Some(PinStyle::Tag),
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         };
         let parse_result = crate::types::GitlabCiParseResult {
             dependencies: vec![
@@ -1084,6 +1117,7 @@ mod tests {
             pin: Some(PinStyle::Tag),
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         };
         let parse_result = crate::types::GitlabCiParseResult {
             dependencies: vec![
@@ -1141,6 +1175,7 @@ mod tests {
             pin: Some(PinStyle::Tag),
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         };
         let parse_result = crate::types::GitlabCiParseResult {
             dependencies: vec![
@@ -1429,6 +1464,7 @@ mod tests {
             pin: Some(PinStyle::Tag),
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         };
         let parse_result = crate::types::GitlabCiParseResult {
             dependencies: vec![dep],
@@ -1669,6 +1705,7 @@ mod tests {
                 pin: Some(pin),
                 comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
                 project_path: "org/proj".to_string(),
+                called_paths: Vec::new(),
             }
         };
 
@@ -1850,6 +1887,7 @@ mod tests {
             pin,
             comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
             project_path: "org/proj".to_string(),
+            called_paths: Vec::new(),
         }
     }
 
@@ -2436,6 +2474,7 @@ mod tests {
                 pin: Some(pin),
                 comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
                 project_path: "org/proj".to_string(),
+                called_paths: Vec::new(),
             };
             let uri = deps_core::test_util::test_uri("/repo/.gitlab-ci.yml");
             let parse_result = crate::types::GitlabCiParseResult {
@@ -2640,6 +2679,7 @@ mod tests {
                 pin: Some(PinStyle::Latest),
                 comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
                 project_path: "org/proj".to_string(),
+                called_paths: Vec::new(),
             };
             let uri = deps_core::test_util::test_uri("/repo/.gitlab-ci.yml");
             let parse_result = crate::types::GitlabCiParseResult {
@@ -3187,6 +3227,7 @@ mod tests {
                 pin: Some(PinStyle::Tag),
                 comment_slot: deps_core::lsp_helpers::CommentSlot::Unavailable,
                 project_path: "org/proj".to_string(),
+                called_paths: Vec::new(),
             }
         }
 

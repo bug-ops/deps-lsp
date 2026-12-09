@@ -1,13 +1,14 @@
 //! Parser for Gradle Version Catalogs (`gradle/*.versions.toml`, e.g. `libs.versions.toml`).
 //!
-//! Handles \[versions\], \[libraries\] sections with position tracking via toml-span.
+//! Handles \[versions\], \[libraries\] and \[plugins\] sections with position tracking via toml-span.
 
+use crate::parser::plugins::marker_coordinate;
 use crate::parser::{GradleParseResult, LineOffsetTable};
 use crate::types::GradleDependency;
 use deps_core::interpolation::PropertyValue;
 use deps_core::position::Range;
 use deps_core::{DepsError, InvalidDeclarationOccurrence, InvalidDeclarationReason, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use toml_span::value::{Table, Value};
 use url::Url;
 
@@ -59,8 +60,7 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
         table
     };
     let libs_table = section_table("libraries");
-    // `[plugins]` entries are not dependencies; only the section's shape is checked.
-    section_table("plugins");
+    let plugins_table = section_table("plugins");
 
     for (key, item) in libs_table.into_iter().flatten() {
         // Over-cap entries are skipped unparsed (#796); below the cap an entry takes a slot only
@@ -69,6 +69,24 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
             continue;
         }
         match parse_library_entry(item, content, &line_table, &version_refs) {
+            Ok(dep) => dependencies.extend(budget.admit(dep)),
+            Err(reason) => {
+                invalid_budget.record_with(&mut invalid_declarations, || {
+                    InvalidDeclarationOccurrence {
+                        range: span_to_range(content, &line_table, key.span),
+                        key: key.name.to_string(),
+                        reason,
+                    }
+                });
+            }
+        }
+    }
+
+    for (key, item) in plugins_table.into_iter().flatten() {
+        if budget.reject_if_exhausted() {
+            continue;
+        }
+        match parse_plugin_entry(item, content, &line_table, &version_refs) {
             Ok(dep) => dependencies.extend(budget.admit(dep)),
             Err(reason) => {
                 invalid_budget.record_with(&mut invalid_declarations, || {
@@ -95,6 +113,28 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
         invalid_declarations,
+    })
+}
+
+/// Whether a `[plugins]` entry that one of the accessors `aliases` names has the id `plugin_id`;
+/// Gradle reads `-` and `_` of a key as the `.` of its accessor.
+pub(crate) fn declares_plugin(content: &str, aliases: &HashSet<&str>, plugin_id: &str) -> bool {
+    let Ok(doc) = deps_core::parse_toml_checked(content) else {
+        return false;
+    };
+    let plugins = doc
+        .as_table()
+        .and_then(|root| get_table_val(root, "plugins"))
+        .and_then(Value::as_table);
+    plugins.into_iter().flatten().any(|(key, item)| {
+        let id = match item.as_str() {
+            Some(short) => short.split_once(':').map(|(id, _)| id),
+            None => item
+                .as_table()
+                .and_then(|table| get_table_val(table, "id"))
+                .and_then(Value::as_str),
+        };
+        id == Some(plugin_id) && aliases.contains(key.name.replace(['-', '_'], ".").as_str())
     })
 }
 
@@ -192,6 +232,63 @@ fn parse_library_entry(
         configuration: crate::types::GradleConfiguration::VersionCatalog,
         source: deps_core::parser::DependencySource::Registry,
         lock_scope: deps_core::LockScope::Project,
+        indirect_version,
+    })
+}
+
+/// One `[plugins]` entry: `"id:version"`, or a table with `id` and `version[.ref]`.
+fn parse_plugin_entry(
+    item: &Value<'_>,
+    content: &str,
+    line_table: &LineOffsetTable,
+    version_refs: &HashMap<String, PropertyValue>,
+) -> Declared<GradleDependency> {
+    let (id, name_range, version_req, version_range, indirect_version) =
+        if let Some(value) = item.as_str() {
+            let (id, version) = value
+                .split_once(':')
+                .ok_or(InvalidDeclarationReason::MalformedCoordinate)?;
+            let verbatim = content.get(item.span.start..item.span.end) == Some(value);
+            let span = item.span;
+            let name_range = if verbatim {
+                byte_range(content, line_table, span.start, span.start + id.len())
+            } else {
+                span_to_range(content, line_table, span)
+            };
+            let version_range = verbatim
+                .then(|| byte_range(content, line_table, span.end - version.len(), span.end));
+            (
+                id,
+                name_range,
+                Some(version.to_owned()),
+                version_range,
+                None,
+            )
+        } else {
+            let table = item
+                .as_table()
+                .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
+            let id_value =
+                get_table_val(table, "id").ok_or(InvalidDeclarationReason::MissingCoordinate)?;
+            let id = id_value
+                .as_str()
+                .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
+            let name_range = span_to_range(content, line_table, id_value.span);
+            let (version_req, version_range, indirect) =
+                extract_version(table, content, line_table, version_refs);
+            (id, name_range, version_req, version_range, indirect)
+        };
+    if id.is_empty() || id.contains(|c: char| c == ':' || c.is_whitespace()) {
+        return Err(InvalidDeclarationReason::MalformedCoordinate);
+    }
+    Ok(GradleDependency {
+        name: marker_coordinate(id).into(),
+        name_range,
+        version_req: version_req.map(Into::into),
+        version_range,
+        configuration: crate::types::GradleConfiguration::Plugin,
+        source: deps_core::parser::DependencySource::Registry,
+        lock_scope: deps_core::LockScope::BuildScript,
         indirect_version,
     })
 }
@@ -384,6 +481,34 @@ guava = { module = "com.google.guava:guava", version.ref = "guava" }
         let result = parse_version_catalog(content, &make_uri()).unwrap();
         assert_eq!(result.dependencies.len(), 1);
         assert!(result.dependencies[0].version_req.is_none());
+    }
+
+    /// #2442: `[plugins]` entries resolve through their marker artifact.
+    #[test]
+    fn catalog_plugins_are_read() {
+        let result = parse_version_catalog(
+            "[versions]\nboot = \"2.5.0\"\n[plugins]\nboot = { id = \"org.springframework.boot\", version.ref = \"boot\" }\nshort = \"a.b:1.0\"\nbad = { version = \"1\" }\n",
+            &make_uri(),
+        )
+        .unwrap();
+        let mut found: Vec<_> = result
+            .dependencies
+            .iter()
+            .map(|d| (d.name.as_str(), d.version_req.as_ref().map(|v| v.as_str())))
+            .collect();
+        found.sort_unstable();
+
+        assert_eq!(
+            found,
+            [
+                ("a.b:a.b.gradle.plugin", Some("1.0")),
+                (
+                    "org.springframework.boot:org.springframework.boot.gradle.plugin",
+                    Some("2.5.0")
+                ),
+            ]
+        );
+        assert_eq!(result.invalid_declarations.len(), 1);
     }
 
     /// #2204: `libraries` or `plugins` that is not a table is reported, in source order.

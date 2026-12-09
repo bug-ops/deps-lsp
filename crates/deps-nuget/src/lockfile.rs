@@ -80,8 +80,69 @@ struct PackagesLock {
 
 #[derive(Deserialize)]
 struct LockEntry {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
     resolved: Option<String>,
+}
+
+/// Packages the .NET SDKs reference on their own: `Direct` in a lock file, declared nowhere.
+const SDK_AUTO_REFERENCES: [&str; 10] = [
+    "FSharp.Core",
+    "Microsoft.AspNetCore.All",
+    "Microsoft.AspNetCore.App",
+    "Microsoft.DotNet.ILCompiler",
+    "Microsoft.NET.ILLink.Analyzers",
+    "Microsoft.NET.ILLink.Tasks",
+    "Microsoft.NET.Sdk.WebAssembly.Pack",
+    "Microsoft.NETCore.App",
+    "Microsoft.NETFramework.ReferenceAssemblies",
+    "NETStandard.Library",
+];
+
+/// One version a lock file resolves a `Direct` package to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectPackage {
+    pub(crate) name: String,
+    /// An exact pin of the resolved version, in manifest spelling.
+    pub(crate) requirement: String,
+}
+
+/// The `Direct` entries of a `packages.lock.json`, one per package and distinct resolved
+/// version (target frameworks may differ, and none may hide another), without the SDKs' own
+/// references; empty when the file cannot be parsed (the lock file path reports that).
+pub(crate) fn direct_packages(content: &str) -> Vec<DirectPackage> {
+    let Ok(lock) = deps_core::parse_json_checked::<PackagesLock>(content.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut direct = std::collections::BTreeMap::<(String, String), String>::new();
+    for (name, entry) in lock.dependencies.into_values().flatten() {
+        let (Some("Direct"), Some(resolved)) = (entry.kind.as_deref(), entry.resolved) else {
+            continue;
+        };
+        if SDK_AUTO_REFERENCES
+            .iter()
+            .any(|sdk| sdk.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        // The smallest spelling wins, independently of `HashMap` iteration order.
+        direct
+            .entry((name.to_lowercase(), resolved))
+            .and_modify(|kept| {
+                if name < *kept {
+                    kept.clone_from(&name);
+                }
+            })
+            .or_insert(name);
+    }
+    direct
+        .into_iter()
+        .map(|((_, resolved), name)| DirectPackage {
+            name,
+            requirement: format!("[{resolved}]"),
+        })
+        .collect()
 }
 
 /// One target framework's resolution of a package, before the cross-TFM tie-break.
@@ -184,6 +245,27 @@ pub fn fuzz_parse_packages_lock_json(content: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_packages_keep_every_resolved_version() {
+        let lock = r#"{"version": 1, "dependencies": {
+            "net8.0": {"Pkg": {"type": "Direct", "requested": "[12.0.1, )", "resolved": "13.0.1"}},
+            "net6.0": {"pkg": {"type": "Direct", "resolved": "12.0.1"}},
+            "net7.0": {"Pkg": {"type": "Direct", "resolved": "12.0.1"}}}}"#;
+        for _ in 0..16 {
+            let versions: Vec<_> = direct_packages(lock)
+                .into_iter()
+                .map(|package| (package.name, package.requirement))
+                .collect();
+            assert_eq!(
+                versions,
+                [
+                    ("Pkg".to_owned(), "[12.0.1]".to_owned()),
+                    ("Pkg".to_owned(), "[13.0.1]".to_owned())
+                ]
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_parse_single_tfm() {

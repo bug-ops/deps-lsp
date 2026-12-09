@@ -8,13 +8,15 @@ pub mod groovy;
 pub mod kotlin;
 mod mask;
 pub(crate) mod notation;
+pub(crate) mod plugins;
 pub mod properties;
 pub mod settings;
 
-use crate::parser::mask::{Masked, MaskedSource};
-use crate::parser::notation::{Dsl, is_name_byte, literal_arguments};
-use crate::settings_catalogs::SettingsCatalogCache;
-use crate::types::GradleDependency;
+pub(crate) use crate::parser::mask::{Masked, MaskedSource};
+use crate::parser::notation::literal_arguments;
+pub(crate) use crate::parser::notation::{Dsl, is_name_byte};
+use crate::settings_catalogs::{CatalogAccessors, SettingsCatalogCache};
+use crate::types::{GradleConfiguration, GradleDependency};
 use deps_core::DependencyKind;
 use deps_core::Result;
 use deps_core::gradle_layout::GradleSettingsFile;
@@ -334,6 +336,8 @@ pub(crate) enum BlockKeyword {
     Version,
     /// `ext { }` extra properties.
     Ext,
+    /// `versionCatalogs { }` of a settings file.
+    VersionCatalogs,
 }
 
 impl BlockKeyword {
@@ -345,6 +349,7 @@ impl BlockKeyword {
             Self::Plugins => "plugins",
             Self::Version => "version",
             Self::Ext => "ext",
+            Self::VersionCatalogs => "versionCatalogs",
         }
     }
 }
@@ -374,7 +379,7 @@ impl GradleManifestKind {
         let basename = path.rsplit('/').next().unwrap_or_default();
         if crate::is_catalog_file_name(basename) {
             Self::Catalog
-        } else if path.ends_with("settings.gradle.kts") || path.ends_with("settings.gradle") {
+        } else if GradleSettingsFile::of_name(basename).is_some() {
             Self::Settings
         } else if path.ends_with(".gradle.kts") {
             Self::KotlinBuild
@@ -430,12 +435,35 @@ pub(crate) fn parse_gradle_with_caches(
     catalogs: &SettingsCatalogCache,
 ) -> Result<GradleParseResult> {
     let kind = GradleManifestKind::from_uri(uri);
-    let mut result = match kind {
-        GradleManifestKind::Catalog => catalog::parse_version_catalog(content, uri)?,
-        GradleManifestKind::Settings => settings::parse_settings(content, uri),
-        GradleManifestKind::KotlinBuild => kotlin::parse_kotlin_dsl(content, uri),
-        GradleManifestKind::GroovyBuild => groovy::parse_groovy_dsl(content, uri),
-        GradleManifestKind::Other => {
+    // Directory derived via `resolve_manifest_file_path` (#1090), not the raw `uri.path()`
+    // string used for dispatch: that string has no scheme/host check, so a non-file:/remote-host
+    // URI could read files of this process's local filesystem.
+    let path = deps_core::lockfile::resolve_manifest_file_path(uri);
+    let project_dir = path.as_deref().and_then(Path::parent);
+    let dsl = match kind {
+        GradleManifestKind::KotlinBuild => Some(Dsl::Kotlin),
+        GradleManifestKind::GroovyBuild => Some(Dsl::Groovy),
+        GradleManifestKind::Catalog | GradleManifestKind::Settings | GradleManifestKind::Other => {
+            None
+        }
+    };
+    // Masked once and shared by every reader of a build script (#2467).
+    let masked = dsl.map(|dsl| (dsl, MaskedSource::new(content, dsl)));
+    let mut result = match (kind, &masked) {
+        (GradleManifestKind::Catalog, _) => catalog::parse_version_catalog(content, uri)?,
+        (GradleManifestKind::Settings, _) => settings::parse_settings(content, uri),
+        (_, Some((dsl, masked))) => {
+            let accessors = project_dir.map_or(CatalogAccessors::Conventional, |dir| {
+                catalogs.accessors(dir)
+            });
+            let compose = plugins::ComposePlugin::of(masked.view(), |aliases| {
+                project_dir.is_some_and(|dir| {
+                    catalogs.alias_applies(dir, aliases, plugins::COMPOSE_PLUGIN)
+                })
+            });
+            notation::parse_masked_build_script(content, uri, *dsl, masked, &accessors, compose)
+        }
+        (_, None) => {
             return Ok(GradleParseResult {
                 dependencies: vec![],
                 uri: uri.clone(),
@@ -445,56 +473,71 @@ pub(crate) fn parse_gradle_with_caches(
         }
     };
 
-    let dsl = match kind {
-        GradleManifestKind::KotlinBuild => Some(Dsl::Kotlin),
-        GradleManifestKind::GroovyBuild => Some(Dsl::Groovy),
-        GradleManifestKind::Catalog | GradleManifestKind::Settings | GradleManifestKind::Other => {
-            None
-        }
-    };
-    if let Some(dsl) = dsl {
-        let masked = MaskedSource::new(content, dsl);
+    // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
+    // real static per-group binding, unlike general-purpose `repositories { }` DSL evaluation.
+    let (mut restrictions, scanned) = if let Some((_, masked)) = &masked {
         tag_buildscript_scope(&mut result.dependencies, content, masked.view().structure);
 
-        // Directory derived via `resolve_manifest_file_path` (#1090), not the raw `uri.path()`
-        // string used for dispatch above: that string has no scheme/host check, so joining it
-        // straight onto `load_gradle_properties` would let a non-file:/remote-host URI read a
-        // real gradle.properties from this process's local filesystem.
-        let props = deps_core::lockfile::resolve_manifest_file_path(uri)
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .map(|dir| properties::load_gradle_properties(dir, cache));
+        let props = project_dir.map(|dir| properties::load_gradle_properties(dir, cache));
         if let Some(props) = props.as_ref().filter(|props| !props.is_empty()) {
             resolve_variables(&mut result.dependencies, props);
         }
         resolve_name_variables(&mut result, masked.view(), props.as_ref());
-    }
 
-    // #1212: `content { includeGroup(...) }`-restricted `repositories { }` entries are a
-    // real static per-group binding, unlike general-purpose `repositories { }` DSL evaluation.
-    let mut restrictions = dsl.map_or_else(Vec::new, |dsl| {
-        parse_repository_content_restrictions(content, dsl)
-    });
+        let skipped = path
+            .as_deref()
+            .map_or(&[BlockKeyword::Buildscript][..], skipped_blocks);
+        let scan = scan_repositories(content, masked, skipped);
+        warn_unevaluated(&scan.restrictions);
+        let scanned = governing::ScannedScript {
+            source: masked.view(),
+            unbound_filter: scan.unbound_filter,
+        };
+        (scan.restrictions, Some(scanned))
+    } else {
+        (Vec::new(), None)
+    };
     // Settings files declare only plugins, which the project repositories do not govern.
-    if matches!(
-        kind,
-        GradleManifestKind::Catalog
-            | GradleManifestKind::KotlinBuild
-            | GradleManifestKind::GroovyBuild
-    ) && let Some(path) = deps_core::lockfile::resolve_manifest_file_path(uri)
+    if let Some(path) = path.as_deref()
+        && kind != GradleManifestKind::Settings
     {
         restrictions.extend(governing::governing_restrictions(
-            &path,
-            dsl.map(|dsl| (content, dsl)),
-            cache,
-            catalogs,
+            path, scanned, cache, catalogs,
         ));
     }
-    if !restrictions.is_empty() {
-        apply_repository_content_restrictions(&mut result.dependencies, &restrictions);
+    // Plugins resolve through `pluginManagement { repositories }`, not the project's.
+    let mut plugin_restrictions: Vec<_> = restrictions
+        .iter()
+        .filter(|restriction| matches!(restriction.filter, ContentFilter::Unreadable))
+        .cloned()
+        .collect();
+    if result
+        .dependencies
+        .iter()
+        .any(|dep| dep.configuration == GradleConfiguration::Plugin)
+        && let Some(path) = path.as_deref()
+    {
+        let own = (kind == GradleManifestKind::Settings).then_some(content);
+        let declaring = (kind == GradleManifestKind::Catalog).then_some(catalogs);
+        plugin_restrictions.extend(governing::plugin_restrictions(path, own, cache, declaring));
     }
+    apply_restrictions(&mut result.dependencies, &restrictions, Resolver::Project);
+    apply_restrictions(
+        &mut result.dependencies,
+        &plugin_restrictions,
+        Resolver::Plugins,
+    );
 
     Ok(result)
+}
+
+/// Which repositories resolve a dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resolver {
+    /// The project's `repositories`.
+    Project,
+    /// `pluginManagement { repositories }`.
+    Plugins,
 }
 
 /// The blocks of a script at `path` whose repositories do not govern project dependencies.
@@ -507,15 +550,8 @@ fn skipped_blocks(path: &Path) -> &'static [BlockKeyword] {
 }
 
 fn is_settings_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        GradleSettingsFile::ALL
-            .iter()
-            .any(|settings| name == settings.file_name())
-    })
+    GradleSettingsFile::of(path).is_some()
 }
-
-/// Build script names, in the order their filters are applied.
-pub(crate) const BUILD_SCRIPT_NAMES: [&str; 2] = ["build.gradle", "build.gradle.kts"];
 
 fn has_settings_file(dir: &Path) -> bool {
     GradleSettingsFile::ALL
@@ -749,6 +785,20 @@ fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// Offsets just past every whole-word `word` of `structure`.
+pub(crate) fn word_ends<'a>(structure: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    structure.match_indices(word).filter_map(move |(at, _)| {
+        let end = at + word.len();
+        let bytes = structure.as_bytes();
+        let inside = at
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|&b| is_name_byte(b))
+            || bytes.get(end).is_some_and(|&b| is_name_byte(b));
+        (!inside).then_some(end)
+    })
+}
+
 /// The span of `spans` (sorted and disjoint, as [`find_blocks`] yields them) containing `at`.
 fn enclosing_span<T: Ord + Copy>(spans: &[(T, T)], at: T) -> Option<(T, T)> {
     let index = spans.partition_point(|&(_, close)| close < at);
@@ -808,7 +858,7 @@ pub(crate) fn find_blocks(structure: &str, keyword: BlockKeyword) -> Vec<Block> 
         let preceded_by_ident_char = structure
             .as_bytes()
             .get(keyword_start.wrapping_sub(1))
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            .is_some_and(|&b| is_name_byte(b));
         let rest = &structure[after_kw..];
         let trimmed = rest.trim_start();
         if preceded_by_ident_char || !trimmed.starts_with('{') {
@@ -834,7 +884,7 @@ pub(crate) fn find_blocks(structure: &str, keyword: BlockKeyword) -> Vec<Block> 
 ///
 /// Used for `buildscript` (#1212 impl-critic S1): a `content { }` restriction declared inside
 /// `buildscript { repositories { ... } }` scopes *plugin* resolution, so it must not reclassify
-/// a project dependency (see [`parse_repository_content_restrictions`]).
+/// a project dependency (see [`scan_repositories`]).
 pub(crate) fn find_block_spans(structure: &str, keyword: BlockKeyword) -> Vec<(usize, usize)> {
     find_blocks(structure, keyword)
         .into_iter()
@@ -842,25 +892,66 @@ pub(crate) fn find_block_spans(structure: &str, keyword: BlockKeyword) -> Vec<(u
         .collect()
 }
 
-/// Scans `content` for every `repositories` declaration and, within each, every nested
-/// repository entry (`maven { ... }`, `ivy { ... }`, etc.) that declares a `content { }` or
-/// `mavenContent { }` restriction or sits in an `exclusiveContent { }` wrapper, returning one
-/// [`RepositoryContentRestriction`] per `include*` call found. A filter that cannot be read
-/// claims every dependency, so a private coordinate is never looked up publicly.
-///
-/// Skips any declaration inside a `buildscript { }` block (#1212 impl-critic S1, see
-/// [`find_block_spans`]) — that scopes plugin resolution, not the project's own dependencies.
+/// The restrictions [`scan_repositories`] reads outside `buildscript { }`.
+#[cfg(test)]
 pub(crate) fn parse_repository_content_restrictions(
     content: &str,
     dsl: Dsl,
 ) -> Vec<RepositoryContentRestriction> {
-    let restrictions = scan_repositories(content, dsl, &[BlockKeyword::Buildscript]).restrictions;
+    let masked = MaskedSource::new(content, dsl);
+    let restrictions =
+        scan_repositories(content, &masked, &[BlockKeyword::Buildscript]).restrictions;
     warn_unevaluated(&restrictions);
     restrictions
 }
 
+/// Which repositories the `repositories` declarations of a scanned text list, ordered so that
+/// the maximum of several scans describes them together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RepositoryListing {
+    Absent,
+    /// Repositories are listed, none of them a public shorthand serving everything.
+    PrivateOnly,
+    Public,
+}
+
+/// Classifies one `repositories` body. A public repository wrapped in `exclusiveContent` serves
+/// only what its filter names, so it does not count.
+fn listing_of(body: &str) -> RepositoryListing {
+    if body.trim().is_empty() {
+        return RepositoryListing::Absent;
+    }
+    let exclusive: Vec<_> = body
+        .match_indices(EXCLUSIVE_CONTENT)
+        .filter_map(|(at, _)| {
+            let open = at + body.get(at..)?.find('{')?;
+            Some(at..find_matching_brace(body, open).unwrap_or(body.len()))
+        })
+        .collect();
+    let mut shorthands = PUBLIC_REPOSITORIES
+        .iter()
+        .filter(|&&name| name != LOCAL_REPOSITORY);
+    let public = shorthands.any(|name| {
+        body.match_indices(name).any(|(at, _)| {
+            let ends_inside = body
+                .as_bytes()
+                .get(at + name.len())
+                .is_some_and(|&b| is_name_byte(b));
+            !ends_inside
+                && !starts_inside_word(body, at)
+                && !exclusive.iter().any(|span| span.contains(&at))
+        })
+    });
+    if public {
+        RepositoryListing::Public
+    } else {
+        RepositoryListing::PrivateOnly
+    }
+}
+
 /// What [`scan_repositories`] read from one file.
 struct RepositoryScan {
+    listing: RepositoryListing,
     restrictions: Vec<RepositoryContentRestriction>,
     /// A content-filter call sits outside every `repositories` declaration recognized.
     unbound_filter: bool,
@@ -883,13 +974,24 @@ fn filter_names(structure: &str) -> impl Iterator<Item = usize> + '_ {
         })
 }
 
-/// [`parse_repository_content_restrictions`], ignoring declarations inside any `skipped` block.
+/// Scans `content` for every `repositories` declaration and, within each, every nested
+/// repository entry (`maven { ... }`, `ivy { ... }`, etc.) that declares a `content { }` or
+/// `mavenContent { }` restriction or sits in an `exclusiveContent { }` wrapper, returning one
+/// [`RepositoryContentRestriction`] per `include*` call found. A filter that cannot be read
+/// claims every dependency, so a private coordinate is never looked up publicly.
+///
+/// Ignores declarations inside any `skipped` block: `buildscript { }` scopes plugin resolution,
+/// not the project's own dependencies (#1212 impl-critic S1).
 // Every slice bound here comes from `str::find` of an ASCII literal ("repositories", "{") or
 // from `find_matching_brace`'s brace byte position — always a char boundary.
 #[expect(clippy::string_slice, reason = "bounds are ASCII match positions")]
-fn scan_repositories(content: &str, dsl: Dsl, skipped: &[BlockKeyword]) -> RepositoryScan {
+fn scan_repositories(
+    content: &str,
+    masked: &MaskedSource,
+    skipped: &[BlockKeyword],
+) -> RepositoryScan {
     let mut scan = FilterScan::default();
-    let masked = MaskedSource::new(content, dsl).for_repository_filters(content);
+    let masked = masked.for_repository_filters(content);
     if masked.templates_skipped() {
         scan.push(unreadable_restriction(&ClaimingRepository::Unresolved));
     }
@@ -900,6 +1002,7 @@ fn scan_repositories(content: &str, dsl: Dsl, skipped: &[BlockKeyword]) -> Repos
         .map(|&keyword| find_block_spans(content, keyword))
         .collect();
     let mut search_from = 0usize;
+    let mut listing = RepositoryListing::Absent;
     // Where a filter call is accounted for: recognized bodies and the skipped blocks.
     let mut accounted: Vec<(usize, usize)> = skipped_spans.iter().flatten().copied().collect();
 
@@ -939,6 +1042,7 @@ fn scan_repositories(content: &str, dsl: Dsl, skipped: &[BlockKeyword]) -> Repos
         };
 
         accounted.push((body.start, body.end));
+        listing = listing.max(listing_of(&content[body.clone()]));
         extract_repository_entries(source.slice(body), MAX_REPOSITORY_NESTING, &mut scan);
         search_from = next;
     }
@@ -954,6 +1058,7 @@ fn scan_repositories(content: &str, dsl: Dsl, skipped: &[BlockKeyword]) -> Repos
     });
     let unbound_filter = filter_names(content).any(|at| enclosing_span(&accounted, at).is_none());
     RepositoryScan {
+        listing,
         restrictions: scan.restrictions,
         unbound_filter,
     }
@@ -1577,21 +1682,37 @@ fn skip_group(text: &str) -> &str {
     ""
 }
 
-/// Applies every [`RepositoryContentRestriction`] to `dependencies`, reclassifying a matching
-/// dependency's `source` to [`deps_core::parser::DependencySource::CustomRegistry`] (#1212), or
+/// [`apply_restrictions`] for the project's own repositories.
+#[cfg(test)]
+pub(crate) fn apply_repository_content_restrictions(
+    dependencies: &mut [GradleDependency],
+    restrictions: &[RepositoryContentRestriction],
+) {
+    apply_restrictions(dependencies, restrictions, Resolver::Project);
+}
+
+/// Applies every [`RepositoryContentRestriction`] to the `dependencies` that `resolver`
+/// resolves, reclassifying a matching dependency's `source` to [`deps_core::parser::DependencySource::CustomRegistry`] (#1212), or
 /// to `UnresolvedRepository` when the claiming repository has no readable URL.
 /// Literal filters are tried first, then regexes, then unevaluable regexes (#2389); within one
 /// precedence the first declared restriction wins. An `includeGroupByRegex` pattern that cannot
 /// be evaluated degrades toward matching more (see `GroupRegex`), never less.
-pub(crate) fn apply_repository_content_restrictions(
+fn apply_restrictions(
     dependencies: &mut [GradleDependency],
     restrictions: &[RepositoryContentRestriction],
+    resolver: Resolver,
 ) {
     let mut ordered: Vec<_> = restrictions.iter().collect();
     ordered.sort_by_key(|restriction| restriction.filter.precedence());
     for restriction in ordered {
         for dep in dependencies.iter_mut() {
-            if matches!(dep.source, DependencySource::Registry)
+            let resolved_by = if dep.configuration == GradleConfiguration::Plugin {
+                Resolver::Plugins
+            } else {
+                Resolver::Project
+            };
+            if resolved_by == resolver
+                && matches!(dep.source, DependencySource::Registry)
                 && restriction
                     .filter
                     .matches(dep.group_id(), dep.artifact_id())
@@ -1629,6 +1750,20 @@ mod tests {
         let content = "buildscript { x\nbuildscript { y }\n";
 
         assert!(find_block_spans(content, BlockKeyword::Buildscript).is_empty());
+    }
+
+    /// #2468: only the exact names are settings files.
+    #[test]
+    fn manifest_kind_uses_exact_settings_names() {
+        for (name, kind) in [
+            ("settings.gradle", GradleManifestKind::Settings),
+            ("settings.gradle.kts", GradleManifestKind::Settings),
+            ("mysettings.gradle", GradleManifestKind::GroovyBuild),
+            ("my-settings.gradle.kts", GradleManifestKind::KotlinBuild),
+        ] {
+            let uri = make_uri(&format!("/project/{name}"));
+            assert_eq!(GradleManifestKind::from_uri(&uri), kind, "{name}");
+        }
     }
 
     #[test]

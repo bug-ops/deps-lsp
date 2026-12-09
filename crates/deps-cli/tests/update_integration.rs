@@ -586,7 +586,9 @@ fn test_update_bare_cargo_requirement_satisfied_by_latest_never_becomes_a_no_op_
                 item.outcome,
                 Outcome::Skipped {
                     reason: deps_cli::update::SkipReason::NotSafelyEditable(
-                        deps_core::edit::UnplannableReason::NoOpRewrite
+                        deps_cli::update::NotEditable::Unplannable(
+                            deps_core::edit::UnplannableReason::NoOpRewrite
+                        )
                     ),
                     ..
                 }

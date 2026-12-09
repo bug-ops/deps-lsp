@@ -189,6 +189,9 @@ pub fn config_ancestors(start_dir: &Path) -> impl Iterator<Item = &Path> {
     std::iter::successors(Some(start_dir), |d| d.parent()).take(MAX_CONFIG_ANCESTOR_DEPTH)
 }
 
+mod listing;
+pub use listing::{DirListing, EntryKind, ListedEntry, read_dir_bounded};
+
 #[cfg(any(test, feature = "test-util"))]
 mod counting;
 #[cfg(any(test, feature = "test-util"))]
@@ -205,6 +208,18 @@ pub fn metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
     #[cfg(any(test, feature = "test-util"))]
     counting::record_stat();
     std::fs::metadata(path)
+}
+
+/// Counted wrapper around [`std::fs::canonicalize`], for comparing file identities.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as [`std::fs::canonicalize`] — most commonly,
+/// `path` does not exist.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(any(test, feature = "test-util"))]
+    counting::record_stat();
+    std::fs::canonicalize(path)
 }
 
 /// Reads at most `max_bytes + 1` bytes from an already-open `file` and returns `Ok(None)` if

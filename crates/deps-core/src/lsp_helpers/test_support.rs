@@ -209,8 +209,8 @@ impl Dependency for Box<dyn Dependency> {
     fn version_literal(&self) -> Option<&str> {
         self.as_ref().version_literal()
     }
-    fn name_range_is_synthetic(&self) -> bool {
-        self.as_ref().name_range_is_synthetic()
+    fn name_span(&self) -> crate::NameSpan {
+        self.as_ref().name_span()
     }
     fn lock_scope(&self) -> crate::LockScope {
         self.as_ref().lock_scope()
@@ -268,7 +268,7 @@ impl Dependency for MockSourcedDep {
 }
 
 /// A dependency whose `name_range()` is a synthetic placeholder
-/// (`Dependency::name_range_is_synthetic() == true`) and `version_range()` is always `None` —
+/// (`Dependency::name_span() == NameSpan::Synthetic`) and `version_range()` is always `None` —
 /// mirrors a `deps-dart` container-anchor-alias-resolved dependency (issue #905) for testing
 /// that `name_range()`-keyed lookups and position-based hover/diagnostic anchoring correctly
 /// skip it rather than treat `name_range()` as real. A separate, additive type rather than a
@@ -294,8 +294,8 @@ impl Dependency for MockSyntheticRangeDep {
     fn source(&self) -> crate::parser::DependencySource {
         crate::parser::DependencySource::Registry
     }
-    fn name_range_is_synthetic(&self) -> bool {
-        true
+    fn name_span(&self) -> crate::NameSpan {
+        crate::NameSpan::Synthetic
     }
 }
 

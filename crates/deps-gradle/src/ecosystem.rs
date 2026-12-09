@@ -1,9 +1,8 @@
 //! Gradle ecosystem implementation for deps-lsp.
 
-use crate::parser::BUILD_SCRIPT_NAMES;
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
-use deps_core::gradle_layout::GradleSettingsFile;
+use deps_core::gradle_layout::{GradleBuildFile, GradleSettingsFile};
 use deps_core::{
     ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
     WatchedConfigEffect,
@@ -17,6 +16,8 @@ use tower_lsp_server::ls_types::{CompletionItem, Position, Range};
 use url::Url;
 
 use crate::formatter::GradleFormatter;
+#[cfg(feature = "lsp-responses")]
+use crate::parser::Dsl;
 use crate::parser::GradleParseResult;
 
 #[cfg(feature = "lsp-responses")]
@@ -54,7 +55,7 @@ impl GradleEcosystem {
     /// Creates a Gradle ecosystem instance backed by the given shared HTTP cache.
     pub fn new(cache: Arc<deps_core::HttpCache>) -> Self {
         Self {
-            registry: Arc::new(MavenCentralRegistry::new(Arc::clone(&cache))),
+            registry: Arc::new(MavenCentralRegistry::for_gradle(Arc::clone(&cache))),
             formatter: GradleFormatter,
             http_cache: cache,
             properties_cache: crate::parser::properties::GradlePropertiesCache::new(),
@@ -121,6 +122,7 @@ impl GradleEcosystem {
         )]
         let before_cursor = &line[..col_idx];
 
+        let dsl = Dsl::of_script(std::path::Path::new(uri.path()));
         match crate::parser::GradleManifestKind::from_uri(uri) {
             crate::parser::GradleManifestKind::Catalog => {
                 let (ctx, value, range) =
@@ -144,7 +146,7 @@ impl GradleEcosystem {
             crate::parser::GradleManifestKind::KotlinBuild
             | crate::parser::GradleManifestKind::GroovyBuild
             | crate::parser::GradleManifestKind::Settings => {
-                detect_dsl_context(before_cursor, line, col_idx, position.line)
+                detect_dsl_context(dsl, before_cursor, line, col_idx, position.line)
             }
             crate::parser::GradleManifestKind::Other => (
                 GradleCompletionContext::None,
@@ -217,12 +219,12 @@ const WATCHED_CONFIGS: [WatchedConfig; 4] = [
         ConfigReach::Subtree,
     ),
     WatchedConfig::new(
-        BUILD_SCRIPT_NAMES[0],
+        GradleBuildFile::Groovy.file_name(),
         WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
     WatchedConfig::new(
-        BUILD_SCRIPT_NAMES[1],
+        GradleBuildFile::Kotlin.file_name(),
         WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
@@ -643,7 +645,7 @@ dependencies {
             ];
             for line in within_cases {
                 let open_pos = line.len() - 1;
-                let scope = dsl_declaration_scope(line, 0, open_pos, line.len());
+                let scope = dsl_declaration_scope(Dsl::Groovy, line, 0, open_pos, line.len());
                 assert_matches!(
                     scope,
                     deps_core::completion::DeclarationScope::Within(_),
@@ -654,7 +656,7 @@ dependencies {
             let outside_cases: &[&str] = &["println(\"", "unknown '", "    \""];
             for line in outside_cases {
                 let open_pos = line.len() - 1;
-                let scope = dsl_declaration_scope(line, 0, open_pos, line.len());
+                let scope = dsl_declaration_scope(Dsl::Groovy, line, 0, open_pos, line.len());
                 assert_eq!(
                     scope,
                     deps_core::completion::DeclarationScope::Outside,
@@ -809,7 +811,7 @@ dependencies {
             // before_cursor = `implementation("junit`
             let col = 21;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "junit");
             // range replaces the whole "group:artifact" coordinate ("junit:junit"),
@@ -827,7 +829,7 @@ dependencies {
             let line = r#"implementation("junit")"#;
             let col = 21; // right after "junit"
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "junit");
             assert_eq!(
@@ -847,7 +849,7 @@ dependencies {
             let line = "implementation \"a\\\"b\", \"com.foo:ba";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.foo:ba");
         }
@@ -859,7 +861,7 @@ dependencies {
             let line = r#"implementation "com.o'reilly:li"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.o'reilly:li");
         }
@@ -876,7 +878,7 @@ dependencies {
             let line = r#"exclude module: "x"; implementation 'com.baz:qu"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.baz:qu");
         }
@@ -892,7 +894,7 @@ dependencies {
             let line = r#"implementation "a:b:1.0"; implementation 'c:d:2.0"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "2.0");
             let expected_start = line.rfind("2.0").unwrap();
@@ -915,7 +917,7 @@ dependencies {
             let line = r"implementation 'group': 'com.example', 'version': '1.0";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -929,7 +931,7 @@ dependencies {
             let line = "implementation 'group': 'com.exam";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -944,7 +946,7 @@ dependencies {
             let line = r#"implementation "a:b:1.0" // don't bump"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -959,7 +961,7 @@ dependencies {
             let line = "implementation 'a:b:1.0' // don't bump";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -975,7 +977,7 @@ dependencies {
             let line = "implementation /* don't */ \"com.exam";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.exam");
         }
@@ -990,7 +992,7 @@ dependencies {
             let line = r#"implementation(x = c ? p + "a" : "g:a:1.0"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "1.0");
         }
@@ -1007,7 +1009,7 @@ dependencies {
             let expected_start = line.find("1.0").unwrap();
             let col = expected_start + 3;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "1.0");
             assert_eq!(
@@ -1028,7 +1030,7 @@ dependencies {
             let expected_start = line.find('"').unwrap() + 1;
             let col = line.find(":fo").unwrap() + 3;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.example:fo");
             assert_eq!(
@@ -1051,7 +1053,7 @@ dependencies {
             let expected_start = line.find("1.0").unwrap();
             let col = expected_start + 3;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "1.0");
             assert_eq!(
@@ -1075,7 +1077,7 @@ dependencies {
             let expected_start = line.find("1.0").unwrap();
             let col = expected_start + 3;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "1.0");
             assert_eq!(
@@ -1098,7 +1100,7 @@ dependencies {
             let line = r"implementation group: 'com.example', name: 'foo', version: '1.0";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -1113,7 +1115,7 @@ dependencies {
             let line = "implementation group: 'com.exam";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -1130,7 +1132,7 @@ dependencies {
             let line = r#"implementation(cond ? "a:b:1.0" : "c:d:2.0"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "2.0");
             let expected_start = line.rfind("2.0").unwrap();
@@ -1151,7 +1153,7 @@ dependencies {
             let line = r#"implementation(cond ? "a:b:1.0" : "com.exam"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.exam");
         }
@@ -1165,7 +1167,7 @@ dependencies {
             let line = r#"implementation(value ?: "com.example:foo:1.0"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "1.0");
         }
@@ -1181,7 +1183,7 @@ dependencies {
             let line = r#"id("com.exa"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -1193,7 +1195,7 @@ dependencies {
             let line = r#"kotlin("jv"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -1205,7 +1207,7 @@ dependencies {
             let line = r#"group = ""#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -1217,7 +1219,7 @@ dependencies {
             let line = r#"url = uri("https:"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::None);
             assert_eq!(v, "");
             assert_eq!(range, Range::default());
@@ -1267,7 +1269,7 @@ dependencies {
             let line = r#"implementation("a:b:1.0", "c"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "c");
         }
@@ -1324,7 +1326,7 @@ dependencies {
             let line = r#""implementation"("com.google.guava:gua"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.google.guava:gua");
         }
@@ -1338,7 +1340,7 @@ dependencies {
             let line = r#"coreLibraryDesugaring("com.android.tools:de"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "com.android.tools:de");
         }
@@ -1353,7 +1355,7 @@ dependencies {
             let line = r"dependency 'org.springframework:spring-co";
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "org.springframework:spring-co");
         }
@@ -1382,7 +1384,7 @@ dependencies {
             let line = content.lines().next().unwrap();
             let col = line.rfind("2.3.0").unwrap() + 3; // mid-version, inside the second sibling
             let before = &line[..col];
-            let (ctx, _, range, scope) = detect_dsl_context(before, line, col, 0);
+            let (ctx, _, range, scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(ctx, GradleCompletionContext::Version);
 
             let position = Position::new(0, u32::try_from(col).unwrap());
@@ -1970,7 +1972,7 @@ dependencies {
             let line = r#"implementation("junit:junit"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "junit:junit");
             assert_eq!(
@@ -1986,7 +1988,7 @@ dependencies {
             // second ':' at index 27; version_start=28, "4.1"=3 chars, cursor at 31
             let col = 31;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "4.1");
             // #931: range must span the whole literal version segment ("4.13.2"), not
@@ -2006,7 +2008,7 @@ dependencies {
             // second ':' at index 27, cursor at 28 (right after it)
             let col = 28;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "");
             assert_eq!(
@@ -2022,7 +2024,7 @@ dependencies {
             let line = r#"implementation("junit:junit:4.13.2"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "4.13.2");
             assert_eq!(
@@ -2360,7 +2362,7 @@ dependencies {
             let line = r#"implementation("com.example:foo:1.0.0"); implementation("com.example:bar:2.0.0")"#;
             let col = line.find("2.0").unwrap() + 3; // cursor right after "2.0" in the second dep
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "2.0");
             let expected_start = line.rfind("2.0.0").unwrap();
@@ -2383,7 +2385,7 @@ dependencies {
             let line = r#"implementation("com.example:foo:1.0.0") implementation("com.example:bar:2.0.0")"#;
             let col = line.find("2.0").unwrap() + 3;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "2.0");
             let expected_start = line.rfind("2.0.0").unwrap();
@@ -2404,7 +2406,7 @@ dependencies {
             let line = r#"implementation("a:b:1.0"); implementation("c:d:2.0"); implementation("e:f:3.0.0")"#;
             let col = line.find("3.0").unwrap() + 3;
             let before = &line[..col];
-            let (t, v, range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Version);
             assert_eq!(v, "3.0");
             let expected_start = line.rfind("3.0.0").unwrap();
@@ -2426,7 +2428,7 @@ dependencies {
             let line = r#"implementation("com.example:foo:1.0.0"); implementation("ba"#;
             let col = line.len();
             let before = &line[..col];
-            let (t, v, _range, _scope) = detect_dsl_context(before, line, col, 0);
+            let (t, v, _range, _scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(t, GradleCompletionContext::Package);
             assert_eq!(v, "ba");
         }
@@ -2560,7 +2562,7 @@ dependencies {
             let literal_start = line.find("\"a:b:1.0.0\"").unwrap() + 1;
             let col = literal_start + "a:b:1.0.0".len();
             let before = &line[..col];
-            let (ctx, _, range, scope) = detect_dsl_context(before, line, col, 0);
+            let (ctx, _, range, scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(ctx, GradleCompletionContext::Version);
             assert_eq!(scope, deps_core::completion::DeclarationScope::Outside);
 
@@ -2613,7 +2615,7 @@ dependencies {
             let line = content.lines().next().unwrap();
             let col = line.len();
             let before = &line[..col];
-            let (ctx, _, range, scope) = detect_dsl_context(before, line, col, 0);
+            let (ctx, _, range, scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(ctx, GradleCompletionContext::Version);
 
             let position = Position::new(0, col as u32);
@@ -2667,7 +2669,7 @@ dependencies {
             let line = content.lines().next().unwrap();
             let col = line.find("foo:").unwrap() + "foo:".len();
             let before = &line[..col];
-            let (ctx, _, range, scope) = detect_dsl_context(before, line, col, 0);
+            let (ctx, _, range, scope) = detect_dsl_context(Dsl::Groovy, before, line, col, 0);
             assert_eq!(ctx, GradleCompletionContext::Version);
 
             let position = Position::new(0, col as u32);
@@ -2687,5 +2689,33 @@ dependencies {
             .expect("pass 2, restricted to this dependency's own Within scope, must rescue it");
             assert_eq!(resolved.name(), dep.name());
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_portal_tests {
+    use super::*;
+    use deps_core::PackageName;
+    use deps_core::parser::DependencySource;
+
+    /// #2447: only a client built with `for_gradle` routes plugin markers to the Plugin Portal,
+    /// so the marker the parser writes must travel another path than a library.
+    #[test]
+    fn plugin_markers_reach_the_plugin_portal() {
+        let ecosystem = GradleEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let registry = ecosystem.registry();
+        let endpoint = |name: &str| {
+            registry.endpoint_for(&PackageName::new(name), &DependencySource::Registry)
+        };
+        let parsed = crate::parser::parse_gradle(
+            "plugins { id 'a.b' version '1' }\n",
+            &deps_core::test_util::test_uri("/project/build.gradle"),
+        )
+        .unwrap();
+
+        assert_ne!(
+            endpoint(parsed.dependencies[0].name.as_str()),
+            endpoint("a.b:library")
+        );
     }
 }

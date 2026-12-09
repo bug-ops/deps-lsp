@@ -8,24 +8,13 @@
 //! # Attribute byte spans
 //!
 //! NuGet carries its values in XML *attributes* (`Include="..."`, `Version="..."`), and
-//! `quick-xml`'s `Attribute` exposes no span API. This module uses the borrowed-slice
-//! offset instead of a text scan: `Reader::from_str(content)` + `reader.read_event()`
-//! (mirroring `deps-maven`'s reader setup exactly, `crates/deps-maven/src/parser.rs:51,62`)
-//! yields `Event<'a>` borrowed from `content` itself, so an attribute's raw `Cow<'a, str>`
-//! value is `Cow::Borrowed` pointing directly into `content`'s bytes. The byte offset is then
-//! simple pointer arithmetic:
-//!
-//! ```ignore
-//! let offset = value.as_ptr() as usize - content.as_ptr() as usize;
-//! ```
-//!
-//! This is O(1) and immune to the false-match a text scan would hit on an MSBuild
-//! `Condition` attribute whose *value* happens to contain the literal text `Version="`
-//! (see `test_condition_attribute_with_literal_version_text` below). Switching the reader
-//! to `Reader::from_reader` + `read_event_into(&mut buf)` would make attributes borrow from
-//! the scratch buffer instead of `content`, silently breaking this arithmetic — it would
-//! compile and produce garbage ranges. `test_attribute_byte_range_matches_source_bytes`
-//! guards against that regression.
+//! `quick-xml`'s `Attribute` exposes no span API. `Reader::from_str(content)` +
+//! `reader.read_event()` yields values borrowed from `content` itself, so
+//! [`str::substr_range`] locates them in O(1), immune to the false match a text scan would hit
+//! on an MSBuild `Condition` whose value contains the literal text `Version="`. Switching the
+//! reader to `read_event_into(&mut buf)` would make attributes borrow from the buffer, and
+//! every range would collapse to the start of the file;
+//! `test_attribute_byte_range_matches_source_bytes` guards against that.
 
 use crate::types::{NuGetDependency, PackageManagement};
 use deps_core::lsp_helpers::LineOffsetTable;
@@ -76,10 +65,13 @@ pub struct NuGetParseResult {
     /// Package elements that name no package (#2181), read by
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
-    /// Value of `<ManagePackageVersionsCentrally>` in this manifest (`None` if omitted or
-    /// unparseable).
-    pub(crate) manage_package_versions_centrally: Option<bool>,
-    /// `<Import>` elements, followed by [`crate::imports::follow_imports`] (#2496).
+    /// What `<ManagePackageVersionsCentrally>` in this manifest declares (`None` if omitted
+    /// or unparseable).
+    pub(crate) manage_package_versions_centrally: Option<PackageManagement>,
+    /// Range of the root element's tag name, anchoring packages the manifest does not
+    /// declare itself.
+    pub(crate) root_range: Range,
+    /// `<Import>` elements, followed by [`crate::imports::ImportCache::follow`] (#2496).
     pub(crate) imports: Vec<ImportElement>,
 }
 
@@ -173,16 +165,7 @@ pub fn parse_project_file(content: &str, doc_uri: &Url) -> Result<NuGetParseResu
 ///
 /// Same as [`parse_project_file`].
 pub fn parse_directory_packages_props(content: &str, doc_uri: &Url) -> Result<NuGetParseResult> {
-    let mut result = parse_reference_elements(content, doc_uri)?;
-    let management = if result.manage_package_versions_centrally == Some(false) {
-        PackageManagement::Direct
-    } else {
-        PackageManagement::Central
-    };
-    for dep in &mut result.dependencies {
-        dep.management = management;
-    }
-    Ok(result)
+    parse_reference_elements(content, doc_uri)
 }
 
 /// Parses a legacy `packages.config` file, extracting `package` entries.
@@ -243,6 +226,7 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
         dependency_truncation: budget.truncation(),
         invalid_declarations,
         manage_package_versions_centrally: None,
+        root_range: Range::default(),
         imports: Vec::new(),
     })
 }
@@ -315,6 +299,7 @@ fn parse_package_element(
         source: deps_core::parser::DependencySource::Registry,
         feed_route: None,
         rewrite_restriction: None,
+        version_site: crate::types::VersionSite::Literal,
         management: PackageManagement::Direct,
         indirect_version,
     })
@@ -652,11 +637,7 @@ impl Collected<'_> {
                 force_multiple_constraints,
             );
             if shared_version {
-                // One edit would move every listed package, and findings are told apart by range.
-                for dep in &mut deps {
-                    dep.version_range = None;
-                    dep.indirect_version = None;
-                }
+                deps.iter_mut().for_each(NuGetDependency::report_on_name);
             }
             let key = (kind, name.to_lowercase());
             match action {
@@ -717,12 +698,12 @@ impl Collected<'_> {
     }
 }
 
-fn parse_msbuild_bool(raw: &str) -> Option<bool> {
+fn parse_central_management(raw: &str) -> Option<PackageManagement> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("true") {
-        Some(true)
+        Some(PackageManagement::Central)
     } else if trimmed.eq_ignore_ascii_case("false") {
-        Some(false)
+        Some(PackageManagement::Direct)
     } else {
         None
     }
@@ -733,7 +714,7 @@ fn parse_msbuild_bool(raw: &str) -> Option<bool> {
 struct CpmPropertyTracker {
     property_group_depth: usize,
     open: Option<ElementText>,
-    value: Option<bool>,
+    value: Option<PackageManagement>,
 }
 
 impl CpmPropertyTracker {
@@ -781,7 +762,7 @@ impl CpmPropertyTracker {
             && let Some(open) = self.open.take()
         {
             self.value = match open.close() {
-                Some(Ok(field)) => parse_msbuild_bool(&field.into_value()),
+                Some(Ok(field)) => parse_central_management(&field.into_value()),
                 Some(Err(_)) | None => None,
             };
         }
@@ -790,7 +771,7 @@ impl CpmPropertyTracker {
 
 /// Extracts `<ManagePackageVersionsCentrally>` from a `Directory.Packages.props` file;
 /// returns `None` if omitted, unparseable, or malformed XML.
-pub(crate) fn parse_manage_package_versions_centrally(content: &str) -> Option<bool> {
+pub(crate) fn parse_manage_package_versions_centrally(content: &str) -> Option<PackageManagement> {
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
     let mut tracker = CpmPropertyTracker::default();
@@ -840,12 +821,15 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
     };
 
     let mut imports = Vec::new();
+    let mut root_range = None;
 
     loop {
         let text_pos = reader.buffer_position();
         let event = reader
             .read_event()
             .map_err(|e| DepsError::parse_error("NuGet project file", &e))?;
+
+        root_range = root_range.or_else(|| tag_range(content, &line_table, &event));
 
         match event {
             Event::Empty(ref e) => {
@@ -964,8 +948,18 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
         dependency_truncation: collected.budget.truncation(),
         invalid_declarations: collected.invalid_declarations,
         manage_package_versions_centrally: cpm_tracker.value,
+        root_range: root_range.unwrap_or_default(),
         imports,
     })
+}
+
+/// The range of an opening tag's name.
+fn tag_range(content: &str, line_table: &LineOffsetTable, event: &Event<'_>) -> Option<Range> {
+    let (Event::Start(e) | Event::Empty(e)) = event else {
+        return None;
+    };
+    let span = attribute_byte_range(content, e.local_name().as_ref());
+    Some(span_to_range(content, line_table, span))
 }
 
 /// Records `e` when it imports a project file; an `Sdk` import names no workspace file.
@@ -1132,6 +1126,7 @@ fn finalize_dep(
                 source: deps_core::parser::DependencySource::Registry,
                 feed_route: None,
                 rewrite_restriction,
+                version_site: crate::types::VersionSite::Literal,
                 management: PackageManagement::Direct,
                 indirect_version,
             },
@@ -1197,10 +1192,9 @@ fn indirect_version_at(
 /// garbage offset instead of failing loudly — falling back to an empty `(0, 0)` range is
 /// safe (worst case, a wrong/empty LSP range) where a wrapped `usize` is not.
 fn attribute_byte_range(content: &str, raw: &str) -> (usize, usize) {
-    let Some(offset) = (raw.as_ptr() as usize).checked_sub(content.as_ptr() as usize) else {
-        return (0, 0);
-    };
-    (offset, offset + raw.len())
+    content
+        .substr_range(raw)
+        .map_or_default(|range| (range.start, range.end))
 }
 
 /// Adapts a `(start, end)` byte-offset pair to [`deps_core::lsp_helpers::byte_span_to_range`].
@@ -2163,13 +2157,13 @@ mod tests {
             parse_manage_package_versions_centrally(
                 "<Project><PropertyGroup><ManagePackageVersionsCentrally> TrUe </ManagePackageVersionsCentrally></PropertyGroup></Project>"
             ),
-            Some(true)
+            Some(PackageManagement::Central)
         );
         assert_eq!(
             parse_manage_package_versions_centrally(
                 "<Project><PropertyGroup><ManagePackageVersionsCentrally>\n  FALSE\t</ManagePackageVersionsCentrally></PropertyGroup></Project>"
             ),
-            Some(false)
+            Some(PackageManagement::Direct)
         );
         assert_eq!(
             parse_manage_package_versions_centrally("<Project><ItemGroup /></Project>"),
@@ -2453,7 +2447,7 @@ mod tests {
             |range: Range| xml.get(range.start.character as usize..range.end.character as usize);
         for dep in &result.dependencies {
             assert_eq!(text(dep.name_range), Some(dep.name.as_str()));
-            assert_eq!(dep.version_range, None);
+            assert_eq!(dep.version_range, Some(dep.name_range));
         }
 
         let single = r#"<Project><PackageReference Include=" A " Version=" 12.0.1 " /></Project>"#;
@@ -2507,7 +2501,10 @@ mod tests {
     #[test]
     fn test_msbuild_property_and_scope_names_are_case_insensitive() {
         let xml = "<Project><propertygroup><managepackageversionscentrally>false</managepackageversionscentrally></propertygroup></Project>";
-        assert_eq!(parse_manage_package_versions_centrally(xml), Some(false));
+        assert_eq!(
+            parse_manage_package_versions_centrally(xml),
+            Some(PackageManagement::Direct)
+        );
 
         for (open, close) in [
             ("<target Name=\"T\">", "</target>"),

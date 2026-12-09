@@ -1564,7 +1564,6 @@ mod sanitizing_field_format_tests {
 #[cfg(all(test, feature = "github-actions"))]
 mod target_probe_replan_tests {
     use super::*;
-    use deps_core::edit::UnplannableReason;
 
     const ADVISORY: &str = "GHSA-2222-2222-2222";
 
@@ -1699,7 +1698,7 @@ mod target_probe_replan_tests {
                 &item.outcome,
                 update::Outcome::Skipped {
                     reason: update::SkipReason::NotSafelyEditable(
-                        UnplannableReason::CalledPathMissing
+                        crate::update::NotEditable::CalledPathMissing
                     ),
                     ..
                 },

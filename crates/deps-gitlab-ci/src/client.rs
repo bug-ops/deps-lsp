@@ -14,6 +14,7 @@ use deps_core::cache::{
     BodyLimit, CredentialHeader, HttpCache, PageRole, RequestAuth, RevalidationFailure,
 };
 use deps_core::error::{DepsError, RateLimitEvidence, Result};
+use deps_core::github::RepoPath;
 use deps_core::lsp_helpers::{COMPARE_BODY_LIMIT, CommitSha, ProbeRef};
 use deps_core::rate_limit::{ProbeCredential, QuotaHeaders, QuotaMeter};
 use serde::Deserialize;
@@ -309,6 +310,39 @@ impl GitlabApiClient {
         let url = format!(
             "{}/api/v4/projects/{enc}/repository/branches/{}",
             host.origin(),
+            git_ref.as_path_segment()
+        );
+        self.fetch_pinned_with(
+            host,
+            &url,
+            COMPARE_BODY_LIMIT,
+            RevalidationFailure::Fail,
+            None,
+        )
+        .await
+    }
+
+    /// Asks whether `project_path` on `host` has the file `path` at `git_ref`:
+    /// `GET /api/v4/projects/:id/repository/files/:file_path?ref=:ref`.
+    ///
+    /// A `404` is [`DepsError::HttpStatus`] and means no such file at that ref.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the underlying HTTP/cache error unchanged;
+    /// [`DepsError::ResponseTooLarge`] for a file past [`COMPARE_BODY_LIMIT`].
+    pub async fn fetch_file_at_ref(
+        &self,
+        host: &GitlabHost,
+        project_path: &str,
+        path: &RepoPath,
+        git_ref: &ProbeRef,
+    ) -> Result<Bytes> {
+        let url = format!(
+            "{}/api/v4/projects/{}/repository/files/{}?ref={}",
+            host.origin(),
+            urlencoding::encode(project_path),
+            urlencoding::encode(path.as_str()),
             git_ref.as_path_segment()
         );
         self.fetch_pinned_with(

@@ -233,15 +233,16 @@ pub enum NpmDependencyOrigin {
         /// The definition site of that catalog.
         site: CatalogSite,
     },
-    /// An entry of the `overrides:` section in `pnpm-workspace.yaml` (#1877).
+    /// An entry of the `overrides:` section in `pnpm-workspace.yaml` (#1877), or a literal
+    /// `overrides`/`resolutions` entry of `package.json` (#2455).
     Override {
         /// The parsed override key; the dependency name is its target package.
         selector: OverrideSelector,
     },
 }
 
-/// The parsed key of a pnpm `overrides:` entry: `foo`, `foo@<2`, `@scope/foo@^1`, `bar>foo` or
-/// `bar@1>foo@2`.
+/// The parsed key of an override entry: pnpm's `foo`, `foo@<2`, `@scope/foo@^1`, `bar>foo` or
+/// `bar@1>foo@2`, a nested npm `overrides` key, or a Yarn `resolutions` path.
 ///
 /// The target package is the dependency name; this keeps the part that narrows when the
 /// override applies. Parent version ranges are not kept.
@@ -279,6 +280,65 @@ impl OverrideSelector {
             target,
             Self {
                 parents,
+                target_selector,
+            },
+        ))
+    }
+
+    /// Parses a key of a `package.json` `overrides` object nested under `parents`. The key
+    /// `.` stands for the innermost parent itself.
+    pub(crate) fn parse_nested(
+        parents: &[(deps_core::PackageName, Option<deps_core::VersionReq>)],
+        key: &str,
+    ) -> Option<(deps_core::PackageName, Self)> {
+        let ((target, target_selector), parents) = if key == "." {
+            let (own, outer) = parents.split_last()?;
+            (own.clone(), outer)
+        } else {
+            (split_selector_segment(key)?, parents)
+        };
+        Some((
+            target,
+            Self {
+                parents: parents.iter().map(|(name, _)| name.clone()).collect(),
+                target_selector,
+            },
+        ))
+    }
+
+    /// The package and range one `overrides` key names, as a parent of nested keys.
+    pub(crate) fn parse_segment(
+        key: &str,
+    ) -> Option<(deps_core::PackageName, Option<deps_core::VersionReq>)> {
+        split_selector_segment(key)
+    }
+
+    /// Parses a Yarn `resolutions` key: `foo`, `**/foo`, `a/@scope/b`, `foo@npm:^1`.
+    pub(crate) fn parse_resolution(key: &str) -> Option<(deps_core::PackageName, Self)> {
+        let mut segments = Vec::new();
+        let mut parts = key.split('/');
+        while let Some(part) = parts.next() {
+            if part == "**" {
+                continue;
+            }
+            let segment = if part.starts_with('@') {
+                format!("{part}/{}", parts.next()?)
+            } else {
+                part.to_owned()
+            };
+            segments.push(split_selector_segment(&segment)?);
+        }
+        let (target, selector) = segments.pop()?;
+        let target_selector = selector.map(|range| {
+            range
+                .as_str()
+                .strip_prefix("npm:")
+                .map_or_else(|| range.clone(), Into::into)
+        });
+        Some((
+            target,
+            Self {
+                parents: segments.into_iter().map(|(name, _)| name).collect(),
                 target_selector,
             },
         ))
@@ -598,7 +658,8 @@ pub enum NpmDependencySection {
     PeerDependencies,
     /// Optional dependencies (`optionalDependencies`)
     OptionalDependencies,
-    /// Root `overrides` entries whose value is a `catalog:` reference (Bun)
+    /// Root `overrides` entries whose value is a `catalog:` reference (Bun); literal entries
+    /// are [`NpmDependencyOrigin::Override`]
     Overrides,
     /// Root `resolutions` entries whose value is a `catalog:` reference (Bun, Yarn)
     Resolutions,

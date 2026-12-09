@@ -44,14 +44,17 @@
 //!   [`SettingsCatalogCache::reset_forward`] or by a new instance.
 
 use deps_core::cache_policy::evict_arbitrary_from_hash_map_if_full;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use crate::parser::catalog::declares_plugin;
 use crate::parser::notation::Dsl;
+use crate::parser::plugins::PluginAlias;
 use deps_core::ecosystem::ClaimBound;
+use deps_core::fs_probe::EntryKind;
 use deps_core::gradle_layout::{GradleSettingsFile, is_version_catalog_file};
 use deps_core::{DEFAULT_MAX_CACHED_FILES, FileStamp, MtimeFileCache, fs_probe};
 
@@ -96,6 +99,9 @@ pub(crate) const MAX_RUN_PARSES: usize = 256;
 /// instance, so many sample builds cannot make an undeclared catalog fail closed (#2435).
 pub(crate) const MAX_GOVERNANCE_PARSES: usize = 2048;
 
+/// Most unseen directories one listing records.
+const MAX_UNSEEN: usize = 64;
+
 /// Most ancestors, and separately directories with a known `.git` ancestor, kept memoized.
 pub(crate) const MAX_FORWARD_MEMO: usize = 256;
 
@@ -131,6 +137,8 @@ pub(crate) struct DeclaredCatalogs {
     inside: HashSet<PathBuf>,
     traversing: HashSet<PathBuf>,
     truncated: bool,
+    names: BTreeSet<String>,
+    default_name: Option<String>,
 }
 
 impl DeclaredCatalogs {
@@ -156,6 +164,28 @@ impl DeclaredCatalogs {
             self.inside.insert(file.0);
         }
         true
+    }
+
+    /// Records the accessor name of a declared catalog.
+    pub(crate) fn insert_name(&mut self, name: &str) {
+        if !name.is_empty() && self.names.len() < MAX_DECLARED_CATALOGS {
+            self.names.insert(name.to_owned());
+        }
+    }
+
+    /// Records the accessor name given to the default catalog.
+    pub(crate) fn set_default_name(&mut self, name: &str) {
+        self.default_name = Some(name.to_owned());
+    }
+
+    /// The accessor names of the declared catalogs.
+    pub(crate) const fn names(&self) -> &BTreeSet<String> {
+        &self.names
+    }
+
+    /// The name of the default catalog, when the settings file renames it.
+    pub(crate) fn default_name(&self) -> Option<&str> {
+        self.default_name.as_deref()
     }
 
     /// Whether `candidate` (absolute lexical form) is declared by the settings file in
@@ -211,12 +241,31 @@ fn settings_files(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 }
 
 /// What a listing could not see.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Gaps {
     /// A listing cap was hit, a settings file could not be read or the parse budget ran out.
     truncated: bool,
-    /// A directory may hide settings files: an unreadable listing or entry, or a symlink.
-    unseen: bool,
+    /// The directories that may hide settings files, at most [`MAX_UNSEEN`].
+    unseen: Vec<(PathBuf, Unseen)>,
+}
+
+/// Why a directory may hide settings files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unseen {
+    /// Its listing, or one of its entries, could not be read.
+    Unreadable,
+    /// A symlinked directory, which is not followed.
+    Symlink,
+}
+
+impl Gaps {
+    fn hide(&mut self, path: &Path, why: Unseen) {
+        if self.unseen.len() < MAX_UNSEEN {
+            self.unseen.push((path.to_path_buf(), why));
+        } else {
+            self.truncated = true;
+        }
+    }
 }
 
 /// The children and then grandchildren of `ancestor`, at most [`MAX_GOVERNANCE_DIRS`]; build
@@ -230,12 +279,7 @@ fn governance_directories(ancestor: &Path, gaps: &mut Gaps) -> Vec<PathBuf> {
             break;
         };
         index += 1;
-        let pruned = child.file_name().is_some_and(|name| {
-            fs_probe::PRUNED_WALK_DIRECTORIES
-                .iter()
-                .any(|pruned| name == *pruned)
-        });
-        if !pruned {
+        if !child.file_name().is_some_and(is_pruned) {
             let below = child_directories(child, MAX_GOVERNANCE_ENTRIES, gaps);
             dirs.extend(below);
         }
@@ -245,44 +289,44 @@ fn governance_directories(ancestor: &Path, gaps: &mut Gaps) -> Vec<PathBuf> {
     dirs
 }
 
+fn is_pruned(name: &std::ffi::OsStr) -> bool {
+    fs_probe::PRUNED_WALK_DIRECTORIES
+        .iter()
+        .any(|pruned| name == *pruned)
+}
+
 /// The child directories of `dir`, hidden and symlinked ones skipped; what was missed is
 /// recorded in `gaps`.
 fn child_directories(dir: &Path, max_entries: usize, gaps: &mut Gaps) -> Vec<PathBuf> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            gaps.unseen |= error.kind() != std::io::ErrorKind::NotFound;
-            return Vec::new();
-        }
-    };
+    let listing = fs_probe::read_dir_bounded(dir, max_entries);
+    gaps.truncated |= listing.truncated;
+    if listing
+        .unreadable
+        .is_some_and(|kind| kind != std::io::ErrorKind::NotFound)
+    {
+        gaps.hide(dir, Unseen::Unreadable);
+    }
     let mut children = Vec::new();
-    for (index, entry) in entries.enumerate() {
-        if index >= max_entries {
-            gaps.truncated = true;
-            break;
-        }
-        let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
-            gaps.unseen = true;
-            continue;
-        };
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+    for entry in listing.entries {
+        if entry.name.to_string_lossy().starts_with('.') {
             continue;
         }
-        if kind.is_dir() {
-            children.push(entry.path());
-        } else if kind.is_symlink() {
-            let pruned = fs_probe::PRUNED_WALK_DIRECTORIES
-                .iter()
-                .any(|pruned| name == *pruned);
-            gaps.unseen |=
-                !pruned && fs_probe::metadata(&entry.path()).is_ok_and(|target| target.is_dir());
+        match entry.kind {
+            EntryKind::Directory => children.push(entry.path),
+            EntryKind::Symlink => {
+                if !is_pruned(&entry.name)
+                    && fs_probe::metadata(&entry.path).is_ok_and(|target| target.is_dir())
+                {
+                    gaps.hide(&entry.path, Unseen::Symlink);
+                }
+            }
+            EntryKind::File | EntryKind::Other => {}
         }
     }
     children
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
+pub(crate) fn modified(path: &Path) -> Option<SystemTime> {
     fs_probe::metadata(path).ok()?.modified().ok()
 }
 
@@ -293,6 +337,24 @@ pub(crate) enum Lookup {
     /// A settings file may exist unseen: unparsed past [`MAX_GOVERNANCE_PARSES`], unreadable,
     /// behind a symlinked directory, or beyond a listing cap.
     Incomplete,
+}
+
+/// The roots a property chain may use to name a version catalog entry (#2526).
+#[derive(Debug, Clone)]
+pub(crate) enum CatalogAccessors {
+    /// The project is not known: `libs` and `*Libs` are assumed to be catalogs.
+    Conventional,
+    /// The catalogs the project declares.
+    Declared(BTreeSet<String>),
+}
+
+impl CatalogAccessors {
+    pub(crate) fn contains(&self, root: &str) -> bool {
+        match self {
+            Self::Conventional => root == "libs" || root.ends_with("Libs"),
+            Self::Declared(names) => names.contains(root),
+        }
+    }
 }
 
 /// The directories of the settings files declaring one catalog.
@@ -403,8 +465,8 @@ impl SettingsCatalogCache {
             .map(|(dir, _)| dir.to_path_buf())
             .collect();
         let limit = self.forward_limit(parent, bound);
-        // Where a hidden directory counts. Without a limit the search also walks unrelated
-        // neighbors, so only the catalog's own project (above a `gradle/` directory) does.
+        // Where any unseen directory counts: under a limit, or in the catalog's own project
+        // (above a `gradle/` directory).
         let project = limit.as_deref().unwrap_or_else(|| {
             parent
                 .parent()
@@ -418,9 +480,10 @@ impl SettingsCatalogCache {
             })
             .take(MAX_SETTINGS_ANCESTORS);
         for ancestor in ancestors {
-            let (listing, complete) = self.forward_declarations(ancestor, ForwardScope::Governance);
-            let hidden = listing.gaps.unseen && ancestor.starts_with(project);
-            if !complete || listing.gaps.truncated || hidden {
+            let (listing, lookup) = self.forward_declarations(ancestor, ForwardScope::Governance);
+            // Without a limit, `.git` or other, the search also walks unrelated neighbors.
+            let hidden = ancestor.starts_with(project) && !listing.gaps.unseen.is_empty();
+            if lookup == Lookup::Incomplete || listing.gaps.truncated || hidden {
                 found.lookup = Lookup::Incomplete;
             }
             for dir in listing.declared.get(&candidate).into_iter().flatten() {
@@ -429,7 +492,51 @@ impl SettingsCatalogCache {
                 }
             }
         }
+        if limit.is_none() {
+            self.consult_unseen_neighbors(project, &candidate, &mut found);
+        }
         found
+    }
+
+    /// Without a limit, an unseen neighbor of the catalog's project still counts when it can
+    /// declare the catalog (#2508): a symlinked sibling is read through the link, and one that
+    /// cannot be read makes the lookup incomplete.
+    fn consult_unseen_neighbors(
+        &self,
+        project: &Path,
+        candidate: &Path,
+        found: &mut DeclaringSettings,
+    ) {
+        let Some(parent) = project.parent() else {
+            return;
+        };
+        if ClaimBound::new(parent).is_none() {
+            return;
+        }
+        let (listing, _) = self.forward_declarations(parent, ForwardScope::Governance);
+        for (dir, why) in &listing.gaps.unseen {
+            if dir.parent() != Some(parent) || dir == project {
+                continue;
+            }
+            // ASSUMPTION: only direct siblings: a deeper unseen directory is not followed.
+            let readable = match why {
+                Unseen::Unreadable => false,
+                Unseen::Symlink => fs_probe::read_dir_bounded(dir, 0).unreadable.is_none(),
+            };
+            let settings: Vec<PathBuf> = settings_files(dir).collect();
+            let declared: Vec<_> = settings.iter().map(|path| self.parsed(path)).collect();
+            if !readable || declared.iter().any(Option::is_none) {
+                found.lookup = Lookup::Incomplete;
+            }
+            if declared
+                .iter()
+                .flatten()
+                .any(|declared| declared.declares_file(dir, candidate))
+                && !found.dirs.contains(dir)
+            {
+                found.dirs.push(dir.clone());
+            }
+        }
     }
 
     /// The nearest [`MAX_SETTINGS_ANCESTORS`] settings-bearing ancestors with their files.
@@ -452,15 +559,85 @@ impl SettingsCatalogCache {
         })
     }
 
+    /// The version catalog accessors a build script in `project_dir` can use: those of the
+    /// nearest settings-bearing directory. Without a readable settings file there, only the
+    /// conventional names are assumed.
+    pub(crate) fn accessors(&self, project_dir: &Path) -> CatalogAccessors {
+        let Some((root, settings)) = self.settings_ancestors(project_dir).next() else {
+            return CatalogAccessors::Conventional;
+        };
+        let mut names = BTreeSet::new();
+        let mut default_name = None;
+        for path in settings {
+            let Some(declared) = self.parsed(&path) else {
+                return CatalogAccessors::Conventional;
+            };
+            names.extend(declared.names().iter().cloned());
+            default_name = default_name.or_else(|| declared.default_name().map(str::to_owned));
+        }
+        if fs_probe::is_file(&root.join("gradle/libs.versions.toml")) {
+            names.insert(default_name.unwrap_or_else(|| "libs".to_owned()));
+        }
+        CatalogAccessors::Declared(names)
+    }
+
+    /// Whether a catalog alias a build script in `project_dir` applies names `plugin_id`, in the
+    /// catalogs of the nearest settings directory; each is read once. The default catalog serves
+    /// its own name; any other declared name is looked up in every catalog the settings declare.
+    pub(crate) fn alias_applies(
+        &self,
+        project_dir: &Path,
+        aliases: &[PluginAlias<'_>],
+        plugin_id: &str,
+    ) -> bool {
+        let Some((root, settings)) = self.settings_ancestors(project_dir).next() else {
+            return false;
+        };
+        let declared: Vec<_> = settings
+            .iter()
+            .filter_map(|path| self.parsed(path))
+            .collect();
+        let default_name = declared
+            .iter()
+            .find_map(|catalogs| catalogs.default_name())
+            .unwrap_or("libs");
+        let conventional = root.join("gradle/libs.versions.toml");
+        let has_conventional = fs_probe::is_file(&conventional);
+        let (default_aliases, other_aliases): (Vec<&PluginAlias<'_>>, Vec<_>) = aliases
+            .iter()
+            .partition(|alias| has_conventional && alias.catalog == default_name);
+        let others: HashSet<&str> = other_aliases
+            .into_iter()
+            .filter(|alias| {
+                declared
+                    .iter()
+                    .any(|catalogs| catalogs.names().contains(alias.catalog))
+            })
+            .map(|alias| alias.alias)
+            .collect();
+        let defaults: HashSet<&str> = default_aliases
+            .into_iter()
+            .map(|alias| alias.alias)
+            .collect();
+        let applies = |file: &Path, wanted: &HashSet<&str>| {
+            !wanted.is_empty()
+                && fs_probe::read_to_string_capped(file, deps_core::MAX_CACHED_FILE_BYTES)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|content| declares_plugin(&content, wanted, plugin_id))
+        };
+        applies(&conventional, &defaults)
+            || !others.is_empty()
+                && declared
+                    .iter()
+                    .flat_map(|catalogs| catalogs.resolved(root))
+                    .any(|file| applies(&file, &others))
+    }
+
     /// The catalogs the settings file at `manifest` declares, as absolute lexical paths (at most
     /// [`MAX_DECLARED_CATALOGS`]); empty for any other file. Existence is not checked.
     pub(crate) fn declared_by(&self, manifest: &Path) -> Vec<PathBuf> {
-        let is_settings = manifest.file_name().is_some_and(|name| {
-            GradleSettingsFile::ALL
-                .iter()
-                .any(|settings| name == settings.file_name())
-        });
-        if !is_settings {
+        if GradleSettingsFile::of(manifest).is_none() {
             return Vec::new();
         }
         let Some(manifest) = fs_probe::lexically_normalize(manifest) else {
@@ -540,37 +717,42 @@ impl SettingsCatalogCache {
         found
     }
 
-    /// The flag is `false` when the parse budget skipped a settings file.
+    /// [`Lookup::Incomplete`] when the parse budget skipped a settings file.
     fn forward_declarations(
         &self,
         ancestor: &Path,
         scope: ForwardScope,
-    ) -> (Arc<ForwardDeclarations>, bool) {
+    ) -> (Arc<ForwardDeclarations>, Lookup) {
         let key = (ancestor.to_path_buf(), scope);
         let known = self.state().listings.get(&key).map(Arc::clone);
         if let Some(known) = known
             && known.is_current(ancestor)
         {
-            let complete = !known.gaps.truncated || scope == ForwardScope::Routing;
-            return (known, complete);
+            let lookup = if known.gaps.truncated && scope == ForwardScope::Governance {
+                Lookup::Incomplete
+            } else {
+                Lookup::Complete
+            };
+            return (known, lookup);
         }
-        let (mut listing, complete) = self.list_children(ancestor, scope);
+        let (mut listing, lookup) = self.list_children(ancestor, scope);
         // A governance search is kept even when incomplete, so that it is not repeated on every
         // parse until `reset_forward`.
-        let keep = complete || scope == ForwardScope::Governance;
-        listing.gaps.truncated |= !complete;
+        let keep = lookup == Lookup::Complete || scope == ForwardScope::Governance;
+        listing.gaps.truncated |= lookup == Lookup::Incomplete;
         let listing = Arc::new(listing);
         if keep {
             let mut state = self.state();
             evict_arbitrary_from_hash_map_if_full(&mut state.listings, MAX_FORWARD_MEMO);
             state.listings.insert(key, Arc::clone(&listing));
         }
-        (listing, complete)
+        (listing, lookup)
     }
 
-    /// Reads the settings files below `ancestor` as far as `scope` says; the flag is `false`
-    /// when the parse budget skipped a file, so the result must not be memoized.
-    fn list_children(&self, ancestor: &Path, scope: ForwardScope) -> (ForwardDeclarations, bool) {
+    /// Reads the settings files below `ancestor` as far as `scope` says;
+    /// [`Lookup::Incomplete`] when the parse budget skipped a file, so the result must not be
+    /// memoized.
+    fn list_children(&self, ancestor: &Path, scope: ForwardScope) -> (ForwardDeclarations, Lookup) {
         let mut listing = ForwardDeclarations {
             dir_mtime: modified(ancestor),
             settings: Vec::new(),
@@ -595,29 +777,31 @@ impl SettingsCatalogCache {
                 self.governance_parse_budget.load(Ordering::Relaxed),
             ),
         };
-        let mut complete = true;
+        let mut lookup = Lookup::Complete;
         for dir in &dirs {
-            complete &= self.read_settings_of(dir, (used, budget), &mut listing);
+            if self.read_settings_of(dir, (used, budget), &mut listing) == Lookup::Incomplete {
+                lookup = Lookup::Incomplete;
+            }
         }
-        (listing, complete)
+        (listing, lookup)
     }
 
-    /// Adds the declarations of the settings files in `dir`; `false` when the parse budget
-    /// skipped one.
+    /// Adds the declarations of the settings files in `dir`; [`Lookup::Incomplete`] when the
+    /// parse budget skipped one.
     fn read_settings_of(
         &self,
         dir: &Path,
         (used, budget): (&AtomicUsize, usize),
         listing: &mut ForwardDeclarations,
-    ) -> bool {
-        let mut complete = true;
+    ) -> Lookup {
+        let mut lookup = Lookup::Complete;
         for settings in settings_files(dir) {
             let stamp = FileStamp::of_path(&settings);
             let declared = match self.files.get_if_fresh(&settings) {
                 Some(declared) => Some(declared),
                 None if used.load(Ordering::Relaxed) >= budget => {
                     self.report_exhausted_budget(budget);
-                    complete = false;
+                    lookup = Lookup::Incomplete;
                     continue;
                 }
                 None => self.files.get_or_parse(&settings, |content| {
@@ -640,7 +824,7 @@ impl SettingsCatalogCache {
                 }
             }
         }
-        complete
+        lookup
     }
 
     #[cfg(test)]
@@ -1003,6 +1187,40 @@ mod tests {
 
         std::os::unix::fs::symlink(&root, root.join("project/sub")).unwrap();
         assert_eq!(lookup(), Lookup::Incomplete);
+    }
+
+    /// #2508: without `.git`, a symlinked or unreadable sibling that can declare the catalog
+    /// is consulted or fails the lookup.
+    #[cfg(unix)]
+    #[test]
+    fn unbounded_search_consults_unseen_siblings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let catalog = root.join("project/gradle/libs.versions.toml");
+        write(&catalog, "");
+        write(
+            &elsewhere.path().join("settings.gradle"),
+            &declaring("../project/gradle/libs.versions.toml"),
+        );
+        let sibling = root.join("sibling");
+        std::os::unix::fs::symlink(elsewhere.path(), &sibling).unwrap();
+
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+        assert_eq!(found.dirs, std::slice::from_ref(&sibling));
+        assert_eq!(found.lookup, Lookup::Complete);
+
+        std::fs::remove_file(&sibling).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&sibling).is_err();
+        let found = SettingsCatalogCache::new().declaring_settings(&catalog, None);
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            assert_eq!(found.lookup, Lookup::Incomplete);
+        }
     }
 
     /// #2463: a directory the listing cannot see into makes the lookup incomplete.

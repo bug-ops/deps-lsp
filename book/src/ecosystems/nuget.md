@@ -27,8 +27,8 @@ In every MSBuild file, `PackageReference`, `PackageVersion`, `GlobalPackageRefer
 Element and property names are matched case-insensitively, as MSBuild does.
 
 An `Include` or `Update` list such as `Include="Serilog;Newtonsoft.Json"` is split into separate
-packages. They share one `Version` attribute, so they are checked for vulnerabilities but get no
-outdated hint or version edit.
+packages. They share one `Version` attribute, so each is checked and reported as outdated, but
+none gets a version edit.
 
 ```xml
 <ItemGroup>
@@ -72,17 +72,28 @@ Packages added by an imported file belong to your project, so literal relative `
 <Import Project="build\common.props" />
 ```
 
-Findings for those packages appear on the `<Import>` element. Imported packages get no outdated
-finding ([#2525](https://github.com/bug-ops/deps-lsp/issues/2525)), and they cannot be edited or
-renamed from there. Change the version in the file that declares it. A custom file such as
+Findings for those packages, outdated ones included, appear on the `<Import>` element. They cannot
+be edited or renamed from there. A leading `$(MSBuildThisFileDirectory)` is understood. Change the version in the file that declares it. A custom file such as
 `common.props` is not a manifest of its own, so `deps-cli check common.props` does not accept it.
 
 An import that cannot be followed (a property such as `$(RepoRoot)`, a wildcard, an absolute path, a
 missing file without a `Condition`) is reported as `imports a file that could not be followed`. It
 counts as not checked. .NET toolchain imports such as `$(MSBuildToolsPath)` are ignored.
 
-In the editor, saving an imported file does not refresh the importing project until that project is
-edited or reopened.
+In the editor, saving an imported `.props` or `.targets` file refreshes the projects that import it.
+This needs a client that supports watched-file notifications.
+
+### Packages Found Only in the Lock File
+
+A `Direct` entry in the project's `packages.lock.json` that no followed file declares (inherited
+through an import that cannot be followed, for example) is checked too, with its finding on the
+root `<Project>` element. This applies to `.csproj`, `.fsproj` and `.vbproj`. There is one entry per
+distinct resolved version, checked at exactly that version. A stale lock file can report a package
+you removed. In the editor, a lock file change refreshes these entries.
+
+These entries, imported packages and packages sharing an `Include` list are report-only: their
+version is written elsewhere or shared, so no code action, completion or `deps-cli update` rewrites
+it.
 
 ### Pre-commit hook
 
@@ -190,11 +201,10 @@ level, and merges **every** file it finds — not just the nearest one — apply
 them in root-to-leaf order. A `<clear/>` anywhere in that chain is sticky for
 every file below it: a repo-root `NuGet.Config` with `<clear/>` plus a private
 feed stays cleared even for a subproject whose own `NuGet.Config` adds a second
-feed without repeating `<clear/>`. User-profile and machine-wide config
-(`%APPDATA%\NuGet\NuGet.Config`, `~/.nuget/NuGet/NuGet.Config`) are not read —
-deliberately: that is exactly where `<packageSourceCredentials>` most commonly
-lives, and a global `<clear/>` there would silently re-route every project on
-the machine.
+feed without repeating `<clear/>`. The user-profile file is not part of this
+walk (see Authentication below). If the walk reaches it, for a project below the
+directory that holds it, it is still read once, as your user-level file, so its
+credentials keep working. The machine-wide config is not read.
 
 **Vulnerability scanning.** A dependency resolved through a plain feed chain is not sent to OSV,
 because the feeds cannot be verified as a mirror of `nuget.org`. This covers a chain where

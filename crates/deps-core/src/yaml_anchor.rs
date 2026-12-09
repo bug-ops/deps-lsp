@@ -1,4 +1,4 @@
-//! Shared bounded scalar-anchor value table for `yaml-rust2` `MarkedEventReceiver`-based
+//! Shared bounded scalar-anchor value table and container-anchor recorder for `yaml-rust2` `MarkedEventReceiver`-based
 //! parsers (`deps-dart`, `deps-gitlab-ci`).
 //!
 //! Each receiver builds an `anchor id -> scalar text` map during its single event-stream
@@ -26,6 +26,27 @@
 //! ```
 
 use std::collections::HashMap;
+use std::ops::Range;
+
+use yaml_rust2::parser::Event;
+use yaml_rust2::scanner::Marker;
+
+use crate::yaml_walk::FrameKind;
+
+/// Longest anchored scalar, in characters, [`AnchorLimits::DOCUMENT`] records.
+pub const MAX_ANCHOR_VALUE_CHARS: usize = 512;
+/// Most scalar anchors [`AnchorLimits::DOCUMENT`] records.
+pub const MAX_ANCHOR_TABLE_ENTRIES: usize = 256;
+/// Most events kept for replay while any anchored container is open.
+pub const MAX_RECORDED_EVENTS: usize = 20_000;
+/// Most anchored containers recorded; an empty one costs no event, so events alone do not
+/// bound it.
+pub const MAX_CONTAINER_ANCHOR_ENTRIES: usize = 256;
+/// Most events replayed per stream, across all aliases.
+pub const MAX_REPLAYED_EVENTS: usize = 20_000;
+
+/// Deepest replay-inside-replay a receiver may enter.
+pub const MAX_REPLAY_DEPTH: usize = 32;
 
 /// Bounds on how much a [`ScalarAnchorTable`] will record, to cap memory use against a
 /// pathological or malicious document — `None` skips the corresponding check entirely.
@@ -52,6 +73,9 @@ pub struct AnchorLimits {
 }
 
 impl AnchorLimits {
+    /// The bounds manifest parsers use: far above any real manifest, far below a flood.
+    pub const DOCUMENT: Self = Self::bounded(MAX_ANCHOR_VALUE_CHARS, MAX_ANCHOR_TABLE_ENTRIES);
+
     /// No bounds at all — every anchored scalar is recorded regardless of length or table
     /// size. Still implicitly bounded upstream by a document-wide expansion-size gate (e.g.
     /// `deps_core::check_yaml_expansion`), so an unbounded table remains safe.
@@ -145,6 +169,176 @@ impl<M> ScalarAnchorTable<M> {
     }
 }
 
+/// Which anchored containers a [`ContainerAnchorRecorder`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedContainers {
+    /// Mappings only.
+    Mappings,
+    /// Mappings and sequences.
+    All,
+}
+
+struct RecordingFrame {
+    anchor_id: usize,
+    kind: FrameKind,
+    /// Containers opened and not yet closed inside this one.
+    depth: usize,
+    /// Index in the event log of the first event inside this container.
+    start: usize,
+}
+
+/// Records the events of anchored containers during the live pass so an alias can replay them,
+/// with the resource bounds every such parser needs.
+///
+/// Each event is stored once however many anchors are open. When the log would exceed its
+/// bound, recording stops for the rest of the stream; containers finished before stay
+/// replayable. Replay is bounded by a per-stream budget ([`Self::spend`]).
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::yaml_anchor::{ContainerAnchorRecorder, RecordedContainers};
+/// use deps_core::yaml_walk::FrameKind;
+/// use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
+/// use yaml_rust2::scanner::Marker;
+///
+/// struct Receiver(ContainerAnchorRecorder);
+/// impl MarkedEventReceiver for Receiver {
+///     fn on_event(&mut self, event: Event, marker: Marker) {
+///         self.0.observe(&event, marker);
+///     }
+/// }
+///
+/// let mut receiver = Receiver(ContainerAnchorRecorder::new(RecordedContainers::All));
+/// Parser::new_from_str("a: &x {k: v}\n").load(&mut receiver, false).unwrap();
+/// let (kind, events) = receiver.0.replay(1).unwrap();
+/// assert_eq!(kind, FrameKind::Mapping);
+/// assert_eq!(events.len(), 2);
+/// ```
+pub struct ContainerAnchorRecorder {
+    containers: RecordedContainers,
+    event_log: Vec<(Event, Marker)>,
+    anchors: HashMap<usize, (FrameKind, Range<usize>)>,
+    recording: Vec<RecordingFrame>,
+    recording_disabled: bool,
+    replay_budget: usize,
+    replay_disabled: bool,
+}
+
+impl ContainerAnchorRecorder {
+    /// A recorder keeping `containers`.
+    #[must_use]
+    pub fn new(containers: RecordedContainers) -> Self {
+        Self {
+            containers,
+            event_log: Vec::new(),
+            anchors: HashMap::new(),
+            recording: Vec::new(),
+            recording_disabled: false,
+            replay_budget: MAX_REPLAYED_EVENTS,
+            replay_disabled: false,
+        }
+    }
+
+    /// Takes one event of the live pass; never call it for a replayed event.
+    pub fn observe(&mut self, event: &Event, marker: Marker) {
+        self.log(event, marker);
+        let opened = match event {
+            Event::MappingStart(id, _) => Some((*id, FrameKind::Mapping)),
+            Event::SequenceStart(id, _) if self.containers == RecordedContainers::All => {
+                Some((*id, FrameKind::Sequence))
+            }
+            _ => None,
+        };
+        if let Some((anchor_id, kind)) = opened
+            && anchor_id != 0
+            && !self.recording_disabled
+        {
+            self.recording.push(RecordingFrame {
+                anchor_id,
+                kind,
+                depth: 0,
+                start: self.event_log.len(),
+            });
+        }
+    }
+
+    fn log(&mut self, event: &Event, marker: Marker) {
+        let is_start = matches!(event, Event::MappingStart(..) | Event::SequenceStart(..));
+        let is_end = matches!(event, Event::MappingEnd | Event::SequenceEnd);
+        if is_end
+            && let Some(frame) = self.recording.pop_if(|frame| frame.depth == 0)
+            && self.anchors.len() < MAX_CONTAINER_ANCHOR_ENTRIES
+        {
+            self.anchors.insert(
+                frame.anchor_id,
+                (frame.kind, frame.start..self.event_log.len()),
+            );
+        }
+        if !self.recording.is_empty() {
+            if self.event_log.len() >= MAX_RECORDED_EVENTS {
+                // Abandon every open recording: finishing one would yield an unbalanced slice.
+                tracing::debug!(
+                    open_recordings = self.recording.len(),
+                    "container-anchor log is full; no further anchors are recorded"
+                );
+                self.recording.clear();
+                self.recording_disabled = true;
+            } else {
+                self.event_log.push((event.clone(), marker));
+            }
+        }
+        for frame in &mut self.recording {
+            if is_start {
+                frame.depth += 1;
+            } else if is_end {
+                frame.depth -= 1;
+            }
+        }
+    }
+
+    /// The kind of the container recorded under `anchor_id`.
+    #[must_use]
+    pub fn kind(&self, anchor_id: usize) -> Option<FrameKind> {
+        self.anchors.get(&anchor_id).map(|(kind, _)| *kind)
+    }
+
+    /// The events inside the container recorded under `anchor_id`, its own start and end
+    /// excluded. Dispatch each one only after [`Self::spend`] returns `true`.
+    #[must_use]
+    pub fn replay(&self, anchor_id: usize) -> Option<(FrameKind, Vec<(Event, Marker)>)> {
+        let (kind, range) = self.anchors.get(&anchor_id)?;
+        let events = self.event_log.get(range.clone())?;
+        Some((*kind, events.to_vec()))
+    }
+
+    /// Takes one event from the replay budget; `false`, and disabling replay for the rest of
+    /// the stream, once it is spent.
+    pub fn spend(&mut self) -> bool {
+        match self.replay_budget.checked_sub(1) {
+            Some(left) => {
+                self.replay_budget = left;
+                true
+            }
+            None => {
+                self.replay_disabled = true;
+                false
+            }
+        }
+    }
+
+    /// Whether the replay budget has run out.
+    #[must_use]
+    pub const fn replay_disabled(&self) -> bool {
+        self.replay_disabled
+    }
+
+    /// Drops containers still open at a document boundary.
+    pub fn end_document(&mut self) {
+        self.recording.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AnchorLimits, ScalarAnchorTable};
@@ -184,5 +378,62 @@ mod tests {
         }
         assert_eq!(table.get(1).map(|(text, ())| text.len()), Some(10_000));
         assert_eq!(table.get(1000).map(|(text, ())| text.len()), Some(10_000));
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    use yaml_rust2::parser::{MarkedEventReceiver, Parser};
+
+    use super::*;
+
+    struct Receiver(ContainerAnchorRecorder);
+
+    impl MarkedEventReceiver for Receiver {
+        fn on_event(&mut self, event: Event, marker: Marker) {
+            self.0.observe(&event, marker);
+        }
+    }
+
+    fn record(yaml: &str, containers: RecordedContainers) -> ContainerAnchorRecorder {
+        let mut receiver = Receiver(ContainerAnchorRecorder::new(containers));
+        Parser::new_from_str(yaml)
+            .load(&mut receiver, false)
+            .unwrap();
+        receiver.0
+    }
+
+    #[test]
+    fn anchor_count_and_event_log_are_bounded() {
+        let flood: String = (0..1_000)
+            .map(|i| ["k", &i.to_string(), ": &a", &i.to_string(), " {}\n"].concat())
+            .collect();
+        let recorder = record(&flood, RecordedContainers::All);
+        assert_eq!(recorder.anchors.len(), MAX_CONTAINER_ANCHOR_ENTRIES);
+
+        let big = format!("k: &a [{}]\n", "x,".repeat(MAX_RECORDED_EVENTS + 1));
+        let recorder = record(&big, RecordedContainers::All);
+        assert!(recorder.event_log.len() <= MAX_RECORDED_EVENTS);
+        assert!(recorder.replay(1).is_none());
+    }
+
+    #[test]
+    fn replay_budget_runs_out_once() {
+        let mut recorder = record("k: &a {x: 1}\n", RecordedContainers::Mappings);
+        for _ in 0..MAX_REPLAYED_EVENTS {
+            assert!(recorder.spend());
+        }
+        assert!(!recorder.spend());
+        assert!(recorder.replay_disabled());
+    }
+
+    #[test]
+    fn sequences_are_recorded_only_when_asked() {
+        let yaml = "k: &a [1]\n";
+        assert_eq!(record(yaml, RecordedContainers::Mappings).kind(1), None);
+        assert_eq!(
+            record(yaml, RecordedContainers::All).kind(1),
+            Some(FrameKind::Sequence)
+        );
     }
 }

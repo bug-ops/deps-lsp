@@ -6,11 +6,13 @@
 
 use dashmap::DashMap;
 use deps_core::error::{DepsError, RateLimitEvidence, Result};
+use deps_core::github::RepoPath;
 use deps_core::github::{normalize_tag, semver_tags_newest_first};
 use deps_core::lsp_helpers::{
     BranchEvidence, CommitLineage, CommitSha, DefaultBranchMembership, GitTagVersion,
-    LowercaseNaming, NormalizeName, ProbeAnswer, ProbeBackend, ProbeKind, ProbePlan, ProbeRef,
-    ProbeReport, ProbeStores, TagIndex, branch_answer, compare_tags, parsed_answer, run_probe_pass,
+    LowercaseNaming, NormalizeName, PathEvidence, PathQuestion, PathSource, ProbeAnswer,
+    ProbeBackend, ProbeKind, ProbePlan, ProbeRef, ProbeReport, ProbeStores, TagIndex,
+    branch_answer, compare_tags, parsed_answer, run_probe_pass,
 };
 use deps_core::pagination::ListCoverage;
 use deps_core::rate_limit::{DEFAULT_COOLDOWN_SECS, ProbeAllowance, RateLimitGate};
@@ -257,6 +259,30 @@ pub struct GitlabCiRegistry {
     /// One probe budget per host (spec 086 FR-021), created on first use from that host's
     /// quota meter, token binding and rate-limit gate.
     probe_allowances: Arc<DashMap<GitlabHost, Arc<ProbeAllowance>>>,
+    /// Which included files are missing at which refs, shared with the formatter.
+    path_evidence: Arc<PathEvidence>,
+}
+
+/// Where a path question is asked: the host and the project on it.
+pub(crate) type FileLocator = (GitlabHost, String);
+
+/// The GitLab repository files API as a [`PathSource`].
+struct FilesApi<'a>(&'a GitlabApiClient);
+
+impl PathSource<FileLocator> for FilesApi<'_> {
+    fn fetch_path<'a>(
+        &'a self,
+        (host, project_path): &'a FileLocator,
+        path: &'a RepoPath,
+        target: &'a ProbeRef,
+    ) -> deps_core::ecosystem::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.0
+                .fetch_file_at_ref(host, project_path, path, target)
+                .await
+                .map(drop)
+        })
+    }
 }
 
 /// What one document asks one GitLab host: the plan, and the project path of each project the
@@ -381,7 +407,41 @@ impl GitlabCiRegistry {
             tag_refreshes: RefreshSender::new(),
             probe_stores: Arc::new(ProbeStores::default()),
             probe_allowances: Arc::new(DashMap::new()),
+            path_evidence: Arc::new(PathEvidence::default()),
         }
+    }
+
+    /// The path evidence this registry fills, shared with its formatter.
+    pub(crate) fn path_evidence(&self) -> Arc<PathEvidence> {
+        Arc::clone(&self.path_evidence)
+    }
+
+    /// Asks whether the included files exist, within each host's probe budget.
+    pub(crate) async fn run_path_probes(
+        &self,
+        questions: Vec<PathQuestion<FileLocator>>,
+    ) -> ProbeReport {
+        let mut by_host: HashMap<GitlabHost, Vec<PathQuestion<FileLocator>>> = HashMap::new();
+        for question in questions {
+            let asked = by_host.entry(question.locator.0.clone()).or_default();
+            if !asked.contains(&question) {
+                asked.push(question);
+            }
+        }
+        let mut report = ProbeReport::default();
+        for (host, questions) in by_host {
+            let outcome = self
+                .path_evidence
+                .probe(
+                    &questions,
+                    &FilesApi(&self.client),
+                    &self.probe_allowance(&host),
+                    &self.tag_refreshes,
+                )
+                .await;
+            report = report.merge(outcome);
+        }
+        report
     }
 
     /// The probe evidence this registry fills, shared with a
@@ -649,7 +709,9 @@ impl GitlabCiRegistry {
                         .map(|r| (r.tag_name.as_str(), r.commit.id.as_str())),
                     releases.coverage,
                 );
-                releases_to_versions(releases.items)
+                let versions = releases_to_versions(releases.items);
+                self.probe_stores.record_latest_from(name, &versions);
+                versions
             }
         };
 

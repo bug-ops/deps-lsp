@@ -508,14 +508,10 @@ impl PypiRegistry {
     /// (spec 033 FR-005(c)).
     fn not_found_or_miss(&self, err: DepsError, name: &str) -> DepsError {
         match (self.tier, err) {
-            (PypiRegistryTier::WorkspaceDeclared, DepsError::ObjectStoreAccessDenied { url }) => {
-                core_not_found_or(
-                    DepsError::HttpStatus { url, status: 403 },
-                    name,
-                    REGISTRY,
-                    &[403],
-                )
-            }
+            (
+                PypiRegistryTier::WorkspaceDeclared,
+                err @ DepsError::ObjectStoreAccessDenied { .. },
+            ) => core_not_found_or(err, name, REGISTRY, &[403]),
             (_, err) => not_found_or(err, name),
         }
     }
@@ -1007,7 +1003,7 @@ struct SimpleApiResponse {
     #[serde(
         default,
         rename = "project-status",
-        deserialize_with = "lenient_project_status"
+        deserialize_with = "deps_core::serde_lenient::or_default"
     )]
     project_status: Option<ProjectStatus>,
 }
@@ -1055,26 +1051,6 @@ impl WireProjectStatus {
             Self::Unknown => None,
         }
     }
-}
-
-/// A malformed `project-status` reads as absent instead of failing the version list
-/// (a missing signal is never a deprecation).
-fn lenient_project_status<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<ProjectStatus>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Lenient {
-        Valid(ProjectStatus),
-        Malformed(serde::de::IgnoredAny),
-    }
-    Ok(match Lenient::deserialize(deserializer)? {
-        Lenient::Valid(status) => Some(status),
-        Lenient::Malformed(_) => None,
-    })
 }
 
 fn trimmed_reason(status: &ProjectStatus) -> Option<String> {

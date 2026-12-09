@@ -1075,11 +1075,15 @@ fn warn_on_pruned_directory_manifest(
     display_root: &Path,
     ctx: &mut WalkCtx<'_>,
 ) {
-    let Ok(read_dir) = std::fs::read_dir(pruned_dir) else {
-        return;
-    };
-    for entry in read_dir.flatten() {
-        let path = entry.path();
+    let listing = deps_core::fs_probe::read_dir_bounded(pruned_dir, ctx.limit);
+    if listing.unreadable.is_some() || listing.truncated {
+        tracing::warn!(
+            directory = %display_relative_path(pruned_dir, display_root).display(),
+            "pruned directory not fully listed; a manifest in it may go unreported"
+        );
+    }
+    for entry in listing.entries {
+        let path = entry.path;
         let display = display_relative_path(&path, display_root);
         classify_symlink(&path, ctx.registry, ctx.bound.as_ref()).record(
             &mut ctx.outcome,

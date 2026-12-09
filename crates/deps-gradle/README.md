@@ -17,7 +17,8 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Kotlin DSL** — Parse `build.gradle.kts` dependency declarations
 - **Groovy DSL** — Parse `build.gradle` dependency declarations
 - **Lock file** — `gradle.lockfile` (dependency locking) supplies the in-use version, read from the manifest's own directory (a catalog in `<project>/gradle/` also checks the project root); `buildscript-gradle.lockfile` supplies the in-use version of `buildscript { }` classpath dependencies; when neither exists, the legacy `gradle/dependency-locks/<configuration>.lockfile` set is read instead
-- **Multi-registry** — Resolves from Maven Central, Google Maven, and Gradle Plugin Portal
+- **Plugin versions** — Checks `plugins { }` blocks of build and settings scripts and the catalog `[plugins]` section
+- **Multi-registry** — Resolves from Maven Central and Google Maven; the Gradle Plugin Portal is queried only for plugin markers (`<id>:<id>.gradle.plugin`)
 - **Maven version comparison** — Full qualifier-aware comparison (`alpha`, `beta`, `RC`, `SNAPSHOT`)
 - **Property/`version.ref` resolution** — Resolves `$name`/`${name}` and catalog `version.ref` values, each bounded to 1 KiB; columns are computed as UTF-16 offsets
 - **Configuration awareness** — Recognises `implementation`, `api`, `testImplementation`, and other Gradle configurations
@@ -25,7 +26,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Release-freshness signal (partial)** — Per-version ages in hover/completion for Maven Central-resolved dependencies; unavailable for Google Maven and Gradle Plugin Portal artifacts, which have no date column (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/maven-gradle.html#release-freshness-coverage))
 
 > [!NOTE]
-> Registry integration reuses `deps_maven::MavenCentralRegistry`. Gradle dependencies use the `groupId:artifactId` identifier format.
+> Registry integration reuses `deps_maven::MavenCentralRegistry`, built with `for_gradle`. Gradle dependencies use the `groupId:artifactId` identifier format.
 
 ## Installation
 
