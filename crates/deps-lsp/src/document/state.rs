@@ -5000,7 +5000,11 @@ mod tests {
         #[tokio::test]
         async fn dynamic_watch_matching_routes_exact_files_and_filters_subtrees() {
             let dir = tempfile::tempdir().expect("tempdir");
-            let root = dir.path().canonicalize().expect("canonical");
+            // `Url::from_file_path` strips Windows verbatim `\\?\`, matching `uri.to_file_path()`.
+            let root = url::Url::from_file_path(dir.path().canonicalize().expect("canonical"))
+                .expect("root url")
+                .to_file_path()
+                .expect("root path");
             std::fs::write(
                 root.join("settings.gradle.kts"),
                 "dependencyResolutionManagement {\n    versionCatalogs {\n        create(\"libs\") {\n            from(files(\"deps/custom.toml\"))\n        }\n    }\n}\n",

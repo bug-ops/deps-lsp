@@ -662,7 +662,11 @@ dependencies {
         use deps_core::policy_config::{AtomicToggle, GradleRemoteScriptsSetting};
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        // `Url::from_file_path` strips Windows verbatim `\\?\`, matching `uri.to_file_path()`.
+        let root = Url::from_file_path(dir.path().canonicalize().unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap();
         let build = root.join("build.gradle");
         let content = "apply from: 'https://h.example/repos.gradle'\ndependencies { implementation 'com.acme:secret:1.0' }\n";
         std::fs::write(&build, content).unwrap();
@@ -687,7 +691,11 @@ dependencies {
         use deps_core::ecosystem::DynamicWatchScope;
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        // `Url::from_file_path` strips Windows verbatim `\\?\`, matching `uri.to_file_path()`.
+        let root = Url::from_file_path(dir.path().canonicalize().unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap();
         std::fs::write(
             root.join("settings.gradle.kts"),
             "dependencyResolutionManagement {\n    versionCatalogs {\n        create(\"libs\") {\n            from(files(\"deps/custom.toml\"))\n        }\n    }\n}\n",

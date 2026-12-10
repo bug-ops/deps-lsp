@@ -1053,12 +1053,21 @@ mod tests {
         write_file(&nvm.join(format!("alias/h{MAX_ALIAS_HOPS}")), "v20.11.0\n");
         assert!(resolve_nvm_alias_in_dir(&nvm, HostOs::Unix).is_none());
 
-        // Within MAX_ALIAS_HOPS: default -> lts/* -> lts/iron -> v20.11.0
-        write_file(&nvm.join("alias/default"), "lts/*\n");
-        write_file(&nvm.join("alias/lts/*"), "lts/iron\n");
+        // Within MAX_ALIAS_HOPS: default -> lts/stable -> lts/iron -> v20.11.0
+        write_file(&nvm.join("alias/default"), "lts/stable\n");
+        write_file(&nvm.join("alias/lts/stable"), "lts/iron\n");
         write_file(&nvm.join("alias/lts/iron"), "v20.11.0\n");
         let resolved = resolve_nvm_alias_in_dir(&nvm, HostOs::Unix).unwrap();
         assert_eq!(resolved, nvm.join("versions/node/v20.11.0/bin/node"));
+
+        // Windows NTFS forbids `*` in file names, so `lts/*` alias files are Unix-only.
+        #[cfg(unix)]
+        {
+            write_file(&nvm.join("alias/default"), "lts/*\n");
+            write_file(&nvm.join("alias/lts/*"), "lts/iron\n");
+            let resolved = resolve_nvm_alias_in_dir(&nvm, HostOs::Unix).unwrap();
+            assert_eq!(resolved, nvm.join("versions/node/v20.11.0/bin/node"));
+        }
     }
 
     #[test]
