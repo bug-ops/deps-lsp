@@ -95,24 +95,33 @@ async fn unreadable_legacy_dependency_locks_records_scan_incomplete_in_json_repo
     };
     let output = run_check_with_mocks(dir.path(), &["--format", "json"]).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "valid JSON report expected ({err}): {stdout}; stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
+        panic!("valid JSON report expected ({err}): {stdout}; stderr: {stderr}")
     });
-    let has_scan_incomplete = json
+    assert!(
+        stderr.contains("vulnerability scan incomplete"),
+        "expected `vulnerability scan incomplete` note on stderr when gradle/dependency-locks/ is unreadable: {stderr}"
+    );
+    assert!(
+        stderr.contains("deps-cli: warning:") && stderr.contains("dependency-locks"),
+        "expected walk-gap warning naming dependency-locks on stderr: {stderr}"
+    );
+    let has_notice = json
         .get("findings")
         .and_then(Value::as_array)
         .is_some_and(|items| {
             items.iter().any(|item| {
                 item.get("message")
                     .and_then(Value::as_str)
-                    .is_some_and(|msg| msg.contains("vulnerability scan incomplete"))
+                    .is_some_and(|msg| {
+                        msg.contains("vulnerability data was not checked")
+                            && msg.contains("no resolved or exact version was available to query")
+                    })
             })
         });
     assert!(
-        has_scan_incomplete,
-        "expected `vulnerability scan incomplete` finding when gradle/dependency-locks/ is unreadable: {json}"
+        has_notice,
+        "expected unchecked Notice diagnostic in JSON findings when gradle/dependency-locks/ is unreadable: {json}"
     );
 }

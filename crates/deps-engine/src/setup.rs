@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use deps_core::net_policy::RegistryEnvironment;
 use deps_core::policy_config::{
-    AtomicToggle, NativeCooldownMode, PolicyConfig, UserProfileSources,
+    AtomicToggle, GradleRemoteScriptsSetting, NativeCooldownMode, PolicyConfig, UserProfileSources,
 };
 use deps_core::{EcosystemRegistry, HttpCache};
 
@@ -61,6 +61,9 @@ pub struct EcosystemRuntime {
     /// set it with [`Self::with_scm_to_registry`] or derive it with [`Self::from_policy`].
     #[cfg(feature = "swift")]
     pub scm_to_registry: Arc<deps_swift::ScmToRegistryHandle>,
+    /// `registries.gradle_remote_scripts` (#2550) — live toggle controlling whether Gradle
+    /// fails closed on unfetched remote `apply from:` scripts. Defaults to `FailClosed`.
+    pub gradle_remote_scripts: Arc<AtomicToggle<GradleRemoteScriptsSetting>>,
     /// Test-only: the base URL [`register_ecosystems`] gives the npm registry as its public tier
     /// instead of `registry.npmjs.org`; set with [`Self::with_npm_public_base_for_test`].
     #[cfg(all(feature = "test-util", feature = "npm"))]
@@ -112,6 +115,7 @@ impl EcosystemRuntime {
             keychain_credentials: Arc::default(),
             #[cfg(feature = "swift")]
             scm_to_registry: Arc::default(),
+            gradle_remote_scripts: Arc::default(),
             #[cfg(all(feature = "test-util", feature = "npm"))]
             npm_public_base: None,
             #[cfg(all(feature = "test-util", feature = "pypi"))]
@@ -248,6 +252,16 @@ impl EcosystemRuntime {
         self
     }
 
+    /// Overrides [`Self::gradle_remote_scripts`]'s default (a toggle at `FailClosed`).
+    #[must_use]
+    pub fn with_gradle_remote_scripts(
+        mut self,
+        gradle_remote_scripts: Arc<AtomicToggle<GradleRemoteScriptsSetting>>,
+    ) -> Self {
+        self.gradle_remote_scripts = gradle_remote_scripts;
+        self
+    }
+
     /// Overrides [`Self::lockfile_cache`]'s default (a fresh, private cache) with an existing
     /// instance — see that field's own doc for why an adapter with its own long-lived cache
     /// wants to do this.
@@ -319,7 +333,8 @@ impl EcosystemRuntime {
             deps_core::keychain_credentials::KeychainCredentialsHandle::new(
                 resolved.swift_keychain_credentials,
             ),
-        ));
+        ))
+        .with_gradle_remote_scripts(Arc::new(AtomicToggle::new(resolved.gradle_remote_scripts)));
         #[cfg(feature = "swift")]
         let runtime = runtime.with_scm_to_registry(Arc::new(deps_swift::ScmToRegistryHandle::new(
             resolved.swift_scm_to_registry,
@@ -828,7 +843,11 @@ pub fn register_ecosystems(
     register!("bundler", BundlerEcosystem, registry, &cache);
     register!("dart", DartEcosystem, registry, &cache);
     register!("maven", MavenEcosystem, registry, &cache);
-    register!("gradle", GradleEcosystem, registry, &cache);
+    #[cfg(feature = "gradle")]
+    registry.register(Arc::new(
+        GradleEcosystem::new(Arc::clone(&cache))
+            .with_remote_scripts(Arc::clone(&runtime.gradle_remote_scripts)),
+    ));
 
     // swift is explicit, not via `register!`: the macro's default `SwiftParseContext` would never
     // see a live `registries.workspace_registries` update, nor read the user-level
@@ -925,14 +944,16 @@ mod tests {
     fn test_from_policy_non_default_branches() {
         use deps_core::net_policy::WorkspaceRegistryAccess;
         use deps_core::policy_config::{
-            PolicyConfig, RegistriesConfig, UserProfileSources, WorkspaceRegistriesSetting,
+            GradleRemoteScriptsSetting, PolicyConfig, RegistriesConfig, UserProfileSources,
+            WorkspaceRegistriesSetting,
         };
 
         let policy = PolicyConfig {
             registries: RegistriesConfig::new()
                 .with_workspace_registries(WorkspaceRegistriesSetting::All)
                 .with_nuget_user_profile_sources(UserProfileSources::Enabled)
-                .with_gitlab_instance_host("gitlab.corp"),
+                .with_gitlab_instance_host("gitlab.corp")
+                .with_gradle_remote_scripts(GradleRemoteScriptsSetting::IgnoreUnfetched),
             ..PolicyConfig::default()
         };
 
@@ -957,6 +978,10 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_deref(),
             Some("gitlab.corp")
+        );
+        assert_eq!(
+            runtime.gradle_remote_scripts.get(),
+            GradleRemoteScriptsSetting::IgnoreUnfetched
         );
     }
 

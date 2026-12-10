@@ -1329,6 +1329,18 @@ impl ResolvedPackages {
     }
 }
 
+/// Result of locating a manifest's lock file, including any directory-walk gaps
+/// encountered during discovery.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct LockfileLocation {
+    /// Located lock file path, if any was found.
+    pub path: Option<PathBuf>,
+    /// Directory-walk gaps encountered while searching (e.g. an unreadable or oversized
+    /// legacy lock directory).
+    pub gaps: fs_probe::WalkGaps,
+}
+
 /// Lock file provider trait for ecosystem-specific implementations.
 ///
 /// Implementations parse lock files for a specific package ecosystem
@@ -1374,6 +1386,17 @@ pub trait LockFileProvider: Send + Sync {
     ///
     /// Path to lock file if found
     fn locate_lockfile(&self, manifest_uri: &Url) -> Option<PathBuf>;
+
+    /// Locates the lock file for a given manifest URI, together with any directory-walk gaps
+    /// encountered while searching.
+    ///
+    /// Default: wraps [`Self::locate_lockfile`] with empty [`fs_probe::WalkGaps`].
+    fn locate_lockfile_with_gaps(&self, manifest_uri: &Url) -> LockfileLocation {
+        LockfileLocation {
+            path: self.locate_lockfile(manifest_uri),
+            gaps: fs_probe::WalkGaps::default(),
+        }
+    }
 
     /// Parses a lock file and extracts resolved packages.
     ///

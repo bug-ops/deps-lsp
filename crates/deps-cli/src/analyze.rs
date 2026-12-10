@@ -26,7 +26,9 @@ use deps_engine::classify::fetch::{
 };
 use deps_engine::classify::license::prefetch_tier3_licenses;
 use deps_engine::classify::osv::{build_latest_check_targets, build_scan_targets};
-use deps_engine::classify::resolved::{forget_local_locked_misses, load_resolved_versions};
+use deps_engine::classify::resolved::{
+    LockfileLoad, forget_local_locked_misses, load_resolved_versions_with_gaps,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -357,15 +359,25 @@ impl ManifestAnalysis {
 /// for phases nothing in its plan consumes — see [`AnalysisScope`]'s doc (code review finding
 /// 6).
 ///
+/// Result of [`analyze_manifest_with_gaps`]: the manifest analysis together with the
+/// lock-file presence and any directory-walk gaps encountered while locating it.
+pub struct AnalyzedManifest {
+    /// The assembled classification inputs for the manifest.
+    pub analysis: ManifestAnalysis,
+    /// Whether a lock file (or a discovery failure/gap) was observed for this manifest.
+    pub lock_presence: deps_core::osv::LockPresence,
+    /// Directory-walk gaps encountered while locating the manifest's lock file.
+    pub walk_gaps: deps_core::fs_probe::WalkGaps,
+}
+
+/// Parses `content`, loads lock-file versions, fetches registry metadata and (per `scope`)
+/// tier-3 licenses/OSV/GOSSIP data for `manifest_path`.
+///
 /// # Errors
 ///
 /// Returns [`CheckError::InvalidPath`] if `manifest_path` cannot be represented as a file
 /// URI, or [`CheckError::Parse`] if `content` fails to parse as this ecosystem's manifest
 /// format.
-#[expect(
-    clippy::too_many_lines,
-    reason = "parse, fetch, OSV and report stages share one CheckContext borrow"
-)]
 pub async fn analyze_manifest(
     ecosystem: &Arc<dyn Ecosystem>,
     manifest_path: &Path,
@@ -373,6 +385,33 @@ pub async fn analyze_manifest(
     ctx: &CheckContext,
     scope: AnalysisScope,
 ) -> Result<ManifestAnalysis, CheckError> {
+    let analyzed =
+        analyze_manifest_with_gaps(ecosystem, manifest_path, content, ctx, scope).await?;
+    analyzed.walk_gaps.warn("lock file discovery");
+    Ok(analyzed.analysis)
+}
+
+/// Like [`analyze_manifest`], also returning lock presence and discovery [`WalkGaps`].
+///
+/// Reuses the single lock-file lookup from analysis so `check` surfaces gaps without
+/// repeating lock discovery.
+///
+/// [`WalkGaps`]: deps_core::fs_probe::WalkGaps
+///
+/// # Errors
+///
+/// Same as [`analyze_manifest`]: returns [`CheckError::InvalidPath`] or [`CheckError::Parse`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "parse, fetch, OSV and report stages share one CheckContext borrow"
+)]
+pub async fn analyze_manifest_with_gaps(
+    ecosystem: &Arc<dyn Ecosystem>,
+    manifest_path: &Path,
+    content: &str,
+    ctx: &CheckContext,
+    scope: AnalysisScope,
+) -> Result<AnalyzedManifest, CheckError> {
     // Fix-cycle item 9/security L3: captured once, threaded through this function's own
     // fallback-OSV-round gate below and stored on the returned `ManifestAnalysis` for
     // `plan_updates` to reuse — never a second independent `PublishTime::now()` call.
@@ -391,13 +430,14 @@ pub async fn analyze_manifest(
     let formatter = ecosystem.formatter();
     let ecosystem_id = ecosystem.ecosystem_id();
 
-    // A one-shot check has no prior in-memory resolved-version state to protect from a
-    // transient parse failure the way `deps-lsp` does, so the reload-ok signal (issue
-    // #1407) isn't needed here.
-    let (resolved_versions, resolved_version_candidates) =
-        load_resolved_versions(&uri, &ctx.lockfile_cache, ecosystem.as_ref())
-            .await
-            .into_maps();
+    let lock_outcome =
+        load_resolved_versions_with_gaps(&uri, &ctx.lockfile_cache, ecosystem.as_ref()).await;
+    let lock_presence = match &lock_outcome.load {
+        LockfileLoad::Absent => deps_core::osv::LockPresence::Absent,
+        LockfileLoad::Loaded { .. } | LockfileLoad::Failed => deps_core::osv::LockPresence::Found,
+    };
+    let (resolved_versions, resolved_version_candidates) = lock_outcome.load.into_maps();
+    let walk_gaps = lock_outcome.gaps;
 
     let prep = prepare_fetch(
         parse_result.as_ref(),
@@ -675,28 +715,32 @@ pub async fn analyze_manifest(
     // diagnosing the wrong system.
     let license_fetch_incomplete = tier3_result.timed_out > 0;
 
-    Ok(ManifestAnalysis {
-        parse_result,
-        uri,
-        now,
-        ecosystem_id,
-        cached_versions,
-        resolved_versions,
-        resolved_version_candidates,
-        outcomes,
-        vulnerabilities,
-        latest_status,
-        fallback_status,
-        cooldown_fallback_view: cooldown_fallback_view_map,
-        gossip_findings,
-        licenses,
-        license_policy,
-        license_source: ecosystem.license_source(),
-        network,
-        fetch_failed,
-        registry_unreachable,
-        license_fetch_incomplete,
-        probe_report: pre_fetch_report.merge(post_fetch_report),
+    Ok(AnalyzedManifest {
+        analysis: ManifestAnalysis {
+            parse_result,
+            uri,
+            now,
+            ecosystem_id,
+            cached_versions,
+            resolved_versions,
+            resolved_version_candidates,
+            outcomes,
+            vulnerabilities,
+            latest_status,
+            fallback_status,
+            cooldown_fallback_view: cooldown_fallback_view_map,
+            gossip_findings,
+            licenses,
+            license_policy,
+            license_source: ecosystem.license_source(),
+            network,
+            fetch_failed,
+            registry_unreachable,
+            license_fetch_incomplete,
+            probe_report: pre_fetch_report.merge(post_fetch_report),
+        },
+        lock_presence,
+        walk_gaps,
     })
 }
 

@@ -34,6 +34,13 @@ use crate::net_policy::TrustedPrefix;
 /// Base URL for the GitHub REST API.
 pub const GITHUB_API: &str = "https://api.github.com";
 
+/// Environment variable naming a test-only GitHub API base URL override.
+///
+/// Honored only when the `test-util` feature is enabled; non-dev production builds always use
+/// [`GITHUB_API`].
+#[cfg(any(test, feature = "test-util"))]
+pub const GITHUB_BASE_URL_ENV: &str = "DEPS_GITHUB_BASE_URL";
+
 /// Maximum number of `tags` pages fetched per repository (100 tags/page).
 ///
 /// This is a **safety ceiling, not the correctness mechanism** — the loop already stops as
@@ -275,6 +282,91 @@ fn api_prefix(base: &str) -> TrustedPrefix {
     TrustedPrefix::parse(&format!("{base}/")).expect("GitHub API base is a valid URL")
 }
 
+/// Whether `url` targets a loopback IP literal (`127.0.0.0/8` or `[::1]`).
+#[cfg(any(test, feature = "test-util"))]
+fn is_loopback_ip_literal(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
+/// Resolves the GitHub API base URL and whether `GITHUB_TOKEN` may be attached.
+///
+/// Falls back to `(GITHUB_API.to_string(), true)` when [`GITHUB_BASE_URL_ENV`] is unset, empty,
+/// or invalid (emitting a `tracing::warn!` with [`RedactedUrl`](crate::redact::RedactedUrl) on
+/// invalid non-empty values). Accepts `https://` URLs whose host is permitted by
+/// [`crate::net_policy::classify_host`] (or a loopback IP literal), or `http://` targeting a
+/// loopback IP literal, with no userinfo, query, or fragment. `allow_token` is `true` only for
+/// [`GITHUB_API`] or loopback overrides (`{http,https}://{127.0.0.1,[::1]}`).
+#[cfg(any(test, feature = "test-util"))]
+fn resolve_api_base(env: &dyn crate::net_policy::EnvSource) -> (String, bool) {
+    let default = || (GITHUB_API.to_string(), true);
+    let Some(raw) = env.var_os(GITHUB_BASE_URL_ENV) else {
+        return default();
+    };
+    let Ok(raw) = raw.into_string() else {
+        tracing::warn!(
+            env = GITHUB_BASE_URL_ENV,
+            "ignoring non-Unicode DEPS_GITHUB_BASE_URL; falling back to default GitHub API"
+        );
+        return default();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default();
+    }
+    let redacted = || crate::redact::RedactedUrl::new(trimmed);
+    let Ok(url) = url::Url::parse(trimmed) else {
+        tracing::warn!(
+            env = GITHUB_BASE_URL_ENV,
+            url = %redacted(),
+            "ignoring unparseable DEPS_GITHUB_BASE_URL; falling back to default GitHub API"
+        );
+        return default();
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.has_host()
+        || url.cannot_be_a_base()
+    {
+        tracing::warn!(
+            env = GITHUB_BASE_URL_ENV,
+            url = %redacted(),
+            "ignoring DEPS_GITHUB_BASE_URL with forbidden URL components or missing host; falling back to default GitHub API"
+        );
+        return default();
+    }
+    let loopback = is_loopback_ip_literal(&url);
+    let allow_token = match url.scheme() {
+        "https" => {
+            if !loopback && crate::net_policy::classify_host(&url).never_a_registry() {
+                tracing::warn!(
+                    env = GITHUB_BASE_URL_ENV,
+                    url = %redacted(),
+                    "ignoring DEPS_GITHUB_BASE_URL targeting blocked host; falling back to default GitHub API"
+                );
+                return default();
+            }
+            loopback
+        }
+        "http" if loopback => true,
+        _ => {
+            tracing::warn!(
+                env = GITHUB_BASE_URL_ENV,
+                url = %redacted(),
+                "ignoring DEPS_GITHUB_BASE_URL with unsupported scheme or non-loopback http; falling back to default GitHub API"
+            );
+            return default();
+        }
+    };
+    let base = url.as_str().trim_end_matches('/').to_owned();
+    (base, allow_token)
+}
+
 impl GithubTagsClient {
     /// Creates a new client backed by `cache`.
     ///
@@ -293,7 +385,14 @@ impl GithubTagsClient {
     /// ```
     #[must_use]
     pub fn new(cache: Arc<HttpCache>) -> Self {
-        let token = crate::secret::token_from_env("GITHUB_TOKEN");
+        #[cfg(feature = "test-util")]
+        let (api_base, allow_token) = resolve_api_base(&crate::net_policy::ProcessEnv);
+        #[cfg(not(feature = "test-util"))]
+        let (api_base, allow_token) = (GITHUB_API.to_string(), true);
+
+        let token = allow_token
+            .then(|| crate::secret::token_from_env("GITHUB_TOKEN"))
+            .flatten();
         let has_token = token.is_some();
         let auth_token = token.map(|token| {
             tracing::info!("GITHUB_TOKEN detected, using authenticated GitHub API requests");
@@ -304,8 +403,8 @@ impl GithubTagsClient {
             cache,
             auth_token,
             has_token,
-            trusted_origin: api_prefix(GITHUB_API),
-            api_base: GITHUB_API.to_string(),
+            trusted_origin: api_prefix(&api_base),
+            api_base,
             endpoint: crate::CachedEndpoint::default(),
             quota: Arc::new(QuotaMeter::new(QuotaHeaders::GitHub)),
         }
@@ -2407,5 +2506,101 @@ mod tests {
         ] {
             assert!(CanonicalRepoName::from_commit_url(url).is_none(), "{url}");
         }
+    }
+
+    // --- resolve_api_base (#2507) ---
+
+    #[test]
+    fn resolve_api_base_defaults_when_unset_or_blank() {
+        use crate::net_policy::MapEnv;
+
+        assert_eq!(
+            resolve_api_base(&MapEnv::new()),
+            (GITHUB_API.to_string(), true)
+        );
+        assert_eq!(
+            resolve_api_base(&MapEnv::new().with_var(GITHUB_BASE_URL_ENV, "")),
+            (GITHUB_API.to_string(), true)
+        );
+        assert_eq!(
+            resolve_api_base(&MapEnv::new().with_var(GITHUB_BASE_URL_ENV, "   \t  ")),
+            (GITHUB_API.to_string(), true)
+        );
+    }
+
+    #[test]
+    fn resolve_api_base_accepts_loopback_http_and_https_with_token() {
+        use crate::net_policy::MapEnv;
+
+        for (raw, expected) in [
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            (
+                "  http://127.0.0.1:9000/api/v3/// ",
+                "http://127.0.0.1:9000/api/v3",
+            ),
+            ("https://127.0.0.1:8443/", "https://127.0.0.1:8443"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+            ("https://[::1]:8443/v3/", "https://[::1]:8443/v3"),
+        ] {
+            let env = MapEnv::new().with_var(GITHUB_BASE_URL_ENV, raw);
+            assert_eq!(
+                resolve_api_base(&env),
+                (expected.to_string(), true),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_api_base_withholds_token_for_non_loopback_https_override() {
+        use crate::net_policy::MapEnv;
+
+        let env = MapEnv::new().with_var(GITHUB_BASE_URL_ENV, "https://ghe.example.com/api/v3/");
+        assert_eq!(
+            resolve_api_base(&env),
+            ("https://ghe.example.com/api/v3".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn resolve_api_base_rejects_invalid_and_blocked_urls() {
+        use crate::net_policy::MapEnv;
+
+        for invalid in [
+            "http://example.com",
+            "http://localhost:8080",
+            "https://localhost:8080",
+            "ftp://127.0.0.1:8080",
+            "https://user:secret@api.github.com",
+            "https://169.254.169.254/",
+            "https://api.github.com/?q=1",
+            "https://api.github.com/#frag",
+            "not a url",
+        ] {
+            let env = MapEnv::new().with_var(GITHUB_BASE_URL_ENV, invalid);
+            assert_eq!(
+                resolve_api_base(&env),
+                (GITHUB_API.to_string(), true),
+                "expected fallback for {invalid}"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn resolve_api_base_warns_with_redacted_url_on_invalid_input() {
+        use crate::net_policy::MapEnv;
+
+        let env =
+            MapEnv::new().with_var(GITHUB_BASE_URL_ENV, "https://user:hunter2@127.0.0.1:8080/");
+        let output = capture_tracing_output(|| {
+            let resolved = resolve_api_base(&env);
+            assert_eq!(resolved, (GITHUB_API.to_string(), true));
+        });
+        assert!(output.contains("DEPS_GITHUB_BASE_URL"), "{output}");
+        assert!(
+            !output.contains("hunter2"),
+            "secret must be redacted: {output}"
+        );
     }
 }

@@ -729,6 +729,14 @@ pub trait ParseResult: Send + Sync {
         Vec::new()
     }
 
+    /// Default empty: an ecosystem overrides this when parsed manifests discover dynamic inputs
+    /// (such as Gradle `from(files(...))` version catalogs, `apply from:` scripts, or
+    /// `buildSrc`/`build-logic` roots) that static [`EcosystemBase::watched_configs`] cannot
+    /// enumerate without blanket globs (#2551, #2552).
+    fn dynamic_watched_paths(&self) -> Vec<DynamicWatch> {
+        Vec::new()
+    }
+
     /// Dependency-count ceiling info (#796): a [`crate::DependencyTruncation`] once this document's
     /// dependency count was truncated to [`crate::dependency_cap::MAX_DEPENDENCIES_PER_DOCUMENT`]
     /// by [`parse_manifest_blocking`], `None` otherwise.
@@ -1038,6 +1046,15 @@ pub trait Dependency: Send + Sync {
         None
     }
 
+    /// Whether this dependency is a lock-file-only transitive pin anchored onto a direct
+    /// declaration rather than written in the manifest itself.
+    ///
+    /// Transitive pins are OSV-scanned for advisories (R2) while skipping hover and
+    /// non-vulnerability rules (`R2a`–`R7`).
+    fn is_transitive(&self) -> bool {
+        false
+    }
+
     /// Role of this dependency within its manifest; `None` when unknown.
     fn kind(&self) -> Option<crate::DependencyKind> {
         None
@@ -1263,7 +1280,7 @@ impl EcosystemConfig {
 ///     WatchedConfigEffect::ChangesRouting
 /// );
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WatchedConfigEffect {
     /// The config rewrites a dependency's version requirement directly (e.g. npm's
     /// `pnpm-workspace.yaml` catalog), so an ordinary diff against the previous parse result
@@ -1273,6 +1290,51 @@ pub enum WatchedConfigEffect {
     /// names or requirements, so a diff would look like a no-op and a full re-fetch is
     /// required (issue #1232).
     ChangesRouting,
+}
+
+/// How a [`DynamicWatch`] path is matched for file-system notifications (#2551, #2552).
+///
+/// Exhaustive by design: adding a variant forces callers registering or routing dynamic watches
+/// to handle it explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DynamicWatchScope {
+    /// Watch one exact file path (e.g. a declared `from(files(...))` catalog or an applied
+    /// script), even if absent when the manifest was opened.
+    ExactFile,
+    /// Watch every file below a directory root (e.g. `<root>/buildSrc` or a `build-logic`
+    /// root).
+    Subtree,
+}
+
+/// A per-parse file or subtree path that affects how a manifest resolves (#2551, #2552).
+///
+/// Returned by [`ParseResult::dynamic_watched_paths`]. Unlike static [`WatchedConfig`] rules,
+/// these paths depend on the parsed document and its build environment.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DynamicWatch {
+    /// Absolute, lexically normalized path to watch (or directory root for
+    /// [`DynamicWatchScope::Subtree`]).
+    pub path: std::path::PathBuf,
+    /// Whether this watch targets one file or an entire directory subtree.
+    pub scope: DynamicWatchScope,
+    /// What a change to a matching path does to parsed documents.
+    pub effect: WatchedConfigEffect,
+}
+
+impl DynamicWatch {
+    /// Creates a [`DynamicWatch`] for `path` with the given `scope` and `effect`.
+    #[must_use]
+    pub const fn new(
+        path: std::path::PathBuf,
+        scope: DynamicWatchScope,
+        effect: WatchedConfigEffect,
+    ) -> Self {
+        Self {
+            path,
+            scope,
+            effect,
+        }
+    }
 }
 
 /// Which manifests a [`WatchedConfig`] file declares it can affect, relative to the directory that

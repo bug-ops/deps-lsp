@@ -502,6 +502,7 @@ pub struct Backend {
     tag_refresh: std::sync::Mutex<TagRefreshLifecycle>,
     keychain_refresh: std::sync::Mutex<KeychainRefreshLifecycle>,
     republish: std::sync::Mutex<RepublishLifecycle>,
+    dynamic_watch_sync: std::sync::Mutex<RepublishLifecycle>,
     cold_start_cleanup: std::sync::Mutex<ColdStartCleanupLifecycle>,
     /// Serializes config applies (#1799): notifications run concurrently, and two overlapping
     /// `parse -> swap -> mirror onto ServerState` sequences could leave one config's mirrored
@@ -555,6 +556,75 @@ fn resolve_watched_config(
     })
 }
 
+/// Looks up open documents' per-parse dynamic watches matching `path` (#2551, #2552).
+/// Blocking: resolves canonical parent paths and calls `watched_config_changed` for subtrees.
+fn resolve_dynamic_watched_config(
+    state: &ServerState,
+    path: &std::path::Path,
+) -> Option<WatchedConfigChange> {
+    let (ecosystem_ids, effect) = state.match_dynamic_watches(path)?;
+    let refetch = match effect {
+        deps_core::WatchedConfigEffect::ChangesRouting => {
+            crate::document::RefetchPolicy::AllDependencies
+        }
+        deps_core::WatchedConfigEffect::RewritesRequirements => {
+            crate::document::RefetchPolicy::Diff
+        }
+    };
+    Some(WatchedConfigChange {
+        ecosystem_ids: ecosystem_ids.clone(),
+        scope: crate::config::ReparseScope::Ecosystems(ecosystem_ids),
+        refetch,
+    })
+}
+
+/// Spawns the single coalesced background worker syncing per-parse dynamic file watchers
+/// (#2551, #2552).
+fn spawn_dynamic_watch_worker(
+    state: &Arc<ServerState>,
+    client: &Client,
+) -> tokio::task::AbortHandle {
+    use tracing::Instrument as _;
+
+    let (state, client) = (Arc::clone(state), client.clone());
+    spawn_supervised(
+        async move {
+            loop {
+                state.dynamic_watch_sync_requested().await;
+                if !state.dynamic_watch_supported() {
+                    continue;
+                }
+                let plan = state.collect_dynamic_watch_plan();
+                let Some(sync) = state.prepare_dynamic_watch_sync(&plan) else {
+                    continue;
+                };
+                match tokio::time::timeout(
+                    CLIENT_REFRESH_TIMEOUT,
+                    file_watcher::apply_dynamic_watch_update(&client, &sync),
+                )
+                .await
+                {
+                    Ok(Ok(registered)) => {
+                        state.commit_dynamic_watch_sync(plan, registered);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("Failed to sync dynamic file watchers: {e}");
+                        state.mark_dynamic_watch_sync_failed();
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out syncing dynamic file watchers");
+                        state.mark_dynamic_watch_sync_failed();
+                    }
+                }
+            }
+        }
+        .instrument(tracing::Span::current()),
+        |e| {
+            tracing::error!("dynamic file-watch worker stopped ({e})");
+        },
+    )
+}
+
 /// User-visible notices a config apply defers until the epoch has settled, so no `.await` on a
 /// slow client ever happens while diagnostics generation is blocked on the apply.
 #[derive(Debug, Default)]
@@ -593,6 +663,7 @@ impl Backend {
             tag_refresh: std::sync::Mutex::new(tag_refresh),
             keychain_refresh: std::sync::Mutex::new(keychain_refresh),
             republish: std::sync::Mutex::new(RepublishLifecycle::Subscribed(())),
+            dynamic_watch_sync: std::sync::Mutex::new(RepublishLifecycle::Subscribed(())),
             cold_start_cleanup: std::sync::Mutex::new(ColdStartCleanupLifecycle::Subscribed(())),
             config_apply: tokio::sync::Mutex::new(()),
             config: Arc::new(RwLock::new(DepsConfig::default())),
@@ -636,6 +707,9 @@ impl Backend {
         self.state
             .scm_to_registry
             .set(effects.registries.swift_scm_to_registry);
+        self.state
+            .gradle_remote_scripts
+            .set(effects.registries.gradle_remote_scripts);
         #[cfg(feature = "swift")]
         self.spawn_reparse_when_xcode_settles();
         #[cfg(feature = "swift")]
@@ -761,6 +835,24 @@ impl Backend {
         lifecycle.start(|()| republish::spawn(&self.state, &self.client, &self.config));
     }
 
+    /// Spawns the coalesced per-parse dynamic file-watch sync worker (#2551); a repeated call
+    /// is a no-op.
+    fn start_dynamic_watch_worker(&self) {
+        let mut lifecycle = self
+            .dynamic_watch_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lifecycle.start(|()| spawn_dynamic_watch_worker(&self.state, &self.client));
+    }
+
+    /// Aborts the dynamic file-watch sync worker so it does not outlive the server.
+    fn stop_dynamic_watch_worker(&self) {
+        self.dynamic_watch_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop();
+    }
+
     /// Spawns the supervised cold-start limiter cleanup worker; a repeated call is a no-op.
     fn start_cold_start_cleanup(&self) {
         let mut lifecycle = self
@@ -864,6 +956,7 @@ impl Backend {
                 self.state
                     .register_change_task(uri, change.task, change.stamp)
                     .await;
+                self.state.request_dynamic_watch_sync();
             }
             Ok(ChangeOutcome::Dropped(CommitRefusal::Untracked)) => {
                 tracing::warn!(
@@ -920,7 +1013,9 @@ impl Backend {
                             return None;
                         }
                         let domain_uri = crate::lsp_types_interop::from_lsp_uri(uri)?;
-                        let doc_lockfile = lock_provider_for_scan.locate_lockfile(&domain_uri)?;
+                        let loc = lock_provider_for_scan.locate_lockfile_with_gaps(&domain_uri);
+                        loc.gaps.warn("lock file discovery");
+                        let doc_lockfile = loc.path?;
                         (doc_lockfile == lockfile_path_owned
                             || lock_provider_for_scan
                                 .companion_lockfiles(&doc_lockfile)
@@ -1361,6 +1456,7 @@ impl Backend {
             Arc::clone(&self.config),
         )
         .await;
+        self.state.request_dynamic_watch_sync();
     }
 
     /// Check if client supports work done progress.
@@ -1380,6 +1476,16 @@ impl Backend {
         caps.as_ref()
             .and_then(|c| c.workspace.as_ref())
             .and_then(|w| w.did_change_configuration.as_ref())
+            .and_then(|d| d.dynamic_registration)
+            .unwrap_or(false)
+    }
+
+    /// Whether the client declared `workspace.didChangeWatchedFiles.dynamicRegistration` (#2551).
+    async fn did_change_watched_files_dynamic_registration_supported(&self) -> bool {
+        let caps = self.client_capabilities.read().await;
+        caps.as_ref()
+            .and_then(|c| c.workspace.as_ref())
+            .and_then(|w| w.did_change_watched_files.as_ref())
             .and_then(|d| d.dynamic_registration)
             .unwrap_or(false)
     }
@@ -1483,6 +1589,10 @@ impl LanguageServer for Backend {
         let diagnostic_refresh_supported = self.diagnostic_refresh_supported().await;
         self.state
             .set_diagnostic_refresh_supported(diagnostic_refresh_supported);
+        self.state.set_dynamic_watch_supported(
+            self.did_change_watched_files_dynamic_registration_supported()
+                .await,
+        );
         // #493 M1: a client that implements refresh but never declares `refreshSupport` is
         // gated off here too, and won't see hints/lenses update until the document is reopened.
         if !inlay_hint_refresh_supported {
@@ -1625,6 +1735,9 @@ impl LanguageServer for Backend {
                 Err(_) => tracing::warn!("Timed out registering didChangeConfiguration"),
             }
         }
+
+        self.start_dynamic_watch_worker();
+        self.state.request_dynamic_watch_sync();
     }
 
     /// Handles `workspace/didChangeConfiguration`, applying a live-reloaded
@@ -1811,6 +1924,7 @@ impl LanguageServer for Backend {
                             Arc::clone(&config),
                         )
                         .await;
+                        state.request_dynamic_watch_sync();
                         // The reparse republishes its own documents; a push-only client's
                         // others would otherwise keep the old severities (#1799).
                         if !pull_capable {
@@ -1854,6 +1968,7 @@ impl LanguageServer for Backend {
         self.stop_tag_refresh_listeners();
         self.stop_keychain_refresh_listener();
         self.stop_republish_worker();
+        self.stop_dynamic_watch_worker();
         self.stop_cold_start_cleanup();
         let cache = Arc::clone(&self.state.cache);
         async move {
@@ -1984,9 +2099,11 @@ impl LanguageServer for Backend {
             // Routing and owner resolution touch the filesystem (home lookup, symlink walks), so
             // the whole lookup runs on the blocking pool, never on the notification handler.
             let registry = Arc::clone(&self.state.ecosystem_registry);
+            let state = Arc::clone(&self.state);
             let lookup_path = path.clone();
             let resolved = tokio::task::spawn_blocking(move || {
                 resolve_watched_config(&registry, &lookup_path)
+                    .or_else(|| resolve_dynamic_watched_config(&state, &lookup_path))
             })
             .await;
             let resolved = match resolved {
@@ -2023,6 +2140,7 @@ impl LanguageServer for Backend {
         if declarations_changed {
             crate::document::reroute_claimed_documents(&self.state, &self.client, &self.config)
                 .await;
+            self.state.request_dynamic_watch_sync();
         }
     }
 
@@ -7797,5 +7915,370 @@ mod gradle_legacy_watch_tests {
         notify(backend, &runtime, FileChangeType::DELETED).await;
         resolved_until(backend, &uri, LOGBACK, None).await;
         assert_eq!(resolved(backend, &uri, SLF4J).as_deref(), Some("2.0.10"));
+    }
+
+    #[tokio::test]
+    async fn refreshes_for_present_lockfile_handles_legacy_walk_gaps_without_dropping() {
+        use std::sync::Arc;
+
+        struct PartialGapLockProvider {
+            inner: Arc<dyn deps_core::LockFileProvider>,
+            gap_probe: PathBuf,
+        }
+
+        impl deps_core::LockFileProvider for PartialGapLockProvider {
+            fn locate_lockfile(&self, manifest_uri: &url::Url) -> Option<PathBuf> {
+                self.inner.locate_lockfile(manifest_uri)
+            }
+
+            fn locate_lockfile_with_gaps(
+                &self,
+                manifest_uri: &url::Url,
+            ) -> deps_core::lockfile::LockfileLocation {
+                let mut loc = self.inner.locate_lockfile_with_gaps(manifest_uri);
+                let (_entries, gaps) = deps_core::fs_probe::read_dir_bounded(&self.gap_probe, 8)
+                    .split(&self.gap_probe);
+                loc.gaps.merge(gaps);
+                loc
+            }
+
+            fn parse_lockfile<'a>(
+                &'a self,
+                lockfile_path: &'a Path,
+            ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<deps_core::ResolvedPackages>>
+            {
+                self.inner.parse_lockfile(lockfile_path)
+            }
+
+            fn companion_lockfiles(&self, located: &Path) -> Vec<PathBuf> {
+                self.inner.companion_lockfiles(located)
+            }
+
+            fn companion_listing_dir(&self, located: &Path) -> Option<PathBuf> {
+                self.inner.companion_listing_dir(located)
+            }
+
+            fn parse_lock_set<'a>(
+                &'a self,
+                located: &'a Path,
+                companions: &'a [PathBuf],
+            ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::Result<deps_core::ResolvedPackages>>
+            {
+                self.inner.parse_lock_set(located, companions)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = if cfg!(windows) {
+            dir.path().to_path_buf()
+        } else {
+            dir.path().canonicalize().unwrap()
+        };
+        let gradle_dir = root.join("gradle");
+        std::fs::create_dir_all(&gradle_dir).unwrap();
+        // A regular file at `gradle/dependency-locks` causes `read_dir_bounded` to emit
+        // `WalkGap::Unreadable` cleanly across all platforms and user privileges.
+        let locks = gradle_dir.join("dependency-locks");
+        std::fs::write(&locks, "not a directory").unwrap();
+
+        let manifest = root.join("build.gradle.kts");
+        std::fs::write(&manifest, MANIFEST).unwrap();
+        let uri = Uri::from_file_path(&manifest).unwrap();
+        let domain_uri = crate::lsp_types_interop::from_lsp_uri(&uri).unwrap();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "kotlin".to_string(),
+                    version: 1,
+                    text: MANIFEST.to_string(),
+                },
+            })
+            .await;
+
+        let eco = backend
+            .state()
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Gradle)
+            .unwrap();
+        let lock_provider = eco.lockfile_provider().unwrap();
+
+        // Confirm the legacy path probe produces non-empty `WalkGaps` before exercising `:1016-1018`.
+        let preflight = lock_provider.locate_lockfile_with_gaps(&domain_uri);
+        assert!(preflight.path.is_none());
+        assert!(!preflight.gaps.is_empty());
+
+        let compile = locks.join("compileClasspath.lockfile");
+        let empty = backend
+            .refreshes_for_present_lockfile(
+                &compile,
+                deps_core::EcosystemId::Gradle,
+                &eco,
+                Arc::clone(&lock_provider),
+            )
+            .await;
+        assert!(empty.is_empty());
+
+        // Now place a real lock directory while injecting non-empty `WalkGaps` alongside a located
+        // lockfile: `:1017` consumes `loc.gaps` via `warn("lock file discovery")` and still reloads.
+        std::fs::remove_file(&locks).unwrap();
+        let compile = write_lock(
+            &locks,
+            "compileClasspath.lockfile",
+            "org.slf4j:slf4j-api:2.0.9\n",
+        );
+        let gap_probe = root.join("gap-probe-file");
+        std::fs::write(&gap_probe, "not a directory").unwrap();
+        let partial_provider: Arc<dyn deps_core::LockFileProvider> =
+            Arc::new(PartialGapLockProvider {
+                inner: lock_provider,
+                gap_probe,
+            });
+        let refreshes = backend
+            .refreshes_for_present_lockfile(
+                &compile,
+                deps_core::EcosystemId::Gradle,
+                &eco,
+                partial_provider,
+            )
+            .await;
+        assert_eq!(refreshes.len(), 1);
+        assert_eq!(refreshes[0].0, uri);
+        match &refreshes[0].1 {
+            super::LockfileLoad::Loaded { versions, .. } => {
+                assert_eq!(
+                    versions
+                        .iter()
+                        .find(|(key, _)| key.as_str() == SLF4J)
+                        .map(|(_, version)| version.as_str()),
+                    Some("2.0.9")
+                );
+            }
+            super::LockfileLoad::Absent | super::LockfileLoad::Failed => {
+                panic!("expected lockfile reload to succeed")
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gradle"))]
+mod gradle_remote_scripts_config_tests {
+    use deps_core::parser::DependencySource;
+    use deps_core::policy_config::GradleRemoteScriptsSetting;
+    use tower_lsp_server::LanguageServer;
+    use tower_lsp_server::ls_types::{
+        DidChangeConfigurationParams, DidOpenTextDocumentParams, TextDocumentItem, Uri,
+    };
+
+    use super::Backend;
+
+    #[tokio::test]
+    async fn live_config_change_toggles_gradle_remote_scripts_and_reparses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = if cfg!(windows) {
+            dir.path().to_path_buf()
+        } else {
+            dir.path().canonicalize().unwrap()
+        };
+        let manifest = root.join("build.gradle");
+        let content = "apply from: 'https://h.example.invalid/repos.gradle'\ndependencies {\n    implementation 'com.acme:secret:1.0.0'\n}\n";
+        std::fs::write(&manifest, content).unwrap();
+        let uri = Uri::from_file_path(&manifest).unwrap();
+
+        let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let backend = service.inner();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "groovy".to_string(),
+                    version: 1,
+                    text: content.to_string(),
+                },
+            })
+            .await;
+
+        let initial = backend
+            .state()
+            .get_document(&uri)
+            .unwrap()
+            .parse_result()
+            .unwrap()
+            .dependencies()[0]
+            .source();
+        assert_eq!(initial, DependencySource::UnresolvedRepository);
+
+        backend
+            .did_change_configuration(DidChangeConfigurationParams {
+                settings: serde_json::json!({
+                    "network": { "offline": true },
+                    "registries": { "gradle_remote_scripts": "ignore_unfetched" }
+                }),
+            })
+            .await;
+        assert_eq!(
+            backend.state().gradle_remote_scripts.get(),
+            GradleRemoteScriptsSetting::IgnoreUnfetched
+        );
+
+        let mut switched = false;
+        for _ in 0..80 {
+            let source = backend
+                .state()
+                .get_document(&uri)
+                .unwrap()
+                .parse_result()
+                .unwrap()
+                .dependencies()[0]
+                .source();
+            if source == DependencySource::Registry {
+                switched = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            switched,
+            "expected live config reload to reparse Gradle doc"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_repo_file_in_initially_absent_build_src_refreshes_open_script() {
+        use std::sync::{Arc, Mutex};
+        use tower::Service as _;
+        use tower_lsp_server::LspService;
+        use tower_lsp_server::jsonrpc::{Request, Response};
+        use tower_lsp_server::ls_types::DidChangeWatchedFilesParams;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = if cfg!(windows) {
+            dir.path().to_path_buf()
+        } else {
+            dir.path().canonicalize().unwrap()
+        };
+        std::fs::write(root.join("settings.gradle.kts"), "").unwrap();
+        let manifest = root.join("build.gradle.kts");
+        let content = "dependencies {\n    implementation(\"com.acme:secret:1.0.0\")\n}\n";
+        std::fs::write(&manifest, content).unwrap();
+        let uri = Uri::from_file_path(&manifest).unwrap();
+
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&methods);
+        let (mut service, socket) = LspService::new(Backend::new);
+        let (mut requests, mut responses) = socket.split();
+        let _drain = tokio::spawn(async move {
+            while let Some(request) = futures::StreamExt::next(&mut requests).await {
+                let (method, id, _) = request.into_parts();
+                recorded.lock().unwrap().push(method.as_ref().to_owned());
+                if let Some(id) = id {
+                    let reply = Response::from_parts(id, Ok(serde_json::Value::Null));
+                    if futures::SinkExt::send(&mut responses, reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let init = Request::build("initialize")
+            .id(1_i64)
+            .params(serde_json::json!({
+                "processId": null,
+                "rootUri": Uri::from_file_path(&root).unwrap().to_string(),
+                "capabilities": {
+                    "workspace": {
+                        "didChangeWatchedFiles": { "dynamicRegistration": true },
+                        "diagnostics": { "refreshSupport": true }
+                    }
+                },
+                "initializationOptions": {
+                    "network": { "offline": true },
+                    "diagnostics": { "vulnerabilities_enabled": false }
+                }
+            }))
+            .finish();
+        let response = service.call(init).await.unwrap();
+        assert!(response.is_some_and(|r| r.is_ok()));
+        service
+            .call(
+                Request::build("initialized")
+                    .params(serde_json::json!({}))
+                    .finish(),
+            )
+            .await
+            .unwrap();
+
+        let backend = service.inner();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "kotlin".to_string(),
+                    version: 1,
+                    text: content.to_string(),
+                },
+            })
+            .await;
+
+        let initial_source = backend
+            .state()
+            .get_document(&uri)
+            .unwrap()
+            .parse_result()
+            .unwrap()
+            .dependencies()[0]
+            .source();
+        assert_eq!(initial_source, DependencySource::Registry);
+
+        methods.lock().unwrap().clear();
+        let repos_kt = root.join("buildSrc/src/main/kotlin/Repos.kt");
+        std::fs::create_dir_all(repos_kt.parent().unwrap()).unwrap();
+        std::fs::write(
+            &repos_kt,
+            "repositories {\n    maven {\n        url = \"https://p.example.invalid/m2\"\n        content { includeGroup(\"com.acme\") }\n    }\n}\n",
+        )
+        .unwrap();
+        let repos_uri = Uri::from_file_path(&repos_kt).unwrap();
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![tower_lsp_server::ls_types::FileEvent {
+                    uri: repos_uri,
+                    typ: tower_lsp_server::ls_types::FileChangeType::CREATED,
+                }],
+            })
+            .await;
+
+        let mut refreshed = false;
+        for _ in 0..80 {
+            if methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "workspace/diagnostic/refresh")
+            {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            refreshed,
+            "creating Repos.kt in initially absent buildSrc must trigger workspace/diagnostic/refresh"
+        );
+        let updated_source = backend
+            .state()
+            .get_document(&uri)
+            .unwrap()
+            .parse_result()
+            .unwrap()
+            .dependencies()[0]
+            .source();
+        assert!(
+            !matches!(updated_source, DependencySource::Registry),
+            "expected custom repository routing after creating buildSrc/src/main/kotlin/Repos.kt, got {updated_source:?}"
+        );
     }
 }

@@ -215,6 +215,9 @@ impl Dependency for Box<dyn Dependency> {
     fn lock_scope(&self) -> crate::LockScope {
         self.as_ref().lock_scope()
     }
+    fn is_transitive(&self) -> bool {
+        self.as_ref().is_transitive()
+    }
 }
 
 pub(crate) struct MockDep {

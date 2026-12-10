@@ -269,12 +269,12 @@ pub use detached_flight::{FlightEnd, FlightHandle, SingleFlight};
 pub use diagnostic::QUARANTINED_DIAGNOSTIC_CODE;
 pub use ecosystem::{
     BlockedRegistryOccurrence, BlockedSourceClass, ConfigOwner, ConfigReach, Dependency,
-    DependencyKind, DependencySetSource, Ecosystem, EcosystemBase, EcosystemConfig, EcosystemId,
-    ExternalLock, IndirectVersion, InvalidDeclarationOccurrence, InvalidDeclarationReason,
-    LicenseSource, NameSpan, OwnerReach, ParseResult, ParsedManifest, RegistryOccurrence,
-    RejectedRegistryOccurrence, RejectedSourceClass, RewriteRestriction, TypedEcosystem, UserHome,
-    VersionOverride, WatchedConfig, WatchedConfigEffect, normal_kind, parse_manifest_blocking,
-    parse_manifest_now,
+    DependencyKind, DependencySetSource, DynamicWatch, DynamicWatchScope, Ecosystem, EcosystemBase,
+    EcosystemConfig, EcosystemId, ExternalLock, IndirectVersion, InvalidDeclarationOccurrence,
+    InvalidDeclarationReason, LicenseSource, NameSpan, OwnerReach, ParseResult, ParsedManifest,
+    RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass, RewriteRestriction,
+    TypedEcosystem, UserHome, VersionOverride, WatchedConfig, WatchedConfigEffect, normal_kind,
+    parse_manifest_blocking, parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{
@@ -286,8 +286,8 @@ pub use edit::{
 };
 pub use endpoint_contact::{EndpointObserver, observe_endpoint};
 pub use error::{
-    DepsError, ErrorOrigin, FetchFailure, InvalidUriTarget, ParseFailureKind, RateLimitEvidence,
-    Result, UnsupportedSubject,
+    DepsError, ErrorOrigin, FetchFailure, ParseFailureKind, RateLimitEvidence, Result,
+    UnsupportedSubject,
 };
 pub use freshness::{
     CooldownWindow, DEFAULT_COOLDOWN_SECS, FreshnessSettings, PublishTime, format_duration_bucket,
@@ -304,7 +304,7 @@ pub use licenses::{
 };
 pub use lockfile::{
     EntryOwner, EntryPlacement, ImporterPath, ImporterPathError, LockFileProvider, LockScope,
-    ResolvedPackage, ResolvedPackages, ResolvedSource, read_and_parse_lockfile,
+    LockfileLocation, ResolvedPackage, ResolvedPackages, ResolvedSource, read_and_parse_lockfile,
     read_lockfile_content,
 };
 pub use lsp_helpers::{

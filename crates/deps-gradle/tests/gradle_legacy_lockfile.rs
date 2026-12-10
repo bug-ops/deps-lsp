@@ -367,3 +367,75 @@ async fn cache_reparses_when_a_lockfile_is_removed_from_the_directory() {
         .unwrap();
     assert!(second.all("ch.qos.logback:logback-classic").is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn locate_with_gaps_reports_unreadable_legacy_dir_without_hiding_gap() {
+    let (_g, p) = project();
+    let dir = locks_dir(&p);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compileClasspath.lockfile"), COMPILE_LOCK).unwrap();
+    let Some(_denied) = deps_core::fs_probe::deny_read(&dir) else {
+        return;
+    };
+
+    let loc = GradleLockParser.locate_lockfile_with_gaps(&manifest_uri(&p));
+    assert_eq!(loc.path, None);
+    assert!(
+        loc.gaps.any_unreadable(),
+        "unreadable legacy dir must record an Unreadable gap: {:?}",
+        loc.gaps
+    );
+
+    // `companion_lockfiles` on a path in an unreadable dir handles its `WalkGaps` cleanly.
+    let companions = GradleLockParser.companion_lockfiles(&dir.join("compileClasspath.lockfile"));
+    assert_eq!(companions, [dir]);
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_lockfile_ignores_unreadable_legacy_dir() {
+    let (_g, p) = project();
+    let dir = locks_dir(&p);
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(_denied) = deps_core::fs_probe::deny_read(&dir) else {
+        return;
+    };
+    let unified = p.join("gradle.lockfile");
+    std::fs::write(&unified, "org.example:unified:1.0.0=runtimeClasspath\n").unwrap();
+
+    let loc = GradleLockParser.locate_lockfile_with_gaps(&manifest_uri(&p));
+    assert_eq!(
+        loc.path.map(|p| std::fs::canonicalize(p).unwrap()),
+        Some(std::fs::canonicalize(&unified).unwrap())
+    );
+    assert!(
+        loc.gaps.is_empty(),
+        "unified lockfile must not scan legacy dir"
+    );
+}
+
+#[test]
+fn locate_with_gaps_preserves_truncation_gap_even_when_partial_file_is_located() {
+    let (_g, p) = project();
+    let dir = locks_dir(&p);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 16 * 1024 = MAX_LEGACY_SCAN_ENTRIES; write 16_385 entries so read_dir_bounded truncates.
+    // Put `.lockfile` names that sort both early and late so one is found before truncation.
+    std::fs::write(dir.join("00000_early.lockfile"), COMPILE_LOCK).unwrap();
+    for i in 0..16_384 {
+        std::fs::write(dir.join(format!("entry_{i:05}.tmp")), "").unwrap();
+    }
+
+    let loc = GradleLockParser.locate_lockfile_with_gaps(&manifest_uri(&p));
+    assert!(
+        !loc.gaps.is_empty(),
+        "oversized legacy dir must preserve truncation WalkGaps even if a file was located"
+    );
+    if let Some(found) = loc.path {
+        assert_eq!(
+            found.file_name().and_then(|n| n.to_str()),
+            Some("00000_early.lockfile")
+        );
+    }
+}

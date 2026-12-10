@@ -173,6 +173,8 @@ pub struct GradleParseResult {
     /// Declarations skipped as invalid (#2170), surfaced through
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
+    /// Per-parse dynamic file/subtree watches discovered while parsing (#2551, #2552).
+    pub(crate) dynamic_watches: Vec<deps_core::ecosystem::DynamicWatch>,
 }
 
 /// Resolves `$var` and `${var}` references in dependency versions using the given properties map.
@@ -474,6 +476,23 @@ pub(crate) fn parse_gradle_with_caches(
     cache: &properties::GradlePropertiesCache,
     catalogs: &SettingsCatalogCache,
 ) -> Result<GradleParseResult> {
+    parse_gradle_with_options(
+        content,
+        uri,
+        cache,
+        catalogs,
+        deps_core::policy_config::GradleRemoteScriptsSetting::FailClosed,
+    )
+}
+
+/// [`parse_gradle_with_caches`], also applying `remote_scripts` policy (#2550).
+pub(crate) fn parse_gradle_with_options(
+    content: &str,
+    uri: &Url,
+    cache: &properties::GradlePropertiesCache,
+    catalogs: &SettingsCatalogCache,
+    remote_scripts: deps_core::policy_config::GradleRemoteScriptsSetting,
+) -> Result<GradleParseResult> {
     let kind = GradleManifestKind::from_uri(uri);
     // Directory derived via `resolve_manifest_file_path` (#1090), not the raw `uri.path()`
     // string used for dispatch: that string has no scheme/host check, so a non-file:/remote-host
@@ -509,6 +528,7 @@ pub(crate) fn parse_gradle_with_caches(
                 uri: uri.clone(),
                 dependency_truncation: None,
                 invalid_declarations: Vec::new(),
+                dynamic_watches: Vec::new(),
             });
         }
     };
@@ -537,10 +557,18 @@ pub(crate) fn parse_gradle_with_caches(
     let library_only = if let Some(path) = path.as_deref()
         && kind != GradleManifestKind::Settings
     {
-        let governing = governing::governing_restrictions(path, scanned, cache, catalogs);
+        let governing =
+            governing::governing_restrictions(path, scanned, cache, catalogs, remote_scripts);
+        result.dynamic_watches = governing.dynamic_watches;
         restrictions.extend(governing.shared);
         governing.libraries
     } else {
+        if let Some(path) = path.as_deref()
+            && kind == GradleManifestKind::Settings
+        {
+            result.dynamic_watches =
+                governing::settings_dynamic_watches(path, content, cache, catalogs, remote_scripts);
+        }
         Vec::new()
     };
     // Plugins resolve through `pluginManagement { repositories }`, not the project's.
@@ -557,7 +585,13 @@ pub(crate) fn parse_gradle_with_caches(
     {
         let own = (kind == GradleManifestKind::Settings).then_some(content);
         let declaring = (kind == GradleManifestKind::Catalog).then_some(catalogs);
-        plugin_restrictions.extend(governing::plugin_restrictions(path, own, cache, declaring));
+        plugin_restrictions.extend(governing::plugin_restrictions(
+            path,
+            own,
+            cache,
+            declaring,
+            remote_scripts,
+        ));
     }
     restrictions.extend(library_only);
     apply_restrictions(&mut result.dependencies, &restrictions, Resolver::Project);
@@ -604,6 +638,7 @@ deps_core::impl_parse_result!(
         uri: uri,
         dependency_truncation: dependency_truncation,
         invalid_declarations: invalid_declarations,
+        dynamic_watched_paths: dynamic_watches,
     }
 );
 

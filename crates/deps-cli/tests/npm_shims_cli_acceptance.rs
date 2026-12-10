@@ -92,6 +92,28 @@ async fn run_check_against_mocks(project: &Path, home: &Path, path_env: &str) ->
     }
 }
 
+async fn assert_private_scope_withheld(project: &Path, home: &Path, path_env: &str) {
+    let harness = run_check_against_mocks(project, home, path_env).await;
+    let stdout = String::from_utf8_lossy(&harness.output.stdout);
+    let stderr = String::from_utf8_lossy(&harness.output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+
+    harness.public_leak_guard.assert_async().await;
+    assert_eq!(harness.output.status.code(), Some(1), "{combined}");
+    assert!(
+        !stderr.contains("global npm config not located"),
+        "global npmrc should be located: {combined}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("private"),
+        "expected private registry unchecked gap for @corp/secret on stderr: {combined}"
+    );
+    assert!(
+        stdout.contains("@corp/secret"),
+        "expected @corp/secret finding in JSON stdout: {combined}"
+    );
+}
+
 #[tokio::test]
 async fn volta_shim_locates_global_npmrc_and_withholds_private_scope_from_public_registry() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -115,23 +137,12 @@ async fn volta_shim_locates_global_npmrc_and_withholds_private_scope_from_public
         "@corp:registry=https://npm.corp.invalid/\n",
     );
 
-    let harness = run_check_against_mocks(
+    assert_private_scope_withheld(
         &project,
         &home,
         home.join(".volta/bin").to_str().expect("utf8"),
     )
     .await;
-    let stdout = String::from_utf8_lossy(&harness.output.stdout);
-    let combined = format!(
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&harness.output.stderr)
-    );
-    harness.public_leak_guard.assert_async().await;
-    assert_eq!(harness.output.status.code(), Some(1), "{combined}");
-    assert!(
-        stdout.to_lowercase().contains("private"),
-        "expected private registry unchecked gap for @corp/secret: {combined}"
-    );
 }
 
 #[tokio::test]
@@ -160,18 +171,7 @@ async fn mise_shim_locates_global_npmrc_and_withholds_private_scope_from_public_
         "@corp:registry=https://npm.corp.invalid/\n",
     );
 
-    let harness = run_check_against_mocks(&project, &home, shims.to_str().expect("utf8")).await;
-    let stdout = String::from_utf8_lossy(&harness.output.stdout);
-    let combined = format!(
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&harness.output.stderr)
-    );
-    harness.public_leak_guard.assert_async().await;
-    assert_eq!(harness.output.status.code(), Some(1), "{combined}");
-    assert!(
-        stdout.to_lowercase().contains("private"),
-        "expected private registry unchecked gap for @corp/secret: {combined}"
-    );
+    assert_private_scope_withheld(&project, &home, shims.to_str().expect("utf8")).await;
 }
 
 #[tokio::test]
@@ -191,18 +191,7 @@ async fn asdf_shim_locates_global_npmrc_and_withholds_private_scope_from_public_
         "@corp:registry=https://npm.corp.invalid/\n",
     );
 
-    let harness = run_check_against_mocks(&project, &home, shims.to_str().expect("utf8")).await;
-    let stdout = String::from_utf8_lossy(&harness.output.stdout);
-    let combined = format!(
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&harness.output.stderr)
-    );
-    harness.public_leak_guard.assert_async().await;
-    assert_eq!(harness.output.status.code(), Some(1), "{combined}");
-    assert!(
-        stdout.to_lowercase().contains("private"),
-        "expected private registry unchecked gap for @corp/secret: {combined}"
-    );
+    assert_private_scope_withheld(&project, &home, shims.to_str().expect("utf8")).await;
 }
 
 #[tokio::test]
@@ -220,16 +209,5 @@ async fn nvm_without_node_on_path_locates_global_npmrc_and_withholds_private_sco
         "@corp:registry=https://npm.corp.invalid/\n",
     );
 
-    let harness = run_check_against_mocks(&project, &home, "").await;
-    let stdout = String::from_utf8_lossy(&harness.output.stdout);
-    let combined = format!(
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&harness.output.stderr)
-    );
-    harness.public_leak_guard.assert_async().await;
-    assert_eq!(harness.output.status.code(), Some(1), "{combined}");
-    assert!(
-        stdout.to_lowercase().contains("private"),
-        "expected private registry unchecked gap for @corp/secret: {combined}"
-    );
+    assert_private_scope_withheld(&project, &home, "").await;
 }

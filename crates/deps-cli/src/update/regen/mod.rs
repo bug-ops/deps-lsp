@@ -1585,11 +1585,19 @@ impl Session<'_> {
             return Ok(None);
         };
         let uri = self.target.uri.clone();
-        tokio::task::spawn_blocking(move || provider.locate_lockfile(&uri))
+        let loc = tokio::task::spawn_blocking(move || provider.locate_lockfile_with_gaps(&uri))
             .await
             .map_err(|_| RegenerationError::LockfileUnreadable {
                 path: self.target.display_path.to_path_buf(),
-            })
+            })?;
+        if loc.path.is_none() && !loc.gaps.is_empty() {
+            loc.gaps.warn("lock file discovery");
+            return Err(RegenerationError::LockfileUnreadable {
+                path: self.target.display_path.to_path_buf(),
+            });
+        }
+        loc.gaps.warn("lock file discovery");
+        Ok(loc.path)
     }
 
     /// `Some(Unsupported)` when a pin's target came from the cooldown fallback: range
@@ -2018,5 +2026,134 @@ fn declares_workspace(dir: &Path, client: NpmClient) -> bool {
                 Err(error) => error.kind() != std::io::ErrorKind::NotFound,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+    use deps_core::ecosystem::{BoxFuture, EcosystemBase, TypedEcosystem};
+    use deps_core::fs_probe::{BoundedWalk, SymlinkPolicy, WalkLimits};
+    use deps_core::lockfile::{LockFileProvider, LockfileLocation, ResolvedPackages};
+    use deps_core::test_util::{MockRegistry, StubDependency, StubFormatter, StubParseResult};
+    use run::{ProcessGroup, SearchPath};
+
+    struct GapOnlyLockProvider;
+
+    impl LockFileProvider for GapOnlyLockProvider {
+        fn locate_lockfile(&self, _manifest_uri: &Url) -> Option<PathBuf> {
+            None
+        }
+
+        fn locate_lockfile_with_gaps(&self, _manifest_uri: &Url) -> LockfileLocation {
+            let mut walk = BoundedWalk::new(
+                PathBuf::from("/fake/gradle/dependency-locks"),
+                (),
+                WalkLimits {
+                    max_directories: 0,
+                    max_entries_per_directory: 0,
+                },
+                SymlinkPolicy::Ignore,
+            );
+            let _ = walk.next_directory();
+            LockfileLocation {
+                path: None,
+                gaps: walk.finish(),
+            }
+        }
+
+        fn parse_lockfile<'a>(
+            &'a self,
+            _lockfile_path: &'a Path,
+        ) -> BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
+            Box::pin(async move { Ok(ResolvedPackages::new()) })
+        }
+    }
+
+    struct GapOnlyEcosystem {
+        formatter: StubFormatter<StubDependency>,
+    }
+
+    impl deps_core::ecosystem::private::Sealed for GapOnlyEcosystem {}
+
+    impl EcosystemBase for GapOnlyEcosystem {
+        fn ecosystem_id(&self) -> EcosystemId {
+            EcosystemId::Gradle
+        }
+
+        fn display_name(&self) -> &'static str {
+            "GapOnly"
+        }
+
+        fn manifest_filenames(&self) -> &[&'static str] {
+            &[]
+        }
+
+        fn registry(&self) -> Arc<dyn deps_core::Registry> {
+            Arc::new(MockRegistry::new())
+        }
+
+        fn completion_insert_text(&self, _metadata: &dyn deps_core::Metadata) -> Option<String> {
+            None
+        }
+
+        fn lockfile_provider(&self) -> Option<Arc<dyn LockFileProvider>> {
+            Some(Arc::new(GapOnlyLockProvider))
+        }
+    }
+
+    impl TypedEcosystem for GapOnlyEcosystem {
+        type Parsed = StubParseResult;
+        type Formatter = StubFormatter<StubDependency>;
+
+        fn own_formatter(&self) -> &Self::Formatter {
+            &self.formatter
+        }
+
+        fn parse<'a>(
+            &'a self,
+            _content: &'a str,
+            _uri: &'a Url,
+        ) -> BoxFuture<'a, deps_core::Result<Self::Parsed>> {
+            Box::pin(async move { unimplemented!("parse is unused in locate_tests") })
+        }
+    }
+
+    #[tokio::test]
+    async fn locate_returns_lockfile_unreadable_when_path_is_none_and_gaps_non_empty() {
+        let ecosystem: Arc<dyn Ecosystem> = Arc::new(GapOnlyEcosystem {
+            formatter: StubFormatter::new().for_dependency(),
+        });
+        let manifest_path = Path::new("/fake/build.gradle");
+        let display_path = Path::new("build.gradle");
+        let uri = deps_core::test_util::test_uri("/fake/build.gradle");
+        let target = ManifestTarget {
+            ecosystem: &ecosystem,
+            manifest_path,
+            display_path,
+            uri: &uri,
+            original: OriginalManifest::new(""),
+        };
+        let runner = ToolRunner {
+            deadline: Duration::from_secs(1),
+            search_path: SearchPath::Inherit,
+            group: ProcessGroup::Own,
+        };
+        let snapshot = OnceLock::new();
+        let session = Session {
+            target: &target,
+            runner: &runner,
+            deadline: Instant::now() + Duration::from_secs(1),
+            pins: &[],
+            manifest_dir: Path::new("/fake"),
+            snapshot: &snapshot,
+            scope: LockfileScope::Unrestricted,
+        };
+
+        let result = session.locate().await;
+        std::assert_matches!(
+            result,
+            Err(RegenerationError::LockfileUnreadable { path }) if path == display_path
+        );
     }
 }

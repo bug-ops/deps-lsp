@@ -110,15 +110,17 @@ impl GradlePropertiesCache {
     }
 
     /// Whether a parse read `path`: it was recorded as governing, or lies in a build-logic build
-    /// that was listed.
+    /// that was listed (#2552).
     pub(super) fn has_read(&self, path: &Path) -> bool {
-        self.governing().seen.contains_key(path)
-            || self
-                .build_logic
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .any(|root| path.starts_with(root))
+        if self.governing().seen.contains_key(path) {
+            return true;
+        }
+        let build_logic = self
+            .build_logic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        path.ancestors()
+            .any(|ancestor| build_logic.contains_key(ancestor))
     }
 
     /// Whether `reason` was not yet reported about `path`; a readable file clears
@@ -138,6 +140,20 @@ impl GradlePropertiesCache {
         parse: impl FnOnce(&str) -> ScriptGovernance,
     ) -> Option<Arc<ScriptGovernance>> {
         self.governance.get_or_parse(path, parse)
+    }
+
+    /// Records an absent watched `buildSrc` / `build-logic` root so `has_read` recognizes
+    /// source files created inside it before the next parse (#2551, #2552).
+    pub(super) fn record_absent_build_logic(&self, dir: &Path) {
+        let mut listings = self
+            .build_logic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if listings.contains_key(dir) {
+            return;
+        }
+        evict_arbitrary_from_hash_map_if_full(&mut listings, MAX_BUILD_LOGIC_LISTINGS);
+        listings.insert(dir.to_path_buf(), Arc::new(BuildLogicListing::absent(dir)));
     }
 
     /// The sources of the build-logic build at `dir`, listed again only when a visited
@@ -420,5 +436,26 @@ mod tests {
              the file"
         );
         assert_eq!(second.get("key").map(PropertyValue::as_str), Some("value"));
+    }
+
+    #[test]
+    fn test_has_read_checks_seen_and_build_logic_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_logic = dir.path().join("buildSrc");
+        let source = build_logic.join("src/main/kotlin/Repos.kt");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "").unwrap();
+
+        let cache = GradlePropertiesCache::new();
+        assert!(!cache.has_read(&source));
+        cache.build_logic(&build_logic);
+        assert!(cache.has_read(&source));
+        assert!(!cache.has_read(&dir.path().join("other/Repos.kt")));
+
+        let absent_root = dir.path().join("absentBuildSrc");
+        let future_source = absent_root.join("src/main/kotlin/Repos.kt");
+        assert!(!cache.has_read(&future_source));
+        cache.record_absent_build_logic(&absent_root);
+        assert!(cache.has_read(&future_source));
     }
 }

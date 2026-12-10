@@ -548,8 +548,14 @@ fn resolve_entry(
     tier: ConfigTier,
     operator: &OperatorRegistries,
     policy: &RegistryAccessPolicy,
+    expansion: &ExpansionEnv,
 ) -> Result<DeclaredNpmRegistry, InvalidEntry> {
-    match config_trust::expand_env_vars(raw, EnvVarSyntax::Shell, tier, config_trust::process_env) {
+    match config_trust::expand_env_vars(
+        raw,
+        EnvVarSyntax::Shell,
+        tier,
+        config_trust::env_lookup(expansion.0.as_ref()),
+    ) {
         Ok(expanded) => operator
             .classify::<NpmRegistryIndexKind>(expanded.as_str(), raw, policy)
             .map_err(|reason| {
@@ -955,7 +961,7 @@ fn resolve_in(
                 config_cache.get_or_parse(path.as_path())
             };
             if let Some(parsed) = parsed {
-                operator.extend(user_tier_registries(&path, &parsed));
+                operator.extend(user_tier_registries(&path, &parsed, &env.expansion));
                 declared.push((parsed, ConfigTier::User));
             }
         }
@@ -971,7 +977,7 @@ fn resolve_in(
     // `~/.npmrc` (#2536, #2545).
     for path in env.files().chain(&declared_globals) {
         if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
-            operator.extend(user_tier_registries(path, &parsed));
+            operator.extend(user_tier_registries(path, &parsed, &env.expansion));
             declared.push((parsed, ConfigTier::User));
         }
     }
@@ -1019,14 +1025,14 @@ fn resolve_in(
                     .iter()
                     .filter_map(|(file, tier)| Some((file.scoped.get(scope)?, *tier))),
             )?;
-            let entry = resolve_entry(&value.raw, value.tier, &operator, policy);
+            let entry = resolve_entry(&value.raw, value.tier, &operator, policy, &env.expansion);
             Some((scope.clone(), entry))
         })
         .collect();
 
     NpmConfig {
         registry: preferred(default_routes(&declared))
-            .map(|v| resolve_entry(&v.raw, v.tier, &operator, policy)),
+            .map(|v| resolve_entry(&v.raw, v.tier, &operator, policy, &env.expansion)),
         scoped_registries,
     }
 }
@@ -1186,19 +1192,18 @@ fn env_routes(env: &impl EnvSource) -> Vec<TieredFile> {
 
 /// The registries one user-tier file declares, as the post-`${VAR}`-expansion URLs the classification
 /// compares against. An entry that cannot be expanded is skipped: it could never be fetched.
-fn user_tier_registries(file: &OperatorPath, parsed: &RawNpmrc) -> OperatorRegistries {
+fn user_tier_registries(
+    file: &OperatorPath,
+    parsed: &RawNpmrc,
+    expansion: &ExpansionEnv,
+) -> OperatorRegistries {
+    let lookup = config_trust::env_lookup(expansion.0.as_ref());
     let expanded = parsed
         .registry
         .iter()
         .chain(parsed.scoped.values())
         .filter_map(|raw| {
-            config_trust::expand_env_vars(
-                raw,
-                EnvVarSyntax::Shell,
-                ConfigTier::User,
-                config_trust::process_env,
-            )
-            .ok()
+            config_trust::expand_env_vars(raw, EnvVarSyntax::Shell, ConfigTier::User, &lookup).ok()
         });
     OperatorRegistries::declared_in(file, expanded.map(|value| value.as_str().to_owned()))
 }
@@ -1227,7 +1232,13 @@ mod tests {
         tier: ConfigTier,
         policy: &RegistryAccessPolicy,
     ) -> Result<DeclaredNpmRegistry, InvalidEntry> {
-        resolve_entry(raw, tier, &OperatorRegistries::default(), policy)
+        resolve_entry(
+            raw,
+            tier,
+            &OperatorRegistries::default(),
+            policy,
+            &ExpansionEnv::default(),
+        )
     }
 
     fn pkg(name: &str) -> PackageName {
@@ -1553,11 +1564,8 @@ mod tests {
     /// `NpmRegistryIndexError::Url(IndexUrlError::BlockedHost { .. })`'s `tracing::warn!` or
     /// into `Url(IndexUrlError::InvalidUrl(..))`'s payload would defeat the whole point of
     /// never logging the expanded form (this module's security-model doc, `InvalidEntry`'s
-    /// doc). `resolve_entry` hardcodes `deps_core::config_trust::process_env` as its lookup, so
-    /// exercising a real `${VAR}` expansion through it would require mutating the real process
-    /// environment (forbidden — see that module's doc); this test instead drives
-    /// `new_with_raw_for_log` directly with the two strings `resolve_entry` would have passed
-    /// it after a real `${VAR}` expansion.
+    /// doc). This test drives `new_with_raw_for_log` directly with the two strings
+    /// `resolve_entry` passes after a `${VAR}` expansion.
     #[test]
     fn test_new_for_log_blocked_host_reports_raw_not_expanded() {
         let expanded_secret = "https://127.0.0.1:9999/?token=super-secret-value";
@@ -1584,6 +1592,62 @@ mod tests {
             log.contains(raw_placeholder),
             "expected the raw placeholder in tracing output: {log:?}"
         );
+    }
+
+    /// #2553: `resolve_entry` expands `${VAR}` against the injected `ExpansionEnv`, never the
+    /// process environment, and still redacts secrets / blocks project-tier expansion.
+    #[test]
+    fn test_resolve_entry_expands_against_injected_env() {
+        use deps_core::net_policy::MapEnv;
+
+        let map = MapEnv::new()
+            .with_var("CORP_REGISTRY", "https://npm.corp.example/")
+            .with_var(
+                "SECRET_REGISTRY_URL",
+                "https://127.0.0.1:9999/?token=super-secret-value",
+            );
+        let expansion = ExpansionEnv(Arc::new(map));
+        let policy = public_only_policy();
+
+        let expanded = resolve_entry(
+            "${CORP_REGISTRY}",
+            ConfigTier::User,
+            &OperatorRegistries::default(),
+            &policy,
+            &expansion,
+        )
+        .expect("user-tier injected env var should expand");
+        assert_eq!(expanded.url().as_str(), "https://npm.corp.example");
+
+        let project_err = resolve_entry(
+            "${CORP_REGISTRY}",
+            ConfigTier::Project,
+            &OperatorRegistries::default(),
+            &policy,
+            &expansion,
+        )
+        .unwrap_err();
+        assert_matches!(
+            project_err.reason,
+            NpmRegistryIndexError::ExpansionNotAllowedInProjectTier
+        );
+
+        let log = deps_core::test_util::capture_tracing_output(|| {
+            let err = resolve_entry(
+                "${SECRET_REGISTRY_URL}",
+                ConfigTier::User,
+                &OperatorRegistries::default(),
+                &policy,
+                &expansion,
+            )
+            .unwrap_err();
+            assert_matches!(
+                err.reason,
+                NpmRegistryIndexError::Url(IndexUrlError::BlockedHost { .. })
+            );
+        });
+        assert!(!log.contains("super-secret-value"));
+        assert!(log.contains("${SECRET_REGISTRY_URL}"));
     }
 
     /// #767 S1: `NpmRegistryIndex::new` (unlike `resolve_entry`) has no separate
@@ -3034,6 +3098,45 @@ mod tests {
         assert_eq!(routed_to(&unset, "@pre/lib"), None);
     }
 
+    /// #2553: `~/.npmrc` `registry=${VAR}`, `@scope:registry=${VAR}` and `prefix=${VAR}` all
+    /// expand against the injected `MapEnv`, including `user_tier_registries` trust matching.
+    #[test]
+    fn test_registry_and_prefix_expansion_read_the_injected_environment() {
+        use deps_core::net_policy::MapEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opt = dir.path().join("opt");
+        write_file(&opt.join("etc/npmrc"), "@pre:registry=https://10.0.0.7/\n");
+        let home = dir.path().join("home");
+        write_file(
+            &home.join(".npmrc"),
+            "registry=${DEPS_TEST_NPM_REGISTRY}\n@corp:registry=${DEPS_TEST_NPM_SCOPED}\nprefix=${DEPS_TEST_NPM_PREFIX}\n",
+        );
+
+        let env = MapEnv::new()
+            .with_var("DEPS_TEST_NPM_REGISTRY", "https://10.0.0.8/")
+            .with_var("DEPS_TEST_NPM_SCOPED", "https://npm.corp.example/")
+            .with_var("DEPS_TEST_NPM_PREFIX", &path_str(&opt));
+        let config = resolve_with(
+            &public_only_policy(),
+            Some(&home),
+            EnvDeclarations::from_env(&env),
+        );
+        assert_eq!(
+            routed_to(&config, "private-pkg").as_deref(),
+            Some("https://10.0.0.8"),
+            "private IP expanded from MapEnv must also be trusted by user_tier_registries"
+        );
+        assert_eq!(
+            routed_to(&config, "@corp/lib").as_deref(),
+            Some("https://npm.corp.example")
+        );
+        assert_eq!(
+            routed_to(&config, "@pre/lib").as_deref(),
+            Some("https://10.0.0.7")
+        );
+    }
+
     /// A package manager script exports the project's own `.npmrc` paths as `npm_config_*`: the
     /// files they name are project tier, so the host policy applies, `${VAR}` is not expanded and
     /// `prefix=` is not followed. Without a script marker the same variables stay operator owned.
@@ -3252,7 +3355,11 @@ mod tests {
             &root.join("etc/npmrc"),
             "@pre:registry=https://npm-7.corp.example/\n@ip:registry=https://10.0.0.7/\n",
         );
-        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let path = global::PathResolution::locate(
+            &path_env(&[&bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
 
         let config = resolve_with(
             &public_only_policy(),
@@ -3279,7 +3386,11 @@ mod tests {
         let global_file = dir.path().canonicalize().unwrap().join("etc/npmrc");
         let bin = fake_homebrew(&root, &format!("globalconfig={}\n", global_file.display()));
         write_file(&global_file, "@deb:registry=https://npm-8.corp.example/\n");
-        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let path = global::PathResolution::locate(
+            &path_env(&[&bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
         let config = resolve_with(
             &all_policy(),
             None,
@@ -3308,7 +3419,11 @@ mod tests {
             &root.join("etc/npmrc"),
             "@both:registry=https://npm-3.corp.example/\n",
         );
-        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let path = global::PathResolution::locate(
+            &path_env(&[&bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
         let config = resolve_with(
             &all_policy(),
             None,
@@ -3343,7 +3458,11 @@ mod tests {
             "@pre:registry=https://npm-7.corp.example/\n",
         );
 
-        let path = global::PathResolution::locate(&path_env(&[&shims, &bin]), global::HostOs::Unix);
+        let path = global::PathResolution::locate(
+            &path_env(&[&shims, &bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
         assert!(path.is_located(global::HostOs::Unix));
         let config = resolve_with(
             &all_policy(),
@@ -3355,7 +3474,11 @@ mod tests {
             Some("https://npm-7.corp.example")
         );
 
-        let only_shim = global::PathResolution::locate(&path_env(&[&shims]), global::HostOs::Unix);
+        let only_shim = global::PathResolution::locate(
+            &path_env(&[&shims]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
         assert!(!only_shim.is_located(global::HostOs::Unix));
     }
 
@@ -3370,6 +3493,7 @@ mod tests {
         let path = global::PathResolution::locate(
             &path_env(&[&base.join("asdf/shims")]),
             global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
         );
         assert!(path.is_probed());
         assert!(!path.is_located(global::HostOs::Unix));
@@ -3384,14 +3508,22 @@ mod tests {
         let base = dir.path().canonicalize().unwrap();
         write_file(&base.join("usr/bin/node"), "");
         let bin = base.join("usr/bin");
-        let unlocated = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let unlocated = global::PathResolution::locate(
+            &path_env(&[&bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
         assert!(!unlocated.is_located(global::HostOs::Unix));
 
         write_file(
             &base.join("usr/etc/npmrc"),
             "@pre:registry=https://npm-7.corp.example/\n",
         );
-        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let path = global::PathResolution::locate(
+            &path_env(&[&bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
         assert!(path.is_located(global::HostOs::Unix));
         let config = resolve_with(
             &public_only_policy(),
@@ -3417,7 +3549,11 @@ mod tests {
             "@pre:registry=https://10.0.0.7/\n",
         );
         let bin = base.join("ws/node_modules/.bin");
-        let path = global::PathResolution::locate(&path_env(&[&bin]), global::HostOs::Unix);
+        let path = global::PathResolution::locate(
+            &path_env(&[&bin]),
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
 
         let config = resolve_with(
             &public_only_policy(),
@@ -3442,6 +3578,159 @@ mod tests {
         assert_eq!(
             path.default_global_files(global::HostOs::Windows),
             [std::path::PathBuf::from("/opt/node/bin/etc/npmrc")]
+        );
+    }
+
+    /// #2549: Volta, mise, and asdf shims on `PATH` plus nodeless nvm resolve global npmrc
+    /// files strictly as `ConfigTier::Project` (no trust minted, no `${VAR}` expansion), reading
+    /// `$HOME` strictly from the injected environment.
+    #[cfg(unix)]
+    #[test]
+    fn test_version_manager_shims_and_nodeless_nvm_resolve_at_project_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // 1. Volta shim
+        let v_home = root.join("volta-home");
+        let v_shim_bin = v_home.join(".volta/bin/volta-shim");
+        write_file(&v_shim_bin, "#!/bin/sh\n");
+        std::os::unix::fs::symlink(&v_shim_bin, v_home.join(".volta/bin/node")).unwrap();
+        write_file(
+            &v_home.join(".volta/tools/user/platform.json"),
+            r#"{"node":{"runtime":"20.11.0","npm":"10.2.4"}}"#,
+        );
+        write_file(&v_home.join(".volta/tools/image/node/20.11.0/bin/node"), "");
+        write_file(
+            &v_home.join(".volta/tools/image/node/20.11.0/etc/npmrc"),
+            "@corp:registry=https://npm.corp.example/\n@ip:registry=https://10.0.0.7/\n@env:registry=${CORP_REG}\n",
+        );
+        let v_env = path_env(&[&v_home.join(".volta/bin")])
+            .with_var("HOME", &path_str(&v_home))
+            .with_var("CORP_REG", "https://npm.corp.example/");
+        let v_path = global::PathResolution::locate(
+            &v_env,
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
+        assert!(v_path.is_located(global::HostOs::Unix));
+        let v_cfg = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::from_env(&v_env).with_path(v_path),
+        );
+        assert_eq!(
+            routed_to(&v_cfg, "@corp/lib").as_deref(),
+            Some("https://npm.corp.example")
+        );
+        assert_matches!(
+            v_cfg.resolve_source_for(&pkg("@ip/lib")),
+            DependencySource::CustomRegistry { .. },
+            "Volta global npmrc must stay project tier"
+        );
+        assert_matches!(
+            v_cfg.resolve_source_for(&pkg("@env/lib")),
+            DependencySource::CustomRegistry { .. },
+            "Volta global npmrc must reject env-var expansion at project tier"
+        );
+
+        // 2. mise shim
+        let m_home = root.join("mise-home");
+        let mise_bin = m_home.join(".local/share/mise/bin/mise");
+        write_file(&mise_bin, "#!/bin/sh\n");
+        let m_shims = m_home.join(".local/share/mise/shims");
+        std::fs::create_dir_all(&m_shims).unwrap();
+        std::os::unix::fs::symlink(&mise_bin, m_shims.join("node")).unwrap();
+        write_file(
+            &m_home.join(".config/mise/config.toml"),
+            "[tools]\nnode = \"20.11.0\"\n",
+        );
+        write_file(
+            &m_home.join(".local/share/mise/installs/node/20.11.0/bin/node"),
+            "",
+        );
+        write_file(
+            &m_home.join(".local/share/mise/installs/node/20.11.0/etc/npmrc"),
+            "@mise:registry=https://npm.corp.example/\n@ip:registry=https://10.0.0.7/\n",
+        );
+        let m_env = path_env(&[&m_shims]).with_var("HOME", &path_str(&m_home));
+        let m_path = global::PathResolution::locate(
+            &m_env,
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
+        assert!(m_path.is_located(global::HostOs::Unix));
+        let m_cfg = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::from_env(&m_env).with_path(m_path),
+        );
+        assert_eq!(
+            routed_to(&m_cfg, "@mise/lib").as_deref(),
+            Some("https://npm.corp.example")
+        );
+        assert_matches!(
+            m_cfg.resolve_source_for(&pkg("@ip/lib")),
+            DependencySource::CustomRegistry { .. }
+        );
+
+        // 3. asdf shim
+        let a_home = root.join("asdf-home");
+        let a_shims = a_home.join(".asdf/shims");
+        write_file(&a_shims.join("node"), "#!/bin/sh\n");
+        write_file(&a_home.join(".tool-versions"), "nodejs 20.11.0\n");
+        write_file(&a_home.join(".asdf/installs/nodejs/20.11.0/bin/node"), "");
+        write_file(
+            &a_home.join(".asdf/installs/nodejs/20.11.0/etc/npmrc"),
+            "@asdf:registry=https://npm.corp.example/\n@ip:registry=https://10.0.0.7/\n",
+        );
+        let a_env = path_env(&[&a_shims]).with_var("HOME", &path_str(&a_home));
+        let a_path = global::PathResolution::locate(
+            &a_env,
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
+        assert!(a_path.is_located(global::HostOs::Unix));
+        let a_cfg = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::from_env(&a_env).with_path(a_path),
+        );
+        assert_eq!(
+            routed_to(&a_cfg, "@asdf/lib").as_deref(),
+            Some("https://npm.corp.example")
+        );
+        assert_matches!(
+            a_cfg.resolve_source_for(&pkg("@ip/lib")),
+            DependencySource::CustomRegistry { .. }
+        );
+
+        // 4. nvm without node on PATH
+        let n_home = root.join("nvm-home");
+        write_file(&n_home.join(".nvm/alias/default"), "v20.11.0\n");
+        write_file(&n_home.join(".nvm/versions/node/v20.11.0/bin/node"), "");
+        write_file(
+            &n_home.join(".nvm/versions/node/v20.11.0/etc/npmrc"),
+            "@nvm:registry=https://npm.corp.example/\n@ip:registry=https://10.0.0.7/\n",
+        );
+        let n_env = deps_core::net_policy::MapEnv::new().with_var("HOME", &path_str(&n_home));
+        let n_path = global::PathResolution::locate(
+            &n_env,
+            global::HostOs::Unix,
+            global::HostPrefixFallback::Disabled,
+        );
+        assert!(n_path.is_located(global::HostOs::Unix));
+        let n_cfg = resolve_with(
+            &public_only_policy(),
+            None,
+            EnvDeclarations::from_env(&n_env).with_path(n_path),
+        );
+        assert_eq!(
+            routed_to(&n_cfg, "@nvm/lib").as_deref(),
+            Some("https://npm.corp.example")
+        );
+        assert_matches!(
+            n_cfg.resolve_source_for(&pkg("@ip/lib")),
+            DependencySource::CustomRegistry { .. }
         );
     }
 

@@ -161,6 +161,10 @@ impl<P: TypedParseResult> ParseResult for ParsedView<'_, P> {
     fn dependency_truncation(&self) -> Option<crate::DependencyTruncation> {
         self.erased.dependency_truncation()
     }
+
+    fn dynamic_watched_paths(&self) -> Vec<crate::ecosystem::DynamicWatch> {
+        self.erased.dynamic_watched_paths()
+    }
 }
 
 impl<P: TypedParseResult> TypedParseResult for ParsedView<'_, P> {

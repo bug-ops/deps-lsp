@@ -177,6 +177,12 @@ pub enum LockCoverage {
     Missing,
     /// An action manifest whose ref the lock file records under some workflow.
     SharedWithLock,
+    /// A transitive dependency recorded in `actions.lock` `dependencies:` but not listed directly
+    /// under this workflow's `workflows:` entry (#2512).
+    Transitive {
+        /// The locked commit; `None` when the lock records no readable SHA-1.
+        commit: Option<CommitSha>,
+    },
 }
 
 /// Parsed `uses:` dependency from a GitHub Actions workflow file, with position tracking.
@@ -329,12 +335,25 @@ impl deps_core::Dependency for GithubActionsDependency {
         self.sha_comment().map(ShaComment::literal)
     }
 
+    fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
+        if matches!(self.lock, LockCoverage::Transitive { .. }) {
+            return Some(deps_core::RewriteRestriction::VersionElsewhere);
+        }
+        (self.kind() == Some(deps_core::DependencyKind::Peer))
+            .then_some(deps_core::RewriteRestriction::PeerRange)
+    }
+
+    fn is_transitive(&self) -> bool {
+        matches!(self.lock, LockCoverage::Transitive { .. })
+    }
+
     fn external_lock(&self) -> Option<deps_core::ExternalLock> {
         match self.lock {
             LockCoverage::Unmanaged => None,
-            LockCoverage::Locked { .. } | LockCoverage::Missing | LockCoverage::SharedWithLock => {
-                Some(deps_core::ExternalLock::GithubActionsLock)
-            }
+            LockCoverage::Locked { .. }
+            | LockCoverage::Missing
+            | LockCoverage::SharedWithLock
+            | LockCoverage::Transitive { .. } => Some(deps_core::ExternalLock::GithubActionsLock),
         }
     }
 }

@@ -244,3 +244,24 @@ fn invalidate_claims_lets_a_new_sibling_settings_file_claim_the_catalog() {
 
     assert!(ecosystem.claims_unrouted_manifest(&catalog, Some(&bound)));
 }
+
+#[test]
+fn claim_reaches_catalog_below_five_intermediate_settings_files() {
+    let project = Project::new();
+    let catalog_rel = "a/b/c/d/e/deps.toml";
+    project.write(
+        "settings.gradle.kts",
+        &KTS_DECLARING.replace("gradle/deps.toml", catalog_rel),
+    );
+    for nested in [
+        "a/settings.gradle.kts",
+        "a/b/settings.gradle.kts",
+        "a/b/c/settings.gradle.kts",
+        "a/b/c/d/settings.gradle.kts",
+        "a/b/c/d/e/settings.gradle.kts",
+    ] {
+        project.write(nested, "rootProject.name = \"nested\"\n");
+    }
+    let catalog = project.write(catalog_rel, "[libraries]\n");
+    assert!(ecosystem().claims_unrouted_manifest(&catalog, None));
+}

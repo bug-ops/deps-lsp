@@ -260,6 +260,10 @@ impl<E: TypedEcosystem> ParseResult for EcosystemManifest<E> {
             self.parsed.dependency_truncation()
         }
     }
+
+    fn dynamic_watched_paths(&self) -> Vec<crate::ecosystem::DynamicWatch> {
+        self.parsed.dynamic_watched_paths()
+    }
 }
 
 impl<E: TypedEcosystem> crate::sealed::ParsedManifest for EcosystemManifest<E> {}
@@ -547,6 +551,14 @@ mod tests {
         fn dependency_truncation(&self) -> Option<crate::DependencyTruncation> {
             Some(crate::DependencyTruncation { kept: 7, total: 9 })
         }
+
+        fn dynamic_watched_paths(&self) -> Vec<crate::ecosystem::DynamicWatch> {
+            vec![crate::ecosystem::DynamicWatch::new(
+                std::path::PathBuf::from("/project/deps/custom.toml"),
+                crate::ecosystem::DynamicWatchScope::ExactFile,
+                crate::WatchedConfigEffect::ChangesRouting,
+            )]
+        }
     }
 
     impl TypedParseResult for Fixture {
@@ -581,6 +593,9 @@ mod tests {
             outer.invalid_minimum_stability().map(|o| o.raw),
             Some("betta".to_string())
         );
+        let watches = outer.dynamic_watched_paths();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].path, Path::new("/project/deps/custom.toml"));
     }
 
     #[test]

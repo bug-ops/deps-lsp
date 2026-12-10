@@ -618,6 +618,7 @@ pub(crate) async fn run_osv_phase_b_and_commit(
     // too — nothing has happened in between that could make it fresh again — so there is no
     // point spending a further 6 rounds of OSV network calls whose result is guaranteed to be
     // discarded.
+    let has_vulnerable = !vulnerable_keys.is_empty();
     let stale = if let Some(mut doc) = state.documents.get_mut(uri) {
         match result.stamp.check(&doc) {
             Ok(()) => {
@@ -638,6 +639,12 @@ pub(crate) async fn run_osv_phase_b_and_commit(
     };
     if stale {
         return;
+    }
+
+    // #2428: verify OSV fix targets once newly committed vulnerabilities exist, even for targets
+    // older than the post-fetch probe window.
+    if has_vulnerable {
+        super::probes::spawn_background_probes(state, uri);
     }
 
     // B.1b (#1524): one round trip per candidate-version rank, each batched across every
@@ -3523,5 +3530,95 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn phase_b_commit_spawns_background_probes_only_when_vulnerable() {
+        use super::super::commit_guard::AnalysisStamp;
+        use super::super::state::DocumentState;
+        use deps_core::lsp_helpers::ProbePhase;
+        use deps_core::osv::{
+            Advisory, Capped, DependencyVulnerabilities, ScanOutcome, VulnSeverity,
+        };
+        use deps_engine::test_util::TestTier3Ecosystem;
+
+        let make_state = || async {
+            let state = Arc::new(ServerState::new());
+            let ecosystem = Arc::new(TestTier3Ecosystem::returning(vec![]));
+            let as_dyn: Arc<dyn Ecosystem> = ecosystem.clone();
+            let url = deps_core::test_util::test_uri("/a/pubspec.yaml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let parse_result = deps_core::parse_manifest_blocking(&as_dyn, "", &url)
+                .await
+                .unwrap();
+            let doc = DocumentState::new_from_parse_result(
+                EcosystemId::Dart,
+                String::new(),
+                parse_result,
+            );
+            let stamp = AnalysisStamp::capture(&doc);
+            state.update_document(uri.clone(), doc);
+            (state, uri, ecosystem, as_dyn, stamp)
+        };
+
+        let settle = || async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let key = deps_core::test_util::vuln_key("dep-0");
+
+        // Clean commit must not trigger background probes.
+        let (state, uri, eco_clean, as_dyn_clean, stamp) = make_state().await;
+        run_osv_phase_b_and_commit(
+            &uri,
+            &state,
+            as_dyn_clean.ecosystem_id(),
+            as_dyn_clean.formatter(),
+            FetchTimeout::constant::<5>(),
+            OsvScanResult {
+                stamp,
+                vulnerabilities: HashMap::from([(key.clone(), ScanOutcome::Clean)]),
+                osv_name_by_key: HashMap::new(),
+                scan_plan: OsvScanPlan::default(),
+            },
+        )
+        .await;
+        settle().await;
+        assert!(eco_clean.probe_calls().is_empty());
+
+        // Vulnerable commit must trigger background probes.
+        let (state, uri, eco_vuln, as_dyn_vuln, stamp) = make_state().await;
+        let advisory = Arc::new(
+            Advisory::new(
+                "GHSA-2428-0002-0001".to_string(),
+                "2025-01-01T00:00:00Z".to_string(),
+                VulnSeverity::High,
+            )
+            .unwrap(),
+        );
+        run_osv_phase_b_and_commit(
+            &uri,
+            &state,
+            as_dyn_vuln.ecosystem_id(),
+            as_dyn_vuln.formatter(),
+            FetchTimeout::constant::<5>(),
+            OsvScanResult {
+                stamp,
+                vulnerabilities: HashMap::from([(
+                    key,
+                    ScanOutcome::Vulnerable(DependencyVulnerabilities::new(Capped::new(
+                        vec![advisory],
+                        1,
+                    ))),
+                )]),
+                osv_name_by_key: HashMap::new(),
+                scan_plan: OsvScanPlan::default(),
+            },
+        )
+        .await;
+        settle().await;
+        assert_eq!(eco_vuln.probe_calls(), [ProbePhase::PostFetch]);
     }
 }

@@ -11,11 +11,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use deps_core::LockScope;
-use deps_core::fs_probe::EntryKind;
+use deps_core::fs_probe::{EntryKind, WalkGaps};
 use deps_core::lockfile::{
-    LockFileProvider, MAX_LOCKFILE_BYTES, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest_with_max_depth, read_and_parse_lockfile, read_lockfile_content,
-    resolve_manifest_file_path,
+    LockFileProvider, LockfileLocation, MAX_LOCKFILE_BYTES, ResolvedPackage, ResolvedPackages,
+    ResolvedSource, locate_lockfile_for_manifest_with_max_depth, read_and_parse_lockfile,
+    read_lockfile_content, resolve_manifest_file_path,
 };
 use url::Url;
 
@@ -74,17 +74,15 @@ fn is_legacy_lock_name(name: &str) -> bool {
     name.ends_with(LEGACY_LOCKFILE_SUFFIX) && !name.starts_with(SETTINGS_PREFIX)
 }
 
-/// Eligible legacy lock files among the first [`MAX_LEGACY_SCAN_ENTRIES`] entries of `dir`.
+/// Eligible legacy lock files among the first [`MAX_LEGACY_SCAN_ENTRIES`] entries of `dir`,
+/// together with any directory-walk gaps encountered.
 ///
 /// Classified by [`std::fs::DirEntry::file_type`] without a `stat`; only a symlink is resolved
 /// (via `fs_probe::is_file`), so a link to a directory or FIFO is never eligible.
-fn eligible_legacy_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    // A missing directory holds no lock file; an unreadable or oversized one may hide some, which
-    // this infallible lookup can only report.
+fn eligible_legacy_files(dir: &Path) -> (Vec<PathBuf>, WalkGaps) {
     let (entries, gaps) =
         deps_core::fs_probe::read_dir_bounded(dir, MAX_LEGACY_SCAN_ENTRIES).split(dir);
-    gaps.warn("legacy gradle lock directory");
-    entries
+    let files = entries
         .into_iter()
         .filter(|entry| entry.name.to_str().is_some_and(is_legacy_lock_name))
         .filter(|entry| match entry.kind {
@@ -93,17 +91,20 @@ fn eligible_legacy_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
             EntryKind::Directory | EntryKind::Other => false,
         })
         .map(|entry| entry.path)
+        .collect();
+    (files, gaps)
 }
 
-/// The first [`MAX_LEGACY_DIR_ENTRIES`] eligible lock files of a legacy lock directory by name.
+/// The first [`MAX_LEGACY_DIR_ENTRIES`] eligible lock files of a legacy lock directory by name,
+/// together with any directory-walk gaps encountered.
 ///
 /// Eligibility is decided before the cap, so unrelated entries never crowd out lock files and
 /// the located file is the name-first one whenever the directory is within the scan bound.
-fn legacy_lock_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = eligible_legacy_files(dir).collect();
+fn legacy_lock_files(dir: &Path) -> (Vec<PathBuf>, WalkGaps) {
+    let (mut files, gaps) = eligible_legacy_files(dir);
     files.sort();
     files.truncate(MAX_LEGACY_DIR_ENTRIES);
-    files
+    (files, gaps)
 }
 
 /// Lock file provider for Gradle's `gradle.lockfile` (dependency locking).
@@ -126,6 +127,12 @@ pub struct GradleLockParser;
 
 impl LockFileProvider for GradleLockParser {
     fn locate_lockfile(&self, manifest_uri: &Url) -> Option<PathBuf> {
+        let loc = self.locate_lockfile_with_gaps(manifest_uri);
+        loc.gaps.warn("legacy gradle lock directory");
+        loc.path
+    }
+
+    fn locate_lockfile_with_gaps(&self, manifest_uri: &Url) -> LockfileLocation {
         // Only the standard `<project>/gradle/<name>.versions.toml` layout looks one level up;
         // Gradle locks per project, so any other catalog location must not borrow a
         // neighbouring project's lock file.
@@ -138,27 +145,39 @@ impl LockFileProvider for GradleLockParser {
                     .and_then(Path::file_name)
                     .is_some_and(|dir| dir == CATALOG_DIR_NAME)
         });
-        locate_lockfile_for_manifest_with_max_depth(
+        if let Some(unified) = locate_lockfile_for_manifest_with_max_depth(
             manifest_uri,
             &[LOCKFILE_NAME, BUILDSCRIPT_LOCKFILE_NAME],
             usize::from(in_gradle_dir),
-        )
-        .or_else(|| {
-            let manifest_dir = resolve_manifest_file_path(manifest_uri)?
-                .parent()?
-                .to_path_buf();
-            let project_dir = if in_gradle_dir {
-                manifest_dir.parent()?.to_path_buf()
-            } else {
-                manifest_dir
+        ) {
+            return LockfileLocation {
+                path: Some(unified),
+                gaps: WalkGaps::default(),
             };
-            eligible_legacy_files(
-                &project_dir
-                    .join(CATALOG_DIR_NAME)
-                    .join(LEGACY_LOCKS_DIR_NAME),
-            )
-            .min()
-        })
+        }
+        let Some(manifest_path) = resolve_manifest_file_path(manifest_uri) else {
+            return LockfileLocation::default();
+        };
+        let Some(manifest_dir) = manifest_path.parent() else {
+            return LockfileLocation::default();
+        };
+        let project_dir = if in_gradle_dir {
+            let Some(parent) = manifest_dir.parent() else {
+                return LockfileLocation::default();
+            };
+            parent.to_path_buf()
+        } else {
+            manifest_dir.to_path_buf()
+        };
+        let (files, gaps) = eligible_legacy_files(
+            &project_dir
+                .join(CATALOG_DIR_NAME)
+                .join(LEGACY_LOCKS_DIR_NAME),
+        );
+        LockfileLocation {
+            path: files.into_iter().min(),
+            gaps,
+        }
     }
 
     fn lock_set_root<'p>(&self, lockfile: &'p Path) -> Option<&'p Path> {
@@ -174,11 +193,13 @@ impl LockFileProvider for GradleLockParser {
             let Some(dir) = located.parent() else {
                 return Vec::new();
             };
+            let (files, gaps) = legacy_lock_files(dir);
+            gaps.warn("legacy gradle lock directory");
             // The directory is a companion so its mtime stamp catches files appearing or
             // vanishing; the per-file stamps catch edits.
             return std::iter::once(dir.to_path_buf())
                 .chain(
-                    legacy_lock_files(dir)
+                    files
                         .into_iter()
                         .filter(|path| path != located)
                         .take(MAX_LEGACY_COMPANIONS),

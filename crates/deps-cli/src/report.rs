@@ -1015,6 +1015,8 @@ pub struct ManifestCheckResult {
     pub probe_report: deps_core::lsp_helpers::ProbeReport,
     /// Dependencies whose OSV scan was skipped because their registry is unverified (#1917).
     pub osv_coverage: OsvCoverage,
+    /// Directory-walk gaps encountered while locating the manifest's lock file.
+    pub walk_gaps: deps_core::fs_probe::WalkGaps,
 }
 
 /// Classifies one already-routed manifest.
@@ -1040,7 +1042,7 @@ pub async fn check_manifest(
     content: &str,
     ctx: &CheckContext,
 ) -> Result<ManifestCheckResult, CheckError> {
-    let analysis = crate::analyze::analyze_manifest(
+    let analyzed = crate::analyze::analyze_manifest_with_gaps(
         ecosystem,
         manifest_path,
         content,
@@ -1048,9 +1050,11 @@ pub async fn check_manifest(
         crate::analyze::AnalysisScope::all(),
     )
     .await?;
+    let analysis = analyzed.analysis;
+    let walk_gaps = analyzed.walk_gaps;
     let formatter = ecosystem.formatter();
     let lock = if OsvCoverage::needs_lock_presence(analysis.vulnerabilities.as_ref()) {
-        lock_presence(&analysis.uri, ecosystem).await
+        analyzed.lock_presence
     } else {
         LockPresence::Absent
     };
@@ -1110,19 +1114,38 @@ pub async fn check_manifest(
         license_fetch_incomplete: analysis.license_fetch_incomplete,
         probe_report: analysis.probe_report,
         osv_coverage,
+        walk_gaps,
     })
 }
 
-/// Whether a lock file exists for the manifest at `uri`: a located lock file counts as found
-/// even if it would not parse, and a failed discovery task is treated conservatively as found.
-async fn lock_presence(uri: &url::Url, ecosystem: &Arc<dyn Ecosystem>) -> LockPresence {
-    let Some(provider) = ecosystem.lockfile_provider() else {
-        return LockPresence::Absent;
-    };
-    let uri = uri.clone();
-    match tokio::task::spawn_blocking(move || provider.locate_lockfile(&uri)).await {
-        Ok(Some(_)) | Err(_) => LockPresence::Found,
-        Ok(None) => LockPresence::Absent,
+/// Formats a [`deps_core::fs_probe::WalkGap`] for human stderr warnings with sanitized paths.
+#[must_use]
+pub fn format_walk_gap(gap: &deps_core::fs_probe::WalkGap) -> String {
+    use deps_core::fs_probe::WalkGap;
+
+    let clean = |path: &Path| crate::sanitize::sanitize_path_for_display(path);
+    match gap {
+        WalkGap::Unreadable { dir, kind } => {
+            format!(
+                "could not read lock directory {}: {kind}",
+                clean(dir).display()
+            )
+        }
+        WalkGap::Truncated { dir } => {
+            format!(
+                "lock directory {} exceeded the scan entry cap; some lock files may be missed",
+                clean(dir).display()
+            )
+        }
+        WalkGap::Symlink { path } => {
+            format!(
+                "lock directory symlink {} was not followed",
+                clean(path).display()
+            )
+        }
+        WalkGap::Budget { dir } => {
+            format!("lock directory walk stopped at {}", clean(dir).display())
+        }
     }
 }
 
@@ -1338,6 +1361,7 @@ const fn classify(kind: &DiagnosticKind) -> Category {
         | DiagnosticKind::AdvisoryExempted
         | DiagnosticKind::UnresolvedGitlabHost
         | DiagnosticKind::UnlockedAction
+        | DiagnosticKind::MovedLockedTag
         | DiagnosticKind::DuplicateDefaultCatalog
         | DiagnosticKind::Notice => Category::Other,
     }
@@ -1574,6 +1598,7 @@ mod tests {
                 Category::MutableRefPin,
             ),
             (DiagnosticKind::AdvisoryExempted, Category::Other),
+            (DiagnosticKind::MovedLockedTag, Category::Other),
             (DiagnosticKind::UnresolvedGitlabHost, Category::Other),
             (DiagnosticKind::DuplicateDefaultCatalog, Category::Other),
             (DiagnosticKind::Notice, Category::Other),
@@ -2683,5 +2708,95 @@ mod tests {
             "the GOSSIP wording must survive into the SARIF finding: {}",
             finding.message
         );
+    }
+
+    #[cfg(all(unix, feature = "gradle", feature = "test-util"))]
+    #[tokio::test]
+    async fn check_manifest_surfaces_single_walk_gap_and_lock_presence_on_unreadable_legacy_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let manifest_path = root.join("build.gradle");
+        let content = "dependencies {\n    implementation 'com.example:lib:1.+'\n}\n";
+        std::fs::write(&manifest_path, content).expect("write build.gradle");
+        let locks_dir = root.join("gradle/dependency-locks");
+        std::fs::create_dir_all(&locks_dir).expect("mkdir dependency-locks");
+        std::fs::write(locks_dir.join("compileClasspath.lockfile"), "empty=\n")
+            .expect("write lockfile");
+        let Some(_denied) = deps_core::fs_probe::deny_read(&locks_dir) else {
+            return;
+        };
+
+        let cache = Arc::new(deps_core::HttpCache::new());
+        let ecosystem: Arc<dyn Ecosystem> =
+            Arc::new(deps_engine::setup::GradleEcosystem::new(Arc::clone(&cache)));
+        let mut policy = deps_core::policy_config::PolicyConfig::default();
+        policy.network.offline = true;
+        let ctx = CheckContext {
+            cache: Arc::clone(&cache),
+            osv: Arc::new(deps_core::osv::OsvClient::new(Arc::clone(&cache))),
+            deps_dev: Arc::new(deps_core::deps_dev::DepsDevClient::new(Arc::clone(&cache))),
+            lockfile_cache: Arc::new(deps_core::lockfile::LockFileCache::new()),
+            advisory_exemptions: Arc::new(
+                deps_core::lsp_helpers::exemption::OperatorExemptions::none(),
+            ),
+            policy,
+        };
+
+        let analyzed = crate::analyze::analyze_manifest_with_gaps(
+            &ecosystem,
+            &manifest_path,
+            content,
+            &ctx,
+            crate::analyze::AnalysisScope::all(),
+        )
+        .await
+        .expect("analyze_manifest_with_gaps");
+        assert_eq!(analyzed.lock_presence, LockPresence::Found);
+        assert_eq!(analyzed.walk_gaps.as_slice().len(), 1);
+        assert!(analyzed.walk_gaps.any_unreadable());
+
+        let result = check_manifest(
+            &ecosystem,
+            &manifest_path,
+            Path::new("build.gradle"),
+            content,
+            &ctx,
+        )
+        .await
+        .expect("check_manifest");
+        assert_eq!(
+            result.walk_gaps.as_slice().len(),
+            1,
+            "walk_gaps must not be duplicated by check_manifest: {:?}",
+            result.walk_gaps
+        );
+        assert!(result.walk_gaps.any_unreadable());
+    }
+
+    #[test]
+    fn format_walk_gap_renders_each_variant_with_sanitized_paths() {
+        use deps_core::fs_probe::WalkGap;
+
+        let unreadable = format_walk_gap(&WalkGap::Unreadable {
+            dir: PathBuf::from("gradle/\x1b[31mdependency-locks"),
+            kind: std::io::ErrorKind::PermissionDenied,
+        });
+        assert!(!unreadable.contains('\x1b'));
+        assert!(unreadable.contains("could not read lock directory"));
+
+        let truncated = format_walk_gap(&WalkGap::Truncated {
+            dir: PathBuf::from("gradle/dependency-locks"),
+        });
+        assert!(truncated.contains("exceeded the scan entry cap"));
+
+        let symlink = format_walk_gap(&WalkGap::Symlink {
+            path: PathBuf::from("gradle/dependency-locks"),
+        });
+        assert!(symlink.contains("was not followed"));
+
+        let budget = format_walk_gap(&WalkGap::Budget {
+            dir: PathBuf::from("gradle/dependency-locks"),
+        });
+        assert!(budget.contains("walk stopped"));
     }
 }

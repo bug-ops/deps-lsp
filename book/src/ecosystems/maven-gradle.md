@@ -175,8 +175,11 @@ and a lock file in an ancestor directory is never used for a build script.
 coordinate can show a different version in each. A name locked only in the other file shows no
 in-use version. When neither file exists, the legacy `gradle/dependency-locks/<configuration>.lockfile`
 layout supplies the lock set (every file merged; `buildscript-*` files count as the build-script
-scope, `settings-*` files are skipped). Known limitation: classpath dependencies show no lock-file
-version before the first registry fetch completes.
+scope, `settings-*` files are skipped). If scanning `gradle/dependency-locks/` encounters an
+unreadable directory, permission error, or truncated listing (directory-walk gaps), `deps-lsp`
+logs a warning and `deps-cli` reports each gap on stderr; when no lock file is found and walk gaps
+occurred, the lock lookup is treated as failed rather than absent. Known limitation: classpath
+dependencies show no lock-file version before the first registry fetch completes.
 
 With `deps-cli update --lockfile regenerate`, a build on the legacy `gradle/dependency-locks` layout is
 migrated to `gradle.lockfile`, because Gradle 7 and later cannot write the legacy layout. If the migration would
@@ -233,9 +236,13 @@ Limits of settings-declared catalogs:
 
 - The path must be relative, end in `.toml` and contain no `$` interpolation. At most 256
   declarations per settings file are honoured.
-- Settings files are looked up in two places: the nearest four settings-bearing directories above
-  the catalog, and direct child directories of the catalog's two nearest parent directories
-  (sibling layouts). Settings files elsewhere are not found.
+- Settings files are looked up in two places: up to the nearest 64 settings-bearing directories
+  above the catalog (preserving composite and nested builds), and direct child directories of the
+  catalog's two nearest parent directories for routing (sibling layouts). When determining which
+  settings files govern a catalog's repositories, `deps-lsp` additionally searches downward via a
+  bounded walk up to 6 levels below each of those ancestor directories (capped at 4,096 entries per
+  directory, 8,192 directories, and 2,048 parsed settings files, skipping build outputs and
+  dependency trees). Settings files elsewhere are not found.
 - The sibling lookup never leaves the project: it stops at the outermost of the nearest `.git`
   directory and your workspace folder. In the CLI the second limit is the working directory for a
   file given by path or a directory inside it, and the walked directory for a directory outside it. Without either, it does not run. It also skips hidden and symlinked
@@ -360,8 +367,10 @@ repositories {
   claims every dependency in the file for that repository.
 - A filtered repository whose URL is not a literal (`maven { url = repoUrl; content { ... } }`)
   still claims the dependencies its filter matches.
-- A governing file that cannot be read, or an applied script or build-logic source over 1 MiB,
-  claims every dependency.
+- A governing file that cannot be read, a remote `apply from:` script (`://` URL, written literally
+  or produced by variable/property expansion, unless `registries.gradle_remote_scripts` is set to
+  `"ignore_unfetched"`), or an applied script or build-logic source over 1 MiB, claims every
+  dependency.
 - A symlink in the sources of build logic (`src`, `src/main` or anything below) claims every
   dependency. Symlinks there are never followed.
 - A content filter that cannot be tied to a repository claims every dependency: one outside a
@@ -391,10 +400,17 @@ one that cannot be determined.
 **Known limitations.** In these cases filters can be missed, so a private coordinate can reach a
 public registry:
 
-- `apply from:` with a remote URL, or a path built from something other than a script variable or a
-  `gradle.properties` value, is not followed (a warning is logged).
-- Declaring settings files are searched up to two levels below each of the four directories above a
-  catalog. A catalog more than four levels below the declaring build is not governed by it.
+- A remote `apply from:` script (`://` URL) is not fetched: by default
+  (`registries.gradle_remote_scripts = "fail_closed"`), the build fails closed and withholds all
+  public dependency lookups with a logged warning; setting `registries.gradle_remote_scripts` to
+  `"ignore_unfetched"` in [Configuration](../configuration.md#configuration-reference) opts out and
+  logs a warning once without withholding public lookups. An `apply from:` path built from
+  something other than a script variable or a `gradle.properties` value is still not followed (a
+  warning is logged).
+- Declaring settings files are searched up to 6 levels below each of the nearest 64 settings-bearing
+  directories above a catalog (via a bounded walk capped at 4,096 entries per directory, 8,192
+  directories, and 2,048 settings parses). A catalog outside those bounds is not governed by that
+  settings file.
 
 A top-level `includeBuild(...)` outside `pluginManagement` counts as build logic when the included
 build defines plugins: its root script, or a script of a project its settings include, applies
@@ -405,10 +421,20 @@ a settings file is read only under `src/main` of its root and of the projects it
 scans a whole parent repository. A settings file that cannot be read or computes its projects falls
 back to the full walk.
 
-In the editor, a change to `gradle/libs.versions.toml`, or to a build script, settings file or
-build-logic source (`.gradle`, `.kts`, `.kt`, `.groovy`, `.java`) that an earlier parse read,
-re-evaluates the open documents. A catalog declared with `from(files(...))` and a renamed root
-script are not watched: an open document picks those changes up the next time it is parsed.
+In the editor, static file watches cover `settings.gradle`, `settings.gradle.kts`, `build.gradle`,
+`build.gradle.kts`, `gradle.properties`, and `gradle/libs.versions.toml`. In addition, each Gradle
+parse registers **per-parse dynamic watches** (up to 256 per session when the editor supports
+dynamic `workspace/didChangeWatchedFiles` registration, prioritizing exact files before directory
+subtrees):
+
+- Exact-file watches for declared `from(files(...))` version catalogs (registered even if the
+  catalog file does not exist yet when the settings file is opened), applied `apply from:` scripts,
+  and governing scripts such as a renamed root script or parent build script.
+- Subtree watches for `<root>/buildSrc` (even if absent when opened) and discovered `build-logic` /
+  plugin-producing `includeBuild(...)` roots.
+
+Editing, creating, or deleting any of those files triggers a re-evaluation of open Gradle
+documents.
 
 An `includeBuild("..")` in a sample project's `pluginManagement` can still scan a whole parent
 repository when that build's settings file cannot be read or computes its projects, which can

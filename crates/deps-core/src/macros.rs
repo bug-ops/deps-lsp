@@ -526,6 +526,19 @@ macro_rules! __impl_parse_result_invalid_declarations {
     };
 }
 
+/// Emits [`impl_parse_result!`]'s `dynamic_watched_paths` method body, or nothing when the
+/// field is omitted (the trait default applies) — not part of the public macro API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __impl_parse_result_dynamic_watched_paths {
+    () => {};
+    ($field:ident) => {
+        fn dynamic_watched_paths(&self) -> Vec<$crate::ecosystem::DynamicWatch> {
+            self.$field.clone()
+        }
+    };
+}
+
 /// Implement `ParseResult` trait for a struct.
 ///
 /// # Arguments
@@ -552,10 +565,15 @@ macro_rules! __impl_parse_result_invalid_declarations {
 ///   [`ecosystem::ParseResult::invalid_declarations`](crate::ecosystem::ParseResult::invalid_declarations)
 ///   override (#2170), read via `.clone()` — omit when the parser reports no skipped invalid
 ///   declarations (the trait default empty `Vec` applies).
+/// * `dynamic_watched_paths` - Optional: field name for the `Vec<DynamicWatch>`
+///   [`ecosystem::ParseResult::dynamic_watched_paths`](crate::ecosystem::ParseResult::dynamic_watched_paths)
+///   override (#2551, #2552), read via `.clone()` — omit when the parser registers no dynamic
+///   watches (the trait default empty `Vec` applies).
 ///
 /// All optional fields are given in the fixed order shown above — `workspace_root`, then
-/// `dependency_truncation`, then `blocked_registries`, then `rejected_registries`, then `invalid_declarations` — any
-/// subset may be omitted, but a present field cannot appear out of order.
+/// `dependency_truncation`, then `blocked_registries`, then `rejected_registries`, then
+/// `invalid_declarations`, then `dynamic_watched_paths` — any subset may be omitted, but a
+/// present field cannot appear out of order.
 ///
 /// # Examples
 ///
@@ -599,6 +617,7 @@ macro_rules! impl_parse_result {
         $(, blocked_registries: $blocked_registries:ident)?
         $(, rejected_registries: $rejected_registries:ident)?
         $(, invalid_declarations: $invalid_declarations:ident)?
+        $(, dynamic_watched_paths: $dynamic_watched_paths:ident)?
         $(,)?
     }) => {
         impl $crate::ecosystem::ParseResult for $type {
@@ -622,6 +641,8 @@ macro_rules! impl_parse_result {
             $crate::__impl_parse_result_rejected_registries!($($rejected_registries)?);
 
             $crate::__impl_parse_result_invalid_declarations!($($invalid_declarations)?);
+
+            $crate::__impl_parse_result_dynamic_watched_paths!($($dynamic_watched_paths)?);
         }
 
         impl $crate::typed_boundary::TypedParseResult for $type {
@@ -911,6 +932,7 @@ mod tests {
         blocked_registries: Vec<crate::ecosystem::BlockedRegistryOccurrence>,
         rejected_registries: Vec<crate::ecosystem::RejectedRegistryOccurrence>,
         invalid_declarations: Vec<crate::ecosystem::InvalidDeclarationOccurrence>,
+        dynamic_watched_paths: Vec<crate::ecosystem::DynamicWatch>,
     }
 
     #[derive(Debug)]
@@ -1025,6 +1047,7 @@ mod tests {
             blocked_registries: blocked_registries,
             rejected_registries: rejected_registries,
             invalid_declarations: invalid_declarations,
+            dynamic_watched_paths: dynamic_watched_paths,
         }
     );
 
@@ -1258,10 +1281,16 @@ mod tests {
                 key: "bad".into(),
                 reason: crate::ecosystem::InvalidDeclarationReason::MissingCoordinate,
             }],
+            dynamic_watched_paths: vec![crate::ecosystem::DynamicWatch::new(
+                std::path::PathBuf::from("/workspace/deps.toml"),
+                crate::ecosystem::DynamicWatchScope::ExactFile,
+                crate::WatchedConfigEffect::ChangesRouting,
+            )],
         };
 
         assert_eq!(result.rejected_registries().len(), 1);
         assert_eq!(result.invalid_declarations().len(), 1);
+        assert_eq!(result.dynamic_watched_paths().len(), 1);
         assert_eq!(result.dependencies().len(), 1);
         assert_eq!(
             result.workspace_root(),

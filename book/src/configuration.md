@@ -46,6 +46,7 @@ control, see [Conventions](cross-ecosystem/conventions.md).
 | `registries` | `swift_keychain_credentials` | `"disabled"` | `"enabled"` also reads macOS Keychain credentials for user-declared Swift SE-0292 registries (may show a macOS access prompt; ignored by `deps-cli`); see [Swift macOS Keychain credentials](ecosystems/swift.md#macos-keychain-credentials) |
 | `registries` | `swift_scm_to_registry` | `"disabled"` | `"from_xcode"` follows the Xcode default (macOS, read once at startup); `"replace"` looks up each eligible Swift `url:` dependency in your trusted user-level default registry (SE-0292 `identifiers` endpoint, credentials stripped from the URL) and shows that registry's versions when exactly one identity matches; see [Replacing Source Control with a Registry](ecosystems/swift.md#replacing-source-control-with-a-registry-issue-1757) |
 | `registries` | `gitlab_instance_host` | `""` | The self-hosted GitLab instance host that a `project:` include and a `$CI_SERVER_FQDN`-relative `component:` include resolve against, which never receives `GITLAB_TOKEN` (the token goes only to `gitlab.com` or the host in the `GITLAB_TOKEN_HOST` environment variable). Unset (`""`) means neither form is version-resolved; see [GitLab CI/CD Self-Hosted Instances](ecosystems/gitlab-ci.md#self-hosted-instances) |
+| `registries` | `gradle_remote_scripts` | `"fail_closed"` | How Gradle handles remote `apply from:` script URLs (`://`) that are not fetched (`"fail_closed"` default, or `"ignore_unfetched"`). Under `"fail_closed"`, any remote `apply from:` (literal or template-expanded) causes public dependency lookups for that build to be withheld so private coordinates are not leaked; `"ignore_unfetched"` logs one warning without withholding public lookups. See [Maven & Gradle](ecosystems/maven-gradle.md#non-registry-dependency-sources-maven) |
 | `network` | `offline` | `false` | Block every outbound registry/OSV/GitHub request; already-cached data still serves, uncached dependencies show an offline marker |
 | `supply_chain` | `enabled` | `true` | Show the [OpenSSF Scorecard/build-provenance hover line](cross-ecosystem/yanked-and-vulnerabilities.md#supply-chain-trust-signal-issue-543), backed by deps.dev requests; `false` disables the requests and the section entirely |
 | `license_policy` | `allow` | `[]` | SPDX identifiers a dependency's license must include at least one of, when non-empty; produces a WARNING diagnostic otherwise. Invalid entries are dropped with a logged warning, not rejected. See [License Policy Diagnostic](cross-ecosystem/licensing.md#license-policy-diagnostic-issue-661) |
@@ -158,6 +159,7 @@ are therefore never bound to a settings value; they come from your process envir
 | Setting | What a repository can do with it |
 |---|---|
 | `registries.gitlab_instance_host` | Redirect GitLab host resolution (unauthenticated requests only). `GITLAB_TOKEN` is not sent to it unless you also export the same host as `GITLAB_TOKEN_HOST` |
+| `registries.gradle_remote_scripts` | Set `"ignore_unfetched"` to stop failing closed on unfetched remote `apply from:` scripts in Gradle, allowing public dependency lookups to proceed when a remote script's repository filters are unknown |
 | `registries.workspace_registries` | Set `"all"`. Alone this reaches no private host: the private hosts and CIDR ranges in your `DEPS_LSP_PRIVATE_REGISTRY_HOSTS` environment variable are the effective control. Once you export that variable, any repository you open can send unauthenticated, blind GET requests to the listed hosts, on any port. Loopback, link-local, cloud-metadata, unspecified and reserved hosts are never reachable |
 | `registries.nuget_user_profile_sources` | Add user-profile NuGet sources as routing hops; credentials stay bound to the URL declared in your own user-level `NuGet.Config` |
 | `registries.swift_keychain_credentials` | Trigger a macOS Keychain access prompt; the credential goes only to registries declared in your user-level `registries.json` |
@@ -338,7 +340,8 @@ An invalid `GITLAB_TOKEN_HOST` disables the token entirely. See
     "nuget_user_profile_sources": false,
     "gitlab_instance_host": "",
     "swift_keychain_credentials": "disabled",
-    "swift_scm_to_registry": "disabled"
+    "swift_scm_to_registry": "disabled",
+    "gradle_remote_scripts": "fail_closed"
   },
   "network": {
     "offline": false

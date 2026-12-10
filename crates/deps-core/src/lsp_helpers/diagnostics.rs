@@ -1209,6 +1209,10 @@ fn apply_dependency_rules<'a, F: DependencyFormatter>(
     // R2, R3, R4 run before both terminal guards below: an OSV / deprecation / in-use-yanked
     // finding must never be hidden by an unrelated "latest" lookup failure (FR-007/US-004).
     let vulnerable_in_use = apply_vulnerability_rule(diagnostics, ctx, vuln_keys);
+    // #2512 (M2): transitive lock pins emit advisories only, skipping R2a-R7.
+    if dep.is_transitive() {
+        return vulnerable_in_use;
+    }
     apply_license_policy_rule(diagnostics, ctx);
     apply_typosquat_rule(diagnostics, ctx);
     apply_quarantined_rule(diagnostics, ctx);
@@ -14143,5 +14147,124 @@ mod tests {
 
             assert_eq!(targets.declared_names(), ["serde", "tokio"]);
         }
+    }
+
+    #[test]
+    fn transitive_dependency_runs_only_vulnerability_rule_and_skips_r2a_to_r7() {
+        use crate::LicensePolicy;
+        use crate::osv::{Advisory, Capped, DependencyVulnerabilities, ScanOutcome, VulnSeverity};
+
+        struct TransitiveDep {
+            name: PackageName,
+            version_req: VersionReq,
+            name_range: Range,
+        }
+        crate::impl_unprobed_dependency!(TransitiveDep);
+        impl Dependency for TransitiveDep {
+            fn name(&self) -> &PackageName {
+                &self.name
+            }
+            fn name_range(&self) -> Range {
+                self.name_range
+            }
+            fn version_requirement(&self) -> Option<&VersionReq> {
+                Some(&self.version_req)
+            }
+            fn version_range(&self) -> Option<Range> {
+                None
+            }
+            fn source(&self) -> crate::parser::DependencySource {
+                crate::parser::DependencySource::Registry
+            }
+            fn rewrite_restriction(&self) -> Option<crate::RewriteRestriction> {
+                Some(crate::RewriteRestriction::VersionElsewhere)
+            }
+            fn is_transitive(&self) -> bool {
+                true
+            }
+        }
+        struct TransitiveParseResult {
+            deps: Vec<TransitiveDep>,
+            uri: url::Url,
+        }
+        impl ParseResult for TransitiveParseResult {
+            fn dependencies(&self) -> Vec<&dyn Dependency> {
+                self.deps.iter().map(|d| d as &dyn Dependency).collect()
+            }
+            fn workspace_root(&self) -> Option<&std::path::Path> {
+                None
+            }
+            fn uri(&self) -> &url::Url {
+                &self.uri
+            }
+        }
+        impl TypedParseResult for TransitiveParseResult {
+            type Dep = TransitiveDep;
+            fn own_dependencies(&self) -> &[TransitiveDep] {
+                &self.deps
+            }
+        }
+
+        let name = PackageName::new("org/transitive-action");
+        let parse_result = TransitiveParseResult {
+            deps: vec![TransitiveDep {
+                name,
+                version_req: VersionReq::new("v2.0.0"),
+                name_range: Range::new(Position::new(5, 14), Position::new(5, 35)),
+            }],
+            uri: crate::test_util::test_uri("/test/.github/workflows/ci.yml"),
+        };
+
+        let cached = HashMap::new();
+        let resolved = HashMap::new();
+        let outcomes = crate::DependencyOutcomes::new();
+        let key = crate::test_util::vuln_key("org/transitive-action");
+        let advisory = std::sync::Arc::new(
+            Advisory::new(
+                "GHSA-2512-0000-0001".to_string(),
+                "2025-01-01T00:00:00Z".to_string(),
+                VulnSeverity::High,
+            )
+            .unwrap(),
+        );
+        let vulns = HashMap::from([(
+            key,
+            ScanOutcome::Vulnerable(DependencyVulnerabilities::new(Capped::new(
+                vec![advisory],
+                1,
+            ))),
+        )]);
+        let policy = LicensePolicy::new(vec![], vec!["GPL-3.0".to_string()]);
+        let licenses = HashMap::from([(
+            NormalizedName::for_test("org/transitive-action"),
+            vec!["GPL-3.0".to_string()],
+        )]);
+        let typosquats = HashMap::from([(
+            NormalizedName::for_test("org/transitive-action"),
+            TyposquatSignal {
+                suspected_name: "org/action".to_string(),
+                declared_dependent_count: 3,
+                suspected_dependent_count: 900,
+            },
+        )]);
+
+        let formatter = crate::test_util::StubFormatter::DEFAULT.for_dependency::<TransitiveDep>();
+        let diagnostics = generate_diagnostics_from_cache(
+            &parse_result,
+            VersionData::new(&cached, &resolved)
+                .with_outcomes(&outcomes)
+                .with_vulnerabilities(&vulns)
+                .with_license_policy(&policy)
+                .with_license_prefetch(&licenses)
+                .with_typosquat_prefetch(&typosquats),
+            &formatter,
+            parse_result.uri(),
+            crate::freshness::FreshnessSettings::default(),
+            DiagnosticSeverities::default(),
+            PublishTime::now(),
+        );
+
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code(), Some("GHSA-2512-0000-0001"));
     }
 }
