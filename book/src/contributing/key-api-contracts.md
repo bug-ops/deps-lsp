@@ -40,10 +40,38 @@ let position = table.byte_offset_to_position(content, byte_offset);
 ```rust
 impl LockFileProvider for MyLockParser {
     fn locate_lockfile(&self, manifest_uri: &url::Url) -> Option<PathBuf> { ... }
+    fn locate_lockfile_with_gaps(&self, manifest_uri: &url::Url) -> LockfileLocation { ... } // optional; default wraps locate_lockfile with empty WalkGaps
     fn parse_lockfile<'a>(&'a self, lockfile_path: &'a Path)
         -> Pin<Box<dyn Future<Output = Result<ResolvedPackages>> + Send + 'a>> { ... }
 }
 ```
+
+Override `locate_lockfile_with_gaps` when directory traversal during lock-file discovery can fail
+or truncate (`fs_probe::WalkGaps`), so callers do not mistake a partial walk for a missing lock
+file.
+
+## Dynamic Config Watches (`ParseResult::dynamic_watched_paths`)
+
+When an ecosystem discovers governing files or directories only during parsing (instead of fixed
+filenames in `EcosystemBase::watched_configs()`), implement `ParseResult::dynamic_watched_paths`:
+
+```rust
+fn dynamic_watched_paths(&self) -> Vec<deps_core::ecosystem::DynamicWatch> {
+    vec![DynamicWatch::new(
+        path,
+        DynamicWatchScope::ExactFile, // or DynamicWatchScope::Subtree
+        WatchedConfigEffect::ChangesRouting,
+    )]
+}
+```
+
+Prefer `ExactFile` and `Subtree` dynamic watches over blanket extension globs in `watched_configs()`.
+
+## Redacted URI Errors (`DepsError::InvalidUri`)
+
+`DepsError::InvalidUri(RedactedUrl)` carries a `RedactedUrl` directly (the former single-variant
+`InvalidUriTarget` enum was removed). Construct it via `DepsError::InvalidUri(raw.into())` or
+`RedactedUrl::from(...)` so credentials in malformed URIs cannot leak through `Display` or `Debug`.
 
 ## Registry Client Method Naming (issue #834)
 

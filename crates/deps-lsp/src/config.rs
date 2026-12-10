@@ -534,6 +534,10 @@ pub(crate) const SWIFT_SCM_TO_REGISTRY_ECOSYSTEMS: &[deps_core::EcosystemId] =
 const GITLAB_INSTANCE_HOST_ECOSYSTEMS: &[deps_core::EcosystemId] =
     &[deps_core::EcosystemId::GitlabCi];
 
+/// The only ecosystem `registries.gradle_remote_scripts` affects (#2550).
+const GRADLE_REMOTE_SCRIPTS_ECOSYSTEMS: &[deps_core::EcosystemId] =
+    &[deps_core::EcosystemId::Gradle];
+
 /// Diffs `old` against `new` and returns the [`ReparseScope`] of open documents a
 /// live-reloaded config change invalidates, or `None` if nothing parse-affecting changed
 /// (issue #592).
@@ -601,6 +605,7 @@ pub(crate) fn reparse_scope(
         swift_keychain_credentials_changed,
         swift_scm_to_registry_changed,
         gitlab_instance_host_changed,
+        gradle_remote_scripts_changed,
         native_cooldown_changed,
     } = PolicyConfig::diff(&old.policy, new_policy);
 
@@ -646,6 +651,12 @@ pub(crate) fn reparse_scope(
         union_in(
             &mut scope,
             ReparseScope::Ecosystems(GITLAB_INSTANCE_HOST_ECOSYSTEMS.to_vec()),
+        );
+    }
+    if gradle_remote_scripts_changed.is_changed() {
+        union_in(
+            &mut scope,
+            ReparseScope::Ecosystems(GRADLE_REMOTE_SCRIPTS_ECOSYSTEMS.to_vec()),
         );
     }
 
@@ -1524,6 +1535,23 @@ mod tests {
         #[test]
         fn test_scope_matches_all_matches_any_ecosystem() {
             assert!(ReparseScope::All.matches(EcosystemId::Cargo, &any_uri()));
+        }
+
+        #[test]
+        fn test_gradle_remote_scripts_change_scopes_only_gradle() {
+            let old = DepsConfig::default();
+            let mut new = DepsConfig::default();
+            new.policy.registries.gradle_remote_scripts =
+                deps_core::policy_config::GradleRemoteScriptsSetting::IgnoreUnfetched;
+
+            let scope = reparse_scope(&old, &new, TEST_WORKSPACE_REGISTRY_ECOSYSTEMS)
+                .expect("must trigger a reparse");
+            assert_eq!(
+                scope,
+                ReparseScope::Ecosystems(GRADLE_REMOTE_SCRIPTS_ECOSYSTEMS.to_vec())
+            );
+            assert!(scope.matches(EcosystemId::Gradle, &any_uri()));
+            assert!(!scope.matches(EcosystemId::Cargo, &any_uri()));
         }
     }
 }

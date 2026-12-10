@@ -91,9 +91,7 @@ pub async fn load_document_from_disk(uri: &Url) -> Result<String> {
         Some(p) => p,
         None => {
             tracing::debug!("Cannot load non-file URI: {:?}", uri);
-            return Err(DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(
-                uri.as_str().into(),
-            )));
+            return Err(DepsError::InvalidUri(uri.as_str().into()));
         }
     };
 
@@ -288,7 +286,7 @@ mod tests {
         let result = load_document_from_disk(&uri).await;
         assert_matches!(
             result,
-            Err(DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(url))) if url == uri.as_str()
+            Err(DepsError::InvalidUri(url)) if url == uri.as_str()
         );
     }
 

@@ -146,6 +146,9 @@ pub struct PolicyConfigDiff {
     pub swift_scm_to_registry_changed: SettingChange,
     /// Whether [`RegistriesConfig::gitlab_instance_host`] changed.
     pub gitlab_instance_host_changed: SettingChange,
+    /// Whether [`RegistriesConfig::gradle_remote_scripts`] changed. Every open Gradle document
+    /// must be re-parsed, because remote `apply from:` scripts affect routing at parse time.
+    pub gradle_remote_scripts_changed: SettingChange,
     /// Whether [`FreshnessConfig::honor_native_cooldown`] changed. The window is resolved at
     /// parse time, so every open Cargo document must be re-parsed.
     pub native_cooldown_changed: SettingChange,
@@ -651,6 +654,7 @@ impl PolicyConfig {
             swift_keychain_credentials: new_swift_keychain_credentials,
             swift_scm_to_registry: new_swift_scm_to_registry,
             gitlab_instance_host: new_gitlab_instance_host,
+            gradle_remote_scripts: new_gradle_remote_scripts,
         } = new_registries;
         let RegistriesConfig {
             workspace_registries: old_workspace_registries,
@@ -658,6 +662,7 @@ impl PolicyConfig {
             swift_keychain_credentials: old_swift_keychain_credentials,
             swift_scm_to_registry: old_swift_scm_to_registry,
             gitlab_instance_host: old_gitlab_instance_host,
+            gradle_remote_scripts: old_gradle_remote_scripts,
         } = &old.registries;
 
         PolicyConfigDiff {
@@ -680,6 +685,10 @@ impl PolicyConfig {
             gitlab_instance_host_changed: SettingChange::of(
                 old_gitlab_instance_host,
                 new_gitlab_instance_host,
+            ),
+            gradle_remote_scripts_changed: SettingChange::of(
+                old_gradle_remote_scripts,
+                new_gradle_remote_scripts,
             ),
             native_cooldown_changed: SettingChange::of(
                 &old.freshness.honor_native_cooldown,
@@ -1674,6 +1683,51 @@ pub enum ScmToRegistry {
     FromXcode,
 }
 
+/// How Gradle build scripts handle remote `apply from:` URLs that cannot be read offline
+/// (#2550).
+///
+/// Exhaustive by design: every consumer must handle both states.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::policy_config::GradleRemoteScriptsSetting;
+///
+/// assert_eq!(GradleRemoteScriptsSetting::default(), GradleRemoteScriptsSetting::FailClosed);
+/// let setting: GradleRemoteScriptsSetting = serde_json::from_str("\"ignore_unfetched\"").unwrap();
+/// assert_eq!(setting, GradleRemoteScriptsSetting::IgnoreUnfetched);
+/// ```
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GradleRemoteScriptsSetting {
+    /// Fail closed on remote `apply from:` URLs (direct or property-templated), treating
+    /// dependencies as governed by an unresolved repository so private coordinates are never
+    /// looked up publicly.
+    #[default]
+    FailClosed,
+    /// Ignore unfetched remote `apply from:` URLs (warn once without failing closed).
+    IgnoreUnfetched,
+}
+
+impl ToggleRepr for GradleRemoteScriptsSetting {
+    fn from_repr(on: bool) -> Self {
+        if on {
+            Self::IgnoreUnfetched
+        } else {
+            Self::FailClosed
+        }
+    }
+
+    fn to_repr(self) -> bool {
+        match self {
+            Self::FailClosed => false,
+            Self::IgnoreUnfetched => true,
+        }
+    }
+}
+
+impl ToggleValue for GradleRemoteScriptsSetting {}
+
 /// Cross-ecosystem workspace-declared registry settings (spec #443/plan-1b §1.7, renamed
 /// from `cargo.workspace_registries` by `032-npm-npmrc-registry-support` FR-008/C2).
 ///
@@ -1753,6 +1807,11 @@ pub struct RegistriesConfig {
     #[serde(default)]
     #[redact(url)]
     pub gitlab_instance_host: String,
+    /// Issue #2550: how Gradle handles remote `apply from:` scripts (`"fail_closed"` default,
+    /// or `"ignore_unfetched"` to only warn without withholding registry lookups).
+    #[serde(default)]
+    #[raw]
+    pub gradle_remote_scripts: GradleRemoteScriptsSetting,
 }
 
 // Hand-written, not derived, delegating to `Self::new` for a single source of truth
@@ -1788,6 +1847,7 @@ impl RegistriesConfig {
             swift_keychain_credentials: KeychainCredentials::Disabled,
             swift_scm_to_registry: ScmToRegistry::Disabled,
             gitlab_instance_host: String::new(),
+            gradle_remote_scripts: GradleRemoteScriptsSetting::FailClosed,
         }
     }
 
@@ -1837,6 +1897,16 @@ impl RegistriesConfig {
         self.gitlab_instance_host = gitlab_instance_host.into();
         self
     }
+
+    /// Overrides [`Self::gradle_remote_scripts`]. See [`Self::new`].
+    #[must_use]
+    pub const fn with_gradle_remote_scripts(
+        mut self,
+        gradle_remote_scripts: GradleRemoteScriptsSetting,
+    ) -> Self {
+        self.gradle_remote_scripts = gradle_remote_scripts;
+        self
+    }
 }
 
 /// The three live-updatable settings [`RegistriesConfig::resolve`] derives from a config
@@ -1864,6 +1934,8 @@ pub struct RegistryRuntimeSettings {
     /// See [`RegistriesConfig::gitlab_instance_host`] — normalized from an empty string to
     /// `None`.
     pub gitlab_instance_host: Option<String>,
+    /// See [`RegistriesConfig::gradle_remote_scripts`].
+    pub gradle_remote_scripts: GradleRemoteScriptsSetting,
 }
 
 impl std::fmt::Debug for RegistryRuntimeSettings {
@@ -1886,6 +1958,7 @@ impl std::fmt::Debug for RegistryRuntimeSettings {
                 &self.swift_keychain_credentials,
             )
             .field("swift_scm_to_registry", &self.swift_scm_to_registry)
+            .field("gradle_remote_scripts", &self.gradle_remote_scripts)
             .field(
                 "gitlab_instance_host",
                 &self
@@ -1999,6 +2072,7 @@ impl RegistriesConfig {
             swift_scm_to_registry: self.swift_scm_to_registry,
             gitlab_instance_host: (!self.gitlab_instance_host.is_empty())
                 .then(|| self.gitlab_instance_host.clone()),
+            gradle_remote_scripts: self.gradle_remote_scripts,
         }
     }
 }
@@ -2569,6 +2643,7 @@ mod tests {
             swift_keychain_credentials: KeychainCredentials::Enabled,
             swift_scm_to_registry: ScmToRegistry::Replace,
             gitlab_instance_host: "gitlab.corp".to_string(),
+            gradle_remote_scripts: GradleRemoteScriptsSetting::IgnoreUnfetched,
         };
 
         let resolved = config.resolve(&AllowlistOutcome::for_test(&["10.0.0.0/8"]));
@@ -2589,6 +2664,10 @@ mod tests {
         assert_eq!(
             resolved.gitlab_instance_host.as_deref(),
             Some("gitlab.corp")
+        );
+        assert_eq!(
+            resolved.gradle_remote_scripts,
+            GradleRemoteScriptsSetting::IgnoreUnfetched
         );
     }
 
@@ -3000,6 +3079,44 @@ mod tests {
             swift_keychain_credentials: KeychainCredentials::Disabled,
             swift_scm_to_registry: ScmToRegistry::Disabled,
             gitlab_instance_host: Some(crate::conformance::CREDENTIAL_PROBE_URL.to_string()),
+            gradle_remote_scripts: GradleRemoteScriptsSetting::FailClosed,
         },
     );
+
+    #[test]
+    fn test_policy_config_diff_gradle_remote_scripts_change() {
+        let old = PolicyConfig::default();
+        let mut new = PolicyConfig::default();
+        new.registries.gradle_remote_scripts = GradleRemoteScriptsSetting::IgnoreUnfetched;
+
+        let diff = PolicyConfig::diff(&old, &new);
+        assert!(diff.gradle_remote_scripts_changed.is_changed());
+        assert!(!diff.workspace_registries_changed.is_changed());
+        assert!(
+            !PolicyConfig::diff(&new, &new)
+                .gradle_remote_scripts_changed
+                .is_changed()
+        );
+    }
+
+    #[test]
+    fn test_registries_config_parses_gradle_remote_scripts_and_rejects_unknown_value() {
+        let config: RegistriesConfig =
+            serde_json::from_str(r#"{"gradle_remote_scripts": "ignore_unfetched"}"#).unwrap();
+        assert_eq!(
+            config.gradle_remote_scripts,
+            GradleRemoteScriptsSetting::IgnoreUnfetched
+        );
+        assert_eq!(
+            RegistriesConfig::default().gradle_remote_scripts,
+            GradleRemoteScriptsSetting::FailClosed
+        );
+        for bad in [r#""allow""#, r#""yes""#, "true"] {
+            let json = format!(r#"{{"gradle_remote_scripts": {bad}}}"#);
+            assert!(
+                serde_json::from_str::<RegistriesConfig>(&json).is_err(),
+                "{bad}"
+            );
+        }
+    }
 }

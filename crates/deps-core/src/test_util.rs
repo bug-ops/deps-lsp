@@ -1754,9 +1754,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "unexpected error")]
     fn rate_limit_skip_decision_panics_on_non_rate_limit_error_even_without_token() {
-        let result: Result<u32, crate::DepsError> = Err(crate::DepsError::InvalidUri(
-            crate::error::InvalidUriTarget::Url("bad uri".into()),
-        ));
+        let result: Result<u32, crate::DepsError> =
+            Err(crate::DepsError::InvalidUri("bad uri".into()));
         let _ = rate_limit_skip_decision(result, "unit-test", false);
     }
 

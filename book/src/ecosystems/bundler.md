@@ -23,11 +23,18 @@ rubygems.org page; an outdated requirement gets an inlay hint and a diagnostic w
 `path:`) are recognized identically.
 
 Several statements on one line (`gem "a"; gem "b"`, or a one-line `group :test do ... end`) are
-each read. A `{ ... }` block after a call with parentheses is read like `do ... end`. Text inside heredocs and
-`=begin`/`=end` comments is ignored, as is everything after `__END__`. Text inside a multi-line string
-is ignored only when the string opens after `=`, `(`, `,`, `+` or `<<` with no `/`, `%` or `?` earlier on
-that line; otherwise (after `puts "`, for example) it is read as code, and updates can rewrite it. A `gem` call whose name is
-not a string literal is
+each read. A `{ ... }` block after a call with parentheses is read like `do ... end`. Everything
+after `__END__` and text inside `=begin`/`=end` block comments is ignored.
+
+Text inside heredocs and multi-line literals (`"..."`, `'...'`, `` `...` ``, `/.../`, and `%` forms
+such as `%q`, `%Q`, `%w`, `%W`, `%i`, `%I`, `%r`, `%x`, `%s`, or bare `%` delimiters) is masked
+across lines regardless of the preceding operator or earlier `/`, `%`, or `?` tokens. Character
+literals (`?'`, `?"`), `#{...}` interpolations, and division or modulo operators are disambiguated so
+they do not mask following `gem` lines.
+
+If a non-comment multi-line literal reaches EOF unclosed, the lexer rolls back the unclosed tail
+from its opening newline and re-scans it line by line so an unfinished quote or heredoc cannot hide
+the rest of the file. A `gem` call whose name is not a string literal is
 [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations).
 
 A pre-release is offered as the latest version only when your requirement names a pre-release or

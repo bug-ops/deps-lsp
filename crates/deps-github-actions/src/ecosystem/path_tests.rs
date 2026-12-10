@@ -342,3 +342,129 @@ fn tag_required_repository_matches_case_insensitively() {
 
     assert!(parsed.dependencies[0].requires_tag_ref());
 }
+
+#[tokio::test]
+async fn target_probes_checks_older_osv_fix_target_outside_post_fetch_window() {
+    use deps_core::NormalizeName;
+    use deps_core::edit::{FixTargetContext, VulnFixSkip, plan_vulnerability_fix};
+    use deps_core::lsp_helpers::{ProbeTarget, ProbeTargets};
+    use deps_core::osv::{
+        Advisory, Capped, DependencyVulnerabilities, OsvVersion, UpgradeStatus, VulnSeverity,
+    };
+
+    for (status, written, expected_missing) in [
+        (404, "v1.0.0".to_string(), true),
+        (200, "v1.0.0".to_string(), false),
+        (404, format!("{} # v1.0.0", sha('1')), true),
+        (200, format!("{} # v1.0.0", sha('1')), false),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        let tags = [
+            ("v1.0.0", sha('1')),
+            ("v1.1.0", sha('2')),
+            ("v1.2.0", sha('3')),
+            ("v1.3.0", sha('4')),
+            ("v1.4.0", sha('5')),
+            ("v1.5.0", sha('6')),
+            ("v1.6.0", sha('7')),
+            ("v1.7.0", sha('8')),
+            ("v2.0.0", sha('9')),
+        ];
+        let tags_json = format!(
+            "[{}]",
+            tags.iter()
+                .map(|(name, commit_sha)| format!(
+                    r#"{{"name":"{name}","commit":{{"sha":"{commit_sha}"}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let _tags = server
+            .mock("GET", "/repos/o/r/tags")
+            .match_query(mockito::Matcher::Any)
+            .with_body(tags_json)
+            .create_async()
+            .await;
+        let fix_probe = server
+            .mock("GET", "/repos/o/r/contents/.github/workflows/ci.yml")
+            .match_query(mockito::Matcher::UrlEncoded("ref".into(), "v1.1.0".into()))
+            .with_status(status)
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let _window_probes = server
+            .mock("GET", "/repos/o/r/contents/.github/workflows/ci.yml")
+            .match_query(mockito::Matcher::Any)
+            .with_status(404)
+            .with_body("{}")
+            .create_async()
+            .await;
+
+        let registry = GithubActionsRegistry::for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            server.url(),
+            true,
+        );
+        let eco = GithubActionsEcosystem::with_registry(Arc::new(registry), GitTagsFlavor::Actions);
+        eco.registry.get_versions("o/r").await.unwrap();
+        let parsed = parse(&format!("o/r/.github/workflows/ci.yml@{written}"));
+
+        // Post-fetch window covers only v2.0.0 and the 5 newest tags above v1.0.0 (not v1.1.0).
+        eco.probes(ParsedView::new(&parsed), ProbePhase::PostFetch)
+            .await;
+        assert!(
+            !eco.formatter
+                .target_lacks_called_path(&parsed.dependencies[0], &ConcreteVersion::new("1.1.0")),
+            "post-fetch window must not have probed v1.1.0 yet"
+        );
+
+        let mut targets = ProbeTargets::default();
+        let dep = &parsed.dependencies[0];
+        targets.insert(ProbeTarget {
+            package: eco.formatter.normalize_package_name(&dep.name),
+            name_range: dep.name_range,
+            version: ConcreteVersion::new("1.1.0"),
+        });
+
+        let report = eco.target_probes(ParsedView::new(&parsed), &targets).await;
+        assert_eq!(report.issued, 1, "status={status} written={written}");
+        fix_probe.assert_async().await;
+        assert_eq!(
+            eco.formatter
+                .target_lacks_called_path(dep, &ConcreteVersion::new("1.1.0")),
+            expected_missing,
+            "status={status} written={written}"
+        );
+
+        let advisory = Arc::new(
+            Advisory::new(
+                "GHSA-2428-0000-0001".to_string(),
+                "2025-01-01T00:00:00Z".to_string(),
+                VulnSeverity::High,
+            )
+            .unwrap()
+            .with_fixed_versions(vec![OsvVersion::new("1.1.0")]),
+        );
+        let dv = DependencyVulnerabilities::new(Capped::new(vec![advisory], 1))
+            .with_fix_target_status(UpgradeStatus::CandidateClean {
+                version: ConcreteVersion::new("1.1.0"),
+            });
+        let planned = plan_vulnerability_fix(
+            dep,
+            dep.version_range.unwrap(),
+            dep.version_literal().unwrap_or("v1.0.0"),
+            &dv,
+            FixTargetContext::default(),
+            &eco.formatter,
+        );
+        if expected_missing {
+            assert_eq!(planned, Err(VulnFixSkip::CalledPathMissing));
+        } else {
+            assert!(
+                planned.is_ok(),
+                "expected fix when path exists: {planned:?}"
+            );
+        }
+    }
+}

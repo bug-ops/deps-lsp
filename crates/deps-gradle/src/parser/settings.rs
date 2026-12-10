@@ -463,6 +463,7 @@ pub fn parse_settings(content: &str, uri: &Url) -> GradleParseResult {
         uri: uri.clone(),
         dependency_truncation: None,
         invalid_declarations: Vec::new(),
+        dynamic_watches: Vec::new(),
     };
     collect_plugins(
         content,

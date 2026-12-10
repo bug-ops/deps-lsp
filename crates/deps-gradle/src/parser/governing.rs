@@ -19,9 +19,13 @@ use crate::parser::{
     substitute_variables, unreadable_restriction, warn_unevaluated, word_ends,
 };
 use crate::settings_catalogs::{Lookup, SettingsCatalogCache, modified};
+use deps_core::WatchedConfigEffect;
+use deps_core::ecosystem::{DynamicWatch, DynamicWatchScope};
 use deps_core::fs_probe::{self, EntryKind};
 use deps_core::gradle_layout::{GradleBuildFile, GradleSettingsFile};
 use deps_core::interpolation::{MAX_INTERPOLATED_VALUE_BYTES, PropertyValue};
+use deps_core::policy_config::GradleRemoteScriptsSetting;
+use deps_core::redact::RedactedUrl;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -50,6 +54,8 @@ const MAX_GOVERNING_BYTES: u64 = 32 << 20;
 const MAX_WALK_ENTRIES: usize = 8192;
 /// Most restrictions collected from governing files for one parse.
 const MAX_GOVERNING_RESTRICTIONS: usize = 2048;
+/// Most dynamic watches collected for one Gradle parse.
+const MAX_DYNAMIC_WATCHES_PER_PARSE: usize = 512;
 
 /// What one governing file declares.
 #[derive(Debug, Default, Hash)]
@@ -110,7 +116,9 @@ enum AppliedScript {
         anchor: ScriptAnchor,
         template: String,
     },
-    /// A URL or a computed expression, which is not followed.
+    /// A remote URL (`https://...`, etc.), which cannot be read without a network fetch (#2550).
+    Remote(RedactedUrl),
+    /// A computed expression, which is not followed.
     Dynamic,
 }
 
@@ -137,6 +145,11 @@ enum GoverningGap {
     CatalogSettingsSkipped(PathBuf),
     /// The scripts list repositories and none of them is public (#2531).
     PrivateOnlyRepositories(PathBuf),
+    /// A remote `apply from:` script URL could not be read (#2550).
+    RemoteAppliedScript {
+        source: PathBuf,
+        url: RedactedUrl,
+    },
 }
 
 impl GoverningGap {
@@ -148,6 +161,7 @@ impl GoverningGap {
             | Self::ScriptBudget(path)
             | Self::CatalogSettingsSkipped(path)
             | Self::PrivateOnlyRepositories(path) => path,
+            Self::RemoteAppliedScript { source, .. } => source,
         }
     }
 
@@ -163,6 +177,7 @@ impl GoverningGap {
                 "settings files that may declare this catalog were not read"
             }
             Self::PrivateOnlyRepositories(_) => "the declared repositories include no public one",
+            Self::RemoteAppliedScript { .. } => "a remote `apply from:` script was not fetched",
         }
     }
 }
@@ -223,6 +238,7 @@ pub(super) fn plugin_restrictions(
     own: Option<&str>,
     cache: &GradlePropertiesCache,
     declaring: Option<&SettingsCatalogCache>,
+    remote_scripts: GradleRemoteScriptsSetting,
 ) -> Vec<RepositoryContentRestriction> {
     if let Some(content) = own {
         let dsl = Dsl::of_script(manifest);
@@ -233,6 +249,7 @@ pub(super) fn plugin_restrictions(
                 dir,
                 &applied_scripts(masked.view()),
                 cache,
+                remote_scripts,
             ));
         }
         return restrictions;
@@ -262,7 +279,12 @@ pub(super) fn plugin_restrictions(
             Some(parsed) => {
                 restrictions.extend(parsed.plugin_restrictions.iter().cloned());
                 if let Some(dir) = settings.parent() {
-                    restrictions.extend(applied_plugin_restrictions(dir, &parsed.applied, cache));
+                    restrictions.extend(applied_plugin_restrictions(
+                        dir,
+                        &parsed.applied,
+                        cache,
+                        remote_scripts,
+                    ));
                 }
             }
             None => restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved)),
@@ -279,22 +301,53 @@ fn applied_plugin_restrictions(
     settings_dir: &Path,
     applied: &AppliedScripts,
     cache: &GradlePropertiesCache,
+    remote_scripts: GradleRemoteScriptsSetting,
 ) -> Vec<RepositoryContentRestriction> {
-    let queue_targets = |queue: &mut VecDeque<(PathBuf, u8)>, applied: &AppliedScripts, depth| {
-        for script in &applied.targets {
-            if let AppliedScript::Resolved { path, .. } = script
-                && let Some(path) = fs_probe::lexically_normalize(&settings_dir.join(path))
-                && fs_probe::is_file(&path)
-            {
-                queue.push_back((path, depth));
-            }
-        }
-    };
     let mut restrictions = Vec::new();
     let mut unresolved = applied.truncated;
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
-    queue_targets(&mut queue, applied, 1);
+    let queue_targets = |queue: &mut VecDeque<(PathBuf, u8)>,
+                         targets: &AppliedScripts,
+                         depth,
+                         unresolved: &mut bool| {
+        for script in &targets.targets {
+            match script {
+                AppliedScript::Resolved { path, .. } => {
+                    if let Some(path) = fs_probe::lexically_normalize(&settings_dir.join(path))
+                        && fs_probe::is_file(&path)
+                    {
+                        queue.push_back((path, depth));
+                    }
+                }
+                AppliedScript::Templated { template, .. } => {
+                    match expand_template_from(Some(settings_dir), template, cache) {
+                        ExpandedTemplate::Local(path) => {
+                            if let Some(path) =
+                                fs_probe::lexically_normalize(&settings_dir.join(path))
+                                && fs_probe::is_file(&path)
+                            {
+                                queue.push_back((path, depth));
+                            }
+                        }
+                        ExpandedTemplate::Remote(_) => {
+                            if remote_scripts == GradleRemoteScriptsSetting::FailClosed {
+                                *unresolved = true;
+                            }
+                        }
+                        ExpandedTemplate::Unresolved => {}
+                    }
+                }
+                AppliedScript::Remote(_) => {
+                    if remote_scripts == GradleRemoteScriptsSetting::FailClosed {
+                        *unresolved = true;
+                    }
+                }
+                AppliedScript::Dynamic => {}
+            }
+        }
+    };
+    queue_targets(&mut queue, applied, 1, &mut unresolved);
     while let Some((path, depth)) = queue.pop_front() {
         if !seen.insert(path.clone()) {
             continue;
@@ -310,7 +363,7 @@ fn applied_plugin_restrictions(
         };
         restrictions.extend(parsed.plugin_restrictions.iter().cloned());
         unresolved |= parsed.applied.truncated;
-        queue_targets(&mut queue, &parsed.applied, depth + 1);
+        queue_targets(&mut queue, &parsed.applied, depth + 1, &mut unresolved);
     }
     if unresolved {
         restrictions.push(unreadable_restriction(&ClaimingRepository::Unresolved));
@@ -585,8 +638,10 @@ fn literal_target(value: &str, anchor: ScriptAnchor, locals: &ScriptLocals<'_>) 
 /// A path as written, where `$name` references that remain name project properties.
 fn applied_path(text: &str, anchor: ScriptAnchor) -> AppliedScript {
     let (text, anchor) = directory_prefix(text).unwrap_or((text, anchor));
-    if text.is_empty() || text.contains("://") {
+    if text.is_empty() {
         AppliedScript::Dynamic
+    } else if text.contains("://") {
+        AppliedScript::Remote(RedactedUrl::new(text))
     } else if text.contains('$') {
         AppliedScript::Templated {
             anchor,
@@ -796,6 +851,18 @@ impl BuildLayout {
 }
 
 impl BuildLogicListing {
+    /// Placeholder listing for an absent `buildSrc` / `build-logic` root whose directory may
+    /// be created later (#2551, #2552). `is_current()` returns `false` because `mtime` is
+    /// `None`, so a real directory created later triggers a full `walk`.
+    pub(crate) fn absent(root: &Path) -> Self {
+        Self {
+            directories: vec![(root.to_path_buf(), None)],
+            sources: Vec::new(),
+            nested_builds: Vec::new(),
+            gap: None,
+        }
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         !matches!(self.gap, Some(ListingGap::Unreadable))
             && self
@@ -942,9 +1009,48 @@ struct Pending {
 }
 
 /// The restrictions gathered for one manifest.
+enum ExpandedTemplate {
+    Local(PathBuf),
+    Remote(RedactedUrl),
+    Unresolved,
+}
+
+fn expand_template_from(
+    dir: Option<&Path>,
+    template: &str,
+    cache: &GradlePropertiesCache,
+) -> ExpandedTemplate {
+    let Some(dir) = dir else {
+        return ExpandedTemplate::Unresolved;
+    };
+    let properties = load_gradle_properties(dir, cache);
+    let Some(text) = substitute_variables(template, |name| {
+        properties.get(name).map(PropertyValue::as_str)
+    }) else {
+        return ExpandedTemplate::Unresolved;
+    };
+    if text.is_empty() {
+        ExpandedTemplate::Unresolved
+    } else if text.contains("://")
+        && (!text.contains('$')
+            || text
+                .split("://")
+                .next()
+                .is_some_and(|scheme| !scheme.is_empty() && !scheme.contains('$')))
+    {
+        ExpandedTemplate::Remote(RedactedUrl::new(&text))
+    } else if text.contains('$') {
+        ExpandedTemplate::Unresolved
+    } else {
+        ExpandedTemplate::Local(PathBuf::from(text))
+    }
+}
+
 struct Collector<'a> {
     manifest: &'a Path,
     cache: &'a GradlePropertiesCache,
+    catalogs: &'a SettingsCatalogCache,
+    remote_scripts: GradleRemoteScriptsSetting,
     restrictions: Vec<RepositoryContentRestriction>,
     visited: HashSet<PathBuf>,
     applied: usize,
@@ -957,17 +1063,23 @@ struct Collector<'a> {
     library_only: Vec<RepositoryContentRestriction>,
     /// The most public listing of the scripts taken so far.
     listing: RepositoryListing,
+    /// Dynamic file/subtree watches discovered while collecting governing inputs (#2551, #2552).
+    dynamic_watches: Vec<DynamicWatch>,
 }
 
 impl<'a> Collector<'a> {
     fn new(
         manifest: &'a Path,
         cache: &'a GradlePropertiesCache,
+        catalogs: &'a SettingsCatalogCache,
         listing: RepositoryListing,
+        remote_scripts: GradleRemoteScriptsSetting,
     ) -> Self {
         Self {
             manifest,
             cache,
+            catalogs,
+            remote_scripts,
             restrictions: Vec::new(),
             visited: HashSet::new(),
             applied: 0,
@@ -977,7 +1089,35 @@ impl<'a> Collector<'a> {
             failed_closed: false,
             library_only: Vec::new(),
             listing,
+            dynamic_watches: Vec::new(),
         }
+    }
+
+    fn watch_exact(&mut self, path: PathBuf) {
+        if self.dynamic_watches.len() >= MAX_DYNAMIC_WATCHES_PER_PARSE {
+            return;
+        }
+        let path = fs_probe::lexically_normalize(&path).unwrap_or(path);
+        if path == self.manifest {
+            return;
+        }
+        self.dynamic_watches.push(DynamicWatch::new(
+            path,
+            DynamicWatchScope::ExactFile,
+            WatchedConfigEffect::ChangesRouting,
+        ));
+    }
+
+    fn watch_subtree(&mut self, path: PathBuf) {
+        if self.dynamic_watches.len() >= MAX_DYNAMIC_WATCHES_PER_PARSE {
+            return;
+        }
+        let path = fs_probe::lexically_normalize(&path).unwrap_or(path);
+        self.dynamic_watches.push(DynamicWatch::new(
+            path,
+            DynamicWatchScope::Subtree,
+            WatchedConfigEffect::ChangesRouting,
+        ));
     }
 
     /// Warns once about something not followed, which alone is no reason to fail closed.
@@ -989,11 +1129,34 @@ impl<'a> Collector<'a> {
 
     fn warn_gap(&self, gap: &GoverningGap) {
         if self.cache.first_warning(gap.path(), gap.reason()) {
-            tracing::warn!(
-                path = %gap.path().display(),
-                "{}; no dependency is looked up publicly",
-                gap.reason()
-            );
+            match gap {
+                GoverningGap::RemoteAppliedScript { source, url } => {
+                    tracing::warn!(
+                        path = %source.display(),
+                        url = %url,
+                        "{}; no dependency is looked up publicly",
+                        gap.reason()
+                    );
+                }
+                _ => {
+                    tracing::warn!(
+                        path = %gap.path().display(),
+                        "{}; no dependency is looked up publicly",
+                        gap.reason()
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_remote_script(&mut self, source: &Path, url: RedactedUrl) {
+        let gap = GoverningGap::RemoteAppliedScript {
+            source: source.to_path_buf(),
+            url,
+        };
+        match self.remote_scripts {
+            GradleRemoteScriptsSetting::FailClosed => self.gap(&gap),
+            GradleRemoteScriptsSetting::IgnoreUnfetched => self.note(source, gap.reason()),
         }
     }
 
@@ -1112,17 +1275,12 @@ impl<'a> Collector<'a> {
     }
 
     /// The path `template` names once its `${name}` references are read from the
-    /// `gradle.properties` files above the manifest (#2429); `None` when a property is missing
-    /// or the result is a URL.
+    /// `gradle.properties` files above the manifest (#2429); distinguishes local paths, remote
+    /// URLs (#2550), and unresolved templates.
     // ASSUMPTION: the properties of the manifest's directory stand for those of every script
     // that applies the path; a property set only in another project's file is not seen.
-    fn expand_template(&self, template: &str) -> Option<PathBuf> {
-        let properties = load_gradle_properties(self.manifest.parent()?, self.cache);
-        let text = substitute_variables(template, |name| {
-            properties.get(name).map(PropertyValue::as_str)
-        })?;
-        (!text.is_empty() && !text.contains("://") && !text.contains('$'))
-            .then(|| PathBuf::from(text))
+    fn expand_template(&self, template: &str) -> ExpandedTemplate {
+        expand_template_from(self.manifest.parent(), template, self.cache)
     }
 
     /// A relative path is tried against both the declaring script's project and the manifest's,
@@ -1143,20 +1301,27 @@ impl<'a> Collector<'a> {
             let (anchor, path) = match script {
                 AppliedScript::Resolved { anchor, path } => (*anchor, path.clone()),
                 AppliedScript::Templated { anchor, template } => {
-                    let Some(path) = self.expand_template(template) else {
-                        self.note(
-                            from,
-                            "`apply from:` names a project property that is not defined; the script is not followed",
-                        );
-                        continue;
-                    };
-                    (*anchor, path)
+                    match self.expand_template(template) {
+                        ExpandedTemplate::Local(path) => (*anchor, path),
+                        ExpandedTemplate::Remote(url) => {
+                            self.handle_remote_script(from, url);
+                            continue;
+                        }
+                        ExpandedTemplate::Unresolved => {
+                            self.note(
+                                from,
+                                "`apply from:` names a project property that is not defined; the script is not followed",
+                            );
+                            continue;
+                        }
+                    }
+                }
+                AppliedScript::Remote(url) => {
+                    self.handle_remote_script(from, url.clone());
+                    continue;
                 }
                 AppliedScript::Dynamic => {
-                    self.note(
-                        from,
-                        "`apply from:` with a URL or a computed path is not followed",
-                    );
+                    self.note(from, "`apply from:` with a computed path is not followed");
                     continue;
                 }
             };
@@ -1164,15 +1329,21 @@ impl<'a> Collector<'a> {
                 ScriptAnchor::RootDir => [Some(root), None],
                 ScriptAnchor::ProjectDir => [Some(project_dir), self.manifest.parent()],
             };
+            let mut watched_primary = false;
             for base in bases.into_iter().flatten() {
-                if let Some(path) = fs_probe::lexically_normalize(&base.join(&path))
-                    && fs_probe::is_file(&path)
-                {
-                    pending.push_back(Pending {
-                        path,
-                        project_dir: base.to_path_buf(),
-                        depth,
-                    });
+                if let Some(path) = fs_probe::lexically_normalize(&base.join(&path)) {
+                    if fs_probe::is_file(&path) {
+                        self.watch_exact(path.clone());
+                        pending.push_back(Pending {
+                            path,
+                            project_dir: base.to_path_buf(),
+                            depth,
+                        });
+                        watched_primary = true;
+                    } else if !watched_primary {
+                        self.watch_exact(path);
+                        watched_primary = true;
+                    }
                 }
             }
         }
@@ -1188,6 +1359,9 @@ impl<'a> Collector<'a> {
             if !fs_probe::is_file(&settings) {
                 continue;
             }
+            for catalog in self.catalogs.declared_by(&settings) {
+                self.watch_exact(catalog);
+            }
             let Some(parsed) = self
                 .cache
                 .governance(&settings, |content| parse_governance(&settings, content))
@@ -1197,6 +1371,9 @@ impl<'a> Collector<'a> {
             match &parsed.build_file_name {
                 Some(BuildFileName::Literal(name)) => {
                     root_scripts = fs_probe::lexically_normalize(&root.join(name));
+                    if let Some(script) = &root_scripts {
+                        self.watch_exact(script.clone());
+                    }
                 }
                 Some(BuildFileName::Dynamic) => {
                     self.note(&settings, "a computed root build file name is not followed");
@@ -1255,6 +1432,7 @@ impl<'a> Collector<'a> {
             }
         }
         for build in plugin_builds {
+            self.watch_subtree(build.clone());
             self.build_logic(&build);
         }
     }
@@ -1299,7 +1477,11 @@ impl<'a> Collector<'a> {
 
     fn build_logic(&mut self, build: &Path) {
         let is_directory = fs_probe::metadata(build).is_ok_and(|m| m.is_dir());
-        if !is_directory || !self.visited.insert(build.to_path_buf()) {
+        if !is_directory {
+            self.cache.record_absent_build_logic(build);
+            return;
+        }
+        if !self.visited.insert(build.to_path_buf()) {
             return;
         }
         self.builds += 1;
@@ -1309,6 +1491,7 @@ impl<'a> Collector<'a> {
         }
         let listing = self.cache.build_logic(build);
         for nested in &listing.nested_builds {
+            self.watch_subtree(nested.clone());
             self.build_logic(nested);
         }
         match &listing.gap {
@@ -1361,6 +1544,57 @@ pub(super) struct GoverningRestrictions {
     pub(super) shared: Vec<RepositoryContentRestriction>,
     /// Restrictions on libraries only: plugins are resolved from `pluginManagement`.
     pub(super) libraries: Vec<RepositoryContentRestriction>,
+    /// Per-parse dynamic file/subtree watches discovered while resolving governance.
+    pub(super) dynamic_watches: Vec<DynamicWatch>,
+}
+
+/// Dynamic file/subtree watches for an open `settings.gradle(.kts)` manifest (#2551, #2552).
+pub(super) fn settings_dynamic_watches(
+    manifest: &Path,
+    content: &str,
+    cache: &GradlePropertiesCache,
+    catalogs: &SettingsCatalogCache,
+    remote_scripts: GradleRemoteScriptsSetting,
+) -> Vec<DynamicWatch> {
+    let Some(root) = manifest.parent() else {
+        return Vec::new();
+    };
+    let mut collector = Collector::new(
+        manifest,
+        cache,
+        catalogs,
+        RepositoryListing::Absent,
+        remote_scripts,
+    );
+    for catalog in catalogs.declared_by(manifest) {
+        collector.watch_exact(catalog);
+    }
+    let build_src = root.join("buildSrc");
+    if !fs_probe::metadata(&build_src).is_ok_and(|m| m.is_dir()) {
+        cache.record_absent_build_logic(&build_src);
+    }
+    collector.watch_subtree(build_src);
+    let parsed = parse_governance(manifest, content);
+    for build in parsed
+        .plugin_builds
+        .iter()
+        .take(MAX_PLUGIN_BUILDS)
+        .filter_map(|path| fs_probe::lexically_normalize(&root.join(path)))
+    {
+        collector.watch_subtree(build);
+    }
+    for build in parsed
+        .included_builds
+        .iter()
+        .take(MAX_PLUGIN_BUILDS)
+        .filter_map(|path| fs_probe::lexically_normalize(&root.join(path)))
+    {
+        if collector.is_plugin_build(&build) {
+            collector.watch_subtree(build);
+        }
+    }
+    collector.follow(manifest, &parsed.applied, root, root);
+    collector.dynamic_watches
 }
 
 /// Repository filters declared outside `manifest` that govern it. `script` is the manifest
@@ -1370,6 +1604,7 @@ pub(super) fn governing_restrictions(
     script: Option<ScannedScript<'_>>,
     cache: &GradlePropertiesCache,
     catalogs: &SettingsCatalogCache,
+    remote_scripts: GradleRemoteScriptsSetting,
 ) -> GoverningRestrictions {
     let Some(project_dir) = manifest.parent() else {
         return GoverningRestrictions::default();
@@ -1378,7 +1613,7 @@ pub(super) fn governing_restrictions(
     let listing = script
         .as_ref()
         .map_or(RepositoryListing::Absent, |script| script.listing);
-    let mut collector = Collector::new(manifest, cache, listing);
+    let mut collector = Collector::new(manifest, cache, catalogs, listing, remote_scripts);
 
     let mut roots: Vec<PathBuf> = ancestor.map(Path::to_path_buf).into_iter().collect();
     if script.is_none() {
@@ -1425,6 +1660,7 @@ pub(super) fn governing_restrictions(
     GoverningRestrictions {
         shared: collector.restrictions,
         libraries: collector.library_only,
+        dynamic_watches: collector.dynamic_watches,
     }
 }
 
@@ -2054,7 +2290,7 @@ mod tests {
             ),
             (
                 "apply from: 'https://h.example/a.gradle'",
-                AppliedScript::Dynamic,
+                AppliedScript::Remote(RedactedUrl::new("https://h.example/a.gradle")),
             ),
             (
                 "apply from: \"$dir/a.gradle\"",
@@ -2220,7 +2456,14 @@ mod tests {
     fn restrictions_past_the_cap_leave_exactly_one_claim_all() {
         let manifest = Path::new("/project/build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector::new(manifest, &cache, RepositoryListing::Absent);
+        let catalogs = SettingsCatalogCache::new();
+        let mut collector = Collector::new(
+            manifest,
+            &cache,
+            &catalogs,
+            RepositoryListing::Absent,
+            GradleRemoteScriptsSetting::FailClosed,
+        );
         let filters =
             scan_repositories(FILTER, &MaskedSource::new(FILTER, Dsl::Groovy), &[]).restrictions;
         let many = vec![filters[0].clone(); MAX_GOVERNING_RESTRICTIONS + 1];
@@ -2322,7 +2565,14 @@ mod tests {
         let (_dir, root) = project(&[("a.gradle", "xx")]);
         let manifest = root.join("build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector::new(&manifest, &cache, RepositoryListing::Absent);
+        let catalogs = SettingsCatalogCache::new();
+        let mut collector = Collector::new(
+            &manifest,
+            &cache,
+            &catalogs,
+            RepositoryListing::Absent,
+            GradleRemoteScriptsSetting::FailClosed,
+        );
         collector.bytes = MAX_GOVERNING_BYTES - 1;
 
         assert!(!collector.charge(&root.join("a.gradle"), u64::MAX));
@@ -2433,7 +2683,14 @@ mod tests {
         let (_dir, root) = project(&[("a.gradle", "x"), ("b.gradle", "x")]);
         let manifest = root.join("build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector::new(&manifest, &cache, RepositoryListing::Absent);
+        let catalogs = SettingsCatalogCache::new();
+        let mut collector = Collector::new(
+            &manifest,
+            &cache,
+            &catalogs,
+            RepositoryListing::Absent,
+            GradleRemoteScriptsSetting::FailClosed,
+        );
         collector.bytes = MAX_GOVERNING_BYTES;
         let reason = GoverningGap::ScriptBudget(PathBuf::new()).reason();
 
@@ -2877,7 +3134,14 @@ mod tests {
         }
         let manifest = root.join("app/build.gradle");
         let cache = GradlePropertiesCache::new();
-        let mut collector = Collector::new(&manifest, &cache, RepositoryListing::Absent);
+        let catalogs = SettingsCatalogCache::new();
+        let mut collector = Collector::new(
+            &manifest,
+            &cache,
+            &catalogs,
+            RepositoryListing::Absent,
+            GradleRemoteScriptsSetting::FailClosed,
+        );
 
         collector.build(&root, &root.join("app"));
 
@@ -3014,7 +3278,13 @@ mod tests {
                 "build.gradle",
                 format!("apply from: 'https://h.example/repos.gradle'\n{SCRIPT}"),
                 None,
-                DependencySource::Registry,
+                DependencySource::UnresolvedRepository,
+            ),
+            (
+                "build.gradle",
+                format!("apply from: reposScript\n{SCRIPT}"),
+                Some("reposScript=https://h.example/repos.gradle\n"),
+                DependencySource::UnresolvedRepository,
             ),
         ] {
             let (_dir, root) = project(&[

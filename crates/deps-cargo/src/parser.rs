@@ -917,9 +917,8 @@ struct WorkspaceDiscovery {
 /// existence (plus a read+parse on a hit). Once the workspace root is found, every further
 /// ancestor costs exactly one stat.
 fn discover_workspace(doc_uri: &Url) -> Result<WorkspaceDiscovery> {
-    let path = deps_core::lockfile::resolve_manifest_file_path(doc_uri).ok_or_else(|| {
-        DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(doc_uri.as_str().into()))
-    })?;
+    let path = deps_core::lockfile::resolve_manifest_file_path(doc_uri)
+        .ok_or_else(|| DepsError::InvalidUri(doc_uri.as_str().into()))?;
 
     let mut workspace_root = None;
     let mut config_paths = Vec::new();

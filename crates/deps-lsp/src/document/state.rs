@@ -12,8 +12,8 @@ use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::osv::{OsvClient, VulnerabilityMap};
 use deps_core::policy_config::{
-    AtomicToggle, CachePersistence, GossipChecks, NativeCooldownMode, OsvChecks, PolicyConfig,
-    TyposquatChecks, UserProfileSources,
+    AtomicToggle, CachePersistence, GossipChecks, GradleRemoteScriptsSetting, NativeCooldownMode,
+    OsvChecks, PolicyConfig, TyposquatChecks, UserProfileSources,
 };
 use deps_core::{
     CachedVersionsMap, DependencyOutcomes, DepsDevClient, EcosystemId, EcosystemRegistry,
@@ -1475,6 +1475,10 @@ pub struct ServerState {
     /// inside `EcosystemRuntime`.
     #[cfg(feature = "swift")]
     pub scm_to_registry: Arc<crate::ScmToRegistryHandle>,
+    /// Live-updatable `registries.gradle_remote_scripts` setting (#2550) — the same handle
+    /// `crate::register_ecosystems` hands to `GradleEcosystem::with_remote_scripts`, bundled
+    /// inside `EcosystemRuntime`.
+    pub gradle_remote_scripts: Arc<AtomicToggle<GradleRemoteScriptsSetting>>,
     /// Live-updatable `registries.gitlab_instance_host` setting (issue #466, spec
     /// FR-005a/FR-011a) — the same raw-string handle `crate::register_ecosystems` hands to
     /// `GitlabCiEcosystem::with_context`, bundled inside `EcosystemRuntime`. See that
@@ -1603,6 +1607,14 @@ pub struct ServerState {
     /// lifecycle tasks the other three mirrors serve — is a free function with no access to
     /// `Backend::client_capabilities`.
     diagnostic_refresh_supported: AtomicBool,
+    /// Whether the client advertised `workspace.didChangeWatchedFiles.dynamicRegistration`
+    /// during `initialize` (#2551).
+    dynamic_watch_supported: AtomicBool,
+    /// Current per-parse dynamic file-watcher plan and registration state (#2551, #2552).
+    /// Protected by a synchronous `std::sync::Mutex` (never held across `.await`).
+    dynamic_watches: std::sync::Mutex<crate::file_watcher::DynamicWatchState>,
+    /// Wakes the single coalesced dynamic-watch sync worker (#2551).
+    dynamic_watch_notify: tokio::sync::Notify,
     /// Server-wide bound on concurrent registry-fetch documents in flight. See
     /// [`FETCH_PERMITS`].
     pub(crate) fetch_permits: Arc<tokio::sync::Semaphore>,
@@ -1650,6 +1662,32 @@ pub struct ServerState {
 struct PendingReparse {
     scope: crate::config::ReparseScope,
     first_queued_at: Instant,
+}
+
+const fn merge_watch_effect(
+    existing: Option<deps_core::WatchedConfigEffect>,
+    incoming: deps_core::WatchedConfigEffect,
+) -> deps_core::WatchedConfigEffect {
+    match (existing, incoming) {
+        (Some(deps_core::WatchedConfigEffect::ChangesRouting), _)
+        | (_, deps_core::WatchedConfigEffect::ChangesRouting) => {
+            deps_core::WatchedConfigEffect::ChangesRouting
+        }
+        (_, other) => other,
+    }
+}
+
+fn matching_watch_effect<'a>(
+    watches: impl Iterator<Item = &'a deps_core::ecosystem::DynamicWatch>,
+    mut predicate: impl FnMut(&deps_core::ecosystem::DynamicWatch) -> bool,
+) -> Option<deps_core::WatchedConfigEffect> {
+    let mut combined = None;
+    for watch in watches {
+        if predicate(watch) {
+            combined = Some(merge_watch_effect(combined, watch.effect));
+        }
+    }
+    combined
 }
 
 impl ServerState {
@@ -1711,6 +1749,7 @@ impl ServerState {
         let keychain_credentials = Arc::clone(&runtime.keychain_credentials);
         #[cfg(feature = "swift")]
         let scm_to_registry = Arc::clone(&runtime.scm_to_registry);
+        let gradle_remote_scripts = Arc::clone(&runtime.gradle_remote_scripts);
         let gitlab_instance_host = Arc::clone(&runtime.gitlab_instance_host);
         // `HttpCache::with_policy` (not `HttpCache::new`) so this server's one long-lived cache
         // shares the same policy handle `register_ecosystems` hands to `CargoEcosystem` below —
@@ -1763,6 +1802,7 @@ impl ServerState {
             keychain_credentials,
             #[cfg(feature = "swift")]
             scm_to_registry,
+            gradle_remote_scripts,
             gitlab_instance_host,
             license_policy: RwLock::new(Arc::new(LicensePolicy::default())),
             advisory_exemptions: OnceLock::new(),
@@ -1781,6 +1821,9 @@ impl ServerState {
             inlay_hint_refresh_supported: AtomicBool::new(false),
             code_lens_refresh_supported: AtomicBool::new(false),
             diagnostic_refresh_supported: AtomicBool::new(false),
+            dynamic_watch_supported: AtomicBool::new(false),
+            dynamic_watches: std::sync::Mutex::default(),
+            dynamic_watch_notify: tokio::sync::Notify::new(),
             fetch_permits: Arc::new(tokio::sync::Semaphore::new(FETCH_PERMITS)),
             pending_reparse: std::sync::Mutex::new(None),
             reparse_generation: AtomicU64::new(0),
@@ -1847,6 +1890,137 @@ impl ServerState {
     pub fn set_diagnostic_refresh_supported(&self, supported: bool) {
         self.diagnostic_refresh_supported
             .store(supported, Ordering::Relaxed);
+    }
+
+    /// Returns whether the client supports dynamic registration for
+    /// `workspace/didChangeWatchedFiles` (#2551).
+    pub fn dynamic_watch_supported(&self) -> bool {
+        self.dynamic_watch_supported.load(Ordering::Relaxed)
+    }
+
+    /// Records whether the client supports dynamic registration for
+    /// `workspace/didChangeWatchedFiles` (#2551).
+    pub fn set_dynamic_watch_supported(&self, supported: bool) {
+        self.dynamic_watch_supported
+            .store(supported, Ordering::Relaxed);
+    }
+
+    /// Requests the coalesced background worker to sync dynamic file watchers (#2551).
+    pub fn request_dynamic_watch_sync(&self) {
+        self.dynamic_watch_notify.notify_one();
+    }
+
+    /// Resolves once a dynamic watch sync has been requested since the last wake (#2551).
+    pub(crate) async fn dynamic_watch_sync_requested(&self) {
+        self.dynamic_watch_notify.notified().await;
+    }
+
+    /// Collects and plans the prioritized, capped dynamic watches across all open documents
+    /// (#2551, #2552).
+    pub(crate) fn collect_dynamic_watch_plan(&self) -> crate::file_watcher::DynamicWatchPlan {
+        let mut watches = Vec::new();
+        for entry in self.documents.iter() {
+            if let Some(parsed) = entry.value().parse_result() {
+                watches.extend(parsed.dynamic_watched_paths());
+            }
+        }
+        crate::file_watcher::DynamicWatchPlan::from_watches(watches)
+    }
+
+    /// Prepares a dynamic watch sync diff against the last committed state (#2551).
+    pub(crate) fn prepare_dynamic_watch_sync(
+        &self,
+        next: &crate::file_watcher::DynamicWatchPlan,
+    ) -> Option<crate::file_watcher::DynamicWatchSync> {
+        self.dynamic_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prepare_sync(next)
+    }
+
+    /// Commits a successfully applied dynamic watch plan and registration state (#2551).
+    pub(crate) fn commit_dynamic_watch_sync(
+        &self,
+        plan: crate::file_watcher::DynamicWatchPlan,
+        registered: bool,
+    ) {
+        self.dynamic_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .commit_sync(plan, registered);
+    }
+
+    /// Resets dynamic watch registration tracking after an error/timeout so the next sync
+    /// retries (#2551).
+    pub(crate) fn mark_dynamic_watch_sync_failed(&self) {
+        self.dynamic_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_sync_failed();
+    }
+
+    /// Matches `path` against open documents' per-parse dynamic watches (#2551, #2552).
+    ///
+    /// `ExactFile` matches route directly by `watch.effect` (without `SourceKind::of` dropping
+    /// `.toml`/`.properties`); `Subtree` matches verify relevance through
+    /// `EcosystemBase::watched_config_changed` (which checks `SourceKind::of` + `has_read`).
+    /// Blocking: calls `canonical_file_path` and `watched_config_changed`.
+    pub(crate) fn match_dynamic_watches(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<(Vec<EcosystemId>, deps_core::WatchedConfigEffect)> {
+        let canonical = crate::config::canonical_file_path(path);
+        let mut ecosystems = Vec::new();
+        let mut combined: Option<deps_core::WatchedConfigEffect> = None;
+
+        for entry in self.documents.iter() {
+            let doc = entry.value();
+            let Some(parsed) = doc.parse_result() else {
+                continue;
+            };
+            let ecosystem = doc.ecosystem;
+            let watches = parsed.dynamic_watched_paths();
+            let exact = matching_watch_effect(
+                watches
+                    .iter()
+                    .filter(|w| w.scope == deps_core::ecosystem::DynamicWatchScope::ExactFile),
+                |w| w.path == path || w.path == canonical,
+            );
+            let matched = exact.or_else(|| {
+                let mut subtree = None;
+                let mut matched_path = None;
+                for watch in watches
+                    .iter()
+                    .filter(|w| w.scope == deps_core::ecosystem::DynamicWatchScope::Subtree)
+                {
+                    let candidate = if path.starts_with(&watch.path) {
+                        Some(path)
+                    } else if canonical.starts_with(&watch.path) {
+                        Some(canonical.as_path())
+                    } else {
+                        None
+                    };
+                    if let Some(candidate) = candidate {
+                        subtree = Some(merge_watch_effect(subtree, watch.effect));
+                        matched_path.get_or_insert(candidate);
+                    }
+                }
+                let effect = subtree?;
+                let matched_path = matched_path?;
+                self.ecosystem_registry
+                    .get(ecosystem)
+                    .is_some_and(|eco| eco.watched_config_changed(matched_path))
+                    .then_some(effect)
+            });
+            if let Some(effect) = matched {
+                if !ecosystems.contains(&ecosystem) {
+                    ecosystems.push(ecosystem);
+                }
+                combined = Some(merge_watch_effect(combined, effect));
+            }
+        }
+
+        combined.map(|effect| (ecosystems, effect))
     }
 
     /// Returns the currently active license policy (issue #660/#661 critic C1).
@@ -2323,6 +2497,7 @@ impl ServerState {
     pub fn update_document(&self, uri: Uri, mut state: DocumentState) {
         state.open_epoch = self.next_open_epoch();
         self.documents.insert(uri, state);
+        self.request_dynamic_watch_sync();
     }
 
     fn next_open_epoch(&self) -> OpenEpoch {
@@ -2536,6 +2711,9 @@ impl ServerState {
         };
         // Dropped only after the entry guard is released: its `Drop` locks the same shard.
         drop(reservation);
+        if inserted {
+            self.request_dynamic_watch_sync();
+        }
         inserted
     }
 
@@ -2559,7 +2737,11 @@ impl ServerState {
     pub fn remove_document(&self, uri: &Uri) -> Option<(Uri, DocumentState)> {
         // [`Self::claim_publish`] re-checks the document after inserting, so a generation racing
         // this close cannot leave an entry behind.
-        self.tables.untrack(uri, || self.documents.remove(uri))
+        let removed = self.tables.untrack(uri, || self.documents.remove(uri));
+        if removed.is_some() {
+            self.request_dynamic_watch_sync();
+        }
+        removed
     }
 
     /// Records that `uri`'s pre-fetch probes just finished, unless its document is gone.
@@ -4812,6 +4994,80 @@ mod tests {
             assert!(state.tables.in_flight_changes.contains_key(&uri));
             drop(second);
             assert!(!state.tables.in_flight_changes.contains_key(&uri));
+        }
+
+        #[cfg(feature = "gradle")]
+        #[tokio::test]
+        async fn dynamic_watch_matching_routes_exact_files_and_filters_subtrees() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            // `Url::from_file_path` strips Windows verbatim `\\?\`, matching `uri.to_file_path()`.
+            let root = url::Url::from_file_path(dir.path().canonicalize().expect("canonical"))
+                .expect("root url")
+                .to_file_path()
+                .expect("root path");
+            std::fs::write(
+                root.join("settings.gradle.kts"),
+                "dependencyResolutionManagement {\n    versionCatalogs {\n        create(\"libs\") {\n            from(files(\"deps/custom.toml\"))\n        }\n    }\n}\n",
+            )
+            .expect("settings");
+            let build = root.join("build.gradle.kts");
+            let content = "dependencies {\n    implementation(libs.foo)\n}\n";
+            std::fs::write(&build, content).expect("build");
+
+            let state = ServerState::new();
+            let eco = state
+                .ecosystem_registry
+                .get(EcosystemId::Gradle)
+                .expect("gradle ecosystem");
+            let domain_url = url::Url::from_file_path(&build).expect("url");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&domain_url);
+            let parsed = eco
+                .parse_manifest(content, &domain_url)
+                .await
+                .expect("parse");
+            state.update_document(
+                uri,
+                DocumentState::new_from_parse_result(
+                    EcosystemId::Gradle,
+                    content.to_string(),
+                    parsed,
+                ),
+            );
+
+            let plan = state.collect_dynamic_watch_plan();
+            assert!(
+                plan.watches()
+                    .iter()
+                    .any(|w| w.path == root.join("deps/custom.toml"))
+            );
+            assert_eq!(
+                state.match_dynamic_watches(&root.join("deps/custom.toml")),
+                Some((
+                    vec![EcosystemId::Gradle],
+                    deps_core::WatchedConfigEffect::ChangesRouting
+                ))
+            );
+            assert_eq!(
+                state.match_dynamic_watches(&root.join("buildSrc/README.md")),
+                None,
+                "non-source file in subtree must be filtered by watched_config_changed"
+            );
+
+            let build_src_repos = root.join("buildSrc/src/main/kotlin/Repos.kt");
+            std::fs::create_dir_all(build_src_repos.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &build_src_repos,
+                "repositories {\n    maven {\n        url = \"https://p.example.invalid/m2\"\n        content { includeGroup(\"com.acme\") }\n    }\n}\n",
+            )
+            .expect("write Repos.kt");
+            assert_eq!(
+                state.match_dynamic_watches(&build_src_repos),
+                Some((
+                    vec![EcosystemId::Gradle],
+                    deps_core::WatchedConfigEffect::ChangesRouting
+                )),
+                "newly created source in initially absent buildSrc must match Subtree watch"
+            );
         }
 
         #[tokio::test(start_paused = true)]

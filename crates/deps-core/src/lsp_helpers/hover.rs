@@ -420,6 +420,9 @@ fn push_package_context_hover_sections<F: DependencyFormatter>(
 /// hover and every ecosystem's hover decoration agree on.
 pub(crate) fn find_hovered_dependency<D: Dependency>(deps: &[D], position: Position) -> Option<&D> {
     deps.iter().find(|d| {
+        if d.is_transitive() {
+            return false;
+        }
         // #905: `position_in_range` is inclusive on both ends, so without this guard hovering
         // the document's first character (a synthetic `name_range()`'s `Range::default()`
         // sentinel) would match whichever synthetic-range dependency lists first.
@@ -8641,6 +8644,55 @@ mod tests {
 
             assert!(offered(NoLiveList::Failed));
             assert!(!offered(NoLiveList::Unverified));
+        }
+
+        #[test]
+        fn find_hovered_dependency_skips_transitive_pins() {
+            use crate::PackageName;
+
+            struct TransitiveFirstDep {
+                name: PackageName,
+                name_range: Range,
+                transitive: bool,
+            }
+            crate::impl_unprobed_dependency!(TransitiveFirstDep);
+            impl Dependency for TransitiveFirstDep {
+                fn name(&self) -> &PackageName {
+                    &self.name
+                }
+                fn name_range(&self) -> Range {
+                    self.name_range
+                }
+                fn version_requirement(&self) -> Option<&VersionReq> {
+                    None
+                }
+                fn version_range(&self) -> Option<Range> {
+                    None
+                }
+                fn source(&self) -> crate::parser::DependencySource {
+                    crate::parser::DependencySource::Registry
+                }
+                fn is_transitive(&self) -> bool {
+                    self.transitive
+                }
+            }
+
+            let shared = Range::new(Position::new(5, 14), Position::new(5, 35));
+            let deps = [
+                TransitiveFirstDep {
+                    name: PackageName::new("org/transitive"),
+                    name_range: shared,
+                    transitive: true,
+                },
+                TransitiveFirstDep {
+                    name: PackageName::new("org/direct"),
+                    name_range: shared,
+                    transitive: false,
+                },
+            ];
+            let hovered = find_hovered_dependency(&deps, Position::new(5, 20).into())
+                .expect("direct dependency must still be found");
+            assert_eq!(hovered.name().as_str(), "org/direct");
         }
     }
 }

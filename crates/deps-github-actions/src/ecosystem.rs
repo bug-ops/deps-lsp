@@ -11,9 +11,9 @@ use deps_core::hover::Hover;
 #[cfg(feature = "lsp-responses")]
 use deps_core::lsp_helpers::ShaPinning;
 use deps_core::{
-    ConfigReach, EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, TypedParseResult,
-    WatchedConfig, WatchedConfigEffect,
-    diagnostic::{Diagnostic, DiagnosticKind, GitTagsPlatform, Severity},
+    ConfigReach, EcosystemBase, ParseResult, ParsedView, Registry, Result, TypedEcosystem,
+    TypedParseResult, WatchedConfig, WatchedConfigEffect,
+    diagnostic::{Diagnostic, DiagnosticKind, GitTagsPlatform, RelatedInformation, Severity},
     lsp_helpers::{
         CommentSlot, FixAvailability, GitTagsPinning, MAX_DIAGNOSTIC_VALUE_CHARS, MutablePinPolicy,
         MutableRefPin, PinSubject, git_tags_diagnostics, redact_name_for_diagnostic,
@@ -491,19 +491,27 @@ impl TypedEcosystem for GithubActionsEcosystem {
         severities: deps_core::lsp_helpers::DiagnosticSeverities,
         out: &'a mut Vec<Diagnostic>,
     ) -> deps_core::ecosystem::BoxFuture<'a, ()> {
+        let dependencies = parsed.own_dependencies();
+        let lock_uri = crate::actions_lock::lock_file_uri(parsed.uri());
+        enrich_transitive_diagnostics(out, dependencies, lock_uri.as_ref());
         if severities.mutable_ref_pin_enabled {
             out.extend(mutable_ref_pin_diagnostics(
-                parsed.own_dependencies(),
+                dependencies,
                 severities.mutable_ref_pin,
                 &self.formatter.tag_index,
                 self.flavor(),
             ));
         }
-        out.extend(unlocked_action_diagnostics(parsed.own_dependencies()));
+        out.extend(unlocked_action_diagnostics(dependencies));
         out.extend(git_tags_diagnostics(
-            parsed.own_dependencies(),
+            dependencies,
             &self.formatter,
             severities,
+        ));
+        out.extend(moved_locked_tag_diagnostics(
+            dependencies,
+            &self.formatter.tag_index,
+            lock_uri.as_ref(),
         ));
         Box::pin(std::future::ready(()))
     }
@@ -686,6 +694,123 @@ fn unlocked_action_diagnostics(dependencies: &[GithubActionsDependency]) -> Vec<
         .collect()
 }
 
+fn with_lock_related_info(
+    mut diag: Diagnostic,
+    lock_uri: Option<&Url>,
+    note: String,
+) -> Diagnostic {
+    if let Some(uri) = lock_uri {
+        let item =
+            RelatedInformation::new(uri.clone(), deps_core::position::Range::default(), note);
+        let mut info = diag.related_information.take().unwrap_or_default();
+        info.push(item);
+        diag = diag.with_related_information(info);
+    }
+    diag
+}
+
+fn short_sha(sha: &deps_core::lsp_helpers::CommitSha) -> &str {
+    let s = sha.as_str();
+    s.get(..7).unwrap_or(s)
+}
+
+/// Frames diagnostics emitted for lock-only transitive pins with their `name@ref` and attaches
+/// `actions.lock` related information (#2512).
+fn enrich_transitive_diagnostics(
+    out: &mut Vec<Diagnostic>,
+    dependencies: &[GithubActionsDependency],
+    lock_uri: Option<&Url>,
+) {
+    let transitive: Vec<&GithubActionsDependency> = dependencies
+        .iter()
+        .filter(|dep| deps_core::Dependency::is_transitive(*dep))
+        .collect();
+    if transitive.is_empty() {
+        return;
+    }
+    let lock_path = deps_core::ExternalLock::GithubActionsLock.path();
+    let existing = std::mem::take(out);
+    out.extend(existing.into_iter().map(|diag| {
+        let Some(dep) = diag
+            .subject()
+            .and_then(|subject| transitive.iter().copied().find(|dep| subject.matches(*dep)))
+        else {
+            return diag;
+        };
+        let name = redact_name_for_diagnostic(&dep.name);
+        let ref_label = dep.version_req.as_ref().map_or_else(String::new, |req| {
+            format!(
+                "@{}",
+                sanitize_and_truncate_for_diagnostic(req.as_str(), MAX_DIAGNOSTIC_VALUE_CHARS)
+            )
+        });
+        let framed = diag.with_note(&format!(
+            "via transitive `{lock_path}` dependency `{name}{ref_label}`"
+        ));
+        with_lock_related_info(
+            framed,
+            lock_uri,
+            format!("Transitive pin `{name}{ref_label}` recorded in `{lock_path}`"),
+        )
+    }));
+}
+
+/// Reports a locked mutable tag or branch whose upstream commit SHA in `tag_index` differs from
+/// the commit recorded in `actions.lock` (#2512).
+fn moved_locked_tag_diagnostics(
+    dependencies: &[GithubActionsDependency],
+    tag_index: &RepositoryIndexes,
+    lock_uri: Option<&Url>,
+) -> Vec<Diagnostic> {
+    let lock = deps_core::ExternalLock::GithubActionsLock;
+    dependencies
+        .iter()
+        .filter_map(|dep| {
+            if !matches!(dep.pin, Some(PinStyle::Tag | PinStyle::Branch)) {
+                return None;
+            }
+            let locked_sha = match &dep.lock {
+                LockCoverage::Locked { commit: Some(sha) }
+                | LockCoverage::Transitive { commit: Some(sha) } => sha,
+                LockCoverage::Locked { commit: None }
+                | LockCoverage::Transitive { commit: None }
+                | LockCoverage::Unmanaged
+                | LockCoverage::Missing
+                | LockCoverage::SharedWithLock => return None,
+            };
+            let ref_text = dep.version_req.as_ref()?.as_str();
+            let index = tag_index.get(&dep.name)?;
+            let live_sha = index.sha_for_tag(ref_text)?;
+            if live_sha == locked_sha {
+                return None;
+            }
+            let name = redact_name_for_diagnostic(&dep.name);
+            let tag = sanitize_and_truncate_for_diagnostic(ref_text, MAX_DIAGNOSTIC_VALUE_CHARS);
+            let locked_short = short_sha(locked_sha);
+            let live_short = short_sha(live_sha);
+            let prefix = if deps_core::Dependency::is_transitive(dep) {
+                format!("transitive `{}` dependency ", lock.path())
+            } else {
+                String::new()
+            };
+            let message = format!(
+                "{prefix}{name}@{tag} moved upstream since `{}` locked `{locked_short}` (now `{live_short}`); run `{}`",
+                lock.path(),
+                lock.relock_command()
+            );
+            let anchor = dep.version_range.unwrap_or(dep.name_range);
+            let diag = Diagnostic::new(DiagnosticKind::MovedLockedTag, anchor, message)
+                .with_severity(Severity::Warning)
+                .with_subject(dep);
+            Some(with_lock_related_info(
+                diag,
+                lock_uri,
+                format!("Locked `{name}@{tag}` at `{locked_short}` in `{}`", lock.path()),
+            ))
+        })
+        .collect()
+}
+
 /// Builds one mutable-ref-pin [`Diagnostic`] (issue #473) per diagnosable-as-tag step in
 /// `parse_result` — every `PinStyle::Tag` step, plus a `PinStyle::Branch` step
 /// `tag_index` confirms is actually a real tag (issue #551, e.g.
@@ -708,7 +833,9 @@ fn mutable_ref_pin_diagnostics(
         .filter_map(|gha_dep| {
             // The lock fixes what runs; a missing entry has its own finding.
             match gha_dep.lock {
-                LockCoverage::Locked { .. } | LockCoverage::Missing => return None,
+                LockCoverage::Locked { .. }
+                | LockCoverage::Transitive { .. }
+                | LockCoverage::Missing => return None,
                 LockCoverage::Unmanaged | LockCoverage::SharedWithLock => {}
             }
             let is_movable = matches!(gha_dep.pin, Some(PinStyle::Tag | PinStyle::Branch));
@@ -824,7 +951,9 @@ fn probe_plan(
 ) -> ProbePlan {
     let mut plan = ProbePlan::default();
     for gha_dep in dependencies {
-        if deps_core::github::validate_owner_repo(gha_dep.name.as_str()).is_err() {
+        if deps_core::Dependency::is_transitive(gha_dep)
+            || deps_core::github::validate_owner_repo(gha_dep.name.as_str()).is_err()
+        {
             continue;
         }
         let Some(index) = formatter

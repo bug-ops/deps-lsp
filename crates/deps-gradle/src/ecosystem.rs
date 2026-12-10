@@ -49,6 +49,12 @@ pub struct GradleEcosystem {
     properties_cache: crate::parser::properties::GradlePropertiesCache,
     /// Catalogs declared by settings files, backing `claims_unrouted_manifest` (#2161).
     settings_catalogs: crate::settings_catalogs::SettingsCatalogCache,
+    /// Policy controlling unfetched remote `apply from:` scripts (#2550).
+    remote_scripts: Arc<
+        deps_core::policy_config::AtomicToggle<
+            deps_core::policy_config::GradleRemoteScriptsSetting,
+        >,
+    >,
 }
 
 impl GradleEcosystem {
@@ -60,7 +66,22 @@ impl GradleEcosystem {
             http_cache: cache,
             properties_cache: crate::parser::properties::GradlePropertiesCache::new(),
             settings_catalogs: crate::settings_catalogs::SettingsCatalogCache::new(),
+            remote_scripts: Arc::default(),
         }
+    }
+
+    /// Overrides the live remote `apply from:` policy toggle (#2550).
+    #[must_use]
+    pub fn with_remote_scripts(
+        mut self,
+        remote_scripts: Arc<
+            deps_core::policy_config::AtomicToggle<
+                deps_core::policy_config::GradleRemoteScriptsSetting,
+            >,
+        >,
+    ) -> Self {
+        self.remote_scripts = remote_scripts;
+        self
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -211,7 +232,7 @@ fn build_script_version_context<'a>(
 /// resolve (#2534). Catalogs declared elsewhere with `from(files(..))` are not watched.
 const CONVENTIONAL_CATALOG: &str = "gradle/libs.versions.toml";
 
-const WATCHED_CONFIGS: [WatchedConfig; 10] = [
+const WATCHED_CONFIGS: [WatchedConfig; 6] = [
     WatchedConfig::new(
         GradleSettingsFile::Groovy.file_name(),
         WatchedConfigEffect::ChangesRouting,
@@ -233,17 +254,15 @@ const WATCHED_CONFIGS: [WatchedConfig; 10] = [
         ConfigReach::Subtree,
     ),
     WatchedConfig::new(
+        "gradle.properties",
+        WatchedConfigEffect::ChangesRouting,
+        ConfigReach::Subtree,
+    ),
+    WatchedConfig::new(
         CONVENTIONAL_CATALOG,
         WatchedConfigEffect::ChangesRouting,
         ConfigReach::Subtree,
     ),
-    // Applied scripts and build logic have arbitrary names (#2432). The fixed names above come
-    // first, because the first matching entry decides the reach.
-    WatchedConfig::any_with_extension(".gradle", WatchedConfigEffect::ChangesRouting),
-    WatchedConfig::any_with_extension(".kts", WatchedConfigEffect::ChangesRouting),
-    WatchedConfig::any_with_extension(".kt", WatchedConfigEffect::ChangesRouting),
-    WatchedConfig::any_with_extension(".groovy", WatchedConfigEffect::ChangesRouting),
-    WatchedConfig::any_with_extension(".java", WatchedConfigEffect::ChangesRouting),
 ];
 
 impl EcosystemBase for GradleEcosystem {
@@ -295,6 +314,9 @@ impl EcosystemBase for GradleEcosystem {
 
     fn watched_config_changed(&self, path: &std::path::Path) -> bool {
         path.ends_with(CONVENTIONAL_CATALOG)
+            || path
+                .file_name()
+                .is_some_and(|name| name == "gradle.properties")
             || crate::parser::governing_filters_changed(path, &self.properties_cache)
     }
 
@@ -349,11 +371,12 @@ impl TypedEcosystem for GradleEcosystem {
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<GradleParseResult>> {
         Box::pin(async move {
-            crate::parser::parse_gradle_with_caches(
+            crate::parser::parse_gradle_with_options(
                 content,
                 uri,
                 &self.properties_cache,
                 &self.settings_catalogs,
+                self.remote_scripts.get(),
             )
         })
     }
@@ -587,8 +610,9 @@ dependencies {
         }
     }
 
-    /// #2534, #2432: the conventional catalog, applied scripts and build-logic sources are
-    /// watched, and a fixed name keeps its own reach ahead of the extension entries.
+    /// #2534, #2552: fixed config names (`gradle.properties`, `settings.gradle(.kts)`,
+    /// `build.gradle(.kts)`, and the conventional catalog) are watched statically, while
+    /// arbitrary extension blanket globs are NOT registered.
     #[test]
     fn catalog_and_script_sources_are_watched() {
         let ecosystem = GradleEcosystem::new(make_cache());
@@ -601,22 +625,110 @@ dependencies {
         };
         for path in [
             "/work/gradle/libs.versions.toml",
+            "/work/gradle.properties",
+            "/work/settings.gradle",
+            "/work/settings.gradle.kts",
+            "/work/build.gradle",
+            "/work/build.gradle.kts",
+        ] {
+            assert!(watching(path).is_some(), "{path}");
+        }
+        for unblanketed in [
             "/work/repos.gradle",
             "/work/gradle/repos.gradle.kts",
             "/work/build-logic/src/main/kotlin/Repos.kt",
             "/work/buildSrc/src/main/groovy/Repos.groovy",
             "/work/buildSrc/src/main/java/Repos.java",
+            "/work/gradle/other.versions.toml",
         ] {
-            assert!(watching(path).is_some(), "{path}");
+            assert!(
+                watching(unblanketed).is_none(),
+                "blanket extension should not match {unblanketed}"
+            );
         }
-        assert!(watching("/work/gradle/other.versions.toml").is_none());
         let settings = watching("/work/settings.gradle").unwrap();
         assert_eq!(settings.path_suffix(), "settings.gradle");
         assert!(
             ecosystem
                 .watched_config_changed(std::path::Path::new("/work/gradle/libs.versions.toml"))
         );
+        assert!(ecosystem.watched_config_changed(std::path::Path::new("/work/gradle.properties")));
         assert!(!ecosystem.watched_config_changed(std::path::Path::new("/work/Unread.kt")));
+    }
+
+    #[tokio::test]
+    async fn remote_scripts_setting_ignore_unfetched_allows_registry_lookup() {
+        use deps_core::parser::DependencySource;
+        use deps_core::policy_config::{AtomicToggle, GradleRemoteScriptsSetting};
+
+        let dir = tempfile::tempdir().unwrap();
+        // `Url::from_file_path` strips Windows verbatim `\\?\`, matching `uri.to_file_path()`.
+        let root = Url::from_file_path(dir.path().canonicalize().unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        let build = root.join("build.gradle");
+        let content = "apply from: 'https://h.example/repos.gradle'\ndependencies { implementation 'com.acme:secret:1.0' }\n";
+        std::fs::write(&build, content).unwrap();
+        let uri = Url::from_file_path(&build).unwrap();
+
+        let toggle = Arc::new(AtomicToggle::new(GradleRemoteScriptsSetting::FailClosed));
+        let eco = GradleEcosystem::new(make_cache()).with_remote_scripts(Arc::clone(&toggle));
+        let fail_closed = eco.parse(content, &uri).await.unwrap();
+        assert_eq!(
+            fail_closed.dependencies[0].source,
+            DependencySource::UnresolvedRepository
+        );
+
+        toggle.set(GradleRemoteScriptsSetting::IgnoreUnfetched);
+        let ignored = eco.parse(content, &uri).await.unwrap();
+        assert_eq!(ignored.dependencies[0].source, DependencySource::Registry);
+    }
+
+    #[tokio::test]
+    async fn parse_emits_dynamic_watches_for_absent_catalog_and_build_src() {
+        use deps_core::ParseResult;
+        use deps_core::ecosystem::DynamicWatchScope;
+
+        let dir = tempfile::tempdir().unwrap();
+        // `Url::from_file_path` strips Windows verbatim `\\?\`, matching `uri.to_file_path()`.
+        let root = Url::from_file_path(dir.path().canonicalize().unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        std::fs::write(
+            root.join("settings.gradle.kts"),
+            "dependencyResolutionManagement {\n    versionCatalogs {\n        create(\"libs\") {\n            from(files(\"deps/custom.toml\"))\n        }\n    }\n}\n",
+        )
+        .unwrap();
+        let build = root.join("build.gradle.kts");
+        let content = "apply(from = \"gradle/repos.gradle.kts\")\ndependencies {\n    implementation(libs.foo)\n}\n";
+        std::fs::write(&build, content).unwrap();
+
+        let eco = GradleEcosystem::new(make_cache());
+        let uri = Url::from_file_path(&build).unwrap();
+        let parsed = eco.parse(content, &uri).await.unwrap();
+        let watches = parsed.dynamic_watched_paths();
+
+        assert!(
+            watches.iter().any(|w| {
+                w.scope == DynamicWatchScope::ExactFile && w.path == root.join("deps/custom.toml")
+            }),
+            "expected absent declared catalog watch in {watches:?}"
+        );
+        assert!(
+            watches.iter().any(|w| {
+                w.scope == DynamicWatchScope::ExactFile
+                    && w.path == root.join("gradle/repos.gradle.kts")
+            }),
+            "expected applied script watch in {watches:?}"
+        );
+        assert!(
+            watches.iter().any(|w| {
+                w.scope == DynamicWatchScope::Subtree && w.path == root.join("buildSrc")
+            }),
+            "expected absent buildSrc subtree watch in {watches:?}"
+        );
     }
 
     #[tokio::test]

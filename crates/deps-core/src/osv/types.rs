@@ -2825,14 +2825,18 @@ impl std::fmt::Display for VulnKey {
 /// Separates the normalized name from the version signature in a duplicated dependency's key.
 const VERSION_QUALIFIER_SEPARATOR: char = '\u{0}';
 
-/// Where one declaration sits: the spans of its name and of its version.
+/// Where one declaration sits: the spans of its name and of its version, plus its package
+/// name and declared requirement.
 ///
-/// The name span alone does not identify an occurrence, because several constraints of one
-/// package can share it (Poetry multiple constraints).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The spans alone do not identify an occurrence: several constraints of one package can share a
+/// name span (Poetry multiple constraints), and transitive pins anchored on a shared direct site
+/// share both spans with different packages or requirements (#2512).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OccurrenceSpan {
     name: crate::position::Range,
     version: Option<crate::position::Range>,
+    package: crate::PackageName,
+    requirement: Option<crate::VersionReq>,
 }
 
 impl OccurrenceSpan {
@@ -2840,6 +2844,8 @@ impl OccurrenceSpan {
         Self {
             name: dep.name_range(),
             version: dep.version_range(),
+            package: dep.name().clone(),
+            requirement: dep.version_requirement().cloned(),
         }
     }
 }
@@ -5352,6 +5358,97 @@ mod vulnerability_keys_candidates_tests {
         let cold = keys.get(deps[1]).unwrap();
         assert_ne!(keys.get(deps[0]).unwrap(), cold);
         assert!(cold.as_str().ends_with("not-yet-indexed"));
+    }
+
+    /// #2512: transitive pins anchored on the same direct `name_range` with `version_range: None`
+    /// must not collide in `VulnKeys` when their package name or requirement differs.
+    #[test]
+    fn shared_name_range_without_version_range_does_not_collide_in_vuln_keys() {
+        struct AnchoredDep {
+            name: PackageName,
+            version_req: VersionReq,
+            name_range: Range,
+        }
+        crate::impl_unprobed_dependency!(AnchoredDep);
+        impl crate::Dependency for AnchoredDep {
+            fn name(&self) -> &PackageName {
+                &self.name
+            }
+            fn name_range(&self) -> Range {
+                self.name_range
+            }
+            fn version_requirement(&self) -> Option<&VersionReq> {
+                Some(&self.version_req)
+            }
+            fn version_range(&self) -> Option<Range> {
+                None
+            }
+            fn source(&self) -> crate::parser::DependencySource {
+                crate::parser::DependencySource::Registry
+            }
+        }
+        struct AnchoredParseResult {
+            deps: Vec<AnchoredDep>,
+            uri: url::Url,
+        }
+        impl crate::ParseResult for AnchoredParseResult {
+            fn dependencies(&self) -> Vec<&dyn crate::Dependency> {
+                self.deps
+                    .iter()
+                    .map(|d| d as &dyn crate::Dependency)
+                    .collect()
+            }
+            fn workspace_root(&self) -> Option<&std::path::Path> {
+                None
+            }
+            fn uri(&self) -> &url::Url {
+                &self.uri
+            }
+        }
+        impl crate::TypedParseResult for AnchoredParseResult {
+            type Dep = AnchoredDep;
+            fn own_dependencies(&self) -> &[AnchoredDep] {
+                &self.deps
+            }
+        }
+
+        let shared_anchor = Range::new(Position::new(5, 14), Position::new(5, 35));
+        let parse_result = AnchoredParseResult {
+            deps: vec![
+                AnchoredDep {
+                    name: PackageName::new("org/transitive-a"),
+                    version_req: VersionReq::new("alone"),
+                    name_range: shared_anchor,
+                },
+                AnchoredDep {
+                    name: PackageName::new("org/transitive-b"),
+                    version_req: VersionReq::new("alone"),
+                    name_range: shared_anchor,
+                },
+                AnchoredDep {
+                    name: PackageName::new("org/transitive-a"),
+                    version_req: VersionReq::new("with-sibling"),
+                    name_range: shared_anchor,
+                },
+            ],
+            uri: crate::test_util::test_uri("/test/.github/workflows/ci.yml"),
+        };
+
+        let keys = vulnerability_keys(
+            &parse_result,
+            &std::collections::HashMap::new(),
+            None,
+            &PinByRequirementFormatter::NEW,
+            EcosystemId::GithubActions,
+        );
+        let deps = parse_result.dependencies();
+        assert_eq!(keys.0.len(), 3);
+        let k0 = keys.get(deps[0]).unwrap();
+        let k1 = keys.get(deps[1]).unwrap();
+        let k2 = keys.get(deps[2]).unwrap();
+        assert_ne!(k0, k1);
+        assert_ne!(k0, k2);
+        assert_ne!(k1, k2);
     }
 }
 

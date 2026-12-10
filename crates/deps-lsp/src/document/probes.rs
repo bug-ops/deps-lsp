@@ -12,9 +12,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use deps_core::lsp_helpers::ProbePhase;
-use deps_core::{Ecosystem, EcosystemId, RefreshEvent, RefreshEvents};
-use deps_engine::probe::run_background_probes;
+use deps_core::edit::{FixTargetContext, resolve_verified_fix};
+use deps_core::lsp_helpers::{
+    ProbePhase, ProbeReport, ProbeTarget, ProbeTargets, resolve_latest_status, resolve_scan_outcome,
+};
+use deps_core::osv::ScanOutcome;
+use deps_core::{ConcreteVersion, Ecosystem, EcosystemId, PackageKey, RefreshEvent, RefreshEvents};
+use deps_engine::probe::{run_background_probes, run_target_probes};
 use tokio::sync::RwLock;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
@@ -145,13 +149,66 @@ pub(crate) fn spawn_background_probes(state: &Arc<ServerState>, uri: &Uri) {
     );
 }
 
+/// Collects verified OSV fix targets for `doc` synchronously, so background probes can verify
+/// targets outside a repository's post-fetch release window (#2428).
+pub(crate) fn collect_osv_fix_probe_targets(doc: &super::state::DocumentState) -> ProbeTargets {
+    if doc.signals.vulnerabilities.is_empty() {
+        return ProbeTargets::default();
+    }
+    let Some(manifest) = doc.manifest() else {
+        return ProbeTargets::default();
+    };
+    let formatter = manifest.formatter();
+    let vuln_keys = manifest.vulnerability_keys(
+        &doc.signals.resolved_versions,
+        Some(&doc.signals.resolved_version_candidates),
+    );
+    let mut targets = ProbeTargets::default();
+    manifest.for_each_formatted_dependency(&mut |bound| {
+        let dep = bound.dependency();
+        let key = PackageKey::new(dep.name(), formatter);
+        let Some(ScanOutcome::Vulnerable(dv)) =
+            resolve_scan_outcome(&doc.signals.vulnerabilities, dep, Some(&vuln_keys), &key)
+        else {
+            return;
+        };
+        let latest = resolve_latest_status(&doc.signals.latest_status, dep, Some(&vuln_keys), &key);
+        let cached = doc.signals.cached_versions.get(key.normalized());
+        let Ok((_fix, version_native)) = resolve_verified_fix(
+            dv,
+            FixTargetContext::new(latest).with_registry(cached),
+            formatter,
+        ) else {
+            return;
+        };
+        let version = bound.spell_fix_target(ConcreteVersion::new(version_native));
+        targets.insert(ProbeTarget {
+            package: key.normalized().clone(),
+            name_range: dep.name_range(),
+            version,
+        });
+    });
+    targets
+}
+
 /// One probe pass over the document's current parse result, if it is still open.
 async fn run_pass(state: &ServerState, uri: &Uri) {
-    let Some(manifest) = state
-        .with_document(uri, super::state::DocumentState::manifest_arc)
+    let Some((manifest, osv_targets)) = state
+        .with_document(uri, |doc| {
+            let manifest = doc.manifest_arc()?;
+            let osv_targets = collect_osv_fix_probe_targets(doc);
+            Some((manifest, osv_targets))
+        })
         .flatten()
     else {
         return;
+    };
+    // Probe OSV fix targets before general PostFetch window probes so an anonymous
+    // rate-limit bucket (capacity 4) is never exhausted before verifying a security fix target.
+    let target_report = if osv_targets.is_empty() {
+        ProbeReport::default()
+    } else {
+        run_target_probes(manifest.as_ref(), &osv_targets, state.network_mode()).await
     };
     let report = run_background_probes(
         manifest.as_ref(),
@@ -159,11 +216,12 @@ async fn run_pass(state: &ServerState, uri: &Uri) {
         state.network_mode(),
     )
     .await;
+    let total = target_report.merge(report);
     tracing::debug!(
-        issued = report.issued,
-        skipped_over_budget = report.skipped_over_budget,
-        inconclusive = report.inconclusive,
-        effect = ?report.effect,
+        issued = total.issued,
+        skipped_over_budget = total.skipped_over_budget,
+        inconclusive = total.inconclusive,
+        effect = ?total.effect,
         "background probes finished"
     );
 }
@@ -412,6 +470,61 @@ mod tests {
             Claim::Started,
             "slot was never taken"
         );
+    }
+
+    #[tokio::test]
+    async fn collect_osv_fix_probe_targets_collects_only_verified_fixes() {
+        use deps_core::osv::{
+            Advisory, Capped, DependencyVulnerabilities, OsvVersion, UpgradeStatus, VulnSeverity,
+        };
+
+        let state = ServerState::new();
+        let (uri, _) = open_stub_document(&state, "/a/pubspec.yaml").await;
+        let doc = state.get_document(&uri).unwrap();
+        assert!(collect_osv_fix_probe_targets(&doc).is_empty());
+
+        let advisory = Arc::new(
+            Advisory::new(
+                "GHSA-2428-0001-0001".to_string(),
+                "2025-01-01T00:00:00Z".to_string(),
+                VulnSeverity::High,
+            )
+            .unwrap()
+            .with_fixed_versions(vec![OsvVersion::new("1.2.0")]),
+        );
+        let key = deps_core::test_util::vuln_key("dep-0");
+
+        // Unverified fix target must not produce a probe target.
+        let mut doc_unverified = doc.clone();
+        doc_unverified.update_vulnerabilities(std::collections::HashMap::from([(
+            key.clone(),
+            ScanOutcome::Vulnerable(DependencyVulnerabilities::new(Capped::new(
+                vec![Arc::clone(&advisory)],
+                1,
+            ))),
+        )]));
+        assert!(collect_osv_fix_probe_targets(&doc_unverified).is_empty());
+
+        // Verified fix target produces a ProbeTarget for dep-0 -> 1.2.0.
+        let mut doc_verified = doc.clone();
+        let dv = DependencyVulnerabilities::new(Capped::new(vec![advisory], 1))
+            .with_fix_target_status(UpgradeStatus::CandidateClean {
+                version: ConcreteVersion::new("1.2.0"),
+            });
+        doc_verified.update_vulnerabilities(std::collections::HashMap::from([(
+            key,
+            ScanOutcome::Vulnerable(dv),
+        )]));
+        let targets = collect_osv_fix_probe_targets(&doc_verified);
+        let manifest = doc_verified.manifest().unwrap();
+        let dep = manifest.dependencies()[0];
+        let collected: Vec<_> = targets
+            .for_dependency(
+                &deps_core::NormalizedName::for_test("dep-0"),
+                &dep.name_range(),
+            )
+            .collect();
+        assert_eq!(collected, vec![&ConcreteVersion::new("1.2.0")]);
     }
 
     #[cfg(feature = "github-actions")]

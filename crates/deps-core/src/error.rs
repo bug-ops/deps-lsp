@@ -531,7 +531,7 @@ pub enum DepsError {
 
     /// A URI supplied by the client or a manifest could not be parsed.
     #[error("invalid URI: {0}")]
-    InvalidUri(InvalidUriTarget),
+    InvalidUri(RedactedUrl),
 
     /// An `owner/repo` identifier that must not become part of a request URL.
     #[error("invalid owner/repo format: '{0}'")]
@@ -626,30 +626,6 @@ impl std::fmt::Display for UnsupportedSubject {
         match self {
             Self::Id(id) => id.fmt(f),
             Self::Document(uri) => uri.fmt(f),
-        }
-    }
-}
-
-/// The value rejected by [`DepsError::InvalidUri`], redacted on construction.
-///
-/// # Examples
-///
-/// ```
-/// use deps_core::error::InvalidUriTarget;
-///
-/// let target = InvalidUriTarget::Url("not a uri".into());
-/// assert_eq!(target.to_string(), "not a uri");
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InvalidUriTarget {
-    /// A URI or URL that cannot be used as one: unparseable, or not a local file.
-    Url(RedactedUrl),
-}
-
-impl std::fmt::Display for InvalidUriTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Url(url) => url.fmt(f),
         }
     }
 }
@@ -809,7 +785,7 @@ impl std::fmt::Debug for DepsError {
             Self::AmbiguousEcosystem(path) => {
                 f.debug_tuple("AmbiguousEcosystem").field(path).finish()
             }
-            Self::InvalidUri(target) => f.debug_tuple("InvalidUri").field(target).finish(),
+            Self::InvalidUri(url) => f.debug_tuple("InvalidUri").field(url).finish(),
             Self::InvalidOwnerRepo(name) => f.debug_tuple("InvalidOwnerRepo").field(name).finish(),
             Self::Offline { url } => f.debug_struct("Offline").field("url", url).finish(),
             Self::ChainResolutionHalted => f.write_str("ChainResolutionHalted"),
@@ -1599,7 +1575,7 @@ mod tests {
             (None, "ambiguous-ecosystem")
         );
         assert_eq!(
-            DepsError::InvalidUri(InvalidUriTarget::Url("not a uri".into())).safe_tracing_summary(),
+            DepsError::InvalidUri("not a uri".into()).safe_tracing_summary(),
             (None, "invalid-uri")
         );
         assert_eq!(
@@ -1838,7 +1814,7 @@ mod tests {
 
     #[test]
     fn test_invalid_uri() {
-        let error = DepsError::InvalidUri(InvalidUriTarget::Url("http://example.com".into()));
+        let error = DepsError::InvalidUri("http://example.com".into());
         assert_eq!(error.to_string(), "invalid URI: http://example.com");
     }
 
@@ -1846,7 +1822,7 @@ mod tests {
     fn test_typed_uri_payloads_redact_credentials_in_display_and_debug() {
         let raw = "https://user:hunter2@host.example/x?token=hunter2";
         for error in [
-            DepsError::InvalidUri(InvalidUriTarget::Url(raw.into())),
+            DepsError::InvalidUri(raw.into()),
             DepsError::InvalidOwnerRepo(raw.into()),
             DepsError::UnsupportedEcosystem(UnsupportedSubject::Document(raw.into())),
             DepsError::UnsupportedEcosystem(UnsupportedSubject::Id(raw.into())),
@@ -2141,7 +2117,7 @@ mod tests {
             DepsError::Json(serde_json::from_str::<serde_json::Value>("{bad}").unwrap_err()),
             DepsError::UnsupportedEcosystem(UnsupportedSubject::Id("unknown".into())),
             DepsError::AmbiguousEcosystem("file.txt".into()),
-            DepsError::InvalidUri(InvalidUriTarget::Url("not a uri".into())),
+            DepsError::InvalidUri("not a uri".into()),
             DepsError::Offline {
                 url: "https://example.com".into(),
             },
@@ -2266,7 +2242,7 @@ mod tests {
             DepsError::InvalidPackageName(InvalidPackageName::new("bad")),
             DepsError::UnsupportedEcosystem(UnsupportedSubject::Id("x".into())),
             DepsError::AmbiguousEcosystem("x".into()),
-            DepsError::InvalidUri(InvalidUriTarget::Url("x".into())),
+            DepsError::InvalidUri("x".into()),
             DepsError::HostBlockedByPolicy {
                 url: "https://r.example/".into(),
                 block: BlockedHost::new(HostClass::PrivateV4, WorkspaceRegistryAccess::PublicOnly),

@@ -455,11 +455,7 @@ impl ServiceIndex {
         registrations_base_url: Option<String>,
     ) -> Result<Self> {
         let package_base_address = IndexResource::under_base(package_base_address.clone())
-            .ok_or_else(|| {
-                DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(
-                    package_base_address.as_str().into(),
-                ))
-            })?;
+            .ok_or_else(|| DepsError::InvalidUri(package_base_address.as_str().into()))?;
         let degrade = |resource: Option<IndexResource>, base: &Option<String>, kind: &str| {
             if resource.is_none()
                 && let Some(base) = base
@@ -1033,11 +1029,10 @@ impl NuGetRegistry {
             .get_or_try_init(|| async {
                 // FR-011, §3.9: the prefix is the declared source origin itself — no
                 // resource has been resolved yet to derive a narrower one from.
-                let declared = self.declared_origin.as_ref().ok_or_else(|| {
-                    DepsError::InvalidUri(deps_core::InvalidUriTarget::Url(
-                        self.service_index_url.as_str().into(),
-                    ))
-                })?;
+                let declared = self
+                    .declared_origin
+                    .as_ref()
+                    .ok_or_else(|| DepsError::InvalidUri(self.service_index_url.as_str().into()))?;
                 let data = self.fetch(&self.service_index_url, declared).await?;
                 let response: ServiceIndexResponse = deps_core::parse_json_checked(&data)?;
                 ServiceIndex::resolve(&response, self.tier, &self.policy)

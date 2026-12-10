@@ -14,7 +14,7 @@
 //!    forward lookup, and nothing above that limit is ever listed.
 //!
 //! [`SettingsCatalogCache::declaring_settings`], which finds the settings governing a catalog's
-//! repositories, searches further: children and grandchildren of up to
+//! repositories, searches further: up to [`MAX_GOVERNANCE_DEPTH`] levels below up to
 //! [`MAX_SETTINGS_ANCESTORS`] directories, also without a limit (stopping below a root or the
 //! home directory), and it reports whether some settings file may have gone unseen. Routing runs
 //! for any `.toml` path, so it keeps the narrower search (see [`ForwardScope`]).
@@ -37,8 +37,8 @@
 //! - a catalog outside both the git project and the caller's bound is not recognized by the
 //!   forward lookup;
 //! - routing does not find forward settings files two or more levels below an ancestor,
-//!   governance three or more;
-//! - only the nearest [`MAX_SETTINGS_ANCESTORS`] (4) settings-bearing ancestor directories are
+//!   governance more than [`MAX_GOVERNANCE_DEPTH`] levels below;
+//! - only the nearest [`MAX_SETTINGS_ANCESTORS`] (64) settings-bearing ancestor directories are
 //!   consulted backward, so a declaration in a settings file further up is not seen;
 //! - a settings file created in an already listed child directory is seen after
 //!   [`SettingsCatalogCache::reset_forward`] or by a new instance.
@@ -63,9 +63,12 @@ use deps_core::{DEFAULT_MAX_CACHED_FILES, FileStamp, MtimeFileCache, fs_probe};
 pub(crate) const MAX_DECLARED_CATALOGS: usize = 256;
 
 /// Most settings-bearing ancestor directories one backward probe consults. Together with the
-/// forward bounds below, it caps the settings files one probe can read: this covers a root build
-/// with nested composite builds.
-pub(crate) const MAX_SETTINGS_ANCESTORS: usize = 4;
+/// forward bounds below, it caps the settings files one probe can read: this covers deeply
+/// nested subprojects and composite builds (#2433).
+pub(crate) const MAX_SETTINGS_ANCESTORS: usize = 64;
+
+/// Maximum directory depth below each ancestor scanned by a governance listing (#2433).
+pub(crate) const MAX_GOVERNANCE_DEPTH: usize = 6;
 
 /// Candidate ancestors whose child directories a routing probe lists.
 pub(crate) const MAX_FORWARD_ANCESTORS: usize = 2;
@@ -87,8 +90,8 @@ pub(crate) const MAX_GOVERNANCE_DIRS: usize = 8192;
 pub(crate) enum ForwardScope {
     /// Children only, within [`MAX_FORWARD_ENTRIES`] and [`MAX_FORWARD_CHILDREN`].
     Routing,
-    /// Children and grandchildren, within [`MAX_GOVERNANCE_ENTRIES`] per directory and
-    /// [`MAX_GOVERNANCE_DIRS`] in all.
+    /// Up to [`MAX_GOVERNANCE_DEPTH`] levels below an ancestor, within [`MAX_GOVERNANCE_ENTRIES`]
+    /// per directory and [`MAX_GOVERNANCE_DIRS`] in all.
     Governance,
 }
 
@@ -329,27 +332,46 @@ impl Gaps {
     }
 }
 
-/// The children and then grandchildren of `ancestor`, at most [`MAX_GOVERNANCE_DIRS`]; build
-/// outputs and dependency trees are not descended into.
+/// Directories up to [`MAX_GOVERNANCE_DEPTH`] levels below `ancestor`, at most
+/// [`MAX_GOVERNANCE_DIRS`]; build outputs and dependency trees are not descended into (#2433).
 fn governance_directories(ancestor: &Path, gaps: &mut Gaps) -> Vec<PathBuf> {
-    let mut dirs = child_directories(ancestor, MAX_GOVERNANCE_ENTRIES, gaps);
-    let children = dirs.len();
-    let mut index = 0;
-    while index < children && dirs.len() <= MAX_GOVERNANCE_DIRS {
-        let Some(child) = dirs.get(index) else {
-            break;
-        };
-        index += 1;
-        if !child
-            .file_name()
-            .is_some_and(fs_probe::is_pruned_directory_name)
-        {
-            let below = child_directories(child, MAX_GOVERNANCE_ENTRIES, gaps);
-            dirs.extend(below);
+    let limits = fs_probe::WalkLimits {
+        max_directories: MAX_GOVERNANCE_DIRS + 1,
+        max_entries_per_directory: MAX_GOVERNANCE_ENTRIES,
+    };
+    let mut walk = fs_probe::BoundedWalk::new(
+        ancestor.to_path_buf(),
+        0usize,
+        limits,
+        fs_probe::SymlinkPolicy::ReportDirectories,
+    );
+    let mut dirs = Vec::new();
+    while let Some(visit) = walk.next_directory() {
+        if visit.state >= MAX_GOVERNANCE_DEPTH {
+            continue;
+        }
+        for entry in visit.entries {
+            if entry.kind != EntryKind::Directory || fs_probe::is_hidden_name(&entry.name) {
+                continue;
+            }
+            dirs.push(entry.path.clone());
+            if dirs.len() > MAX_GOVERNANCE_DIRS {
+                gaps.truncated = true;
+                dirs.truncate(MAX_GOVERNANCE_DIRS);
+                gaps.absorb(walk.finish());
+                return dirs;
+            }
+            if visit.state + 1 < MAX_GOVERNANCE_DEPTH
+                && !entry
+                    .path
+                    .file_name()
+                    .is_some_and(fs_probe::is_pruned_directory_name)
+            {
+                walk.descend(entry.path, visit.state + 1);
+            }
         }
     }
-    gaps.truncated |= dirs.len() > MAX_GOVERNANCE_DIRS;
-    dirs.truncate(MAX_GOVERNANCE_DIRS);
+    gaps.absorb(walk.finish());
     dirs
 }
 
@@ -377,6 +399,17 @@ fn child_directories(dir: &Path, max_entries: usize, gaps: &mut Gaps) -> Vec<Pat
         .collect();
     gaps.absorb(walk.finish());
     children
+}
+
+fn is_temp_root(dir: &Path) -> bool {
+    let raw = std::env::temp_dir();
+    let normalized = fs_probe::lexically_normalize(&raw);
+    let raw_match = normalized.as_deref().unwrap_or(&raw);
+    if dir == raw_match {
+        return true;
+    }
+    raw_match.file_name() == dir.file_name()
+        && std::fs::canonicalize(&raw).is_ok_and(|canonical| canonical == dir)
 }
 
 pub(crate) fn modified(path: &Path) -> Option<SystemTime> {
@@ -529,7 +562,7 @@ impl SettingsCatalogCache {
         let ancestors: Vec<&Path> = fs_probe::config_ancestors(parent)
             .take_while(|ancestor| match &limit {
                 Some(limit) => ancestor.starts_with(limit),
-                None => ClaimBound::new(ancestor).is_some(),
+                None => ClaimBound::new(ancestor).is_some() && !is_temp_root(ancestor),
             })
             .take(MAX_SETTINGS_ANCESTORS)
             .collect();
@@ -603,12 +636,41 @@ impl SettingsCatalogCache {
         &self,
         parent: &'a Path,
     ) -> impl Iterator<Item = (&'a Path, Vec<PathBuf>)> {
+        self.settings_ancestors_capped(parent, MAX_SETTINGS_ANCESTORS)
+    }
+
+    fn settings_ancestors_capped<'a>(
+        &self,
+        parent: &'a Path,
+        max_ancestors: usize,
+    ) -> impl Iterator<Item = (&'a Path, Vec<PathBuf>)> {
         fs_probe::config_ancestors(parent)
             .filter_map(|dir| {
                 let settings: Vec<PathBuf> = settings_files(dir).collect();
                 (!settings.is_empty()).then_some((dir, settings))
             })
-            .take(MAX_SETTINGS_ANCESTORS)
+            .take(max_ancestors)
+    }
+
+    #[cfg(test)]
+    fn declares_with_ancestor_cap(
+        &self,
+        candidate: &Path,
+        bound: Option<&ClaimBound>,
+        max_ancestors: usize,
+    ) -> bool {
+        if !is_version_catalog_file(candidate) {
+            return false;
+        }
+        let Some(candidate) = fs_probe::lexically_normalize(candidate) else {
+            return false;
+        };
+        let Some(parent) = candidate.parent() else {
+            return false;
+        };
+        self.settings_ancestors_capped(parent, max_ancestors)
+            .any(|(dir, settings)| self.any_declares(dir, &settings, &candidate))
+            || self.declared_by_sibling(parent, &candidate, bound)
     }
 
     fn any_declares(&self, dir: &Path, settings: &[PathBuf], candidate: &Path) -> bool {
@@ -979,22 +1041,23 @@ mod tests {
 
     #[test]
     fn only_the_nearest_settings_bearing_ancestors_are_consulted() {
+        // Explicit bounded cap (4 vs 5 levels) keeps paths well below Windows MAX_PATH
+        // while verifying the ancestor-cap enforcement itself (#2433).
+        const TEST_CAP: usize = 4;
         let within = tempfile::tempdir().unwrap();
         let beyond = tempfile::tempdir().unwrap();
-        let within_catalog = nested_project(
-            &within.path().canonicalize().unwrap(),
-            MAX_SETTINGS_ANCESTORS,
-        );
-        let beyond_catalog = nested_project(
-            &beyond.path().canonicalize().unwrap(),
-            MAX_SETTINGS_ANCESTORS + 1,
-        );
+        let within_catalog = nested_project(&within.path().canonicalize().unwrap(), TEST_CAP);
+        let beyond_catalog = nested_project(&beyond.path().canonicalize().unwrap(), TEST_CAP + 1);
         let cache = SettingsCatalogCache::new();
 
-        assert!(cache.declares(&within_catalog, None));
+        assert!(cache.declares_with_ancestor_cap(&within_catalog, None, TEST_CAP));
         assert!(
-            !cache.declares(&beyond_catalog, None),
+            !cache.declares_with_ancestor_cap(&beyond_catalog, None, TEST_CAP),
             "the outermost settings file is past the ancestor cap"
+        );
+        assert!(
+            cache.declares(&beyond_catalog, None),
+            "default MAX_SETTINGS_ANCESTORS ({MAX_SETTINGS_ANCESTORS}) covers depth 5"
         );
     }
 

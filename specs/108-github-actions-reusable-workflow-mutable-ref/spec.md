@@ -18,6 +18,7 @@ issue:
   - 2410
   - 2411
   - 2422
+  - 2428
 ---
 
 # Feature: Mutable-ref diagnostic for reusable-workflow calls
@@ -39,8 +40,9 @@ LSP server and in `deps-cli check`.
 
 - Step-level branch pins (`owner/repo@main`), which still get no finding
   ([[031-github-actions-sha-pin-diagnostic/spec]], branch pins deferred).
-- Checking older tags in the editor while the latest release contains the called path, and tags outside
-  the FR-009 window (for example an older security-fix tag offered as a quick fix).
+- Checking older non-OSV-fix tags in the editor while the latest release contains the called path, and
+  tags outside the FR-009 window (for example cooldown fallback targets when latest still has the path).
+  OSV security-fix targets offered as quick fixes in `deps-lsp` are checked under FR-010.
 
 Version lookup, SHA pinning and SHA-comment verification, first excluded here, are covered by FR-006
 (issue #2400).
@@ -149,7 +151,7 @@ that a release tag ref (`@vX.Y.Z`) is required, so SHA pinning is not applicable
 ### FR-008
 
 WHEN the GitHub contents API answers `404` for the path a reusable-workflow call or subdirectory action
-names at the tag an update would write (latest release or an older target checked under FR-009) THE
+names at the tag an update would write (latest release or an older target checked under FR-009 or FR-010) THE
 SYSTEM SHALL NOT rewrite or offer to rewrite the tag or SHA pin to it, and `deps-cli update` SHALL report the call as skipped (`NotSafelyEditable`, called path missing at
 the target tag) with its current and target versions.
 
@@ -175,13 +177,25 @@ write and, if one is proven to lack the path, plan again without writing it.
 
 **Priority**: must
 
+### FR-010
+
+WHEN phase-B OSV resolution in `deps-lsp` commits an advisory fix target for a reusable-workflow call or
+subdirectory action THE SYSTEM SHALL collect those fix targets and probe their called path via the same
+contents check (`collect_osv_fix_probe_targets` / `run_target_probes` in `crates/deps-lsp/src/document/probes.rs`,
+triggered after `run_osv_phase_b_and_commit` in `osv_scan.rs`), prioritizing those fix-target probes ahead of
+`ProbePhase::PostFetch` probes inside `run_pass` so unauthenticated probe budgets do not starve OSV quick-fix
+verification even when the latest release still contains the path.
+
+**Priority**: must
+
 ## 4. Non-Functional Requirements
 
 ### NFR-PERF-001
 
 Lookups for the same host repository share the tag index. The only request type added for called paths
-is the contents request of FR-008 and FR-009: at most one per repository, path and target tag in a probe pass, drawn
-from the shared probe budget, with the answer reused for 15 minutes.
+is the contents request of FR-008, FR-009, and FR-010: at most one per repository, path and target tag in a probe pass, drawn
+from the shared probe budget, with the answer reused for 15 minutes. In `deps-lsp`, OSV fix targets from
+FR-010 run ahead of general `ProbePhase::PostFetch` probes within the shared probe budget.
 
 ### NFR-SEC-001
 
@@ -200,7 +214,8 @@ Ref text and name in the message are sanitized, truncated and redacted as for st
 | Latest tag no longer contains the called file | Ref not rewritten; `update` reports a skip (FR-008) |
 | Path probe offline, rate-limited or over budget | Ref rewritten as before (FR-008) |
 | Older target, latest lacks the path | Checked within the FR-009 window |
-| Older target, latest has the path | Checked by `deps-cli update` when it writes it; unchecked in the editor |
+| Older OSV fix target, latest has the path | Checked by `deps-lsp` after OSV phase-B commit (FR-010) and by `deps-cli update` when it writes it (FR-009) |
+| Other older target, latest has the path | Checked by `deps-cli update` when it writes it; unchecked in the editor |
 | `slsa-github-generator` workflow | Finding without SHA advice; tag updates still apply (FR-007) |
 
 ## 6. Success Criteria

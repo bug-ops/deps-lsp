@@ -1488,6 +1488,7 @@ pub(super) fn parse_masked_build_script(
         uri: uri.clone(),
         dependency_truncation: None,
         invalid_declarations,
+        dynamic_watches: Vec::new(),
     };
     collect_plugins(
         content,

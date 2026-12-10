@@ -113,6 +113,7 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
         uri: uri.clone(),
         dependency_truncation: budget.truncation(),
         invalid_declarations,
+        dynamic_watches: Vec::new(),
     })
 }
 

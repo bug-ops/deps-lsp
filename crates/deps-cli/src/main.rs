@@ -517,6 +517,21 @@ async fn run_check(
                         // doc (issue #1133 code-review finding #1).
                         had_execution_error |=
                             result.registry_unreachable || result.license_fetch_incomplete;
+                        if !result.walk_gaps.is_empty() {
+                            for gap in result.walk_gaps.as_slice() {
+                                eprintln!(
+                                    "deps-cli: warning: {}: {}",
+                                    manifest.display_path.display(),
+                                    deps_cli::report::format_walk_gap(gap)
+                                );
+                            }
+                            if result.walk_gaps.overflowed() {
+                                eprintln!(
+                                    "deps-cli: warning: {}: further lock-directory walk gaps not recorded",
+                                    manifest.display_path.display()
+                                );
+                            }
+                        }
                         probe_summary.add(&result.probe_report);
                         osv_coverage.add(&result.osv_coverage);
                         findings.extend(result.findings);

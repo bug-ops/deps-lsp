@@ -51,6 +51,14 @@ documented contract enforced by code review, not a compiler-enforced wall.
   registry-index resolution was blocked by the workspace-registry reachability policy (see
   [Network security](#network-security-ssrf-host-classification) below), so a blocked custom
   registry never degrades silently — it renders an `INFORMATION`-severity diagnostic instead.
+  `ParseResult::dynamic_watched_paths()` returns per-parse `DynamicWatch` entries
+  (`DynamicWatchScope::ExactFile` or `DynamicWatchScope::Subtree`, each paired with a
+  `WatchedConfigEffect`) for inputs discovered at parse time (such as Gradle `from(files(...))`
+  catalogs, `apply from:` scripts, and `buildSrc`/`build-logic` roots) that static
+  `EcosystemBase::watched_configs()` rules should not match with blanket extension globs.
+  `Dependency::is_transitive()` marks lock-file-only transitive pins (such as `actions.lock`
+  entries anchored on a direct dependency) so they receive OSV advisory checks while skipping hover
+  and non-vulnerability rules.
 - **Manifest routing** is checked by `EcosystemRegistry` in a fixed four-stage order, each
   stage only consulted once the previous one misses:
   1. `manifest_filenames()` — exact basename match (`Cargo.toml`, `package.json`).
@@ -77,7 +85,14 @@ documented contract enforced by code review, not a compiler-enforced wall.
   `WatchedConfig` entries, each tagged routing-changing or requirement-rewriting) — non-lockfile
   config an ecosystem resolves *during* parsing (npm's `pnpm-workspace.yaml`, `.npmrc`) — except
   a change there triggers a full document reparse, not just a cache refresh, since the config's
-  value is baked into the parsed `ParseResult` rather than looked up separately.
+  value is baked into the parsed `ParseResult` rather than looked up separately. When a client
+  supports dynamic `workspace/didChangeWatchedFiles` registration, a coalesced background worker in
+  `deps-lsp` also syncs the `DynamicWatch` paths collected from open documents'
+  `ParseResult::dynamic_watched_paths()`, prioritizing `ExactFile` ahead of `Subtree`
+  (lexicographically within each tier) up to `MAX_DYNAMIC_WATCHERS` (256), normalizing
+  backslashes and escaping glob metacharacters, and unregistering prior registrations before
+  registering the new set. Incoming `ExactFile` notifications route directly by `watch.effect`,
+  while `Subtree` notifications filter through `watched_config_changed`.
 
 ### LSP response generation
 
@@ -175,6 +190,7 @@ An ecosystem that supports resolved (lock-file) versions implements `LockFilePro
 
 - `locate_lockfile(manifest_uri)` — searches ancestor directories (bounded depth) for the
   lock file, returning `None` if it doesn't exist or the workspace-root search fails.
+- `locate_lockfile_with_gaps(manifest_uri)` — returns `LockfileLocation { path, gaps }` (`Option<PathBuf>` plus `fs_probe::WalkGaps`). Its default implementation wraps `locate_lockfile` with empty gaps; `deps-gradle` overrides it to surface unreadable or truncated legacy `gradle/dependency-locks/` directories so `deps-engine` yields `LockfileLoad::Failed` (rather than `Absent`) when `path` is `None` and `gaps` is non-empty, and `deps-cli` prints warnings to stderr.
 - `parse_lockfile(path)` — reads and parses it into `ResolvedPackages`.
 
 Every implementation shares `read_lockfile_content`/`read_and_parse_lockfile`, which bound the
@@ -229,8 +245,9 @@ policy has already taken effect elsewhere.
 
 `deps-core::policy_config::PolicyConfig::diff` computes exactly which parts of a config reload
 require a reparse at all (`ReparseScope`): most policy sections (diagnostic severities, license
-policy) are read fresh on every diagnostics pull and need no reparse, but `registries`'s three
-fields each scope a different set of ecosystems and do force one. This distinction is enforced
+policy) are read fresh on every diagnostics pull and need no reparse, while `registries`'s
+fields (and `freshness.honor_native_cooldown`) each scope a different set of ecosystems and do
+force one. This distinction is enforced
 at compile time — `diff`'s destructuring of every section is exhaustive (no `..`), so a field
 added to any policy section without an explicit reparse-impact decision fails to compile
 (rustc E0027), and a CI grep step asserts no `..` ever creeps back in.

@@ -145,7 +145,7 @@ THEN output is identical to before this feature
 |----|------------|----------|
 | FR-001 | WHEN `Ecosystem::lockfile_filenames()` is consulted by the file watcher THE SYSTEM SHALL return the glob `*.lockfile` so edits to `gradle.lockfile`, `buildscript-gradle.lockfile` or any legacy per-configuration file trigger a re-resolve | must |
 | FR-002 | WHEN a Gradle manifest is opened THE SYSTEM SHALL locate the lock file by searching the manifest's own project directory first, using the shared `deps-core` locate helper and ancestor-depth bound, and SHALL NOT use a lock file from a different module's directory when the manifest's own directory has one | must |
-| FR-003 | WHEN neither `gradle.lockfile` nor `buildscript-gradle.lockfile` exists next to the manifest THE SYSTEM SHALL read the legacy `<project>/gradle/dependency-locks/*.lockfile` set (every file except `settings-*`, `buildscript-*` files in the build-script scope, entries deduplicated per scope, at most 16384 directory entries examined and 1024 eligible files considered by name, 128 companion files and `MAX_LOCKFILE_BYTES` read in total) and SHALL refresh open manifests when a file is created, edited or deleted | must |
+| FR-003 | WHEN neither `gradle.lockfile` nor `buildscript-gradle.lockfile` exists next to the manifest THE SYSTEM SHALL read the legacy `<project>/gradle/dependency-locks/*.lockfile` set (every file except `settings-*`, `buildscript-*` files in the build-script scope, entries deduplicated per scope, at most 16384 directory entries examined and 1024 eligible files considered by name, 128 companion files and `MAX_LOCKFILE_BYTES` read in total) and SHALL refresh open manifests when a file is created, edited or deleted; directory-walk gaps (`WalkGaps`, such as unreadable directories, symlinked/non-regular entries, or walk caps) SHALL be returned alongside discovery via `LockFileProvider::locate_lockfile_with_gaps` as `LockfileLocation { path, gaps }` and surfaced by callers (FR-015) | must |
 | FR-004 | WHEN parsing a lock file line of the form `group:artifact:version=config1,config2` THE SYSTEM SHALL produce one resolved package keyed by the Maven coordinate `group:artifact` with the given version | must |
 | FR-005 | WHEN a line is blank or begins with `#` THE SYSTEM SHALL skip it | must |
 | FR-006 | WHEN a line is `empty=` (optionally followed by configuration names) THE SYSTEM SHALL treat it as a marker of locked-but-empty configurations and contribute no packages | must |
@@ -157,6 +157,7 @@ THEN output is identical to before this feature
 | FR-012 | WHEN a located lock file changes on disk THE SYSTEM SHALL re-parse it through the existing mtime-keyed `LockFileCache` and the watched-file re-parse path with no Gradle-specific cache override | should |
 | FR-013 | WHEN `Ecosystem::lockfile_provider()` is consulted THE SYSTEM SHALL return a Gradle `LockFileProvider`, and the `no_lockfile_support: true` conformance marker SHALL be replaced by the standard lockfile conformance checks | must |
 | FR-014 | WHEN a lock file contains a coordinate with a Gradle dynamic/status suffix or non-semver version string (e.g. `1.0-SNAPSHOT`, `r05`) THE SYSTEM SHALL record the version string verbatim and defer comparison to existing version-comparison fallbacks | should |
+| FR-015 | WHEN `locate_lockfile_with_gaps` returns `path: None` with non-empty `WalkGaps` (e.g. unreadable or bounded legacy `gradle/dependency-locks/` traversal, issue #2544) THE SYSTEM SHALL surface `LockfileLoad::Failed` via `deps_engine::classify::resolved::load_resolved_versions_with_gaps` (`LockfileOutcome { load, gaps }`), report `LockPresence::Found` and `ManifestCheckResult::walk_gaps` (plus stderr warnings) in `deps-cli check`, fail closed with `RegenerationError::LockfileUnreadable` (plus stderr warnings) in `deps-cli update --lockfile regenerate`, and warn via `WalkGaps::warn` on initial/reparse lock discovery in `deps-lsp` without altering diagnostics | must |
 
 ## 4. Non-Functional Requirements
 
@@ -164,15 +165,17 @@ THEN output is identical to before this feature
 |----|----------|-------------|
 | NFR-001 | Security | Lock files are untrusted repo-sourced input: reads are size-capped (FR-010), symlinks and non-regular files are rejected by the shared probe, and the parser has no panics or unbounded allocation on arbitrary bytes |
 | NFR-002 | Performance | Parsing a lock file at the shared cap must not block the async executor (FR-011); handlers remain non-blocking and use cached state |
-| NFR-003 | Consistency | No new `DepsError` variant; reuse the existing `ParseError` shape and shared helpers in `deps-core::lockfile`, introducing no Gradle-local reimplementation of capped reads or ancestor search |
+| NFR-003 | Consistency | No new `DepsError` variant; reuse the existing `ParseError` shape and shared helpers in `deps-core::lockfile` (`LockfileLocation` and defaulted `LockFileProvider::locate_lockfile_with_gaps`, added backwards-compatibly in #2544), introducing no Gradle-local reimplementation of capped reads or ancestor search |
 | NFR-004 | Robustness | A fuzz target for the lock file parser exists in `fuzz/fuzz_targets/`, following the `*_lockfile.rs` precedent, with seed corpus entries for the formats in FR-003 to FR-006 |
 | NFR-005 | Backward compatibility | Zero behavioural change for projects without lock files (US-005) |
 | NFR-006 | Type safety | Coordinates are parsed into typed group/artifact/version values rather than passed around as raw strings; no stringly-typed configuration handling |
 
 ## 5. Data Model
 
-No new public cross-crate types are required; resolved data reuses
-`deps_core::lockfile::{ResolvedPackage, ResolvedPackages, ResolvedSource}`.
+No new persistent domain entities are introduced; resolved data reuses
+`deps_core::lockfile::{ResolvedPackage, ResolvedPackages, ResolvedSource}`, and
+discovery reports `LockfileLocation { path, gaps: WalkGaps }` (`LockfileOutcome` in
+`deps-engine`) when walk gaps occur (#2544).
 
 | Entity | Description | Key Attributes |
 |--------|-------------|----------------|
@@ -200,6 +203,7 @@ No new public cross-crate types are required; resolved data reuses
 | Windows line endings (`\r\n`) | Parsed identically to `\n` |
 | Coordinate with classifier or extension segments | Lines that are not exactly three segments are skipped |
 | Same coordinate, different versions across configurations | All distinct versions recorded (FR-008) |
+| `gradle.lockfile` absent and `gradle/dependency-locks/` unreadable or fails walk with `WalkGaps` | `locate_lockfile_with_gaps` returns `path: None` with non-empty `gaps`; `load_resolved_versions_with_gaps` returns `LockfileLoad::Failed`; `deps-cli check` reports `LockPresence::Found`, surfaces `walk_gaps`, and warns on stderr; `update --lockfile regenerate` fails closed (`RegenerationError::LockfileUnreadable`); `deps-lsp` warns on stderr/logs without changing diagnostics (FR-015) |
 | File over size cap, symlink, or non-regular file | Rejected by the shared capped-read helper, same as other ecosystems |
 | Non-UTF-8 content | Treated as unreadable via the shared helper's error path; no panic |
 | Manifest is `settings.gradle(.kts)` or `libs.versions.toml` | `settings.gradle(.kts)` uses its own directory; a version catalog uses its own directory, plus the project root only when it sits in a directory named `gradle` |
@@ -222,7 +226,7 @@ No new public cross-crate types are required; resolved data reuses
 - Update `CHANGELOG.md` `[Unreleased]` (one line plus PR link), `book/src/ecosystems/` Gradle page, and the testing knowledge base (`coverage.md`, Gradle playbook)
 
 ### Ask First
-- Any change to shared `deps-core::lockfile` trait or helper signatures
+- Any change to shared `deps-core::lockfile` trait or helper signatures (other than the additive `LockfileLocation` / defaulted `locate_lockfile_with_gaps` helper introduced by #2544, PR #2558)
 - Adding a dependency (none is expected; the format is line-based)
 - Resolving the `[NEEDS CLARIFICATION]` items in section 9 in a way that changes ancestor-search semantics for other ecosystems
 
@@ -238,7 +242,7 @@ All items resolved: the provider reads `gradle.lockfile` and `buildscript-gradle
 
 ## Known limitations
 
-- A `gradle/dependency-locks/` directory with more than 16384 entries is only partly scanned, so the located file is not guaranteed name-first there.
+- A `gradle/dependency-locks/` directory with more than 16384 entries is only partly scanned, so the located file is not guaranteed name-first there; if traversal fails or yields no file alongside non-empty `WalkGaps`, FR-015 surfaces the gaps and prevents silent fallback to "absent" in CLI checks and lockfile regeneration.
 
 ## 10. See Also
 

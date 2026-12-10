@@ -11,6 +11,7 @@ use deps_core::ResolvedCandidatesMap;
 use deps_core::ResolvedVersionsMap;
 use deps_core::VersionReq;
 use deps_core::ecosystem::declares_checked_version;
+use deps_core::fs_probe::WalkGaps;
 use deps_core::lockfile::{LockFileCache, LockFileProvider};
 use deps_core::lsp_helpers::PackageNaming;
 use std::collections::HashMap;
@@ -301,6 +302,17 @@ impl LockfileLoad {
     }
 }
 
+/// Outcome of loading a manifest's lock file together with any directory-walk gaps
+/// encountered during lock file discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct LockfileOutcome {
+    /// Whether a lock file was absent, loaded, or failed to locate/parse.
+    pub load: LockfileLoad,
+    /// Directory-walk gaps encountered while locating the lock file.
+    pub gaps: WalkGaps,
+}
+
 /// Parses the lock file at `lockfile_path` through `lockfile_cache`, converting the result
 /// into a [`LockfileLoad::Loaded`] or [`LockfileLoad::Failed`] outcome.
 ///
@@ -407,6 +419,82 @@ pub async fn load_lockfile_packages(
     }
 }
 
+/// Loads resolved versions from lock file for a given manifest URI, returning both the
+/// [`LockfileLoad`] outcome and any [`WalkGaps`] encountered during discovery.
+///
+/// When no lock file path was located (`path.is_none()`) and `gaps` is non-empty (e.g. an
+/// unreadable or truncated legacy lock directory), `load` is [`LockfileLoad::Failed`] rather
+/// than [`LockfileLoad::Absent`]. `gaps` is preserved on all outcomes, including when a path was
+/// located alongside a partial/truncated directory walk.
+pub async fn load_resolved_versions_with_gaps(
+    uri: &url::Url,
+    lockfile_cache: &Arc<LockFileCache>,
+    ecosystem: &dyn Ecosystem,
+) -> LockfileOutcome {
+    let lock_provider = match ecosystem.lockfile_provider() {
+        Some(p) => p,
+        None => {
+            tracing::debug!("No lock file provider for ecosystem {}", ecosystem.id());
+            return LockfileOutcome {
+                load: LockfileLoad::Absent,
+                gaps: WalkGaps::default(),
+            };
+        }
+    };
+
+    // `locate_lockfile_with_gaps` does a synchronous ancestor-directory stat walk; run in
+    // `spawn_blocking` rather than inline on the tokio worker (#963).
+    let lock_provider_for_locate = Arc::clone(&lock_provider);
+    let uri_for_locate = uri.clone();
+    let located = tokio::task::spawn_blocking(move || {
+        lock_provider_for_locate.locate_lockfile_with_gaps(&uri_for_locate)
+    })
+    .await;
+
+    let loc = match located {
+        Ok(loc) => loc,
+        Err(e) => {
+            tracing::warn!("Lock file discovery task panicked for {:?}: {}", uri, e);
+            return LockfileOutcome {
+                load: LockfileLoad::Failed,
+                gaps: WalkGaps::default(),
+            };
+        }
+    };
+
+    let Some(lockfile_path) = loc.path else {
+        let load = if loc.gaps.is_empty() {
+            tracing::debug!("No lock file found for {:?}", uri);
+            LockfileLoad::Absent
+        } else {
+            tracing::debug!(
+                "Lock file discovery for {:?} encountered walk gaps with no file located",
+                uri
+            );
+            LockfileLoad::Failed
+        };
+        return LockfileOutcome {
+            load,
+            gaps: loc.gaps,
+        };
+    };
+
+    let scope = deps_core::lockfile::resolve_manifest_file_path(uri)
+        .and_then(|manifest| ImporterPath::of_manifest(&lockfile_path, &manifest));
+    let load = parse_known_lockfile(
+        lockfile_cache,
+        lock_provider.as_ref(),
+        ecosystem.formatter(),
+        &lockfile_path,
+        scope.as_ref(),
+    )
+    .await;
+    LockfileOutcome {
+        load,
+        gaps: loc.gaps,
+    }
+}
+
 /// Loads resolved versions from lock file for a given manifest URI.
 ///
 /// Uses the ecosystem's lockfile provider to locate the lock file, then
@@ -439,45 +527,9 @@ pub async fn load_resolved_versions(
     lockfile_cache: &Arc<LockFileCache>,
     ecosystem: &dyn Ecosystem,
 ) -> LockfileLoad {
-    let lock_provider = match ecosystem.lockfile_provider() {
-        Some(p) => p,
-        None => {
-            tracing::debug!("No lock file provider for ecosystem {}", ecosystem.id());
-            return LockfileLoad::Absent;
-        }
-    };
-
-    // `locate_lockfile` does a synchronous ancestor-directory stat walk; run in
-    // `spawn_blocking` rather than inline on the tokio worker (#963).
-    let lock_provider_for_locate = Arc::clone(&lock_provider);
-    let uri_for_locate = uri.clone();
-    let located = tokio::task::spawn_blocking(move || {
-        lock_provider_for_locate.locate_lockfile(&uri_for_locate)
-    })
-    .await;
-
-    let lockfile_path = match located {
-        Ok(Some(path)) => path,
-        Ok(None) => {
-            tracing::debug!("No lock file found for {:?}", uri);
-            return LockfileLoad::Absent;
-        }
-        Err(e) => {
-            tracing::warn!("Lock file discovery task panicked for {:?}: {}", uri, e);
-            return LockfileLoad::Failed;
-        }
-    };
-
-    let scope = deps_core::lockfile::resolve_manifest_file_path(uri)
-        .and_then(|manifest| ImporterPath::of_manifest(&lockfile_path, &manifest));
-    parse_known_lockfile(
-        lockfile_cache,
-        lock_provider.as_ref(),
-        ecosystem.formatter(),
-        &lockfile_path,
-        scope.as_ref(),
-    )
-    .await
+    let outcome = load_resolved_versions_with_gaps(uri, lockfile_cache, ecosystem).await;
+    outcome.gaps.warn("lock file discovery");
+    outcome.load
 }
 
 /// Removes lookup misses for packages whose lock entry is not registry-served (a workspace
@@ -906,5 +958,155 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             fetch_result.lookup_misses,
             HashMap::from([(NormalizedName::for_test("serde"), LookupMiss::NotFound)])
         );
+    }
+
+    #[cfg(all(unix, feature = "gradle"))]
+    #[tokio::test]
+    async fn load_resolved_versions_with_gaps_returns_failed_on_unreadable_legacy_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        std::fs::write(root.join("build.gradle"), "dependencies {}\n").expect("write build.gradle");
+        let locks_dir = root.join("gradle/dependency-locks");
+        std::fs::create_dir_all(&locks_dir).expect("mkdir dependency-locks");
+        std::fs::write(locks_dir.join("compileClasspath.lockfile"), "empty=\n")
+            .expect("write lockfile");
+        let Some(_denied) = deps_core::fs_probe::deny_read(&locks_dir) else {
+            return;
+        };
+
+        let ecosystem = crate::setup::GradleEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let cache = Arc::new(LockFileCache::new());
+        let uri = url::Url::from_file_path(root.join("build.gradle")).expect("file uri");
+
+        let outcome = load_resolved_versions_with_gaps(&uri, &cache, &ecosystem).await;
+        assert_eq!(outcome.load, LockfileLoad::Failed);
+        assert!(outcome.gaps.any_unreadable());
+    }
+
+    #[tokio::test]
+    async fn load_resolved_versions_with_gaps_preserves_gaps_when_partial_file_located() {
+        use deps_core::ecosystem::{BoxFuture, EcosystemBase, TypedEcosystem};
+        use deps_core::fs_probe::{BoundedWalk, SymlinkPolicy, WalkLimits};
+        use deps_core::lockfile::{
+            LockfileLocation, ResolvedPackage, ResolvedPackages, ResolvedSource,
+        };
+        use deps_core::test_util::{MockRegistry, StubFormatter, StubParseResult};
+        use std::path::PathBuf;
+
+        struct PartialGapLockProvider(PathBuf);
+
+        impl LockFileProvider for PartialGapLockProvider {
+            fn locate_lockfile(&self, _manifest_uri: &url::Url) -> Option<PathBuf> {
+                Some(self.0.clone())
+            }
+
+            fn locate_lockfile_with_gaps(&self, _manifest_uri: &url::Url) -> LockfileLocation {
+                let mut walk = BoundedWalk::new(
+                    PathBuf::from("/fake/locks"),
+                    (),
+                    WalkLimits {
+                        max_directories: 0,
+                        max_entries_per_directory: 0,
+                    },
+                    SymlinkPolicy::Ignore,
+                );
+                let _ = walk.next_directory();
+                LockfileLocation {
+                    path: Some(self.0.clone()),
+                    gaps: walk.finish(),
+                }
+            }
+
+            fn parse_lockfile<'a>(
+                &'a self,
+                _lockfile_path: &'a Path,
+            ) -> BoxFuture<'a, deps_core::Result<ResolvedPackages>> {
+                Box::pin(async move {
+                    let mut packages = ResolvedPackages::new();
+                    packages.insert(ResolvedPackage::new(
+                        "org.slf4j:slf4j-api".into(),
+                        "2.0.9".into(),
+                        ResolvedSource::RegistryPin,
+                    ));
+                    Ok(packages)
+                })
+            }
+        }
+
+        struct PartialGapEcosystem {
+            lockfile: PathBuf,
+            formatter: StubFormatter<deps_core::test_util::StubDependency>,
+        }
+
+        impl deps_core::ecosystem::private::Sealed for PartialGapEcosystem {}
+
+        impl EcosystemBase for PartialGapEcosystem {
+            fn ecosystem_id(&self) -> EcosystemId {
+                EcosystemId::Cargo
+            }
+
+            fn display_name(&self) -> &'static str {
+                "PartialGap"
+            }
+
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &[]
+            }
+
+            fn registry(&self) -> Arc<dyn deps_core::Registry> {
+                Arc::new(MockRegistry::new())
+            }
+
+            fn completion_insert_text(
+                &self,
+                _metadata: &dyn deps_core::Metadata,
+            ) -> Option<String> {
+                None
+            }
+
+            fn lockfile_provider(&self) -> Option<Arc<dyn LockFileProvider>> {
+                Some(Arc::new(PartialGapLockProvider(self.lockfile.clone())))
+            }
+        }
+
+        impl TypedEcosystem for PartialGapEcosystem {
+            type Parsed = StubParseResult;
+            type Formatter = StubFormatter<deps_core::test_util::StubDependency>;
+
+            fn own_formatter(&self) -> &Self::Formatter {
+                &self.formatter
+            }
+
+            fn parse<'a>(
+                &'a self,
+                _content: &'a str,
+                _uri: &'a url::Url,
+            ) -> BoxFuture<'a, deps_core::Result<Self::Parsed>> {
+                Box::pin(async move { unimplemented!("parse is unused in resolved test") })
+            }
+        }
+
+        let lockfile = tempfile::NamedTempFile::new().expect("tempfile");
+        let ecosystem = PartialGapEcosystem {
+            lockfile: lockfile.path().to_path_buf(),
+            formatter: StubFormatter::new().for_dependency(),
+        };
+        let cache = Arc::new(LockFileCache::new());
+        let uri = deps_core::test_util::test_uri("/fake/Cargo.toml");
+
+        let outcome = load_resolved_versions_with_gaps(&uri, &cache, &ecosystem).await;
+        assert!(
+            !outcome.gaps.is_empty(),
+            "walk gaps must be preserved even when a partial lock file was loaded"
+        );
+        match outcome.load {
+            LockfileLoad::Loaded { versions, .. } => {
+                assert_eq!(
+                    versions.get(&NormalizedName::for_test("org.slf4j:slf4j-api")),
+                    Some(&ConcreteVersion::from("2.0.9"))
+                );
+            }
+            other => panic!("expected LockfileLoad::Loaded, got {other:?}"),
+        }
     }
 }

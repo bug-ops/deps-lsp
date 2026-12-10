@@ -351,6 +351,24 @@ pub(crate) struct RefSite<'a> {
     pub(crate) accepted_comments: &'a [CommentStyle],
 }
 
+/// Classifies a non-SHA ref string as a tag or branch pin.
+pub(crate) fn classify_tag_or_branch(ref_text: &str) -> PinStyle {
+    if is_tag_shaped(ref_text) {
+        PinStyle::Tag
+    } else {
+        PinStyle::Branch
+    }
+}
+
+/// Classifies a ref string (without inline `# comment`) as SHA, tag, or branch.
+pub(crate) fn classify_pin(ref_text: &str) -> PinStyle {
+    if let Some(sha) = CommitSha::parse(ref_text) {
+        PinStyle::Sha { sha, comment: None }
+    } else {
+        classify_tag_or_branch(ref_text)
+    }
+}
+
 /// Classifies `site`'s ref as a SHA (with or without comment), tag or branch pin.
 // Offsets build on `ref_start`, a char-boundary-aligned start, plus whole-substring byte
 // counts; `range_end` comes from `read_sha_pin_tail`, which clamps it to a char boundary.
@@ -421,11 +439,7 @@ pub(crate) fn build_ref_dependency(site: &RefSite<'_>) -> GithubActionsDependenc
         };
     }
 
-    let pin = if is_tag_shaped(&site.ref_text) {
-        PinStyle::Tag
-    } else {
-        PinStyle::Branch
-    };
+    let pin = classify_tag_or_branch(&site.ref_text);
     dependency(site.ref_text.clone(), make_range(ref_start, ref_end), pin)
 }
 

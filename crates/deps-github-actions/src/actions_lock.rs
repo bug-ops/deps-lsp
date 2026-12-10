@@ -7,10 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use deps_core::PackageName;
 use deps_core::fs_probe::{self, MAX_CONFIG_ANCESTOR_DEPTH};
+use deps_core::github::RepoPath;
 use deps_core::lsp_helpers::CommitSha;
 use deps_core::mtime_cache::{DEFAULT_MAX_CACHED_FILES, MtimeFileCache};
 use deps_core::parser::DependencySource;
+use deps_core::position::Range;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::types::{GithubActionsDependency, LockCoverage, PinStyle, UsesTarget};
@@ -31,16 +34,51 @@ impl PinKey {
 
     /// Reads a lock entry; the `:sha1-…` suffix of schema v0.0.1 is dropped.
     fn parse(entry: &str) -> Option<Self> {
-        let entry = entry.split_once(':').map_or(entry, |(pin, _)| pin);
-        let (name, git_ref) = entry.split_once('@')?;
-        Some(Self::new(name, git_ref))
+        let (raw_name, git_ref) = split_pin(entry)?;
+        let name = parse_action_name(raw_name)
+            .map_or_else(|| raw_name.to_owned(), |repo| repo.as_str().to_owned());
+        Some(Self::new(&name, git_ref))
     }
+}
+
+/// Parses an action coordinate (`owner/repo` or `owner/repo/subpath`, excluding reusable
+/// workflows under `.github/workflows/`), returning the repository-scoped `owner/repo` name.
+fn parse_action_name(raw_name: &str) -> Option<PackageName> {
+    let mut segments = raw_name.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
+        return None;
+    };
+    let repo_name = format!("{owner}/{repo}");
+    if !crate::is_valid_github_identity(&repo_name) {
+        return None;
+    }
+    if let Some(subpath) = segments.next()
+        && (subpath.starts_with(".github/workflows/") || RepoPath::parse(subpath).is_none())
+    {
+        return None;
+    }
+    Some(PackageName::new(repo_name))
+}
+
+fn split_pin(entry: &str) -> Option<(&str, &str)> {
+    let entry = entry.split_once(':').map_or(entry, |(pin, _)| pin);
+    let (name, git_ref) = entry.split_once('@')?;
+    (!name.is_empty() && !git_ref.is_empty()).then_some((name, git_ref))
+}
+
+#[derive(Debug, Clone)]
+struct LockedDependency {
+    pin: PinKey,
+    name: PackageName,
+    git_ref: String,
+    commit: Option<CommitSha>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ActionsLock {
     workflows: HashMap<String, HashSet<PinKey>>,
     commits: HashMap<PinKey, CommitSha>,
+    dependencies: Vec<LockedDependency>,
 }
 
 impl ActionsLock {
@@ -71,16 +109,42 @@ impl ActionsLock {
             }
         }
         if let Yaml::Hash(dependencies) = &root["dependencies"] {
-            for (pin, entry) in dependencies {
+            for (raw_pin, entry) in dependencies {
+                let Some(raw_pin_str) = raw_pin.as_str() else {
+                    continue;
+                };
+                let Some((raw_name, raw_ref)) = split_pin(raw_pin_str) else {
+                    continue;
+                };
+                let git_ref = entry["ref"]
+                    .as_str()
+                    .filter(|r| !r.is_empty() && !r.contains("${"))
+                    .unwrap_or(raw_ref);
                 let commit = entry["commit"]
                     .as_str()
                     .and_then(|digest| digest.strip_prefix("sha1-"))
                     .and_then(CommitSha::parse);
-                if let (Some(pin), Some(commit)) = (pin.as_str().and_then(PinKey::parse), commit) {
-                    lock.commits.insert(pin, commit);
+                let Some(name) = parse_action_name(raw_name) else {
+                    continue;
+                };
+                let pin = PinKey::new(name.as_str(), git_ref);
+                if let Some(commit) = &commit {
+                    lock.commits.insert(pin.clone(), commit.clone());
+                }
+                if !git_ref.contains("${")
+                    && lock.dependencies.len() < deps_core::MAX_DEPENDENCIES_PER_DOCUMENT
+                {
+                    lock.dependencies.push(LockedDependency {
+                        pin,
+                        name,
+                        git_ref: git_ref.to_owned(),
+                        commit,
+                    });
                 }
             }
         }
+        lock.dependencies.sort_by(|a, b| a.pin.0.cmp(&b.pin.0));
+        lock.dependencies.dedup_by(|a, b| a.pin == b.pin);
         Some(lock)
     }
 
@@ -111,8 +175,12 @@ impl Default for ActionsLocks {
 
 impl ActionsLocks {
     /// Records on every dependency of the manifest at `manifest` how the repository's lock
-    /// file covers it.
-    pub(crate) fn annotate(&self, manifest: &Path, dependencies: &mut [GithubActionsDependency]) {
+    /// file covers it, and appends lock-only transitive pins for onboarded workflows (#2512).
+    pub(crate) fn annotate(
+        &self,
+        manifest: &Path,
+        dependencies: &mut Vec<GithubActionsDependency>,
+    ) {
         let Some((lock_path, subject)) = locate(manifest) else {
             return;
         };
@@ -122,20 +190,60 @@ impl ActionsLocks {
         let Some(lock) = parsed.as_ref() else {
             return;
         };
-        for dependency in dependencies {
+        for dependency in dependencies.iter_mut() {
             dependency.lock = coverage(lock, &subject, dependency);
+        }
+        let LockSubject::Workflow(workflow_path) = &subject else {
+            return;
+        };
+        let Some(workflow_pins) = lock.workflows.get(workflow_path) else {
+            return;
+        };
+        let direct_pins: HashSet<PinKey> =
+            dependencies.iter().filter_map(dependency_pin_key).collect();
+        let anchor = dependencies
+            .first()
+            .map_or_else(Range::default, |dep| dep.name_range);
+        for entry in &lock.dependencies {
+            if dependencies.len() >= deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
+                break;
+            }
+            if workflow_pins.contains(&entry.pin) || direct_pins.contains(&entry.pin) {
+                continue;
+            }
+            dependencies.push(GithubActionsDependency {
+                name: entry.name.clone(),
+                name_range: anchor,
+                version_req: Some(deps_core::VersionReq::new(&entry.git_ref)),
+                version_range: None,
+                pin: Some(crate::parser::classify_pin(&entry.git_ref)),
+                source: DependencySource::Registry,
+                is_plain_scalar: true,
+                is_last_on_line: true,
+                target: UsesTarget::Action,
+                called_path: None,
+                lock: LockCoverage::Transitive {
+                    commit: entry.commit.clone(),
+                },
+            });
         }
     }
 }
 
-fn coverage(
-    lock: &ActionsLock,
-    subject: &LockSubject,
-    dependency: &GithubActionsDependency,
-) -> LockCoverage {
-    // Lock files do not cover reusable-workflow calls.
+/// File URI of the `actions.lock` governing `manifest_uri`, when present on disk or derivable
+/// from the workflow URI.
+pub(crate) fn lock_file_uri(manifest_uri: &url::Url) -> Option<url::Url> {
+    if let Some(path) = deps_core::lockfile::resolve_manifest_file_path(manifest_uri)
+        && let Some((lock_path, _)) = locate(&path)
+    {
+        return url::Url::from_file_path(lock_path).ok();
+    }
+    manifest_uri.join("actions.lock").ok()
+}
+
+fn dependency_pin_key(dependency: &GithubActionsDependency) -> Option<PinKey> {
     if dependency.source != DependencySource::Registry || dependency.target != UsesTarget::Action {
-        return LockCoverage::Unmanaged;
+        return None;
     }
     let git_ref = match &dependency.pin {
         Some(PinStyle::Sha { sha, .. }) => Some(sha.as_str()),
@@ -145,10 +253,18 @@ fn coverage(
             .map(deps_core::VersionReq::as_str),
         None => None,
     };
-    let Some(git_ref) = git_ref.filter(|git_ref| !git_ref.contains("${")) else {
+    let git_ref = git_ref.filter(|git_ref| !git_ref.contains("${"))?;
+    Some(PinKey::new(dependency.name.as_str(), git_ref))
+}
+
+fn coverage(
+    lock: &ActionsLock,
+    subject: &LockSubject,
+    dependency: &GithubActionsDependency,
+) -> LockCoverage {
+    let Some(pin) = dependency_pin_key(dependency) else {
         return LockCoverage::Unmanaged;
     };
-    let pin = PinKey::new(dependency.name.as_str(), git_ref);
     match subject {
         LockSubject::Workflow(path) => match lock.workflows.get(path) {
             None => LockCoverage::Unmanaged,
@@ -230,5 +346,64 @@ mod tests {
         assert!(ActionsLock::parse(&fixture("v9", "a/b@v1")).is_none());
         assert!(ActionsLock::parse(": [").is_none());
         assert!(ActionsLock::parse("").is_none());
+    }
+
+    #[test]
+    fn direct_commit_after_transitive_cap_and_subpath_transitive_actions_are_preserved() {
+        use std::fmt::Write as _;
+
+        let mut content =
+            "version: v0.0.3\nworkflows:\n  .github/workflows/release.yml:\n    - org/direct@v1.0.0\n\
+             dependencies:\n"
+                .to_string();
+        for i in 0..deps_core::MAX_DEPENDENCIES_PER_DOCUMENT {
+            writeln!(
+                content,
+                "  org/filler-{i:04}@v1:\n    ref: v1\n    commit: sha1-{SHA}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            content,
+            "  org/sub-action/sub/dir@v2.0.0:\n    ref: v2.0.0\n    commit: sha1-{SHA}\n  \
+             org/reusable/.github/workflows/ci.yml@v1:\n    ref: v1\n    commit: sha1-{SHA}\n  \
+             org/direct@v1.0.0:\n    ref: v1.0.0\n    commit: sha1-{SHA}"
+        )
+        .unwrap();
+
+        let lock = ActionsLock::parse(&content).unwrap();
+        assert_eq!(
+            lock.dependencies.len(),
+            deps_core::MAX_DEPENDENCIES_PER_DOCUMENT
+        );
+        let direct_key = PinKey::new("org/direct", "v1.0.0");
+        assert_eq!(
+            lock.commits.get(&direct_key).map(CommitSha::as_str),
+            Some(SHA),
+            "direct workflow pin appearing after MAX_DEPENDENCIES_PER_DOCUMENT must keep its commit"
+        );
+
+        let subpath_lock = ActionsLock::parse(&format!(
+            "version: v0.0.3\nworkflows:\n  .github/workflows/release.yml:\n    - org/direct@v1.0.0\n\
+             dependencies:\n  org/direct@v1.0.0:\n    ref: v1.0.0\n    commit: sha1-{SHA}\n  \
+             org/sub-action/sub/dir@v2.0.0:\n    ref: v2.0.0\n    commit: sha1-{SHA}\n  \
+             org/reusable/.github/workflows/ci.yml@v1:\n    ref: v1\n    commit: sha1-{SHA}\n"
+        ))
+        .unwrap();
+        assert!(
+            subpath_lock
+                .dependencies
+                .iter()
+                .any(|d| d.name.as_str() == "org/sub-action" && d.git_ref == "v2.0.0"),
+            "subpath action must be recorded as transitive dependency: {:?}",
+            subpath_lock.dependencies
+        );
+        assert!(
+            !subpath_lock
+                .dependencies
+                .iter()
+                .any(|d| d.name.as_str() == "org/reusable"),
+            "reusable workflow must not be recorded as an action dependency"
+        );
     }
 }

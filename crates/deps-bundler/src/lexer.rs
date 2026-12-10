@@ -1,17 +1,27 @@
 //! Splits a `Gemfile` into the Ruby statements the line-based [`crate::parser`] reads.
 //!
-//! Drops text that is not code (heredoc bodies, multi-line strings, `=begin`/`=end` comments,
-//! everything from `__END__`), separates statements that share a physical line or a `{ }`
-//! block, and rewrites `%q`/`%Q` literals as ordinary quoted strings.
+//! Uses a single-pass stateful scanner (`LexMode`) to track Ruby literals across lines
+//! (`'...'`, `"..."`, `` `...` ``, `/.../`, `%q`/`%Q`/`%w`/`%W`/`%i`/`%I`/`%r`/`%x`/`%s`/bare `%`,
+//! heredoc bodies, `#{...}` interpolations, and `=begin`/`=end` block comments), dropping non-code
+//! text and everything from `__END__`, separating statements on `;` or `{ }`/`do ... end` blocks,
+//! and rewriting single-line `%q`/`%Q` literals as ordinary quoted strings.
+//!
+//! If a non-block-comment multi-line literal reaches EOF unclosed, the scanner rolls back only the
+//! unclosed tail from its opening newline and re-scans it in strictly single-line mode (`O(|input|)`
+//! worst case) so a half-typed quote or `<<` shift cannot hide the rest of the file.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
-use deps_core::quote_scan::{ScanSyntax, read_string_literal};
+/// Maximum nesting depth for interpolated Ruby expressions (`#{...}`) and stacked modes,
+/// bounding memory and work on adversarial inputs.
+const MAX_LEX_NESTING_DEPTH: usize = 64;
+
+/// Maximum prefix chain length (`\C-`, `\M-`) skipped inside a `?\...` character literal.
+const MAX_CHAR_ESCAPE_PREFIXES: usize = 4;
 
 /// A `Gemfile` prepared for line-based parsing.
 pub(crate) struct Lexed {
-    /// The source with `%q`/`%Q` delimiters rewritten; byte offsets match the original.
+    /// The source with single-line `%q`/`%Q` delimiters rewritten; byte offsets match the original.
     pub(crate) text: String,
     /// The code statements, in source order.
     pub(crate) statements: Vec<Statement>,
@@ -36,7 +46,7 @@ pub(crate) enum StatementKind {
 }
 
 /// Which lines may close a heredoc.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Indent {
     /// `<<ID`: the terminator starts at column 0.
     Flush,
@@ -44,163 +54,769 @@ enum Indent {
     Any,
 }
 
-struct Heredoc<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeredocSpec<'a> {
     terminator: &'a str,
     indent: Indent,
 }
 
-/// Line numbers by text, so each terminator lookup is a binary search.
-struct LineIndex<'a> {
-    flush: HashMap<&'a str, Vec<usize>>,
-    trimmed: HashMap<&'a str, Vec<usize>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PercentRewrite {
+    NonInterpolated,
+    Interpolated,
 }
 
-impl<'a> LineIndex<'a> {
-    fn new(content: &'a str) -> Self {
-        let mut flush: HashMap<_, Vec<usize>> = HashMap::new();
-        let mut trimmed: HashMap<_, Vec<usize>> = HashMap::new();
-        for (number, line) in content.lines().enumerate() {
-            flush.entry(line).or_default().push(number);
-            trimmed.entry(line.trim()).or_default().push(number);
-        }
-        Self { flush, trimmed }
-    }
-
-    fn terminator_at_or_after(&self, heredoc: &Heredoc<'_>, from: usize) -> Option<usize> {
-        let map = match heredoc.indent {
-            Indent::Flush => &self.flush,
-            Indent::Any => &self.trimmed,
-        };
-        let numbers = map.get(heredoc.terminator)?;
-        numbers
-            .get(numbers.partition_point(|&number| number < from))
-            .copied()
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotedKind {
+    Delimiter,
+    Regex,
+    Percent { rewrite: Option<PercentRewrite> },
 }
 
-/// Scans `content` once, line by line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuotedSpec {
+    open: Option<u8>,
+    close: u8,
+    delim_depth: usize,
+    interpolated: bool,
+    kind: QuotedKind,
+    rewrite_start: Option<usize>,
+}
+
+/// Active lexer state on the mode stack; an empty stack represents [`LexMode::Normal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexMode<'a> {
+    Normal,
+    BlockComment,
+    Quoted(QuotedSpec),
+    InterpolationBrace { brace_depth: usize },
+    HeredocBody(HeredocSpec<'a>),
+}
+
+/// Token context used to disambiguate `/` (regex vs division) and `%` (literal vs modulo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlashContext {
+    RegexAllowed,
+    AfterIdentTight,
+    AfterIdentSpaced,
+    DivisionOnly,
+}
+
+/// Nesting carried across lines in normal code.
+#[derive(Default, Clone, Copy)]
+struct Nesting {
+    /// Open brackets, so a `;` inside a multi-line `-> { a; b }` does not cut a `gem` call off
+    /// from its later `source:` option.
+    brackets: usize,
+    /// Open `{ }` DSL blocks, which are not brackets: statements inside them are split.
+    brace_blocks: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RollbackPoint {
+    start: usize,
+    stmt_len: usize,
+    rewrite_len: usize,
+    nesting: Nesting,
+}
+
+/// Scans `content` once, carrying Ruby literal state across lines and rolling back an
+/// unterminated non-comment tail in strictly single-line mode.
 pub(crate) fn lex(content: &str) -> Lexed {
-    let mut text = content.as_bytes().to_vec();
-    let mut statements = Vec::new();
-    let mut index = None;
-    let mut nesting = Nesting::default();
-    let mut strings = MultilineStrings::default();
-    let mut in_block_comment = false;
-    let mut skip_before = 0usize;
-    let mut offset = 0usize;
+    let mut scanner = Scanner::default();
+    scanner.scan_from(0, content);
 
-    for (number, raw) in content.split_inclusive('\n').enumerate() {
-        let start = offset;
-        offset += raw.len();
-        if number < skip_before || offset <= strings.resume {
-            continue;
+    if let Some(rb) = scanner.rollback.take() {
+        scanner.statements.truncate(rb.stmt_len);
+        scanner.rewrites.truncate(rb.rewrite_len);
+        scanner.nesting = rb.nesting;
+        scanner.modes.clear();
+        scanner.single_line_only = true;
+        if let Some(tail) = content.get(rb.start..) {
+            scanner.scan_from(rb.start, tail);
         }
-        let line = raw.strip_suffix('\n').unwrap_or(raw);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let from = strings.resume.saturating_sub(start).min(line.len());
+    }
 
-        if from == 0 {
-            if in_block_comment {
-                in_block_comment = !is_comment_marker(line, "=end");
+    let mut text = content.as_bytes().to_vec();
+    for (at, byte) in scanner.rewrites {
+        if let Some(slot) = text.get_mut(at) {
+            *slot = byte;
+        }
+    }
+    // Only ASCII bytes replace ASCII bytes, so the buffer stays valid UTF-8.
+    let text = String::from_utf8(text).unwrap_or_else(|_| content.to_owned());
+    Lexed {
+        text,
+        statements: scanner.statements,
+    }
+}
+
+#[derive(Default)]
+struct Scanner<'a> {
+    modes: Vec<LexMode<'a>>,
+    nesting: Nesting,
+    rewrites: Vec<(usize, u8)>,
+    statements: Vec<Statement>,
+    rollback: Option<RollbackPoint>,
+    single_line_only: bool,
+}
+
+impl<'a> Scanner<'a> {
+    fn current_mode(&self) -> LexMode<'a> {
+        self.modes.last().copied().unwrap_or(LexMode::Normal)
+    }
+
+    fn update_rollback_after_pop(&mut self, next_line_start: usize) {
+        if self.modes.is_empty() {
+            self.rollback = None;
+        } else if !matches!(self.current_mode(), LexMode::BlockComment) {
+            self.rollback = Some(RollbackPoint {
+                start: next_line_start,
+                stmt_len: self.statements.len(),
+                rewrite_len: self.rewrites.len(),
+                nesting: self.nesting,
+            });
+        }
+    }
+
+    fn scan_from(&mut self, base_offset: usize, input: &'a str) {
+        let mut offset = base_offset;
+
+        for raw in input.split_inclusive('\n') {
+            let start = offset;
+            offset += raw.len();
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+
+            match self.current_mode() {
+                LexMode::BlockComment => {
+                    if is_comment_marker(line, "=end") {
+                        self.modes.pop();
+                    }
+                    continue;
+                }
+                LexMode::HeredocBody(spec) => {
+                    let matched = match spec.indent {
+                        Indent::Flush => line == spec.terminator,
+                        Indent::Any => line.trim() == spec.terminator,
+                    };
+                    if matched {
+                        self.modes.pop();
+                        self.update_rollback_after_pop(offset);
+                    }
+                    continue;
+                }
+                LexMode::Normal => {
+                    if is_comment_marker(line, "=begin") {
+                        self.modes.push(LexMode::BlockComment);
+                        continue;
+                    }
+                    // Ruby stops reading here; the rest is the `DATA` section.
+                    if line == "__END__" {
+                        break;
+                    }
+                }
+                LexMode::Quoted(_) | LexMode::InterpolationBrace { .. } => {}
+            }
+
+            if self.modes.is_empty() && matches!(first_word(line), "gem" | "end") {
+                self.nesting.brackets = 0;
+            }
+
+            let line_scan = self.scan_line_chars(line);
+            for &(at, byte) in &line_scan.rewrites {
+                self.rewrites.push((start + at, byte));
+            }
+            if let Some(from) = line_scan.code_start {
+                let empty_closing_tail = from > 0
+                    && line_scan.cuts.is_empty()
+                    && line.get(from..).is_some_and(|tail| tail.trim().is_empty());
+                if !empty_closing_tail {
+                    self.statements
+                        .extend(
+                            split_at(line, from, &line_scan.cuts)
+                                .into_iter()
+                                .map(|span| Statement {
+                                    kind: line_scan.kind_of(&span),
+                                    span: start + span.start..start + span.end,
+                                }),
+                        );
+                }
+            }
+
+            if self.single_line_only {
+                self.modes.clear();
                 continue;
             }
-            if is_comment_marker(line, "=begin") {
-                in_block_comment = true;
-                continue;
+
+            for mode in &mut self.modes {
+                if let LexMode::Quoted(spec) = mode {
+                    spec.rewrite_start = None;
+                }
             }
-            // Ruby stops reading here; the rest is the `DATA` section.
-            if line == "__END__" {
+            for heredoc in line_scan.heredocs.into_iter().rev() {
+                if self.modes.len() < MAX_LEX_NESTING_DEPTH {
+                    self.modes.push(LexMode::HeredocBody(heredoc));
+                }
+            }
+            if !self.modes.is_empty()
+                && !matches!(self.current_mode(), LexMode::BlockComment)
+                && self.rollback.is_none()
+            {
+                self.rollback = Some(RollbackPoint {
+                    start: offset,
+                    stmt_len: self.statements.len(),
+                    rewrite_len: self.rewrites.len(),
+                    nesting: self.nesting,
+                });
+            }
+        }
+    }
+
+    fn scan_line_chars(&mut self, line: &'a str) -> LineScan<'a> {
+        let bytes = line.as_bytes();
+        let mut line_scan = LineScan {
+            code_start: self.modes.is_empty().then_some(0),
+            ..LineScan::default()
+        };
+        let mut statement_start = 0usize;
+        let mut inline_block = false;
+        let mut slash_ctx = SlashContext::RegexAllowed;
+        let mut at = 0usize;
+
+        while at < bytes.len() {
+            match self.current_mode() {
+                LexMode::Quoted(_) => {
+                    at = self.step_quoted(
+                        line,
+                        at,
+                        &mut line_scan,
+                        &mut statement_start,
+                        &mut slash_ctx,
+                    );
+                }
+                LexMode::Normal => {
+                    let Some(next) = self.step_code(
+                        line,
+                        at,
+                        true,
+                        &mut line_scan,
+                        &mut statement_start,
+                        &mut inline_block,
+                        &mut slash_ctx,
+                    ) else {
+                        break;
+                    };
+                    at = next;
+                }
+                LexMode::InterpolationBrace { .. } => {
+                    let Some(next) = self.step_code(
+                        line,
+                        at,
+                        false,
+                        &mut line_scan,
+                        &mut statement_start,
+                        &mut inline_block,
+                        &mut slash_ctx,
+                    ) else {
+                        break;
+                    };
+                    at = next;
+                }
+                LexMode::BlockComment | LexMode::HeredocBody(_) => break,
+            }
+        }
+        line_scan
+    }
+
+    fn step_quoted(
+        &mut self,
+        line: &str,
+        at: usize,
+        line_scan: &mut LineScan<'a>,
+        statement_start: &mut usize,
+        slash_ctx: &mut SlashContext,
+    ) -> usize {
+        let bytes = line.as_bytes();
+        let Some(&byte) = bytes.get(at) else {
+            return line.len();
+        };
+        let modes_len = self.modes.len();
+        let Some(LexMode::Quoted(spec)) = self.modes.last_mut() else {
+            return at + utf8_char_len(line, at);
+        };
+
+        if byte == b'\\' {
+            let escaped_len = line
+                .get(at + 1..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(0, char::len_utf8);
+            return at + 1 + escaped_len;
+        }
+        if spec.interpolated && byte == b'#' {
+            if bytes.get(at + 1) == Some(&b'{') && modes_len < MAX_LEX_NESTING_DEPTH {
+                spec.rewrite_start = None;
+                self.modes
+                    .push(LexMode::InterpolationBrace { brace_depth: 0 });
+                *slash_ctx = SlashContext::RegexAllowed;
+                return at + 2;
+            }
+            // Bare `#`, `#$var`, or `#@var` inside an interpolated literal never starts a comment.
+            return at + 1;
+        }
+        if byte == spec.close {
+            if spec.delim_depth == 0 {
+                let closed = *spec;
+                self.modes.pop();
+                if let QuotedKind::Percent { rewrite: Some(rw) } = closed.kind
+                    && let Some(pct_start) = closed.rewrite_start
+                    && let Some(content) = bytes.get(pct_start + 3..at)
+                {
+                    let preferred = match rw {
+                        PercentRewrite::Interpolated => *b"\"'",
+                        PercentRewrite::NonInterpolated => *b"'\"",
+                    };
+                    if let Some(quote) = preferred.into_iter().find(|q| !content.contains(q)) {
+                        line_scan.rewrites.extend([
+                            (pct_start, b' '),
+                            (pct_start + 1, b' '),
+                            (pct_start + 2, quote),
+                            (at, quote),
+                        ]);
+                    }
+                }
+                if self.modes.is_empty() {
+                    self.rollback = None;
+                    if line_scan.code_start.is_none() {
+                        line_scan.code_start = Some(at + 1);
+                        *statement_start = at + 1;
+                    }
+                }
+                *slash_ctx = SlashContext::DivisionOnly;
+                return at + 1;
+            }
+            spec.delim_depth -= 1;
+            return at + 1;
+        }
+        if spec.open == Some(byte) {
+            spec.delim_depth = spec.delim_depth.saturating_add(1);
+            return at + 1;
+        }
+        at + utf8_char_len(line, at)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-pass line scanner state threaded without extra heap allocations"
+    )]
+    fn step_code(
+        &mut self,
+        line: &'a str,
+        at: usize,
+        in_normal: bool,
+        line_scan: &mut LineScan<'a>,
+        statement_start: &mut usize,
+        inline_block: &mut bool,
+        slash_ctx: &mut SlashContext,
+    ) -> Option<usize> {
+        let bytes = line.as_bytes();
+        let byte = *bytes.get(at)?;
+        let previous = at.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+
+        match byte {
+            b'#' => None,
+            b'\'' | b'"' | b'`' => {
+                if self.modes.len() < MAX_LEX_NESTING_DEPTH {
+                    self.modes.push(LexMode::Quoted(QuotedSpec {
+                        open: None,
+                        close: byte,
+                        delim_depth: 0,
+                        interpolated: byte != b'\'',
+                        kind: QuotedKind::Delimiter,
+                        rewrite_start: None,
+                    }));
+                }
+                Some(at + 1)
+            }
+            b'%' => {
+                if let Some((spec, next)) =
+                    try_open_percent_literal(bytes, at, *slash_ctx, in_normal)
+                {
+                    if self.modes.len() < MAX_LEX_NESTING_DEPTH {
+                        self.modes.push(LexMode::Quoted(spec));
+                    }
+                    Some(next)
+                } else {
+                    *slash_ctx = SlashContext::RegexAllowed;
+                    Some(at + 1)
+                }
+            }
+            b'/' => {
+                if is_regex_slash(bytes, at, *slash_ctx) {
+                    if self.modes.len() < MAX_LEX_NESTING_DEPTH {
+                        self.modes.push(LexMode::Quoted(QuotedSpec {
+                            open: None,
+                            close: b'/',
+                            delim_depth: 0,
+                            interpolated: true,
+                            kind: QuotedKind::Regex,
+                            rewrite_start: None,
+                        }));
+                    }
+                } else {
+                    *slash_ctx = SlashContext::RegexAllowed;
+                }
+                Some(at + 1)
+            }
+            b'?' => {
+                if let Some(next) = try_skip_char_literal(line, at, previous) {
+                    *slash_ctx = SlashContext::DivisionOnly;
+                    Some(next)
+                } else {
+                    *slash_ctx = if previous.is_some_and(is_word_byte) {
+                        SlashContext::AfterIdentTight
+                    } else {
+                        SlashContext::RegexAllowed
+                    };
+                    Some(at + 1)
+                }
+            }
+            b'<' => {
+                if !self.single_line_only
+                    && let Some((heredoc, end)) = heredoc_opener(line, at)
+                {
+                    line_scan.heredocs.push(heredoc);
+                    *slash_ctx = SlashContext::DivisionOnly;
+                    Some(end)
+                } else {
+                    *slash_ctx = SlashContext::RegexAllowed;
+                    Some(at + 1)
+                }
+            }
+            b'{' => Some(self.step_open_brace(
+                line,
+                at,
+                in_normal,
+                line_scan,
+                statement_start,
+                slash_ctx,
+            )),
+            b'}' => {
+                self.step_close_brace(in_normal, at, line_scan, statement_start, slash_ctx);
+                Some(at + 1)
+            }
+            b'(' | b'[' => {
+                if in_normal {
+                    self.nesting.brackets += 1;
+                }
+                *slash_ctx = SlashContext::RegexAllowed;
+                Some(at + 1)
+            }
+            b')' | b']' => {
+                if in_normal {
+                    self.nesting.brackets = self.nesting.brackets.saturating_sub(1);
+                }
+                *slash_ctx = SlashContext::DivisionOnly;
+                Some(at + 1)
+            }
+            b';' => {
+                if in_normal && self.nesting.brackets == 0 {
+                    line_scan.cuts.push(at..at + 1);
+                    *statement_start = at + 1;
+                }
+                *slash_ctx = SlashContext::RegexAllowed;
+                Some(at + 1)
+            }
+            b' ' | b'\t' | b'\r' => {
+                if *slash_ctx == SlashContext::AfterIdentTight {
+                    *slash_ctx = SlashContext::AfterIdentSpaced;
+                }
+                Some(at + 1)
+            }
+            b'!' => {
+                *slash_ctx = if previous.is_some_and(is_word_byte) {
+                    SlashContext::AfterIdentTight
+                } else {
+                    SlashContext::RegexAllowed
+                };
+                Some(at + 1)
+            }
+            _ if is_word_byte(byte) => Some(self.step_word(
+                line,
+                at,
+                previous,
+                in_normal,
+                line_scan,
+                statement_start,
+                inline_block,
+                slash_ctx,
+            )),
+            _ => {
+                *slash_ctx = SlashContext::RegexAllowed;
+                Some(at + utf8_char_len(line, at))
+            }
+        }
+    }
+
+    fn step_open_brace(
+        &mut self,
+        line: &str,
+        at: usize,
+        in_normal: bool,
+        line_scan: &mut LineScan<'a>,
+        statement_start: &mut usize,
+        slash_ctx: &mut SlashContext,
+    ) -> usize {
+        *slash_ctx = SlashContext::RegexAllowed;
+        if in_normal {
+            if self.nesting.brackets == 0 && opens_call_block(line, *statement_start, at) {
+                let body = block_body_start(line, at + 1);
+                line_scan.cuts.push(at..body);
+                line_scan.brace_opens.push(at);
+                self.nesting.brace_blocks += 1;
+                *statement_start = body;
+                return body;
+            }
+            self.nesting.brackets += 1;
+        } else if let Some(LexMode::InterpolationBrace { brace_depth }) = self.modes.last_mut() {
+            *brace_depth = brace_depth.saturating_add(1);
+        }
+        at + 1
+    }
+
+    fn step_close_brace(
+        &mut self,
+        in_normal: bool,
+        at: usize,
+        line_scan: &mut LineScan<'a>,
+        statement_start: &mut usize,
+        slash_ctx: &mut SlashContext,
+    ) {
+        if in_normal {
+            if self.nesting.brackets == 0 && self.nesting.brace_blocks > 0 {
+                line_scan.cuts.extend([at..at, at + 1..at + 1]);
+                line_scan.brace_closes.push(at);
+                self.nesting.brace_blocks -= 1;
+                *statement_start = at + 1;
+            } else {
+                self.nesting.brackets = self.nesting.brackets.saturating_sub(1);
+            }
+            *slash_ctx = SlashContext::DivisionOnly;
+        } else if let Some(LexMode::InterpolationBrace { brace_depth }) = self.modes.last_mut() {
+            if *brace_depth > 0 {
+                *brace_depth -= 1;
+                *slash_ctx = SlashContext::DivisionOnly;
+            } else {
+                self.modes.pop();
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "word scanning updates statement boundaries and regex context together"
+    )]
+    fn step_word(
+        &self,
+        line: &str,
+        at: usize,
+        previous: Option<u8>,
+        in_normal: bool,
+        line_scan: &mut LineScan<'a>,
+        statement_start: &mut usize,
+        inline_block: &mut bool,
+        slash_ctx: &mut SlashContext,
+    ) -> usize {
+        let bytes = line.as_bytes();
+        let end = at + word_len(bytes.get(at..).unwrap_or_default());
+        let word = line.get(at..end).unwrap_or_default();
+        let is_keyword_pos =
+            !matches!(previous, Some(b'.' | b':' | b'@' | b'$')) && bytes.get(end) != Some(&b':');
+        if in_normal && self.nesting.brackets == 0 && is_keyword_pos {
+            match word {
+                "do" => {
+                    let statement = line.get(*statement_start..at).unwrap_or_default();
+                    // Any block opener, as in the multi-line form, `git_source` names included;
+                    // a `gem` line must stay whole to be read.
+                    if first_word(statement) != "gem"
+                        && let Some(body) = inline_body_start(line, end)
+                    {
+                        line_scan.cuts.push(body..body);
+                        *statement_start = body;
+                        *inline_block = true;
+                        *slash_ctx = SlashContext::RegexAllowed;
+                        return body;
+                    }
+                }
+                "end" if *inline_block => {
+                    line_scan.cuts.push(at..at);
+                    *statement_start = at;
+                }
+                _ => {}
+            }
+        }
+        *slash_ctx = if bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            SlashContext::DivisionOnly
+        } else if is_keyword_pos && is_expression_keyword(word) {
+            SlashContext::RegexAllowed
+        } else {
+            SlashContext::AfterIdentTight
+        };
+        end
+    }
+}
+
+fn utf8_char_len(line: &str, at: usize) -> usize {
+    if line.as_bytes().get(at).is_some_and(u8::is_ascii) {
+        1
+    } else {
+        line.get(at..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8)
+    }
+}
+
+fn paired_delimiter(open: u8) -> (Option<u8>, u8) {
+    match open {
+        b'(' => (Some(b'('), b')'),
+        b'[' => (Some(b'['), b']'),
+        b'{' => (Some(b'{'), b'}'),
+        b'<' => (Some(b'<'), b'>'),
+        other => (None, other),
+    }
+}
+
+fn try_open_percent_literal(
+    bytes: &[u8],
+    at: usize,
+    slash_ctx: SlashContext,
+    allow_rewrite: bool,
+) -> Option<(QuotedSpec, usize)> {
+    if slash_ctx == SlashContext::AfterIdentTight {
+        return None;
+    }
+    let next = *bytes.get(at + 1)?;
+    let (tag_len, interpolated, rewrite) = match next {
+        b'q' => (
+            1,
+            false,
+            allow_rewrite.then_some(PercentRewrite::NonInterpolated),
+        ),
+        b'Q' => (
+            1,
+            true,
+            allow_rewrite.then_some(PercentRewrite::Interpolated),
+        ),
+        b'w' | b'i' | b's' => (1, false, None),
+        b'W' | b'I' | b'r' | b'x' => (1, true, None),
+        open if open.is_ascii_punctuation()
+            && open != b'='
+            && matches!(
+                slash_ctx,
+                SlashContext::RegexAllowed | SlashContext::AfterIdentSpaced
+            ) =>
+        {
+            (0, true, None)
+        }
+        _ => return None,
+    };
+    let delim_at = at + 1 + tag_len;
+    let open = *bytes.get(delim_at)?;
+    if !open.is_ascii_punctuation() {
+        return None;
+    }
+    let (paired_open, close) = paired_delimiter(open);
+    let spec = QuotedSpec {
+        open: paired_open,
+        close,
+        delim_depth: 0,
+        interpolated,
+        kind: QuotedKind::Percent { rewrite },
+        rewrite_start: rewrite.map(|_| at),
+    };
+    Some((spec, delim_at + 1))
+}
+
+fn is_regex_slash(bytes: &[u8], at: usize, slash_ctx: SlashContext) -> bool {
+    match slash_ctx {
+        SlashContext::RegexAllowed => true,
+        SlashContext::AfterIdentSpaced => bytes
+            .get(at + 1)
+            .is_some_and(|&next| !next.is_ascii_whitespace() && next != b'='),
+        SlashContext::AfterIdentTight | SlashContext::DivisionOnly => false,
+    }
+}
+
+fn try_skip_char_literal(line: &str, at: usize, previous: Option<u8>) -> Option<usize> {
+    if previous.is_some_and(is_word_byte) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let next = *bytes.get(at + 1)?;
+    if next.is_ascii_whitespace() {
+        return None;
+    }
+    if next == b'\\' {
+        let mut cur = at + 2;
+        if bytes.get(cur) == Some(&b'u') && bytes.get(cur + 1) == Some(&b'{') {
+            cur += 2;
+            while let Some(&b) = bytes.get(cur) {
+                cur += 1;
+                if b == b'}' {
+                    break;
+                }
+            }
+            return Some(cur);
+        }
+        for _ in 0..MAX_CHAR_ESCAPE_PREFIXES {
+            if line
+                .get(cur..)
+                .is_some_and(|rest| rest.starts_with("C-") || rest.starts_with("M-"))
+            {
+                cur += 2;
+                if bytes.get(cur) == Some(&b'\\') {
+                    cur += 1;
+                }
+            } else if bytes.get(cur) == Some(&b'c') && cur + 1 < line.len() {
+                cur += 1;
+                if bytes.get(cur) == Some(&b'\\') {
+                    cur += 1;
+                }
+            } else {
                 break;
             }
         }
-
-        let scanned = scan_line(line, from, &mut nesting);
-        for &(at, byte) in &scanned.rewrites {
-            if let Some(slot) = text.get_mut(start + at) {
-                *slot = byte;
-            }
+        if cur < line.len() {
+            cur += utf8_char_len(line, cur);
         }
-        statements.extend(
-            split_at(line, from, &scanned.cuts)
-                .into_iter()
-                .map(|span| Statement {
-                    kind: scanned.kind_of(&span),
-                    span: start + span.start..start + span.end,
-                }),
-        );
-        if let Some(at) = scanned.open_quote {
-            strings.open(content, start + at);
-        }
-
-        // An opener with no terminator is left alone, so a misread `<<` cannot hide the file.
-        let mut next = number + 1;
-        for heredoc in &scanned.heredocs {
-            let index = index.get_or_insert_with(|| LineIndex::new(content));
-            if let Some(end) = index.terminator_at_or_after(heredoc, next) {
-                next = end + 1;
-            }
-        }
-        skip_before = next;
+        return Some(cur.min(line.len()));
     }
-
-    // Only ASCII bytes replace ASCII bytes, so the buffer stays valid UTF-8.
-    let text = String::from_utf8(text).unwrap_or_else(|_| content.to_owned());
-    Lexed { text, statements }
+    Some(at + 1 + utf8_char_len(line, at + 1))
 }
 
-/// String literals that span lines.
-#[derive(Default)]
-struct MultilineStrings {
-    /// Byte offset where code resumes after the latest one.
-    resume: usize,
-    /// Quote characters known to have no closer in the rest of the file.
-    unclosed: Vec<u8>,
-    /// Bytes spent looking for closers.
-    scanned: usize,
-}
-
-/// Closer searches may read this many times the file's size, then stop skipping strings, so
-/// quotes that each scan far ahead cannot make lexing quadratic.
-const SCAN_BUDGET_FACTOR: usize = 4;
-
-impl MultilineStrings {
-    /// Skips the literal opening at `at`, if it closes somewhere plausible: a quote followed by
-    /// a word is more likely the opener of a later string, so a misread or half-typed quote
-    /// cannot hide the file.
-    fn open(&mut self, content: &str, at: usize) {
-        let Some(&quote) = content.as_bytes().get(at) else {
-            return;
-        };
-        if self.unclosed.contains(&quote)
-            || self.scanned > content.len().saturating_mul(SCAN_BUDGET_FACTOR)
-        {
-            return;
-        }
-        let Some(rest) = content.get(at..) else {
-            return;
-        };
-        let Some(literal) = read_string_literal(rest, 0, ScanSyntax::Ruby) else {
-            self.scanned += rest.len();
-            self.unclosed.push(quote);
-            return;
-        };
-        // With interpolation the search may have run to the end before settling on a closer.
-        let interpolated = rest
-            .get(literal.content.clone())
-            .is_some_and(|body| body.contains("#{"));
-        self.scanned += if interpolated {
-            rest.len()
-        } else {
-            literal.end
-        };
-        let plausible = rest
-            .get(literal.end..)
-            .and_then(|after| after.chars().next())
-            .is_none_or(|c| c.is_whitespace() || "),.;]}#+".contains(c));
-        if plausible {
-            self.resume = at + literal.end;
-        }
-    }
+fn is_expression_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "and"
+            | "begin"
+            | "case"
+            | "do"
+            | "else"
+            | "elsif"
+            | "ensure"
+            | "if"
+            | "in"
+            | "not"
+            | "or"
+            | "rescue"
+            | "return"
+            | "then"
+            | "unless"
+            | "until"
+            | "when"
+            | "while"
+            | "yield"
+    )
 }
 
 /// `=begin` / `=end` count only at column 0, followed by whitespace or nothing.
@@ -231,39 +847,29 @@ fn split_at(line: &str, from: usize, cuts: &[Range<usize>]) -> Vec<Range<usize>>
 }
 
 #[derive(Default)]
-struct ScannedLine<'a> {
+struct LineScan<'a> {
     /// Separators between statements: `;`, a block's `{`, or an empty range next to `do` /
     /// `end` / `}`.
     cuts: Vec<Range<usize>>,
-    heredocs: Vec<Heredoc<'a>>,
+    heredocs: Vec<HeredocSpec<'a>>,
     rewrites: Vec<(usize, u8)>,
     /// Offsets of the `{` and `}` that open and close a DSL block.
     brace_opens: Vec<usize>,
     brace_closes: Vec<usize>,
-    /// Offset of a quote that does not close on this line.
-    open_quote: Option<usize>,
+    /// Byte offset on this line where top-level code started (if any).
+    code_start: Option<usize>,
 }
 
-impl ScannedLine<'_> {
+impl LineScan<'_> {
     fn kind_of(&self, span: &Range<usize>) -> StatementKind {
-        if self.brace_opens.contains(&span.end) {
+        if self.brace_opens.binary_search(&span.end).is_ok() {
             StatementKind::BraceOpen
-        } else if self.brace_closes.contains(&span.start) {
+        } else if self.brace_closes.binary_search(&span.start).is_ok() {
             StatementKind::BraceClose
         } else {
             StatementKind::Code
         }
     }
-}
-
-/// Nesting carried across lines.
-#[derive(Default)]
-struct Nesting {
-    /// Open brackets, so a `;` inside a multi-line `-> { a; b }` does not cut a `gem` call off
-    /// from its later `source:` option.
-    brackets: usize,
-    /// Open `{ }` DSL blocks, which are not brackets: statements inside them are split.
-    brace_blocks: usize,
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -282,102 +888,6 @@ fn first_word(line: &str) -> &str {
     line.get(..word_len(line.as_bytes())).unwrap_or_default()
 }
 
-fn scan_line<'a>(line: &'a str, from: usize, nesting: &mut Nesting) -> ScannedLine<'a> {
-    let bytes = line.as_bytes();
-    let mut scanned = ScannedLine::default();
-    // A new `gem` or `end` line resynchronizes after an unbalanced bracket.
-    if matches!(first_word(line), "gem" | "end") {
-        nesting.brackets = 0;
-    }
-    let mut statement_start = from;
-    let mut inline_block = false;
-    let mut at = from;
-
-    while let Some(&byte) = bytes.get(at) {
-        let previous = at.checked_sub(1).and_then(|i| bytes.get(i)).copied();
-        match byte {
-            b'#' => break,
-            b'\'' | b'"' => {
-                let Some(literal) = read_string_literal(line, at, ScanSyntax::Ruby) else {
-                    let statement = line.get(statement_start..at).unwrap_or_default();
-                    if first_word(statement) != "gem" && may_open_multiline_string(line, at) {
-                        scanned.open_quote = Some(at);
-                    }
-                    break;
-                };
-                at = literal.end;
-                continue;
-            }
-            b'%' => {
-                if let Some(end) = rewrite_percent_literal(bytes, at, &mut scanned.rewrites) {
-                    at = end;
-                    continue;
-                }
-            }
-            b'<' => {
-                if let Some((heredoc, end)) = heredoc_opener(line, at) {
-                    scanned.heredocs.push(heredoc);
-                    at = end;
-                    continue;
-                }
-            }
-            b'{' if nesting.brackets == 0 && opens_call_block(line, statement_start, at) => {
-                let body = block_body_start(line, at + 1);
-                scanned.cuts.push(at..body);
-                scanned.brace_opens.push(at);
-                nesting.brace_blocks += 1;
-                statement_start = body;
-                at = body;
-                continue;
-            }
-            b'}' if nesting.brackets == 0 && nesting.brace_blocks > 0 => {
-                scanned.cuts.extend([at..at, at + 1..at + 1]);
-                scanned.brace_closes.push(at);
-                nesting.brace_blocks -= 1;
-                statement_start = at + 1;
-            }
-            b'(' | b'[' | b'{' => nesting.brackets += 1,
-            b')' | b']' | b'}' => nesting.brackets = nesting.brackets.saturating_sub(1),
-            b';' if nesting.brackets == 0 => {
-                scanned.cuts.push(at..at + 1);
-                statement_start = at + 1;
-            }
-            _ if is_word_byte(byte) => {
-                let end = at + word_len(bytes.get(at..).unwrap_or_default());
-                let is_keyword = nesting.brackets == 0
-                    && !matches!(previous, Some(b'.' | b':' | b'@' | b'$'))
-                    && bytes.get(end) != Some(&b':');
-                match line.get(at..end) {
-                    Some("do") if is_keyword => {
-                        let statement = line.get(statement_start..at).unwrap_or_default();
-                        // Any block opener, as in the multi-line form, `git_source` names
-                        // included; a `gem` line must stay whole to be read.
-                        if first_word(statement) != "gem"
-                            && let Some(body) = inline_body_start(line, end)
-                        {
-                            scanned.cuts.push(body..body);
-                            statement_start = body;
-                            inline_block = true;
-                            at = body;
-                            continue;
-                        }
-                    }
-                    Some("end") if is_keyword && inline_block => {
-                        scanned.cuts.push(at..at);
-                        statement_start = at;
-                    }
-                    _ => {}
-                }
-                at = end;
-                continue;
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    scanned
-}
-
 /// Whether the `{` at `at` follows a parenthesized call, `github("a/b") {`. Without
 /// parentheses Ruby binds the brace to the last argument instead, and a `gem` line must stay
 /// whole to be read.
@@ -391,17 +901,6 @@ fn opens_call_block(line: &str, statement_start: usize, at: usize) -> bool {
             && statement
                 .strip_prefix(method)
                 .is_some_and(|arguments| arguments.trim_start().starts_with('('))
-    })
-}
-
-/// Whether the unclosed quote at `at` is surely the start of a string: it follows an operator,
-/// and nothing earlier on the line could make it part of a regex, `%` literal or `?'`. A wrong
-/// yes hides `gem` lines, a wrong no only reads string text as code.
-fn may_open_multiline_string(line: &str, at: usize) -> bool {
-    line.get(..at).is_some_and(|before| {
-        !before.contains(['/', '%', '?'])
-            && (before.trim_end().ends_with(['=', '(', ',', '+'])
-                || before.trim_end().ends_with("<<"))
     })
 }
 
@@ -424,61 +923,8 @@ fn inline_body_start(line: &str, after_do: usize) -> Option<usize> {
     (!body.is_empty() && !body.starts_with('#')).then(|| line.len() - body.len())
 }
 
-/// Turns `%q(x)` at `at` into `  'x'`, returning the offset past the literal.
-fn rewrite_percent_literal(
-    bytes: &[u8],
-    at: usize,
-    rewrites: &mut Vec<(usize, u8)>,
-) -> Option<usize> {
-    let interpolates = match bytes.get(at + 1)? {
-        b'q' => false,
-        b'Q' => true,
-        _ => return None,
-    };
-    let open = *bytes.get(at + 2)?;
-    if !open.is_ascii_punctuation() {
-        return None;
-    }
-    let close = match open {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        b'<' => b'>',
-        other => other,
-    };
-    let content_start = at + 3;
-    let mut nesting = 0usize;
-    let mut end = content_start;
-    loop {
-        // Unterminated: skip the line, so repeated openers are not each rescanned to its end.
-        let Some(&byte) = bytes.get(end) else {
-            return Some(bytes.len());
-        };
-        if byte == b'\\' {
-            end += 2;
-            continue;
-        }
-        if byte == close {
-            if nesting == 0 {
-                break;
-            }
-            nesting -= 1;
-        } else if byte == open {
-            nesting += 1;
-        }
-        end += 1;
-    }
-    let content = bytes.get(content_start..end)?;
-    let preferred = if interpolates { *b"\"'" } else { *b"'\"" };
-    // Content holding both quote kinds stays as written and is reported as unreadable.
-    if let Some(quote) = preferred.into_iter().find(|q| !content.contains(q)) {
-        rewrites.extend([(at, b' '), (at + 1, b' '), (at + 2, quote), (end, quote)]);
-    }
-    Some(end + 1)
-}
-
 /// A heredoc opener at `at` (`<<ID`, `<<-ID`, `<<~'ID'`) and the offset past it.
-fn heredoc_opener(line: &str, at: usize) -> Option<(Heredoc<'_>, usize)> {
+fn heredoc_opener(line: &str, at: usize) -> Option<(HeredocSpec<'_>, usize)> {
     let bytes = line.as_bytes();
     if bytes.get(at + 1) != Some(&b'<') {
         return None;
@@ -509,7 +955,7 @@ fn heredoc_opener(line: &str, at: usize) -> Option<(Heredoc<'_>, usize)> {
         let end = start + word_len(bytes.get(start..)?);
         (line.get(start..end)?, end)
     };
-    (!terminator.is_empty()).then_some((Heredoc { terminator, indent }, end))
+    (!terminator.is_empty()).then_some((HeredocSpec { terminator, indent }, end))
 }
 
 #[cfg(test)]
@@ -608,23 +1054,24 @@ mod tests {
             statements("x = \"\ngem 'fake'\n\" ; gem 'a'"),
             ["x = \"", "gem 'a'"]
         );
-        // A half-typed quote hides nothing.
+        // Bare call opening quote closes on line 2's opening quote (#2540).
         assert_eq!(
             statements("source \"https://x\ngem \"a\""),
-            ["source \"https://x", "gem \"a\""]
+            ["source \"https://x", "a\""]
+        );
+        // An actually unterminated quote rolls back its tail in single-line mode.
+        assert_eq!(
+            statements("source \"https://x\ngem 'a'"),
+            ["source \"https://x", "gem 'a'"]
         );
     }
 
-    /// Every quote here finds the same far, implausible closer.
     #[test]
-    fn closer_searches_stay_within_budget() {
-        let source = "x \\\"\n".repeat(10_000) + "\"z\n";
-        let mut strings = MultilineStrings::default();
-        for (at, _) in source.match_indices('"') {
-            strings.open(&source, at);
-        }
-        assert!(strings.scanned <= source.len() * (SCAN_BUDGET_FACTOR + 1));
-        assert_eq!(lex(&source).statements.len(), 10_001);
+    fn unclosed_literals_roll_back_in_linear_time() {
+        let source = "x = \"\n".to_owned() + &"gem 'a'\n".repeat(10_000);
+        let stmts = statements(&source);
+        assert_eq!(stmts.len(), 10_001);
+        assert_eq!(stmts.last().map(String::as_str), Some("gem 'a'"));
     }
 
     #[test]
@@ -642,5 +1089,80 @@ mod tests {
             lexed.text,
             "gem   'rack',   \"2.0.0\" # %q(no)\ngem '%q(x)',   'a(b)'"
         );
+    }
+
+    #[test]
+    fn handles_ruby_percent_regex_char_interpolation_and_utf8_edge_cases() {
+        // % modulo vs percent literal (%s non-interpolated, %W/%I/%r/%x interpolated)
+        assert_eq!(
+            statements("a = 10 % 2\nx %= 3\ny = %s(\n#{gem 'fake'}\n)\ngem 'rack'"),
+            ["a = 10 % 2", "x %= 3", "y = %s(", "gem 'rack'"]
+        );
+        assert_eq!(
+            statements("x = %W(\n#{\n  '}'\n}\ngem 'fake'\n)\ngem 'a'"),
+            ["x = %W(", "gem 'a'"]
+        );
+        assert_eq!(
+            statements(
+                "x = %I(\ngem 'fake'\n)\ny = %r(\n/#{}/gem 'fake'\n)\nz = %x(\ngem 'fake'\n)\ngem 'a'"
+            ),
+            ["x = %I(", "y = %r(", "z = %x(", "gem 'a'"]
+        );
+        // Division / vs regex /
+        assert_eq!(
+            statements("x = a / 2\ny = b / 3\ngem 'rack'"),
+            ["x = a / 2", "y = b / 3", "gem 'rack'"]
+        );
+        assert_eq!(
+            statements("x = /\ngem 'fake'\n/\ngem 'rack'"),
+            ["x = /", "gem 'rack'"]
+        );
+        // ? ternary vs char literal (including ?\\, ?\C-\\, ?\M-\C-\\, ?\C-\")
+        assert_eq!(
+            statements("x = cond ? ?' : ?\"\ny = ?\\'\ngem 'rack'"),
+            ["x = cond ? ?' : ?\"", "y = ?\\'", "gem 'rack'"]
+        );
+        assert_eq!(
+            statements("x = ?\\\\; gem \"rack\", \"1.0.0\""),
+            ["x = ?\\\\", "gem \"rack\", \"1.0.0\""]
+        );
+        assert_eq!(
+            statements("x = ?\\\\; p \"ok\"\ngem 'rails'"),
+            ["x = ?\\\\", "p \"ok\"", "gem 'rails'"]
+        );
+        assert_eq!(
+            statements("x = ?\\C-\\\\; y = ?\\M-\\C-\\\\; z = ?\\C-\\\"; gem 'rack'"),
+            [
+                "x = ?\\C-\\\\",
+                "y = ?\\M-\\C-\\\\",
+                "z = ?\\C-\\\"",
+                "gem 'rack'"
+            ]
+        );
+        // UTF-8 escape and bare # inside string
+        assert_eq!(
+            statements("puts \"\\🚀 # bare\ngem 'fake'\n\"\ngem 'rack'"),
+            ["puts \"\\🚀 # bare", "gem 'rack'"]
+        );
+        // Interpolation nesting depth is bounded at MAX_LEX_NESTING_DEPTH without panic
+        let depth = MAX_LEX_NESTING_DEPTH + 10;
+        let deep = format!("{}1{}\ngem 'a'", "\"#{".repeat(depth), "}\"".repeat(depth));
+        assert!(statements(&deep).iter().any(|s| s == "gem 'a'"));
+        // Partial multi-heredoc rollback: closed <<A stays skipped, unclosed <<NEVER rolls back.
+        assert_eq!(
+            statements("f(<<A, <<NEVER)\ngem 'f1'\nA\ngem 'a'"),
+            ["f(<<A, <<NEVER)", "gem 'a'"]
+        );
+        // Backslash at end of line escapes the newline, not the closing quote on the next line.
+        assert_eq!(
+            statements("x = \"hello \\\n\"\ngem 'rack'"),
+            ["x = \"hello \\", "gem 'rack'"]
+        );
+        // Bare % literal and single-line %q with escaped quote
+        assert_eq!(
+            statements("x = %(\ngem 'fake'\n)\ngem 'rack'"),
+            ["x = %(", "gem 'rack'"]
+        );
+        assert_eq!(statements("gem %q(a), %Q{b}"), ["gem   'a',   \"b\""]);
     }
 }

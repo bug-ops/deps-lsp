@@ -647,6 +647,7 @@ fn ignored_sections(policy: &PolicyConfig, required: bool) -> Vec<&'static str> 
                 != default.registries.swift_keychain_credentials
             || policy.registries.gitlab_instance_host != default.registries.gitlab_instance_host
             || policy.registries.swift_scm_to_registry != default.registries.swift_scm_to_registry
+            || policy.registries.gradle_remote_scripts != default.registries.gradle_remote_scripts
         {
             sections.push("registries");
         }
@@ -751,6 +752,15 @@ mod tests {
     fn test_ignored_sections_includes_registries_for_swift_scm_to_registry_when_auto_discovered() {
         let mut policy = PolicyConfig::default();
         policy.registries.swift_scm_to_registry = deps_core::policy_config::ScmToRegistry::Replace;
+        assert!(ignored_sections(&policy, false).contains(&"registries"));
+        assert!(!ignored_sections(&policy, true).contains(&"registries"));
+    }
+
+    #[test]
+    fn test_ignored_sections_includes_registries_for_gradle_remote_scripts_when_auto_discovered() {
+        let mut policy = PolicyConfig::default();
+        policy.registries.gradle_remote_scripts =
+            deps_core::policy_config::GradleRemoteScriptsSetting::IgnoreUnfetched;
         assert!(ignored_sections(&policy, false).contains(&"registries"));
         assert!(!ignored_sections(&policy, true).contains(&"registries"));
     }

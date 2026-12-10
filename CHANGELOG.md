@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- `deps-core`: `DepsError::InvalidUri` holds `RedactedUrl` directly and `InvalidUriTarget` is removed (#2554)
+- `deps-core`, `deps-github-actions`: `DiagnosticKind` (`deps-core`) gains `MovedLockedTag` (`moved-locked-tag`); `LockCoverage` (`deps-github-actions`) gains `Transitive` (#2512)
+- `deps-gradle`: remote `apply from:` scripts (`://`) now fail closed by default (claiming repositories stay unresolved until opted out via `registries.gradle_remote_scripts = "ignore_unfetched"`) (#2550)
+- `deps-gradle`, `deps-engine`, `deps-cli`: an unreadable or truncated `gradle/dependency-locks/` directory now surfaces `WalkGaps` as `LockfileLoad::Failed` / `LockPresence::Found` instead of silently reporting locks absent (#2544)
 - `OperatorEnvVar` drops the `*Lower` variants and gains `Prefix`; `npm_config_*` names match case-insensitively (#2555)
 - `DiagnosticMessages::newer_version_notice` takes the newer version; `DependencyFormatter` gains `newer_version_finding` and `NewerVersionFinding` (#2555)
 - `osv::non_public_skip_reason` and `FormattedDependency::non_public_skip_reason` take an `EcosystemId` (#2555)
@@ -72,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `UpdateCandidate` gains `ReportOnly` replacing `Unplannable { MultipleConstraints }`, and a flagged, unverified or unsafe `latest` (`LatestFlaggedByOsv`, `LatestUnverified`, `UnsafeLatestVersion`) now wins over it (#2292)
 
 ### Added
+- `deps-core`, `deps-engine`, `deps-lsp`, `deps-github-actions`: `LockFileProvider::locate_lockfile_with_gaps` (`LockfileLocation`), `load_resolved_versions_with_gaps` (`LockfileOutcome`), `ParseResult::dynamic_watched_paths` (`DynamicWatch`, `DynamicWatchScope`), `Dependency::is_transitive`, `RegistriesConfig::gradle_remote_scripts` (`GradleRemoteScriptsSetting`), and `DEPS_GITHUB_BASE_URL` under `test-util` (#2507, #2544, #2550, #2551, #2552, #2512)
+- `deps-github-actions`: transitive `actions.lock` workflow dependencies are OSV-scanned and moved locked tags emit `moved-locked-tag` (#2512)
 - deps-core: public `config_trust::{ScriptContext, env_lookup, PathExecutable}`, `OperatorEnvName::{matching_ignore_ascii_case, discovered_ignore_ascii_case}`, `OperatorPath::{from_env_ignore_ascii_case, declared_in}` and `github::is_github_host` (#2555)
 - PyPI JSON `project-status` tokens match case- and whitespace-insensitively like HTML; a Dart `replacedBy` containing a space no longer yields a replacement (#2555)
 - Gradle: versions in `plugins {}` blocks and catalog `[plugins]` are checked (#2542)
@@ -101,6 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: public `HeldFallbackRequest` and `held_fallback_updates` for batch-guarded held substitutes (#2292)
 
 ### Fixed
+- npm: `global` npmrc discovery unwraps Volta/mise/asdf/fnm/nvm/n/Scoop shims and nodeless fallback prefixes at project tier without subprocesses, and `${VAR}` registry expansion uses the injected `ExpansionEnv` (#2549, #2553)
+- Bundler: multi-line Ruby string, regex, `%`-literal, heredoc and character-literal tokenization ignores non-code `gem` lines regardless of preceding operator, with single-line EOF rollback on unclosed literals (#2540)
+- Gradle: declaring `settings.gradle(.kts)` searches up to 64 ancestors and 6-level `BoundedWalk`, `GradlePropertiesCache::has_read` drops the linear mutex scan, blanket extension watchers are replaced by per-parse dynamic watches for declared `from(files(..))` catalogs and `buildSrc`/`build-logic` (#2433, #2551, #2552)
+- GitHub Actions, deps-lsp: background `target_probes` runs for verified OSV fix targets after phase-B commit so broken fix tags are withheld in code actions (#2428)
 - npm: `prefix=`, `globalconfig=`, `PREFIX`, `%APPDATA%` and the global npmrc found through `node`/`npm` on `PATH` route private registries (#2545, #2555)
 - npm: `npm_config_*` variables match in any case, and an empty specifier is treated as `*` (#2547, #2454, #2555)
 - NuGet: inherited lock-file entries add no second outdated hint, and an open-ended interval no longer reports a newer version as outside the range (#2546, #2539, #2555)

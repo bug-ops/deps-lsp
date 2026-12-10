@@ -126,10 +126,11 @@ it lives.
   scanning (reported as unchecked) and loses its npmjs.com hover link (an advisory or link keyed to the
   public package name does not apply to a same-named private package) and its
   relative-age ("published N days ago") hover suffix.
-- The global npm config is not located behind a version manager shim (mise, asdf, volta, scoop) or
-  when neither `node` nor `npm` is on the editor's `PATH` (common for GUI-launched editors on macOS).
-  A warning is logged once and lookups continue without it; set `NPM_CONFIG_GLOBALCONFIG` to make
-  the file visible. See [Global npm config](#global-npm-config).
+- If none of the editor's `PATH`, supported version managers (Volta, mise, asdf, fnm, nvm, n, and
+  Scoop), or standard OS installation prefixes locate `node` or `npm` (for example a custom
+  shim or a project-local `.nvmrc`/`.tool-versions` outside those managers), a warning is logged
+  once and lookups continue without global config; set `NPM_CONFIG_GLOBALCONFIG` to make the
+  file visible. See [Global npm config](#global-npm-config).
 
 ### Registry Environment Variables
 
@@ -165,13 +166,34 @@ one can only add routes:
 | `globalconfig=` or `prefix=` in `~/.npmrc` or the `NPM_CONFIG_USERCONFIG` file | the file, or `<prefix>/etc/npmrc` | User; not followed from the `NPM_CONFIG_USERCONFIG` file under a package manager script |
 | `PREFIX` (exact case) | `$PREFIX/etc/npmrc` | User |
 | `APPDATA` (Windows) | `%APPDATA%\npm\etc\npmrc` | User |
-| `npm` or `node` found on `PATH` | npm's builtin `npmrc` (including its `prefix=` and `globalconfig=`) and `<node prefix>/etc/npmrc` | Project |
+| `npm` or `node` on `PATH` (including Volta, mise, asdf, and Scoop shims), version manager fallbacks (Volta, mise, asdf, fnm, nvm, n, Scoop), or standard OS prefixes | npm's builtin `npmrc` (including its `prefix=` and `globalconfig=`) and `<node prefix>/etc/npmrc` | Project |
 
-Files found through `PATH` are read at the project tier: the reachability policy applies, so a
-private-network registry that only such a file names is blocked unless you also declare it at the
-user level. `PATH` can lead into the workspace (`node_modules/.bin` comes first in npm scripts), so
-it never earns trust. A `node` or `npm` that is a version manager shim is ignored. A `prefix=` or
-`globalconfig=` in a project `.npmrc` is ignored.
+Files found through `PATH`, shim unwrapping, version manager fallbacks, or OS prefix fallbacks are
+read strictly at the project tier (`ConfigTier::Project`): the reachability policy applies, `${VAR}`
+placeholders are never expanded, and a `prefix=` or `globalconfig=` inside a builtin `npmrc` is
+followed only when it is a literal absolute path without `${...}`. A private-network registry that
+only such a file names is blocked unless you also declare it at the user level. `PATH` can lead
+into the workspace (`node_modules/.bin` comes first in npm scripts), so it never earns trust.
+
+To handle editors whose `PATH` holds shims or omits `node`/`npm` altogether (common for
+GUI-launched editors on macOS), `deps-lsp` resolves global config statically without spawning any
+subprocess:
+
+- **Static shim unwrapping on `PATH`.** Raw `PATH` entries are inspected before canonicalization for
+  **Volta** (`tools/user/platform.json`), **mise** (`config.toml`), **asdf** (`~/.tool-versions`),
+  and Windows **Scoop** (`node.shim` / `npm.shim`).
+- **Nodeless version-manager fallbacks.** When `PATH` locates no usable `node` or `npm`, `deps-lsp`
+  inspects user installations for **Volta**, **mise**, **asdf**, **fnm** (`FNM_MULTISHELL_PATH` /
+  `aliases/default`), **nvm** (`NVM_DIR` / `alias/default` / `NVM_SYMLINK`), **n** (`N_PREFIX`), and
+  **Scoop** (`SCOOP` / `~/scoop` / `SCOOP_GLOBAL`), following at most 16 alias hops with cycle
+  detection and a 64 KiB read cap per shim/config file.
+- **OS prefix fallbacks.** If neither `PATH` nor user version managers find an installation,
+  standard OS prefixes are probed (`/opt/homebrew`, `/usr/local`, `/home/linuxbrew/.linuxbrew`, and
+  `/usr` on Unix; `%ProgramFiles%\nodejs` on Windows).
+
+Unresolvable shims (unknown shim binaries, cyclic or >16-hop aliases, oversized files, or unsafe
+version path components) are ignored, and a `prefix=` or `globalconfig=` in a project `.npmrc` is
+ignored.
 
 When none of these locates a global file, deps-lsp logs
 `global npm config not located; set NPM_CONFIG_GLOBALCONFIG to have it read` once per process and

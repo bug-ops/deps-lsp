@@ -680,9 +680,10 @@ impl GithubActionsFormatter {
     /// The commit `actions.lock` runs for a tag or branch ref; a SHA pin already names its own.
     fn locked_commit(gha_dep: &GithubActionsDependency) -> Option<&CommitSha> {
         match (&gha_dep.pin, &gha_dep.lock) {
-            (Some(PinStyle::Tag | PinStyle::Branch), LockCoverage::Locked { commit }) => {
-                commit.as_ref()
-            }
+            (
+                Some(PinStyle::Tag | PinStyle::Branch),
+                LockCoverage::Locked { commit } | LockCoverage::Transitive { commit },
+            ) => commit.as_ref(),
             _ => None,
         }
     }
@@ -772,10 +773,12 @@ impl GithubActionsFormatter {
         })
     }
 
-    /// What the repository's `TagIndex` says about a full-SHA pin against `latest` — see
-    /// [`DependencyFormatter::classify_requirement_status_for`]. `None` when `dep` isn't a
-    /// full-SHA pin. A cold index leaves the comment's status standing; a `Truncated` index that
-    /// lacks the SHA lets it stand only short of up to date ([`ShaPinLookup::Unlisted`]).
+    /// What the repository's `TagIndex` says about a full-SHA pin (or a tag/branch pin locked to a
+    /// commit in `actions.lock`) against `latest` — see
+    /// [`DependencyFormatter::classify_requirement_status_for`]. `None` when `dep` is neither a
+    /// full-SHA pin nor a lock-pinned tag/branch. A cold index leaves the text/comment status
+    /// standing; a `Truncated` index that lacks the SHA lets it stand only short of up to date
+    /// ([`ShaPinLookup::Unlisted`]).
     ///
     /// #1648: no longer gates on `requirement_is_oversized` itself — this method is only ever
     /// reached through
@@ -794,15 +797,18 @@ impl GithubActionsFormatter {
         gha_dep: &GithubActionsDependency,
         latest: &ConcreteVersion,
     ) -> Option<ShaPinLookup> {
-        let Some(PinStyle::Sha { sha, comment }) = &gha_dep.pin else {
-            return None;
+        let (sha, comment) = match &gha_dep.pin {
+            Some(PinStyle::Sha { sha, comment }) => {
+                (sha, comment.as_ref().map(ShaComment::comment_tag))
+            }
+            _ => (Self::locked_commit(gha_dep)?, None),
         };
         let index = self.tag_index.get(&gha_dep.name);
         Some(ShaPinLookup::resolve(
             index.as_deref(),
             sha,
             latest,
-            comment.as_ref().map(ShaComment::comment_tag),
+            comment,
         ))
     }
 
@@ -3862,5 +3868,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn locked_commit_accepts_locked_and_transitive_tag_or_branch_pins_only() {
+        let locked_sha = CommitSha::parse(&"a".repeat(40)).unwrap();
+        let pin_sha = CommitSha::parse(&"b".repeat(40)).unwrap();
+        let make = |pin, lock| GithubActionsDependency {
+            name: PackageName::new("actions/checkout"),
+            name_range: Range::default(),
+            version_req: Some(VersionReq::new("v4")),
+            version_range: Some(Range::default()),
+            pin,
+            source: DependencySource::Registry,
+            is_plain_scalar: true,
+            is_last_on_line: true,
+            target: UsesTarget::Action,
+            called_path: None,
+            lock,
+        };
+
+        assert_eq!(
+            GithubActionsFormatter::locked_commit(&make(
+                Some(PinStyle::Tag),
+                LockCoverage::Locked {
+                    commit: Some(locked_sha.clone()),
+                },
+            )),
+            Some(&locked_sha)
+        );
+        assert_eq!(
+            GithubActionsFormatter::locked_commit(&make(
+                Some(PinStyle::Branch),
+                LockCoverage::Transitive {
+                    commit: Some(locked_sha.clone()),
+                },
+            )),
+            Some(&locked_sha)
+        );
+        assert_eq!(
+            GithubActionsFormatter::locked_commit(&make(
+                Some(PinStyle::Tag),
+                LockCoverage::Transitive { commit: None },
+            )),
+            None
+        );
+        assert_eq!(
+            GithubActionsFormatter::locked_commit(&make(
+                Some(PinStyle::Tag),
+                LockCoverage::SharedWithLock,
+            )),
+            None
+        );
+        assert_eq!(
+            GithubActionsFormatter::locked_commit(&make(
+                Some(PinStyle::Sha {
+                    sha: pin_sha,
+                    comment: None,
+                }),
+                LockCoverage::Locked {
+                    commit: Some(locked_sha),
+                },
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_requirement_status_uses_locked_commit_for_locked_tag_and_branch_pins() {
+        let old_sha = CommitSha::parse(&"a".repeat(40)).unwrap();
+        let new_sha = CommitSha::parse(&"b".repeat(40)).unwrap();
+        let fmt = formatter();
+        fmt.tag_index.insert(
+            PackageName::new("actions/checkout"),
+            Arc::new(TagIndex::from_tags([
+                ("v4.0.0", &old_sha),
+                ("v4.1.0", &new_sha),
+            ])),
+        );
+        let latest = ConcreteVersion::new("v4.1.0");
+
+        let moved_tag_dep = GithubActionsDependency {
+            name: PackageName::new("actions/checkout"),
+            name_range: Range::default(),
+            version_req: Some(VersionReq::new("v4.1.0")),
+            version_range: Some(Range::default()),
+            pin: Some(PinStyle::Tag),
+            source: DependencySource::Registry,
+            is_plain_scalar: true,
+            is_last_on_line: true,
+            target: UsesTarget::Action,
+            called_path: None,
+            lock: LockCoverage::Locked {
+                commit: Some(old_sha.clone()),
+            },
+        };
+        assert_eq!(
+            fmt.requirement_status_for(&moved_tag_dep, &VersionReq::new("v4.1.0"), &latest),
+            RequirementStatus::Outdated,
+            "locked tag pointing at older commit v4.0.0 must read Outdated against latest v4.1.0"
+        );
+
+        let locked_branch_up_to_date = GithubActionsDependency {
+            version_req: Some(VersionReq::new("main")),
+            pin: Some(PinStyle::Branch),
+            lock: LockCoverage::Locked {
+                commit: Some(new_sha),
+            },
+            ..moved_tag_dep.clone()
+        };
+        assert_eq!(
+            fmt.requirement_status_for(
+                &locked_branch_up_to_date,
+                &VersionReq::new("main"),
+                &latest,
+            ),
+            RequirementStatus::UpToDate
+        );
+
+        let locked_branch_outdated = GithubActionsDependency {
+            version_req: Some(VersionReq::new("main")),
+            pin: Some(PinStyle::Branch),
+            lock: LockCoverage::Locked {
+                commit: Some(old_sha),
+            },
+            ..moved_tag_dep
+        };
+        assert_eq!(
+            fmt.requirement_status_for(&locked_branch_outdated, &VersionReq::new("main"), &latest),
+            RequirementStatus::Outdated
+        );
     }
 }
