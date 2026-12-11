@@ -2,6 +2,13 @@
 
 Construct `deps_core::DepsError` directly at call sites instead of using a local error wrapper. Use `deps_core::Result<T>` for function signatures:
 
+- Use `DepsError::InvalidUri(RedactedUrl::from(raw))` for malformed URIs (`InvalidUriTarget` was
+  removed), `DepsError::InvalidOwnerRepo(raw.into())` for malformed `owner/repo` pairs, and
+  `DepsError::UnsupportedEcosystem(UnsupportedSubject::...)` for unknown ecosystems/documents.
+- When handling HTTP status failures, read the status through `DepsError::http_status()` so both
+  `HttpStatus` and `ObjectStoreAccessDenied` (S3 `403 AccessDenied` on `HttpCache` GETs) are
+  matched uniformly.
+
 ```rust
 use deps_core::{DepsError, InvalidPackageName};
 

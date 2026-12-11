@@ -48,15 +48,23 @@ impl {Ecosystem}Registry {
 }
 
 // Implement deps_core::Registry trait using BoxFuture (no async_trait).
+// Trait callers use `Registry::fetch_versions(VersionQuery)` (or `fetch_version_catalog`),
+// never `Registry::get_versions` directly (enforced by `clippy.toml` `disallowed-methods`).
 // The trait takes PackageName/VersionReq; the inherent methods above stay
 // &str, so each forward converts with .as_str().
 impl deps_core::Registry for {Ecosystem}Registry {
-    fn get_versions<'a>(
+    deps_core::impl_registry_versions_method!(get_versions);
+
+    // Optional: implement `fetch_versions` when this registry routes on `query.source`, honors
+    // `query.freshness` / `query.demand` (`PublishTimeDemand`), or respects `query.deadline`.
+    // Simple registries with an inherent `get_versions_with(&self, name: &str, freshness)` can
+    // use `deps_core::impl_registry_versions_method!(fetch_versions);` instead.
+    fn fetch_versions<'a>(
         &'a self,
-        name: &'a deps_core::PackageName,
+        query: deps_core::VersionQuery<'a>,
     ) -> BoxFuture<'a, deps_core::error::Result<Vec<Box<dyn deps_core::Version>>>> {
         Box::pin(async move {
-            let versions = self.get_versions(name.as_str()).await?;
+            let versions = self.get_versions(query.name.as_str()).await?;
             Ok(versions
                 .into_iter()
                 .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
@@ -68,6 +76,7 @@ impl deps_core::Registry for {Ecosystem}Registry {
         &'a self,
         name: &'a deps_core::PackageName,
         req: &'a deps_core::VersionReq,
+        _selection_context: &'a deps_core::SelectionContext,
     ) -> BoxFuture<'a, deps_core::error::Result<Option<Box<dyn deps_core::Version>>>> {
         Box::pin(async move {
             let version = self.get_latest_matching(name.as_str(), req.as_str()).await?;
@@ -86,4 +95,7 @@ impl deps_core::Registry for {Ecosystem}Registry {
     }
 }
 ```
+
+> **Note:** If your registry exposes project-level quarantine or deprecation signals even when
+> `versions` is empty, also override `fetch_version_catalog` to return a `VersionCatalog`.
 

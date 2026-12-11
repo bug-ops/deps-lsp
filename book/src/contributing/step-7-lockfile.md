@@ -7,9 +7,10 @@ Create lock file parser in `lockfile.rs`:
 
 use std::path::{Path, PathBuf};
 
+use deps_core::ecosystem::BoxFuture;
 use deps_core::lockfile::{
     LockFileProvider, ResolvedPackage, ResolvedPackages, ResolvedSource,
-    locate_lockfile_for_manifest,
+    locate_lockfile_for_manifest, read_and_parse_packages,
 };
 use url::Url;
 
@@ -21,24 +22,28 @@ impl LockFileProvider for {Ecosystem}LockfileParser {
         locate_lockfile_for_manifest(manifest_uri, &["{lockfile_name}"])
     }
 
+    // Optional: override `locate_lockfile_with_gaps` when discovery walks directories whose
+    // failures or truncation (`fs_probe::WalkGaps`) must surface as `LockfileLoad::Failed`
+    // (through `deps_engine::classify::resolved::load_resolved_versions_with_gaps`) rather than
+    // silently reporting the lock file absent.
+
     fn parse_lockfile<'a>(
         &'a self,
         lockfile_path: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = deps_core::error::Result<ResolvedPackages>> + Send + 'a>> {
+    ) -> BoxFuture<'a, deps_core::error::Result<ResolvedPackages>> {
         Box::pin(async move {
-            let content = tokio::fs::read_to_string(lockfile_path)
-                .await
-                .map_err(deps_core::DepsError::Io)?;
-
-            parse_lock_content(&content)
+            // `read_and_parse_packages` caps reads at `MAX_LOCKFILE_BYTES` (32 MiB) and runs on
+            // the blocking-thread pool so large lock files never stall tokio workers.
+            read_and_parse_packages(lockfile_path, "{lockfile_name}", parse_lock_content).await
         })
     }
 }
 
-fn parse_lock_content(content: &str) -> deps_core::error::Result<ResolvedPackages> {
+fn parse_lock_content(content: String) -> deps_core::error::Result<ResolvedPackages> {
     let mut packages = ResolvedPackages::new();
 
     // TODO: Parse lock file and call packages.insert(ResolvedPackage { ... })
+    let _ = content;
 
     Ok(packages)
 }

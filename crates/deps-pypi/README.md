@@ -14,16 +14,16 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 - **PEP 621** — Parse `[project.dependencies]` and `[project.optional-dependencies]`
 - **PEP 735** — Parse `[dependency-groups]` (new standard)
-- **Poetry** — Parse `[tool.poetry.dependencies]` and dependency groups; bare, caret and tilde requirements are matched as ranges and keep their shape when rewritten, and multiple-constraint dependencies are checked but never rewritten by bulk updates
-- **requirements.txt / constraints.txt** — Parse pip's line-oriented requirements file format (comments, continuations, per-requirement options, recognized pip options), reusing the same PEP 508 machinery as the TOML paths; also recognized under a `requirements/` directory (e.g. `requirements/base.txt`), and `-r`/`-c`/`--requirement`/`--constraint` targets are surfaced as clickable `documentLink`s
-- **Deprecated and archived projects** — a PEP 792 `project-status` of `deprecated` or `archived` raises the package deprecation diagnostic
+- **Poetry** — Parse `[tool.poetry.dependencies]` and dependency groups; bare, caret and tilde requirements are matched as ranges and keep their shape when rewritten, and `||`/`|` unions, space-separated clauses, `=X` pins and multiple-constraint dependencies are checked but never rewritten by bulk updates
+- **requirements.txt / constraints.txt** — Parse pip's line-oriented requirements file format (comments, backslash continuations, per-requirement options, hash-pinned entries, recognized pip options), reusing the same PEP 508 machinery as the TOML paths; also recognized under a `requirements/` directory (e.g. `requirements/base.txt`), and `-r`/`-c`/`--requirement`/`--constraint` targets are surfaced as clickable `documentLink`s
+- **Quarantined, deprecated, and archived projects** — a PEP 792 `project-status` of `quarantined` surfaces as a non-suppressible `Error` diagnostic (`quarantined-package`), while `deprecated` or `archived` raises the package deprecation diagnostic
 - **Manifests** — `pyproject.toml` (PEP 621, PEP 735, Poetry), `Pipfile` and `requirements*.txt`
 - **Lock file parsing** — Extract resolved versions from `poetry.lock`, `uv.lock`, `pdm.lock` and `Pipfile.lock`
 - **PEP 508 parsing** — Handle complex dependency specifications with extras and environment markers, normalized consistently across PEP 621, PEP 735, Poetry table/string syntaxes, and requirements.txt lines, and surfaced on `PypiDependency.markers`
 - **PEP 440 versions** — Validate and compare Python version specifiers; `.devN` releases count as pre-releases, and a pin ahead of the latest release is kept unless yanked
 - **PEP 503 name normalization** — One canonical normalizer (`name::normalize`) shared by registry lookups, the formatter, and lock file parsing
 - **PyPI API client** — Fetch package metadata from the PyPI JSON API
-- **Custom/private indexes** — Resolves `requirements.txt` `--index-url`/`--extra-index-url`, Poetry `[[tool.poetry.source]]`, and uv `[tool.uv.index]`/`[tool.uv.sources]` to live registry data, checking declared extras before the implicit `pypi.org` fallback. Indexes that serve only the PEP 503 HTML Simple API are supported; an HTML page that lists no release file of the package and has no PEP 629 `pypi:repository-version` meta tag (for example a sign-in page) halts the chain instead of falling through to `pypi.org`
+- **Custom/private indexes** — Resolves `requirements.txt` `--index-url`/`--extra-index-url`, Poetry `[[tool.poetry.source]]`, and uv `[tool.uv.index]`/`[tool.uv.sources]` to live registry data, checking declared extras before the implicit `pypi.org` fallback. Indexes that serve only the PEP 503 HTML Simple API are supported; an S3 `AccessDenied` 403 is treated as a miss so the index chain continues, while a non-index HTML page (for example a sign-in page) halts the chain instead of falling through to `pypi.org`
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
 - **Package-name search** — Serves completion matches from a live, build-once, in-memory index of the PyPI Simple API (~882k names). Unranked (alphabetical/substring, no popularity signal — same approach as PyCharm's PyPI completion): a short prefix may not surface a well-known package if many alphabetically-earlier names share it, so keep typing to narrow the match
 - **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
@@ -32,7 +32,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-pypi = "7.0"
+deps-pypi = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -41,15 +41,27 @@ deps-pypi = "7.0"
 ## Usage
 
 ```rust
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 use deps_pypi::{PypiParser, PypiRegistry};
-use tower_lsp_server::ls_types::Uri;
+use url::Url;
 
 let parser = PypiParser::new();
-let uri = Uri::from_file_path("/project/pyproject.toml").unwrap();
+let uri = Url::from_file_path("/project/pyproject.toml").unwrap();
 let result = parser.parse_content(content, &uri)?;
 
 let registry = PypiRegistry::new(cache);
-let versions = registry.get_versions("requests").await?;
+let name = PackageName::new("requests");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## Supported formats

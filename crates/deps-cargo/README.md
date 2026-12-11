@@ -27,7 +27,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-cargo = "7.0"
+deps-cargo = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -37,10 +37,22 @@ deps-cargo = "7.0"
 
 ```rust
 use deps_cargo::{parse_cargo_toml, CratesIoRegistry};
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 
-let dependencies = parse_cargo_toml(content)?;
+let result = parse_cargo_toml(content, &uri)?;
 let registry = CratesIoRegistry::new(cache);
-let versions = registry.get_versions("serde").await?;
+let name = PackageName::new("serde");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## Benchmarks

@@ -7,7 +7,7 @@ tags:
   - security
   - github-actions
 created: 2026-12-06
-status: implemented
+status: shipped
 related:
   - "[[constitution]]"
   - "[[031-github-actions-sha-pin-diagnostic/spec|GitHub Actions mutable-ref-pin diagnostic]]"
@@ -239,3 +239,5 @@ Ref text and name in the message are sanitized, truncated and redacted as for st
 ## 8. See Also
 
 - [[MOC-specs]]
+- [[031-github-actions-sha-pin-diagnostic/spec]]
+- PRs #2390, #2420, #2427, #2437, #2558

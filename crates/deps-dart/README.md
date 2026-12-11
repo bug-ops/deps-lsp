@@ -15,7 +15,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **YAML parsing** — Parse `pubspec.yaml` with position tracking for `dependencies`, `dev_dependencies`, and `dependency_overrides`
 - **Lock file parsing** — Extract resolved versions from `pubspec.lock`
 - **pub.dev registry** — Client for the pub.dev API with version lookups and package metadata
-- **Discontinued packages** — `isDiscontinued` raises the package deprecation diagnostic (`This package is discontinued`), with a `Replace with` quick fix when `replacedBy` is set
+- **Discontinued packages** — `isDiscontinued` raises the package deprecation diagnostic (`This package is discontinued`), with a `Replace with` quick fix when `replacedBy` is a valid package name (ignoring values containing spaces or control characters)
 - **Dependency sources** — Support for hosted, git, path, and SDK sources
 - **Caret semantics** — Dart-specific `^X.Y.Z` version constraint matching; a `+N` build revision (`1.2.3+4`) is significant, so a `+N` pin compares as a concrete version
 - **Git sub-path** — Handle `path:` inside git repositories
@@ -25,7 +25,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-dart = "7.0"
+deps-dart = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -34,11 +34,23 @@ deps-dart = "7.0"
 ## Usage
 
 ```rust
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 use deps_dart::{parse_pubspec_yaml, PubDevRegistry};
 
 let result = parse_pubspec_yaml(content, &uri)?;
 let registry = PubDevRegistry::new(cache);
-let versions = registry.get_versions("flutter").await?;
+let name = PackageName::new("flutter");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## Supported pubspec.yaml syntax

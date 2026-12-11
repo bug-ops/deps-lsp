@@ -131,7 +131,7 @@ the Action's own `check --format sarif` contract, so override it to run `deps-cl
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:7 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:8 check
 ```
 
 `linux/amd64` and `linux/arm64` only. Tags: `latest`, `X`, `X.Y`, `X.Y.Z` — see
@@ -151,7 +151,7 @@ To drive the `check` pipeline programmatically:
 
 ```toml
 [dependencies]
-deps-cli = "7.0"
+deps-cli = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -208,8 +208,8 @@ elsewhere in the run — one malformed manifest in a large workspace never hides
 ### `--fail-on` categories
 
 `outdated`, `yanked`, `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch`,
-`unknown-ref`, `license`, `deprecated`, `unchecked`, `other`. Defaults to
-`vulnerable,yanked,unsatisfiable` when the flag is omitted. With `vulnerable` selected (including
+`unknown-ref`, `license`, `deprecated`, `quarantined`, `unchecked`, `other`. Defaults to
+`vulnerable,yanked,unsatisfiable,quarantined` when the flag is omitted. With `vulnerable` selected (including
 the default), a failed or timed-out OSV query exits `1` instead of passing silently.
 `unchecked` is a strict, additive gate: it exits `1` when vulnerability data was not checked for
 any dependency, including one bound to a private registry, an at-least-N lock-alternative overflow or disabled scanning, and exits `2`
@@ -341,10 +341,10 @@ a Docker-based action. It writes a SARIF file but does not upload it — wire
 tag rather than `@main` — see the action's own README for why:
 
 ```yaml
-- uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
+- uses: bug-ops/deps-lsp/crates/github-action@v8.0.0
   id: deps-check
   with:
-    fail-on: vulnerable,yanked,unsatisfiable
+    fail-on: vulnerable,yanked,unsatisfiable,quarantined
 - uses: github/codeql-action/upload-sarif@v3
   with:
     sarif_file: ${{ steps.deps-check.outputs.sarif-file }}

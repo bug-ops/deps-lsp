@@ -164,6 +164,8 @@ dependency, so only one yanked diagnostic is ever shown per dependency.
 | Swift | Partial | `SwiftVersion.yanked` is `true` for an SE-0292 registry release with a `problem`, always `false` for GitHub tags (no such concept in the source); `SwiftRegistry::reports_yanked` is `true` |
 | Deno | `jsr:` yes, any requirement shape; `npm:` no | JSR `meta.json` per-version `yanked` for `jsr:` specifiers; npm `deprecated` (unconditionally off, see restriction above) for `npm:` specifiers |
 | GitHub Actions | No | GitHub's tags API exposes no yank/deprecation signal for actions — `GithubActionsRegistry::reports_yanked` is hardcoded `false`, same architectural gap as Swift |
+| GitLab CI/CD | No | GitLab's tags and releases APIs expose no yank signal |
+| pre-commit | No | shares GitHub Actions' tag-based registry, which has no yank signal |
 
 5 of the 15 supported ecosystems can produce this diagnostic today: Cargo, PyPI, Dart, Swift
 (registry releases only) and Deno (`jsr:` specifiers only). npm is disabled by design rather

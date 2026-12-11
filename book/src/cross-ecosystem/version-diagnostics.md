@@ -346,21 +346,16 @@ build file), not a bug. The per-line "Update to latest version" code action shar
 same guard, so it declines the same way rather than corrupting these declarations.
 
 `Package.swift`'s other declaration forms (`from:`, `.upToNextMajor`, `.upToNextMinor`,
-`.exact`) were affected by this same guard through #367: each synthesizes a comparator
+`.exact` / `exact:`) were affected by this same guard through #367: each synthesizes a comparator
 requirement (e.g. `.exact("4.50.0")` -> `=4.50.0`) that never textually matched the bare
 version literal the tracked span actually points at, so the guard rejected every one of
 them and both the lens and the code action silently did nothing. Fixed by having
 `deps-swift` additionally report the bare literal (`Dependency::version_literal()`) the
-guard should compare against; these four forms now get a lens and code actions like any
-other registry-form dependency (`.branch`/`.revision`/`.package(path:)` dependencies still
-have no version to update, same as any other ecosystem's git/path dependency, and the two
-range forms above remain guard-skipped by design).
-
-Only the six documented `.package(...)` spellings above are parsed at all — a handful of
-other valid SwiftPM argument-label combinations (`.package(url:exact:)`, `.package(url:
-branch:)`/`(url:revision:)`, `.package(id:...)`, the legacy `.package(name:url:...)`, or any
-of the above with a trailing comma) currently parse to zero dependencies rather than a
-skipped one; extending parser coverage to them is tracked separately, out of scope here.
+guard should compare against; these four forms (for both `url:` and `id:` dependencies,
+including trailing commas and `traits:`) now get a lens and code actions like any
+other registry-form dependency (`.branch` / `branch:`, `.revision` / `revision:`, and
+`.package(path:)` dependencies still have no version to update, same as any other ecosystem's
+git/path dependency, and the two range forms above remain guard-skipped by design).
 
 **Known divergence from inlay hints (accepted, documented).** Inlay hints use a
 lock-file-aware "outdated" check (resolved version vs. latest), while the lens and

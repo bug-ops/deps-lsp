@@ -20,4 +20,6 @@ See existing implementations for reference:
 - `crates/deps-gitlab-ci/` - GitLab CI/CD/`.gitlab-ci.yml` with the GitLab tags/releases API —
   the second CI/CD pinning reference implementation, plus YAML anchor/alias resolution and
   self-hosted-instance host configuration
+- `crates/deps-precommit/` - pre-commit/`.pre-commit-config.yaml` — the reference implementation for
+  an ecosystem flavor sharing another crate's registry (`deps-github-actions`) and tag index
 

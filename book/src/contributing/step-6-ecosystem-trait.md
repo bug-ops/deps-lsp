@@ -108,6 +108,7 @@ impl TypedEcosystem for {Ecosystem}Ecosystem {
     }
 
     // `parse` must not contain a real `.await`: parse_manifest_blocking relies on it.
+    // If `parse_{manifest}` is infallible, wrap its return value in `Ok(...)`.
     fn parse<'a>(
         &'a self,
         content: &'a str,
@@ -115,6 +116,9 @@ impl TypedEcosystem for {Ecosystem}Ecosystem {
     ) -> BoxFuture<'a, Result<{Ecosystem}ParseResult>> {
         Box::pin(async move { parse_{manifest}(content, uri) })
     }
+
+    // Optional — override `probes` for pre-/post-fetch background evidence gathering, and
+    // `target_probes` when exact planned update targets must be verified (see Key API Contracts).
 
     // inlay_hints and completions have default implementations in TypedEcosystem; hover,
     // diagnostics and code actions are composed by the public free functions

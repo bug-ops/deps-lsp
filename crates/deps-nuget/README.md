@@ -12,14 +12,14 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ## Features
 
-- **XML parsing** — Parse `PackageReference` (attribute and child-element form), `PackageVersion`, `GlobalPackageReference`, `PackageDownload` and `packages.config` entries with byte-accurate position tracking via the `quick-xml` SAX reader
-- **Import following** — literal relative `.props`/`.targets` imports are checked; imports that cannot be followed are reported as not checked
+- **XML parsing** — Parse `PackageReference` (`Include` and `Update`, attribute and child-element form, plus `VersionOverride` and unconditional `Remove` demotion), `PackageVersion`, `GlobalPackageReference`, `PackageDownload` and `packages.config` entries with byte-accurate position tracking via the `quick-xml` SAX reader
+- **Import following** — literal relative and `$(MSBuildThisFileDirectory)` `.props`/`.targets` imports are checked; imports that cannot be followed are reported as not checked, and editing an imported file refreshes the importing project
 - **Conditional versions** — with a conditional `<Version>` child and several candidates, every candidate is a dependency scanned for vulnerabilities; empty, undecodable or `$(Property)` candidates collapse into one "not checked" entry; without a conditional child the last `<Version>` decides; items with several candidates are flagged per candidate but never rewritten by bulk updates (use the per-position quick fix)
 - **Package deprecation** — a deprecated latest version (registration `deprecation`) raises the package deprecation diagnostic, with a `Replace with` quick fix for nuget.org packages that name an alternate package
 - **NuGet V3 registry** — Service index resolution, flat-container version listing, and `SearchQueryService` search (`semVerLevel=2.0.0`)
 - **Version comparison** — 4-component NuGet versioning (`Major.Minor.Patch.Revision`), structural prerelease detection, interval range notation (`[1.0,2.0)`), and floating versions (`1.1.*`)
 - **Central Package Management** — `Directory.Packages.props`-managed dependencies parse with no inline version, so hover/completion on the package name still work
-- **Lock file support** — `packages.lock.json`, merged across target framework monikers, plus multi-project `packages.<project>.lock.json` resolved by the manifest's own project name
+- **Lock file support** — `packages.lock.json`, merged across target framework monikers (scanning every resolved version of a declared package and undeclared `Direct` entries), plus multi-project `packages.<project>.lock.json` resolved by the manifest's own project name
 - **Release-freshness signal** — Per-version ages in hover/completion from the V3 registration hive, covering the newest ~8 versions of a package (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/nuget.html#release-freshness-coverage))
 - **Unlisted-version marker** — Hover flags a delisted/pulled version with `*(unlisted)*` in "Recent versions", enriched from the V3 registration hive on the hover path only
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
@@ -34,17 +34,29 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-nuget = "7.0"
+deps-nuget = "8.0"
 ```
 
 ## Usage
 
 ```rust
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 use deps_nuget::{parse_project_file, NuGetRegistry};
 
 let result = parse_project_file(content, &uri)?;
 let registry = NuGetRegistry::new(cache);
-let versions = registry.get_versions("Newtonsoft.Json").await?;
+let name = PackageName::new("Newtonsoft.Json");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## Supported manifest syntax

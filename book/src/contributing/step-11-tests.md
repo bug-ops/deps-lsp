@@ -6,24 +6,20 @@ Create comprehensive tests co-located with each module:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_uri() -> url::Url {
-        // `deps_core::test_util::test_uri("/test/{manifest_file}")` builds the same thing
-        // (and handles the Windows `C:` prefix) — prefer it over hand-rolling this helper.
-        url::Url::parse("file:///test/{manifest_file}").unwrap()
-    }
+    use deps_core::test_util::test_uri;
+    use std::assert_matches;
 
     #[test]
     fn test_parse_simple_dependencies() {
         let content = r#"..."#;
-        let result = parse_{manifest}(content, &test_uri()).unwrap();
+        let result = parse_{manifest}(content, &test_uri("/test/{manifest_file}")).unwrap();
         assert!(!result.dependencies.is_empty());
     }
 
     #[test]
     fn test_position_tracking() {
         let content = r#"..."#;
-        let result = parse_{manifest}(content, &test_uri()).unwrap();
+        let result = parse_{manifest}(content, &test_uri("/test/{manifest_file}")).unwrap();
         let dep = &result.dependencies[0];
 
         // Verify positions are correct
@@ -38,9 +34,31 @@ mod tests {
 
         assert_eq!(ecosystem.ecosystem_id().id(), "{ecosystem_id}");
         assert!(ecosystem.manifest_filenames().contains(&"{manifest_file}"));
+        assert_matches!(ecosystem.lockfile_provider(), Some(_));
     }
 }
 ```
+
+## Assertions and Lint Suppressions
+
+- **Use `std::assert_matches!`, never `assert!(matches!(..))`.** Import it with
+  `use std::assert_matches;` (or call `std::assert_matches!`). CI rejects `assert!(matches!(..))`
+  in unit tests, integration tests, doc examples, and production code because `assert_matches!`
+  prints the unmatched value's `Debug` output on failure.
+- **Use `#[expect(lint, reason = "...")]`, never `#[allow(...)]`.** Both `clippy::allow_attributes`
+  and `allow_attributes_without_reason` are denied workspace-wide (and backed by a CI grep check), so
+  any needed suppression must use `#[expect(..., reason = "...")]` on the narrowest item.
+
+## Measuring Filesystem Probes
+
+Do not use process-global snapshot guards (`snapshot_guard` / `block_on_guarded` were removed).
+Use `deps_core::fs_probe`'s thread-isolated counters instead:
+
+- **Synchronous code**: `let (result, counts) = deps_core::fs_probe::measure(|| ...);` returns a
+  `ProbeCounts` (`stats`, `reads`, `listings`) for the current thread.
+- **Async code and blocking-pool work**: `deps_core::test_util::block_on_probed(|probes| async move { ... })`
+  runs an async test on a dedicated current-thread runtime whose blocking-pool threads all report
+  into `probes` (`ProbeHandle`), so parallel tests never interfere with each other.
 
 ## Complexity guards
 

@@ -10,10 +10,15 @@ across most or all of the 15 supported ecosystems — rather than being reimplem
 - [Yanked Versions & Vulnerabilities](yanked-and-vulnerabilities.md) — the two independent
   yanked-version diagnostics, the vulnerability-fix code action, and the supply-chain trust
   signal.
+- [Typosquat Detection](typosquat-detection.md) — opt-in deps.dev similarity check for likely
+  typosquats (`typosquat-suspect`).
+- [deps.dev GOSSIP Signals](gossip-signals.md) — opt-in Dynamic Cooldown and low-usage/slopsquatting
+  hover signals.
 - [Version Diagnostics](version-diagnostics.md) — unsatisfiable requirements, package
-  deprecation, the dependency-count ceiling, and the bulk "update outdated" code lens.
+  deprecation, quarantined packages, the dependency-count ceiling, and the bulk "update outdated"
+  code lens.
 - [CI/CD Pinning](ci-pinning.md) — the mutable-ref-pin diagnostic and bulk "pin to SHA" code
-  lens shared by GitHub Actions and GitLab CI/CD.
+  lens shared by GitHub Actions, GitLab CI/CD, and pre-commit.
 
 Ecosystem-specific behavior — parsing, registry resolution, custom/private registries — lives in
 the [Ecosystem Reference](../ecosystems/index.md) chapters instead.
