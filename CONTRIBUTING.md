@@ -76,16 +76,21 @@ Conventions enforced specifically in this project:
 - errors are typed enums via `thiserror`, with a `# Errors` section on every
   fallible public function
 - `unsafe_code = "forbid"` at the workspace level — no `unsafe` blocks
+- suppress lints only with scoped `#[expect(lint, reason = "...")]`, never `#[allow(...)]` (enforced by `allow_attributes = "deny"` and CI)
+- use `std::assert_matches!` in tests instead of `assert!(matches!(..))` (enforced by CI)
+- use `Registry::fetch_versions(VersionQuery)` rather than `Registry::get_versions` (`clippy.toml` `disallowed-methods`)
 - async trait methods use native Edition 2024 syntax — do not add the
   `async-trait` crate unless it is already a workspace dependency
 - logging goes through `tracing`, never `log`
+- check `cargo doc --workspace --no-deps --all-features --document-private-items` with `RUSTDOCFLAGS="-D warnings"`, `cargo machete crates`, and `cargo check --workspace` inside `fuzz/` before opening a PR
 
 ## Testing
 
 ```bash
 # Run all tests
-cargo nextest run
+cargo nextest run --workspace --all-features
 
+# For tests that inspect filesystem I/O counters, use deps_core::fs_probe::measure / test_util::block_on_probed
 # Run with coverage
 cargo llvm-cov nextest
 

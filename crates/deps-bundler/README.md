@@ -12,9 +12,9 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ## Features
 
-- **Gemfile parsing** — Parse `Gemfile` with position tracking via a regex-based DSL parser
-- **Lock file parsing** — Extract resolved versions from `Gemfile.lock`
-- **rubygems.org registry** — HTTP client for version lookups and package search
+- **Gemfile parsing** — Parse `Gemfile` with position tracking via a Ruby lexer/parser (`src/lexer.rs` + `src/parser.rs`) that skips non-code `gem` lines in strings, regexes, `%`-literals, heredocs, `=begin` comments, and after `__END__`, and reports skipped declarations
+- **Lock file parsing** — Extract resolved versions from `Gemfile.lock` (stripping platform suffixes and keeping dotted gem names)
+- **rubygems.org registry** — HTTP client for version lookups and package search; mirror `source` routes raise the not-checked signal
 - **Version resolution** — Ruby-aware version matching with pessimistic operator (`~>`)
 - **Dependency sources** — Support for registry, git, path, and github dependencies
 - **Group handling** — Handle `:development`, `:test`, `:production` groups
@@ -24,7 +24,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-bundler = "7.0"
+deps-bundler = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -34,10 +34,22 @@ deps-bundler = "7.0"
 
 ```rust
 use deps_bundler::{parse_gemfile, RubyGemsRegistry};
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 
 let result = parse_gemfile(content, &uri)?;
 let registry = RubyGemsRegistry::new(cache);
-let versions = registry.get_versions("rails").await?;
+let name = PackageName::new("rails");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## Supported Gemfile syntax

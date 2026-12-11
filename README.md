@@ -4,7 +4,7 @@
 [![CI](https://github.com/bug-ops/deps-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/bug-ops/deps-lsp/actions)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/bug-ops/deps-lsp/badge)](https://scorecard.dev/viewer/?uri=github.com/bug-ops/deps-lsp)
 [![codecov](https://codecov.io/gh/bug-ops/deps-lsp/graph/badge.svg?token=S71PTINTGQ)](https://codecov.io/gh/bug-ops/deps-lsp)
-[![Tests](https://img.shields.io/badge/tests-12063%20passed-brightgreen)](https://github.com/bug-ops/deps-lsp/actions)
+[![Tests](https://img.shields.io/badge/tests-13015%20passed-brightgreen)](https://github.com/bug-ops/deps-lsp/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.98-blue)](https://blog.rust-lang.org/)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
@@ -24,7 +24,7 @@ extensions to install and keep in sync.
   which have a newer release, right next to the version you wrote.
 - **Rich hover** — Package description, resolved vs. latest version, license, and security
   advisories, without leaving the manifest.
-- **Vulnerability & license scanning** — OSV.dev-backed advisories and SPDX license/policy checks
+- **Vulnerability & license scanning** — OSV.dev-backed advisories (including transitive `actions.lock` workflows), PEP 792 quarantined package errors (`quarantined-package`), and SPDX license/policy checks
   surface as diagnostics and quick fixes, not just as a separate CI step you find out about later.
 - **Supply-chain trust signal** — OpenSSF Scorecard and SLSA/attestation provenance in hover, so
   you can judge a dependency's health before pulling it in.
@@ -43,7 +43,7 @@ extensions to install and keep in sync.
   eligible one; security fixes are still offered, with a label.
 - **No silent gaps** — invalid dependency declarations that a parser has to skip are reported as
   warnings.
-- **CI supply-chain pinning** — GitHub Actions and GitLab CI/CD SHA pins are resolved through the
+- **CI supply-chain pinning** — GitHub Actions (steps, reusable workflows, and `actions.lock` `unlocked-action`/`moved-locked-tag` checks) and GitLab CI/CD (`include:` and child `trigger: include:`) SHA pins are resolved through the
   repository's tag index, so a pin is checked, flagged as outdated, or re-pinned to the latest
   release's SHA, and a `# vX` comment that does not match the pinned commit is reported.
 - **Lock-file aware** — Reads the version you actually have installed, not just the range you
@@ -54,7 +54,7 @@ extensions to install and keep in sync.
   silences chosen diagnostics, and `diagnostics.ignore` all of a package's outdated, deprecated, yanked
   and license findings, for named packages or globs.
 - **One-click fixes** — Code actions to bump a version, resolve an unsatisfiable range, or patch a
-  known vulnerability; a code lens batch-updates every outdated dependency in the file at once.
+  known vulnerability; code lenses batch-update outdated dependencies in the file at once (plus opt-in `code_lens.scoped_updates` lenses for patch/minor/major updates).
 - **Fast** — Parallel registry fetching and aggressive caching keep hover and inlay hints
   responsive even on manifests with hundreds of dependencies.
 
@@ -70,7 +70,7 @@ extensions to install and keep in sync.
 | Ruby | Bundler | `Gemfile` |
 | Dart | Pub | `pubspec.yaml` |
 | Java | Maven | `pom.xml` |
-| Java | Gradle | `*.versions.toml` and catalogs declared in `settings.gradle(.kts)`, `build.gradle(.kts)`, `settings.gradle(.kts)` |
+| Java | Gradle | `*.versions.toml`, `build.gradle(.kts)`, and catalogs declared in `settings.gradle(.kts)` |
 | Swift | SPM | `Package.swift` |
 | PHP | Composer | `composer.json` |
 | C# | NuGet | `.csproj`, `.fsproj`, `.vbproj`, `Directory.Packages.props`, `Directory.Build.props`/`.targets`, `packages.config` |
@@ -167,14 +167,14 @@ Or run it via Docker, no install at all:
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:7 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:8 check
 ```
 
 - **Output formats**: human-readable table (default), versioned JSON, or SARIF 2.1.0 for
   `github/codeql-action/upload-sarif`
 - **`deps-cli update <MANIFEST>`**: plans and atomically writes back version-requirement edits
   for outdated (default, honoring the freshness cooldown) or OSV-vulnerable (`--security-only`)
-  dependencies, with `--package`, `--dry-run`, and `--format table|json`; opt-in
+  dependencies, with `--package`, `--only patch|minor|major`, `--dry-run`, and `--format table|json`; opt-in
   `--lockfile regenerate` re-resolves and verifies lock files with the ecosystem's own tool, and
   `--open-pr github|gitlab`, `--group` and `--close-superseded` open and tidy one PR per run — see
   [`crates/deps-cli/README.md`](crates/deps-cli/README.md#update-subcommand)

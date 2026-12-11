@@ -8,7 +8,7 @@
 
 Language Server Protocol implementation for dependency management across fifteen package ecosystems, including pre-commit.
 
-This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) workspace. It provides the LSP server binary and the ecosystem orchestration layer that wires together ecosystem-specific crates (`deps-cargo`, `deps-npm`, `deps-pypi`, `deps-go`, `deps-bundler`, `deps-dart`, `deps-maven`, `deps-gradle`, `deps-swift`, `deps-composer`, `deps-nuget`, `deps-deno`, `deps-github-actions`, `deps-gitlab-ci`) via the `Ecosystem` trait from `deps-core`.
+This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) workspace. It provides the LSP server binary and the ecosystem orchestration layer that wires together ecosystem-specific crates (`deps-cargo`, `deps-npm`, `deps-pypi`, `deps-go`, `deps-bundler`, `deps-dart`, `deps-maven`, `deps-gradle`, `deps-swift`, `deps-composer`, `deps-nuget`, `deps-deno`, `deps-github-actions`, `deps-gitlab-ci`, `deps-precommit`) via the `Ecosystem` trait from `deps-core`.
 
 ## Features
 
@@ -16,16 +16,16 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Inlay hints** — Show latest versions inline with loading indicators
 - **Hover info** — Package descriptions with resolved version from lock file
 - **License hover & policy** — SPDX license for the resolved and latest version in hover, plus an optional `license_policy` allow/deny-list diagnostic
-- **Diagnostics** — Warnings for outdated, unknown, yanked, or unsatisfiable-requirement dependencies, and for declarations the parser had to skip as invalid
-- **Vulnerability scanning** — OSV.dev-backed advisories in diagnostics and hover, across all supported ecosystems; every version offered as an "update to X" action or completion item is OSV-checked too, so a flagged or unverified release is never suggested as a safe upgrade
+- **Diagnostics** — Warnings and errors for outdated, unknown, yanked, quarantined (PEP 792), or unsatisfiable-requirement dependencies, and for declarations the parser had to skip as invalid
+- **Vulnerability scanning** — OSV.dev-backed advisories in diagnostics and hover, across all supported ecosystems (including transitive `actions.lock` workflows); every version offered as an "update to X" action or completion item is OSV-checked too, so a flagged or unverified release is never suggested as a safe upgrade
 - **Typosquat detection (opt-in)** — `typosquat.enabled` flags a declared dependency whose name deps.dev reports as suspiciously similar to a much more popular package, for Cargo, npm, PyPI, Go, Bundler, Maven, Gradle, and NuGet
 - **deps.dev GOSSIP signals (opt-in)** — `gossip.enabled` sources the outdated-cooldown callout from deps.dev's Dynamic Cooldown data and adds a low-usage / slopsquatting-risk hover warning; completion gains a per-candidate cooldown badge
-- **CI SHA-pin awareness** — GitHub Actions and GitLab CI/CD SHA pins are classified through the tag index, with a `sha-comment-mismatch` diagnostic (`diagnostics.sha_comment_mismatch_severity`) for a `# vX` comment that does not match the pinned commit and an `unknown-ref` diagnostic (`diagnostics.unknown_ref_severity`) for a tag pin that is neither a published tag nor a branch, and a commentless SHA pin proven to be on the default branch and ahead of the latest release is no longer reported outdated or downgraded by update-all
+- **CI SHA-pin awareness** — GitHub Actions (steps and reusable workflows) and GitLab CI/CD SHA pins are classified through the tag index, with `sha-comment-mismatch` (`diagnostics.sha_comment_mismatch_severity`), `unknown-ref` (`diagnostics.unknown_ref_severity`), and `actions.lock` (`unlocked-action`, `moved-locked-tag`) diagnostics; a commentless SHA pin proven to be on the default branch and ahead of the latest release is no longer reported outdated or downgraded by update-all
 - **Supply-chain trust signal** — OpenSSF Scorecard score and SLSA/attestation provenance status in hover, via deps.dev, for npm, Cargo, Go, Maven, Gradle, PyPI, Bundler, and NuGet
 - **Release-freshness signal** — Flags a "latest" version still within a cooldown window in hover and completion, mirroring GitHub Dependabot's default 3-day package cooldown; inlay hints, diagnostics, update lenses and actions skip a held version in favour of the newest eligible one (security fixes still offer it, with a label)
 - **Safe edits** — Fixes never overwrite an unresolved version placeholder (`${VAR}`, `$(VAR)`, `%VAR%`, string interpolation), and tracing output neutralizes control characters and masks token-shaped URL segments
 - **Code actions** — Quick fixes to update dependencies, resolve unsatisfiable version requirements, and upgrade to a patched version for known vulnerabilities
-- **Code lens** — "Update N outdated dependencies" batch update on every open manifest
+- **Code lens** — "Update N outdated dependencies" batch update on every open manifest, plus opt-in scoped lenses (`code_lens.scoped_updates`) for patch/minor/major updates
 - **Lock file support** — Reads resolved versions without network requests
 - **Live config reload** — Configuration changes apply without restarting the server
 
@@ -58,7 +58,7 @@ All ecosystems are enabled by default. Disable unused ones to reduce binary size
 
 ```toml
 [dependencies]
-deps-lsp = { version = "7.0", default-features = false, features = ["cargo", "npm"] }
+deps-lsp = { version = "8.0", default-features = false, features = ["cargo", "npm"] }
 ```
 
 | Feature | Ecosystem | Default |

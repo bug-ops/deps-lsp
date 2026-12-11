@@ -428,8 +428,9 @@ Change record: [[068-cli-update-subcommand/changes/archive/2026-11-30-pin-ahead-
 ## Later planner changes
 
 - `collect_update_edits` (section 5) is removed; `collect_update_all_edits` takes `reparse`, and the update-all lens plans the same eligible version as `deps-cli update` (#2192, PR #2224).
-- `exclude` versions, `replace` left sides and dependencies resolved from non-registry sources are never rewritten (#2226, PR #2237; #2234, PR #2248; #2242, PR #2257).
+- `exclude` versions, `replace` left sides and dependencies resolved from non-registry sources are never rewritten (#2226, PR #2237; #2234, PR #2248; #2242, PR #2257); vulnerable `go.work` replacements report `SkipReason::WorkspaceReplacement` (`skipped`, PR #2548).
 - Poetry multiple-constraint dependencies are checked and never rewritten by bulk updates (#2196, PR #2224); the skipped row shows the current constraint and the target (`UpdateCandidate::OneOfMultipleConstraints`, #2221).
+- `deps-cli update --only <patch|minor|major>` scopes updates to one semver level (`UpdateScope`, #2333).
 
 ## 9. Open Questions
 

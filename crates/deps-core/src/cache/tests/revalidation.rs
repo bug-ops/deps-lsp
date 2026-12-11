@@ -50,18 +50,24 @@ async fn test_response_captures_link_on_200_and_keeps_it_on_304() {
 
 #[tokio::test]
 async fn test_unreadable_link_header_reads_as_a_next_relation() {
-    let mut server = mockito::Server::new_async().await;
-    let url = format!("{}/api/data", server.url());
-    let origin = format!("{}/", server.url());
-    let cache = HttpCache::new();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _m = server
-        .mock("GET", "/api/data")
-        .with_status(200)
-        .with_header("link", "<https://r.example/p>; title=\"caf\u{e9}\"")
-        .with_body("page one")
-        .create_async()
-        .await;
+    // `http 1.6` rejects non-ASCII `&str` in `HeaderValue::from_str` (which `mockito::with_header`
+    // calls), while `obs-text` bytes on the wire still parse into a `HeaderValue` whose `to_str()`
+    // fails — serve the raw HTTP/1.1 response directly so the wire path is still exercised.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let raw = b"HTTP/1.1 200 OK\r\nlink: <https://r.example/p>; title=\"caf\xc3\xa9\"\r\ncontent-length: 8\r\nconnection: close\r\n\r\npage one";
+        socket.write_all(raw).await.unwrap();
+    });
+
+    let origin = format!("http://{addr}/");
+    let url = format!("{origin}api/data");
+    let cache = HttpCache::new();
     let response = cache
         .get_cached_trusted_origin_response(
             &url,
@@ -72,6 +78,7 @@ async fn test_unreadable_link_header_reads_as_a_next_relation() {
         )
         .await
         .unwrap();
+    server_task.await.unwrap();
     assert_eq!(
         crate::pagination::ListCoverage::from_link_header(response.link.as_deref()),
         crate::pagination::ListCoverage::Truncated

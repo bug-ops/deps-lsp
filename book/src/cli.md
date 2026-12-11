@@ -43,15 +43,15 @@ vars — see [GitHub Action](github-action.md)), so running `deps-cli` directly 
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:7 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:8 check
 ```
 
 Mount the directory you want to scan at `/workspace`, then pass any normal `deps-cli`
 subcommand and flags after `check` — table output by default, or `--format json`/
 `--format sarif` as described under [Output formats](#output-formats). The image is
 Alpine-based, built for `linux/amd64` and `linux/arm64`, and tagged `latest`, major (`X`),
-minor (`X.Y`), and exact (`X.Y.Z`) — `ghcr.io/bug-ops/deps-lsp-github-action:7` tracks the
-latest `7.x.y` release. The GitHub Action itself pins an image digest instead (see
+minor (`X.Y`), and exact (`X.Y.Z`) — `ghcr.io/bug-ops/deps-lsp-github-action:8` tracks the
+latest `8.x.y` release. The GitHub Action itself pins an image digest instead (see
 [Image tags](github-action.md#image-tags-and-supply-chain-hardening)).
 
 ## Usage
@@ -153,7 +153,8 @@ adds to the other tokens instead of replacing the default list.
 
 **Warning:** `other` also matches informational notices, not only real problems: the offline
 notice, the skipped-lookup notice for any manifest without a lock file, an unresolved
-self-hosted GitLab host, the dependency-ceiling notice, and collapsed registry-fetch failures.
+self-hosted GitLab host, the dependency-ceiling notice, collapsed registry-fetch failures, and
+GitHub Actions `actions.lock` notices (`unlocked-action` and `moved-locked-tag`).
 It therefore fails the run on any manifest without a lock file and on every `--offline` run,
 and cannot target one of these findings alone.
 

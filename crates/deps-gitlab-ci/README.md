@@ -55,7 +55,7 @@ provides parsing and registry integration for `.gitlab-ci.yml` and `.gitlab/ci/*
 
 ```toml
 [dependencies]
-deps-gitlab-ci = "7.0"
+deps-gitlab-ci = "8.0"
 ```
 
 > [!IMPORTANT]

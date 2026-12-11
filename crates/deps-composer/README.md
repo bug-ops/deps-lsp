@@ -13,14 +13,14 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 ## Features
 
 - **JSON parsing** — Parse `composer.json` with position tracking for `require` and `require-dev` sections
-- **Lock file parsing** — Extract resolved versions from `composer.lock`
-- **Packagist registry** — Client for Packagist v2 API with metadata de-minification
-- **Version resolution** — Composer-specific version matching (`^`, `~`, `*`, `||` and single-`|` OR, hyphen ranges, comma/space AND); caret requirements enforce their minor/patch lower bound
+- **Lock file parsing** — Extract resolved versions from `composer.lock` (resolving Packagist entries as registry packages)
+- **Packagist registry** — Client for Packagist v2 API with metadata de-minification; supports `{"packagist.org": false}` and mirror replacement (`PackagistReplacement`, raising the not-checked signal)
+- **Version resolution** — Composer-specific version matching (`^`, `~`, `*`, `||` and single-`|` OR, hyphen ranges, comma/space AND, `==`, `<>`, `#reference`, and dev-branch constraints); caret requirements enforce their minor/patch lower bound
 - **Platform filtering** — Excludes `php`, `ext-*`, and `lib-*` pseudo-packages from registry lookups
 - **Case-insensitive names** — Package names normalized to lowercase (`vendor/package`)
-- **Stability-aware version selection** — "Latest version" excludes alpha/beta/RC releases by default (matching Composer's `minimum-stability: stable`), unless overridden by `composer.json`'s `minimum-stability` field or a per-dependency `@stability` flag (`^1.0@beta`); a wildcard requirement still resolves a prerelease-only package
+- **Stability-aware version selection** — "Latest version" excludes alpha/beta/RC releases by default (matching Composer's `minimum-stability: stable`), unless overridden by `composer.json`'s `minimum-stability` field or a per-dependency `@stability` flag (`^1.0@beta`); a wildcard requirement still resolves a prerelease-only package; inline aliases are scanned but skipped on rewrite
 - **License hover** — SPDX license for the resolved and latest version, flagging a "License changed" when they differ
-- **Package-level abandonment diagnostic** — flags a Packagist-`abandoned` package, with a "Replace with X" code action when a successor package is named
+- **Package-level abandonment diagnostic** — flags a Packagist-`abandoned` package, with a "Replace with X" code action when a valid successor package name is given (free text containing spaces or control characters yields no replacement)
 - **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
 > [!NOTE]
@@ -30,7 +30,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-composer = "7.0"
+deps-composer = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -40,10 +40,22 @@ deps-composer = "7.0"
 
 ```rust
 use deps_composer::{parse_composer_json, PackagistRegistry};
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 
-let dependencies = parse_composer_json(content, &uri)?;
+let result = parse_composer_json(content, &uri)?;
 let registry = PackagistRegistry::new(cache);
-let versions = registry.get_versions("monolog/monolog").await?;
+let name = PackageName::new("monolog/monolog");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## License

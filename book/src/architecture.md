@@ -106,9 +106,15 @@ response generation. Override a hook only for genuine ecosystem-specific
 behavior.
 
 The "Update N outdated dependencies" lens is not a `generate_*` method: `deps-lsp` counts the
-edits from `ParsedManifest::collect_update_all_edits`, which takes the freshness settings so that
-held versions are planned like `deps-cli update` plans them, and builds the lens with
-`lsp_helpers::update_all_lens`.
+edits from `ParsedManifest::collect_update_all_edits` (and, when `code_lens.scoped_updates` is
+enabled, builds the `(patch only)`, `(minor and patch)`, and `(major only)` lenses alongside it),
+taking the freshness settings so that held versions are planned like `deps-cli update` plans them,
+and builds the lens with `lsp_helpers::update_all_lens`.
+
+`ParsedManifest::target_probes` (delegating to `TypedEcosystem::target_probes`, run by
+`deps_engine::probe::run_target_probes`) runs background checks against exact candidate fix targets
+after phase-B OSV planning — for example confirming whether a GitHub Actions release tag actually
+contains the called workflow/action path before offering a fix action.
 
 `completions` has **no default that every ecosystem inherits for free** in the way the
 other `generate_*` methods do — the trait provides a default dispatch, but every ecosystem is
@@ -145,28 +151,37 @@ adding a field or variant never breaks an out-of-crate construction site.
 
 **`Registry`** (`deps-core::registry`) is the trait every ecosystem's registry client implements
 for version lookup and search, type-erased behind `Arc<dyn Registry>` so `deps-core`'s generic
-LSP-response code never needs to know the concrete registry type. Each ecosystem's own registry
-struct (`CratesIoRegistry`, `NpmRegistry`, ...) *additionally* exposes the same operations as
-concrete, unboxed **inherent** async methods, which ecosystem-internal code and conformance
-tests call directly. The trait method of a given name is expected to delegate to its inherent
-counterpart. The canonical method vocabulary (issue #834, enforced at compile time for 9 of 14
-ecosystem crates via `registry_conformance!`) is:
+LSP-response code never needs to know the concrete registry type. At the trait boundary, callers
+use `Registry::fetch_versions(VersionQuery)` (or `Registry::fetch_version_catalog(VersionQuery)`
+when project-level `quarantine` or `deprecation` signals apply even with an empty `versions` list)
+rather than `Registry::get_versions`: `VersionQuery` threads `name`, `source`, `freshness`,
+`PublishTimeDemand`, and an optional `FetchDeadline` through one entry point, and `clippy.toml`
+bans direct calls to `Registry::get_versions` via `disallowed-methods`.
+
+Each ecosystem's own registry struct (`CratesIoRegistry`, `NpmRegistry`, ...) *additionally*
+exposes concrete, unboxed **inherent** async methods, which ecosystem-internal code and conformance
+tests call directly. The trait method delegates to its inherent counterpart (simple registries
+without per-source routing or deadline-bounded work can use `impl_registry_versions_method!`). The
+canonical method vocabulary (issue #834, enforced at compile time for 9 of 15 ecosystem crates via
+`registry_conformance!`'s `ty:` form) is:
 
 | Method | Purpose |
 |--------|---------|
-| `get_versions` | Fetch all versions. |
-| `get_versions_with` | Fetch all versions plus extra data (e.g. publish dates for freshness). |
+| `fetch_versions` / `fetch_version_catalog` | Trait entry points taking `VersionQuery` (fetch versions, or `VersionCatalog` with project-level status signals). |
+| `get_versions` | Inherent (and base trait) fetch of all versions; direct trait calls are banned by `clippy.toml`. |
+| `get_versions_with` | Inherent fetch of all versions plus extra data (e.g. publish dates for freshness). |
 | `get_latest_matching` | Fetch the single version matching a requirement. |
-| `search` | Fetch search results for a query (package-name completion). |
+| `search` (`search_raw` on trait) | Fetch search results for a query (package-name completion). |
 | `register_alternate` | Register an alternate/private registry source. |
 | `package_url` | Build the registry's web-display URL for a package. |
 | `with_base` | Construct a client pointed at a non-default base URL (tests, alternate-registry hops). |
 
-Four crates are documented exceptions rather than silent drift: `deps-gitlab-ci` has no
-name+version registry concept at all (route-based); `deps-deno`'s `DenoRegistry` is a
-scheme-dispatching facade over a `JsrRegistry` and an `NpmRegistry`, not one struct; `deps-go`
-and `deps-github-actions` both lack `search` because neither ecosystem has a package-name search
-concept a user would complete against.
+Four crates are documented exceptions for the `ty:` form rather than silent drift: `deps-gitlab-ci`
+has no name+version registry concept at all (route-based); `deps-deno`'s `DenoRegistry` is a
+scheme-dispatching facade over a `JsrRegistry` and an `NpmRegistry`, not one struct; `deps-go`,
+`deps-github-actions`, and `deps-precommit` (which delegates to `deps-github-actions`) lack `search`
+because neither registry has a package-name search concept a user would complete against.
+(`deps-gradle` reuses `deps-maven`'s `MavenCentralRegistry`.)
 
 **`EcosystemFormatter`** (`deps-core::lsp_helpers::formatter`) governs everything about how a
 resolved package/version becomes LSP-response text, split into seven focused sub-traits an
@@ -324,9 +339,11 @@ tier behind it.
 manifest-size cap's "security limit, not a preference" reasoning. It exists specifically against
 a pathological manifest (issue #796's repro: a 6.92 MB `package.json` with 330,000 unique
 dependencies drove peak RSS to 850 MB and would have fanned out roughly 480,000 registry
-requests). When truncation happens, `ParseResult::dependency_cap_info()` reports `Some((kept,
-total))` so `deps-lsp` can surface a truncation notice rather than silently dropping
-dependencies.
+requests). Parsers thread `DependencyBudget` (using `reject_if_exhausted()` before expensive
+parsing and `admit(dep)` once built) and a separate `InvalidDeclarationBudget` so invalid
+declarations never displace valid dependencies. When truncation happens,
+`ParseResult::dependency_truncation()` reports `Some(DependencyTruncation { kept, total })` so
+`deps-lsp` can surface a truncation notice rather than silently dropping dependencies.
 
 **`pagination`** drives the paged-fetch loop shared by every registry with a `per_page=100`-style
 REST API (GitHub tags for GitHub Actions/Swift, GitLab tags/releases): page 1 is always fetched

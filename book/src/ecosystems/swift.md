@@ -4,8 +4,8 @@
 
 Swift Package Manager has no manifest data format — `Package.swift` is literal, executable
 Swift source code, not TOML/JSON/YAML. `deps-swift` does not run a Swift compiler; it extracts
-`.package(url:, ...)` calls with a set of targeted patterns covering every requirement form SPM
-supports:
+`.package(...)` calls (`url:`, `id:`, `path:`, including legacy `name:` prefixes, `traits:`, and
+trailing commas) with a set of targeted patterns covering every requirement form SPM supports:
 
 ```swift
 dependencies: [
@@ -324,8 +324,7 @@ source-control versions for those dependencies:
 N registry identity lookups incomplete; using source-control versions
 ```
 
-Changing the setting re-parses every open `Package.swift`. Reading the Xcode default
-`IDEPackageDependencySCMToRegistryTransformation` is not supported; set the value yourself.
+Changing `registries.swift_scm_to_registry` re-parses every open `Package.swift`.
 
 ## Non-GitHub Package Hosts (issues #979, #983, #924)
 

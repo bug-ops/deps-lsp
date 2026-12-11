@@ -15,7 +15,7 @@ expression: "to_sarif(&CheckReport::default())"
           "informationUri": "https://github.com/bug-ops/deps-lsp",
           "name": "deps-cli",
           "rules": [],
-          "version": "7.0.0"
+          "version": "8.0.0"
         }
       }
     }

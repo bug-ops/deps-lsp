@@ -166,7 +166,7 @@ are therefore never bound to a settings value; they come from your process envir
 | `registries.swift_scm_to_registry` | Send the repository URLs of your `Package.swift` dependencies (userinfo, query and fragment removed) to the default registry in your user-level `registries.json`; a registry declared by the repository is never asked |
 | `diagnostics.vulnerabilities_enabled`, `network.offline` | Hide vulnerability findings or all registry data in the editor |
 | `cache.persistence` | Turn the [disk cache](#disk-cache) back on after you set `"memory"` in your user settings, or turn it off. It cannot change where the cache directory is |
-| `diagnostics.suppress`, `diagnostics.ignore` | Hide deprecated, yanked, outdated and license findings (and a package's unmaintained advisories) for chosen packages. They can never hide vulnerability, unknown-package, unsatisfiable or typosquat diagnostics |
+| `diagnostics.suppress`, `diagnostics.ignore` | Hide deprecated, yanked, outdated and license findings (and a package's unmaintained advisories) for chosen packages. They can never hide vulnerability, quarantined, unknown-package, unsatisfiable or typosquat diagnostics |
 
 > **Warning:** If your editor lets a repository's settings change the server's environment or
 > binary (for example Zed's `lsp.<id>.binary`), that is already code execution under the

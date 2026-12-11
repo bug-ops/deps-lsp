@@ -24,7 +24,11 @@ or `.github/actions/<name>/`, issue #706), and implements `deps_core::Ecosystem`
   annotated `# vX.Y.Z`), and branch (`@main`) refs, plus recognition (without version
   resolution) of local composite actions (`./local`) and Docker image refs (`docker://...`)
 - **Reusable workflows** — remote `owner/repo/.github/workflows/x.yml@ref` calls are
-  version-checked, SHA-pinnable and updated like steps
+  version-checked, SHA-pinnable and updated like steps; both latest and older update / OSV fix
+  targets are checked so targets lacking the called path are withheld
+- **GitHub Actions lock file (`actions.lock`)** — refs covered by `actions.lock` are exempt from
+  `mutable-ref`, missing refs emit `unlocked-action`, moved mutable locked tags emit
+  `moved-locked-tag`, and transitive `actions.lock` entries are OSV-scanned
 - **GitHub tags API registry** — per-repository tag/commit-SHA cross-reference, with
   request coalescing so N workflows referencing the same action on a cold cache issue one
   fetch, not N, and a local rate-limit gate that stops hammering GitHub once a 403 is seen
@@ -55,8 +59,8 @@ or `.github/actions/<name>/`, issue #706), and implements `deps_core::Ecosystem`
 - **Bulk "Pin all to SHA" code lens** (issue #633) — a "Pin N actions to commit SHA" lens
   applies the per-step quick fix above to every resolvable mutable-tag step in one edit,
   reusing the same `TagIndex` lookup at zero additional network cost
-- **Release-freshness signal (partial)** (issue #486) — `GithubActionsRegistry::
-  get_versions_with` (invoked by the `Registry` trait impl of the same name when
+- **Release-freshness signal (partial)** (issue #486) — `GithubActionsRegistry::fetch_versions`
+  (invoked by the `Registry` trait impl when
   freshness rendering is enabled) attaches GitHub Release publish timestamps to
   tag-derived versions via the shared `deps_core::github::ReleaseDatesCache` (also used
   by `deps-swift`), memoized behind a TTL; requires `GITHUB_TOKEN` and covers only
@@ -68,7 +72,7 @@ or `.github/actions/<name>/`, issue #706), and implements `deps_core::Ecosystem`
 
 ```toml
 [dependencies]
-deps-github-actions = "7.0"
+deps-github-actions = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -106,8 +110,8 @@ against the tag with zero SHA-to-tag network resolution.
 - A SHA pin is classified only once the repository's tag index is loaded; while it is cold, or
   when the index was truncated by the 30-page fetch cap, a SHA missing from it stays unverified
   rather than being called outdated
-- The check that a called workflow or action path exists at the latest release tag is skipped
-  offline or when rate-limited, and does not cover older update targets
+- The check that a called workflow or action path exists at a candidate release tag is skipped
+  offline or when rate-limited
 - The publish-date/freshness signal requires `GITHUB_TOKEN`: without it, the second
   `/releases` fetch is skipped and hover/completion omit publish ages (the tags fetch
   itself still works unauthenticated)

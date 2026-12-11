@@ -500,7 +500,7 @@ Change record: [[106-bun-yarn-catalogs/changes/archive/2026-12-04-catalog-usage-
 | 5 | Watched config versus restricted refresh | `package.json` not watched (pull refresh, 046 FR-007); `.yarnrc.yml` watched (`RewritesRequirements`) | FR-019, plan D-9 |
 | 6 | Nested Bun layout root | Nearest ancestor `package.json` that declares any catalog field | FR-001 |
 | 7 | Yarn rc discovery | Nearest ancestor `.yarnrc.yml` holding catalog sections; parent rc files are not merged | FR-001 |
-| 8 | Yarn protocol prefixes | Implemented (`#2329` on `feat/2321-p2-p3-issue-batch`): `classify_non_registry_specifier` classifies `patch:` and `exec:` (including empty tails) as `DependencySource::Workspace` across `package.json`, Bun catalogs, `pnpm-workspace.yaml`, and `.yarnrc.yml`; `builtin:` remains deferred/out of scope | FR-014 |
+| 8 | Yarn protocol prefixes | Implemented (PR #2338, `#2329`): `classify_non_registry_specifier` classifies `patch:` and `exec:` (including empty tails) as `DependencySource::Workspace` across `package.json`, Bun catalogs, `pnpm-workspace.yaml`, and `.yarnrc.yml`; `builtin:` remains deferred/out of scope | FR-014 |
 | 9 | Bun and Yarn catalog hover usage parity (`#2328`) | Supersedes original Out-of-Scope deferral: `CatalogUsageIndex` / `CatalogUsageCache` keyed by `(PathBuf, CatalogSource)` over `WorkspaceUsageSpec` (`Direct` for pnpm/Bun, `SiblingPackageJson` with `FileStamp` invalidation for Yarn), omitting the usage line when `top_level_catalog_shadowed` | FR-023, plan §1–§12 |
 
 ## 10. See Also

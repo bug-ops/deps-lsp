@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
+      - uses: bug-ops/deps-lsp/crates/github-action@v8.0.0
         id: deps-check
         with:
           fail-on: vulnerable,yanked,unsatisfiable,quarantined
@@ -55,7 +55,7 @@ action, which GitHub Actions only runs on Linux.
 To raise the GitHub API limit, pass the job's own token to the step:
 
 ```yaml
-      - uses: bug-ops/deps-lsp/crates/github-action@v7.0.0
+      - uses: bug-ops/deps-lsp/crates/github-action@v8.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
 ```
@@ -129,7 +129,7 @@ CI failure locally) — see [deps-cli's Docker section](cli.md#docker) for the c
 
 ## Image tags and supply-chain hardening
 
-Pin the `uses:` ref itself to a release tag (`@v7.0.0`, as in the example above) or a commit SHA,
+Pin the `uses:` ref itself to a release tag (`@v8.0.0`, as in the example above) or a commit SHA,
 not `@main` — per the [CI/CD Pinning](cross-ecosystem/ci-pinning.md) guidance `deps-lsp` itself
 gives for your other GitHub Actions dependencies, a branch ref can start running different code with
 no change to your workflow file. This is separate from the Docker image reference discussed next,
@@ -138,18 +138,20 @@ which `action.yml` pins on your behalf.
 The image is rebuilt whenever a new `deps-lsp`/`deps-cli` release is tagged. Tags published:
 `latest`, a rolling major (`X`), and `X.Y`, `X.Y.Z`. `action.yml` pins an immutable digest, which a
 follow-up pull request repoints after each release. So `action.yml` at a release tag still pins the
-previous release's image: `@v7.0.0` runs image 6.0.0. To run image 7.0.0 through the action, pin
+previous release's image: `@v8.0.0` runs image 7.0.0. To run image 8.0.0 through the action, pin
 `uses:` to the full SHA of the `main` commit that repoints the digest to it.
 
 Every image is scanned with Trivy for CRITICAL/HIGH vulnerabilities before publish — a finding
 blocks the publish and is reported to the repository's Security tab.
 
-> **Note:** the 7.0.0 `check` can report findings that earlier images missed (for example
-> `go.mod` `+incompatible` advisories and
-> [skipped invalid declarations](cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)),
-> and no longer reports versions held by a
-> [release-age window](cross-ecosystem/version-diagnostics.md#release-age-holds) as outdated, so
-> `--fail-on` results can change when you move to image 7.0.0.
+> **Note:** the 8.0.0 `check` defaults `--fail-on` to include `quarantined` (PEP 792
+> quarantined PyPI packages), and can report findings that earlier images missed — such as
+> `actions.lock` transitive advisories, `unlocked-action`/`moved-locked-tag`, reusable-workflow
+> `mutable-ref` and outdated findings, Gradle `plugins {}`/catalog `[plugins]`, npm
+> `overrides`/`resolutions`, and GitLab CI `trigger: include:` pins — while `--fail-on
+> unchecked` now covers private registries, mirror/extra indexes, `go.work` replacements,
+> unresolved Gradle repositories, unconfirmed Swift names, and unreadable declarations, so
+> `--fail-on` results can change when you move to image 8.0.0.
 
 ## See also
 

@@ -55,3 +55,7 @@ automatically. It only needs an explicit mention in root `Cargo.toml` if it shou
 `crates/github-action`, a plain Docker action with no `Cargo.toml` at all) — see that file's
 `exclude` list.
 
+The workspace targets **MSRV `1.98`** (Rust Edition 2024) and denies `clippy::allow_attributes` and
+`allow_attributes_without_reason` — always use `#[expect(lint, reason = "...")]` on the narrowest
+item instead of `#[allow(...)]` (see [Key API Contracts](key-api-contracts.md#workspace-coding--ci-rules)).
+

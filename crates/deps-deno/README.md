@@ -12,11 +12,11 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ## Features
 
-- **JSONC parsing** — Parse `deno.json`/`deno.jsonc` (comments tolerated) with exact position tracking for every `imports` entry, via `jsonc-parser`'s AST rather than text search
-- **Dual registry routing** — `jsr:` specifiers resolve against the keyless JSR API; `npm:` specifiers reuse the existing `deps-npm` registry client, including its `.npmrc`-scoped custom/private registry resolution, through one dispatching `Registry` facade
+- **JSONC parsing** — Parse `deno.json`/`deno.jsonc` (comments tolerated) with exact position tracking for `imports` and `scopes` entries (including `npm:/` and `jsr:/` directory imports), via `jsonc-parser`'s AST rather than text search
+- **Dual registry routing** — `jsr:` specifiers resolve against the keyless JSR API; `npm:` specifiers reuse the existing `deps-npm` registry client, including `.npmrc` and registry environment-variable resolution, through one dispatching `Registry` facade (leaving `npm:` dist-tags alone)
 - **Node semver resolution** — Full `^`, `~`, `>=`, `<`, range and `x`/`*` wildcard support for both `jsr:` and `npm:` requirements (JSR mandates strict semver)
 - **Scoped packages** — `@scope/pkg` names for both registries
-- **Freshness at zero extra cost** — JSR's `meta.json` carries per-version publish dates in the same response `get_versions` already fetches
+- **Freshness at zero extra cost** — JSR's `meta.json` carries per-version publish dates in the same response `fetch_versions` already fetches
 - **License hover** — SPDX license for the resolved and latest version via background pre-fetch, flagging a "License changed" when they differ
 - **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
 
@@ -24,7 +24,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-deno = "7.0"
+deps-deno = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -54,7 +54,7 @@ render the scheme as part of the package name. See the crate's module docs
 
 ## Known limitations
 
-- The `scopes` field and `importMap` file are not parsed — only the `imports` map
+- External `importMap` files are not parsed — only inline `imports` and `scopes` maps in `deno.json`/`deno.jsonc`
 - The yanked-only-match diagnostic is disabled entirely for `npm:` specifiers (matches
   `deps-npm`'s own restriction: npm's `deprecated` flag is often applied package-wide,
   which would too often duplicate the package-level deprecation diagnostic instead of

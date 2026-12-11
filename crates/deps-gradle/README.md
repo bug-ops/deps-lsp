@@ -16,8 +16,8 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Unreadable-entry warnings** — a malformed catalog entry is reported as a warning instead of being dropped silently
 - **Kotlin DSL** — Parse `build.gradle.kts` dependency declarations
 - **Groovy DSL** — Parse `build.gradle` dependency declarations
-- **Lock file** — `gradle.lockfile` (dependency locking) supplies the in-use version, read from the manifest's own directory (a catalog in `<project>/gradle/` also checks the project root); `buildscript-gradle.lockfile` supplies the in-use version of `buildscript { }` classpath dependencies; when neither exists, the legacy `gradle/dependency-locks/<configuration>.lockfile` set is read instead
-- **Plugin versions** — Checks `plugins { }` blocks of build and settings scripts and the catalog `[plugins]` section
+- **Lock file** — `gradle.lockfile` (dependency locking) supplies the in-use version, read from the manifest's own directory (a catalog in `<project>/gradle/` also checks the project root); `buildscript-gradle.lockfile` supplies the in-use version of `buildscript { }` classpath dependencies; when neither exists, the legacy `gradle/dependency-locks/<configuration>.lockfile` set is read instead (unreadable or truncated lock directories surface `WalkGaps` as failed lock loading)
+- **Plugin versions & governance** — Checks `plugins { }` blocks of build and settings scripts (including `settings.gradle(.kts)` `pluginManagement`) and the catalog `[plugins]` section; honors `mavenContent` / repository content filters, keeps private dependencies off Maven Central, and fails closed on remote `apply from:` scripts (`registries.gradle_remote_scripts`) or unknown included-build layouts while dynamically watching declared catalogs, applied scripts, and `buildSrc`/`build-logic`
 - **Multi-registry** — Resolves from Maven Central and Google Maven; the Gradle Plugin Portal is queried only for plugin markers (`<id>:<id>.gradle.plugin`)
 - **Maven version comparison** — Full qualifier-aware comparison (`alpha`, `beta`, `RC`, `SNAPSHOT`)
 - **Property/`version.ref` resolution** — Resolves `$name`/`${name}` and catalog `version.ref` values, each bounded to 1 KiB; columns are computed as UTF-16 offsets
@@ -32,7 +32,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-gradle = "7.0"
+deps-gradle = "8.0"
 ```
 
 > [!IMPORTANT]

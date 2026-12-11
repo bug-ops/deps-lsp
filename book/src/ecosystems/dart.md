@@ -69,7 +69,8 @@ This package is discontinued
 Severity comes from `diagnostics.deprecated_severity`, and the hover shows a `### Deprecated` section
 labelled `*(discontinued)*`. The flag belongs to the package, so every version of it is affected. When
 pub.dev names a successor in `replacedBy`, a `Replace with <package>` quick fix renames the dependency;
-an empty or blank `replacedBy` is ignored, as is `replacedBy` on a package that is not discontinued.
+an empty `replacedBy`, or one containing inner whitespace or control characters, is ignored, as is
+`replacedBy` on a package that is not discontinued.
 
 ## Version Comparison
 

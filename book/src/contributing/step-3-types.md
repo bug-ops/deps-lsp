@@ -90,3 +90,18 @@ The dependency type must also implement `deps_core::ProbeDependency`: `probe(nam
 neutral dependency for cross-ecosystem guards, and `route_probes(name)` returns one probe per
 registry, index or feed route the type can carry (the default is none; override it when the type
 has a route field).
+
+Additional `deps_core::Dependency` hooks you may need:
+
+- `name_span(&self) -> NameSpan` — defaults to `NameSpan::Located(self.name_range())`; return
+  `NameSpan::Synthetic` when the name position is synthetic (such as an entry expanded from a YAML
+  alias, replacing the former `name_range_is_synthetic` boolean).
+- `indirect_version(&self) -> Option<IndirectVersion>` — report `Property`, `CharacterReferences`,
+  or `Alias` when the version text is not a plain literal, so diagnostics can explain why no quick
+  fix is offered.
+- `supports_single_file_rename(&self) -> bool` — defaults to `true`; return `false` when renaming
+  a package in this file alone would desync another manifest (such as NuGet Central Package
+  Management).
+- `is_transitive(&self) -> bool` — defaults to `false`; return `true` for lock-file-only
+  transitive pins anchored onto a direct declaration so they receive OSV checks without hover or
+  non-vulnerability diagnostics.

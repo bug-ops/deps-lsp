@@ -15,7 +15,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **go.mod parsing** — Parse all directives with byte-accurate position tracking
 - **go.sum lock file** — Extract resolved versions from `go.sum`
 - **Directive support** — Handle `require`, `replace`, `exclude`, and `retract` directives, in single-line and block form
-- **Findings follow the build** — a module `replace` target is checked, a replaced or excluded `require` is not judged, and bulk updates never rewrite replacement targets, `exclude` versions or the left side of `replace` (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/go.html#replace-and-exclude-which-version-is-checked))
+- **Findings follow the build** — a module `replace` target is checked (and `go.work` module replacements are vulnerability-checked and reported as unchecked/skipped rather than rewritten), a replaced or excluded `require` is not judged, and bulk updates never rewrite replacement targets, `exclude` versions or the left side of `replace` (see the [deps-lsp book](https://bug-ops.github.io/deps-lsp/ecosystems/go.html#replace-and-exclude-which-version-is-checked))
 - **`+incompatible` versions** — checked for advisories and outdatedness, and updated with the suffix kept; a `-rc.1+incompatible` pre-release is hidden from stable pins and pre-releases order below their release
 - **Freshness cooldown** — publish dates come from `proxy.golang.org` only; a `latest` whose date cannot be checked is held
 - **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
@@ -30,7 +30,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-go = "7.0"
+deps-go = "8.0"
 ```
 
 > [!IMPORTANT]
@@ -39,11 +39,23 @@ deps-go = "7.0"
 ## Usage
 
 ```rust
+use deps_core::{
+    DependencySource, FreshnessSettings, PackageName, PublishTimeDemand, Registry, VersionQuery,
+};
 use deps_go::{parse_go_mod, GoRegistry};
 
 let dependencies = parse_go_mod(content, &uri).dependencies;
 let registry = GoRegistry::new(cache);
-let versions = registry.get_versions("github.com/gin-gonic/gin").await?;
+let name = PackageName::new("github.com/gin-gonic/gin");
+let versions = registry
+    .fetch_versions(VersionQuery {
+        name: &name,
+        source: &DependencySource::Registry,
+        freshness: FreshnessSettings::Disabled,
+        demand: PublishTimeDemand::NotRequired,
+        deadline: None,
+    })
+    .await?;
 ```
 
 ## Supported directives
