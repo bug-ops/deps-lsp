@@ -193,6 +193,10 @@ impl PackageRendering for PypiFormatter {
 }
 
 impl RequirementResolution for PypiFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+    }
+
     /// Any specifier other than `<`, `<=`, `!=` whose PEP 440 version is a pre-release or
     /// dev release, so `2.0rc1` and `2.0.0rc1` are recognised as the same opt-in.
     fn requirement_opts_into_prereleases(&self, requirement: BoundedVersionReq<'_>) -> bool {

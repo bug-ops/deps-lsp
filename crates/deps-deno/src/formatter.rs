@@ -115,6 +115,20 @@ impl PackageRendering for DenoFormatter {
 }
 
 impl RequirementResolution for DenoFormatter {
+    fn requirement_tag(
+        &self,
+        requirement: &deps_core::VersionReq,
+    ) -> Option<deps_core::lsp_helpers::RequirementTag> {
+        deps_core::lsp_helpers::dist_tag(requirement.as_str())
+    }
+
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        let text = requirement.as_str();
+        // A bare word is a dist-tag.
+        deps_core::lsp_helpers::is_version_word(text)
+            || deps_core::lsp_helpers::is_comparator_list(text)
+    }
+
     /// Matches through [`deps_npm::NodeSemverGrammar`] — the single shared
     /// `node_semver::Range` grammar `deps-npm`'s own formatter also uses (#1478) — correct for
     /// JSR too, since JSR mandates semver. The unresolved-placeholder guard (#1377) lives

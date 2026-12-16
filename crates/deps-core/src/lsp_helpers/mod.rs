@@ -48,6 +48,11 @@ mod mutable_ref_pin;
 #[cfg(all(test, feature = "lsp-responses"))]
 mod native_cut_tests;
 mod path_evidence;
+mod prerelease;
+mod requirement_shape;
+pub use requirement_shape::{
+    RequirementTag, dist_tag, is_comparator_list, is_interval_set, is_version_word,
+};
 mod probe_pass;
 mod sha_comment;
 mod suppression;
@@ -104,7 +109,10 @@ pub use diagnostics::requirement_is_oversized;
 // build (e.g. `fuzz`'s workspace check) sees it as unused.
 #[cfg(feature = "lsp-responses")]
 pub(crate) use diagnostics::MAX_VERSION_DIAGNOSTIC_CHARS;
-pub use formatted_dependency::{BoundDependency, FormattedDependency};
+pub use formatted_dependency::{
+    BoundDependency, FormattedDependency, LatestSatisfying, is_judgeable_requirement,
+    latest_satisfying,
+};
 pub use formatter::{
     BareMeaning, BuildMetadataPolicy, DependencyFormatter, DependencyGate, DiagnosticMessages,
     DiagnosticPolicy, EcosystemFormatter, LowercaseNaming, NewerVersionFinding, NormalizeName,
@@ -1378,6 +1386,9 @@ pub struct PackageVersions {
     /// Release age of each entry of [`Self::available`], same order and length; empty when no
     /// version is dated. Window-independent data read by the publish-age gates.
     pub publish_times: Arc<[crate::ReleaseAge]>,
+    /// The entries of [`Self::available`] the registry classifies as pre-releases; read by
+    /// [`latest_satisfying`].
+    pub prereleases: Arc<[ConcreteVersion]>,
 }
 
 impl PackageVersions {
@@ -1414,7 +1425,15 @@ impl PackageVersions {
             cooldown_candidates: CooldownCandidates::default(),
             missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
+            prereleases: Arc::from(Vec::new()),
         }
+    }
+
+    /// Attaches the registry's pre-release classification. See [`Self::prereleases`].
+    #[must_use]
+    pub fn with_prereleases(mut self, prereleases: Arc<[ConcreteVersion]>) -> Self {
+        self.prereleases = prereleases;
+        self
     }
 
     /// Attaches the registry's yanked/deprecated-version findings. See [`Self::yanked`].
@@ -1648,6 +1667,7 @@ impl PackageVersions {
             cooldown_candidates: CooldownCandidates::default(),
             missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
+            prereleases: Arc::from(Vec::new()),
         }
     }
 
@@ -1676,6 +1696,7 @@ impl PackageVersions {
             cooldown_candidates: CooldownCandidates::default(),
             missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
+            prereleases: Arc::from(Vec::new()),
         }
     }
 }

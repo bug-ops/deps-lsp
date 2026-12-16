@@ -1,0 +1,78 @@
+[package]
+name = "deps-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Model Context Protocol server exposing deps-lsp's dependency-health checks to AI agents"
+readme = "README.md"
+publish = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "deps-mcp"
+path = "src/main.rs"
+
+[features]
+default = [
+    "cargo",
+    "npm",
+    "pypi",
+    "go",
+    "bundler",
+    "dart",
+    "maven",
+    "gradle",
+    "swift",
+    "composer",
+    "nuget",
+    "deno",
+    "github-actions",
+    "gitlab-ci",
+    "pre-commit",
+]
+cargo = ["deps-cli/cargo"]
+npm = ["deps-cli/npm"]
+pypi = ["deps-cli/pypi"]
+go = ["deps-cli/go"]
+bundler = ["deps-cli/bundler"]
+dart = ["deps-cli/dart"]
+maven = ["deps-cli/maven"]
+gradle = ["deps-cli/gradle"]
+swift = ["deps-cli/swift"]
+composer = ["deps-cli/composer"]
+nuget = ["deps-cli/nuget"]
+deno = ["deps-cli/deno"]
+github-actions = ["deps-cli/github-actions"]
+gitlab-ci = ["deps-cli/gitlab-ci"]
+pre-commit = ["deps-cli/pre-commit"]
+test-util = ["deps-cli/test-util"]
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+deps-cli.workspace = true
+deps-core.workspace = true
+deps-engine.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-io"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url.workspace = true
+
+[dev-dependencies]
+deps-core = { workspace = true, features = ["test-util"] }
+mockito.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util"] }

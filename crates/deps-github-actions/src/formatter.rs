@@ -367,6 +367,14 @@ impl PackageNaming for GithubActionsFormatter {
             || name.starts_with("docker://"))
         .ok_or_else(|| InvalidPackageName::new("name must be a GitHub 'owner/repo' identifier"))
     }
+
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        crate::is_valid_github_identity(name).ok_or_else(|| {
+            InvalidPackageName::new(
+                "local paths, nested references and container images are not registry packages",
+            )
+        })
+    }
 }
 
 impl PackageRendering for GithubActionsFormatter {
@@ -403,6 +411,13 @@ impl PackageRendering for GithubActionsFormatter {
 }
 
 impl RequirementResolution for GithubActionsFormatter {
+    /// The grammar [`crate::registry::GithubActionsRegistry::get_latest_matching`] reads.
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        let text = requirement.as_str();
+        is_full_sha(text)
+            || semver::VersionReq::parse(deps_core::github::normalize_tag(text)).is_ok()
+    }
+
     fn pin_precedence(
         &self,
         a: &ConcreteVersion,
@@ -3998,5 +4013,35 @@ mod tests {
             fmt.requirement_status_for(&locked_branch_outdated, &VersionReq::new("main"), &latest),
             RequirementStatus::Outdated
         );
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_requirement_is_a_full_sha_or_a_version_tag() {
+        let well_formed =
+            |text: &str| formatter().is_well_formed_requirement(&deps_core::VersionReq::new(text));
+        for accepted in ["v3", "v3.7.0", "0123456789abcdef0123456789abcdef01234567"] {
+            assert!(well_formed(accepted), "{accepted}");
+        }
+        assert!(!well_formed("!!! nonsense"));
+    }
+
+    fn formatter() -> GithubActionsFormatter {
+        GithubActionsFormatter::new(Default::default())
+    }
+
+    #[test]
+    fn a_manifest_only_shape_is_not_a_registry_identity() {
+        for name in ["./local-action", "docker://alpine", "$/nested"] {
+            assert!(formatter().validate_package_name(name).is_ok(), "{name}");
+            assert!(
+                formatter().validate_registry_package_name(name).is_err(),
+                "{name}"
+            );
+        }
     }
 }

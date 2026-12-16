@@ -15,7 +15,7 @@ use deps_core::parser::DependencySource;
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName};
 use std::sync::Arc;
 
-use crate::host::is_valid_gitlab_coordinate;
+use crate::host::{is_valid_gitlab_coordinate, parse_component_identity};
 use crate::registry::FileLocator;
 use crate::types::{
     CalledPath, EndpointKind, GitlabCiDependency, GitlabRoute, IncludeKind, PinStyle,
@@ -452,6 +452,14 @@ impl PackageNaming for GitlabCiFormatter {
             InvalidPackageName::new("name must be a GitLab project/component coordinate")
         })
     }
+
+    /// Only a `component:` identity is a registry package: it is versioned by the project's
+    /// Releases, while a `project:` include is pinned to a git ref.
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        parse_component_identity(name)
+            .map(drop)
+            .ok_or_else(|| InvalidPackageName::new("name must be [host/]group/project/component"))
+    }
 }
 
 impl PackageRendering for GitlabCiFormatter {
@@ -495,6 +503,10 @@ impl PackageRendering for GitlabCiFormatter {
 }
 
 impl RequirementResolution for GitlabCiFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_version_word(requirement.as_str())
+    }
+
     fn pin_precedence(
         &self,
         a: &ConcreteVersion,
@@ -2502,5 +2514,18 @@ mod tests {
             "an Unresolved requirement must never reach collect_update_candidates' Outdated \
              gate, got {candidates:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_only_shape_is_not_a_registry_identity() {
+        let formatter = GitlabCiFormatter::new(Default::default(), Default::default());
+        let name = "components/sast";
+        assert!(formatter.validate_package_name(name).is_ok());
+        assert!(formatter.validate_registry_package_name(name).is_err());
     }
 }

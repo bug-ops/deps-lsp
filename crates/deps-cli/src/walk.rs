@@ -453,6 +453,42 @@ pub fn walk(
     )
 }
 
+/// [`walk`] with the catalog-lookup bound given by the caller instead of read from the process
+/// working directory, for a caller that serves a tree it does not run in.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::walk::{GitignorePolicy, SymlinkPolicy, walk_from};
+/// use deps_core::EcosystemRegistry;
+///
+/// let outcome = walk_from(
+///     &[],
+///     &EcosystemRegistry::new(),
+///     GitignorePolicy::Ignore,
+///     SymlinkPolicy::Skip,
+///     None,
+/// );
+/// assert!(outcome.manifests().is_empty());
+/// ```
+#[must_use]
+pub fn walk_from(
+    roots: &[PathBuf],
+    registry: &EcosystemRegistry,
+    gitignore_policy: GitignorePolicy,
+    symlink_policy: SymlinkPolicy,
+    current_dir: Option<&ClaimBound>,
+) -> WalkOutcome {
+    walk_bounded(
+        roots,
+        registry,
+        MAX_WALKED_FILES,
+        gitignore_policy,
+        symlink_policy,
+        current_dir,
+    )
+}
+
 /// The upper limit of catalog lookups for a directory root: the working directory when `dir`
 /// lies inside it, else `dir` itself.
 ///
@@ -523,6 +559,27 @@ fn walk_with_limit(
     gitignore_policy: GitignorePolicy,
     symlink_policy: SymlinkPolicy,
 ) -> WalkOutcome {
+    let current_dir = std::env::current_dir()
+        .ok()
+        .and_then(|dir| ClaimBound::new(&dir));
+    walk_bounded(
+        roots,
+        registry,
+        limit,
+        gitignore_policy,
+        symlink_policy,
+        current_dir.as_ref(),
+    )
+}
+
+fn walk_bounded(
+    roots: &[PathBuf],
+    registry: &EcosystemRegistry,
+    limit: usize,
+    gitignore_policy: GitignorePolicy,
+    symlink_policy: SymlinkPolicy,
+    current_dir: Option<&ClaimBound>,
+) -> WalkOutcome {
     let mut ctx = WalkCtx {
         registry,
         hidden_manifest_names: HiddenManifestNames::from_registry(registry),
@@ -532,9 +589,6 @@ fn walk_with_limit(
         bound: None,
         selection: None,
     };
-    let current_dir = std::env::current_dir()
-        .ok()
-        .and_then(|dir| ClaimBound::new(&dir));
     let hidden_ecosystem_dirs = hidden_ecosystem_directories(registry);
     let options = WalkOptions {
         respect_gitignore: matches!(gitignore_policy, GitignorePolicy::Respect),
@@ -572,7 +626,7 @@ fn walk_with_limit(
             }
             ctx.entries_walked += 1;
             let matched_before = ctx.outcome.manifests().len();
-            ctx.bound.clone_from(&current_dir);
+            ctx.bound = current_dir.cloned();
             route_file(&absolute_root, &absolute_root, root, &mut ctx);
             if ctx.outcome.manifests().len() == matched_before {
                 ctx.outcome.push_unrecognized_explicit_path(root.clone());
@@ -581,7 +635,7 @@ fn walk_with_limit(
         }
 
         // Caps the catalog lookups of everything found under this root.
-        ctx.bound = lookup_bound(&absolute_root, current_dir.as_ref());
+        ctx.bound = lookup_bound(&absolute_root, current_dir);
 
         // Short-circuit a broken/non-file-target manifest-shaped symlink root via the same
         // `classify_symlink` the walk uses, so it can't both fall through as a directory walk

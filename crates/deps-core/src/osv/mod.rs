@@ -14,6 +14,7 @@
 //! one [`ScanOutcome`] back, so an OSV outage degrades to an empty-ish map
 //! rather than propagating an error into the LSP response (FR-007).
 
+mod advisory;
 mod endpoint;
 mod local_match;
 mod lock_fan_out;
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
+pub use advisory::{AdvisoryLookup, AdvisoryRecord, AffectedPackage};
 pub use endpoint::{OSV_BASE_URL_ENV, OperatorOrigin, OsvEndpoint, OsvEndpointError};
 use local_match::{LocalVersion, Verdict, match_affected};
 pub use severity::to_diagnostic_severity as diagnostic_severity_for;
@@ -36,8 +38,9 @@ pub use types::{
     EmptyOsvPackageName, FixRecommendation, InvalidOsvId, LatestStatusMap, LockPresence,
     LockResolution, MatchOrigin, MatchedTags, NonPublicRoute, OsvEcosystem, OsvId, OsvPackageName,
     OsvQueryName, OsvVersion, PrimaryRole, ScanOutcome, ScanTarget, ScanVersion, SiblingCoverage,
-    SiblingMatches, SkipReason, StructuralSkipReason, UpgradeStatus, VersionMatching, VulnKey,
-    VulnKeys, VulnSeverity, VulnerabilityMap, vuln_key_for, vulnerability_keys,
+    SiblingMatches, SkipReason, StructuralSkipReason, UnscannedClass, UpgradeStatus,
+    VersionMatching, VulnKey, VulnKeys, VulnSeverity, VulnerabilityMap, vuln_key_for,
+    vulnerability_keys,
 };
 use types::{
     BatchStubs, OsvBatchRequest, OsvBatchResponse, OsvQuery, OsvSingleQueryResponse, OsvVulnRecord,
@@ -308,6 +311,23 @@ struct RawRecordCacheEntry {
     fetched_at: Instant,
 }
 
+/// The outcome of one `GET /v1/vulns/{id}`, shared by every caller of a single flight.
+#[derive(Clone)]
+enum RecordFetch {
+    Found(Arc<OsvVulnRecord>),
+    NotFound,
+    Failed,
+}
+
+impl RecordFetch {
+    fn found(self) -> Option<Arc<OsvVulnRecord>> {
+        match self {
+            Self::Found(record) => Some(record),
+            Self::NotFound | Self::Failed => None,
+        }
+    }
+}
+
 /// A single-flight fetch slot for one advisory id, tracking how many concurrent callers are
 /// currently waiting on it (issue #1539 review finding: solo-caller timeout leak).
 ///
@@ -326,7 +346,7 @@ struct RawRecordCacheEntry {
 /// without every follower losing the result; here every caller drives the shared `cell` and
 /// may time out independently, which only the waiter count can arbitrate.
 struct InFlightRecord {
-    cell: tokio::sync::OnceCell<Option<Arc<OsvVulnRecord>>>,
+    cell: tokio::sync::OnceCell<RecordFetch>,
     waiters: std::sync::atomic::AtomicUsize,
 }
 
@@ -1207,6 +1227,16 @@ impl OsvClient {
         id: &OsvId,
         deadline: Instant,
     ) -> Option<Arc<OsvVulnRecord>> {
+        let outcome = self.fetch_record_outcome(id, deadline).await;
+        if matches!(outcome, RecordFetch::NotFound) {
+            // A scan only asks for ids OSV just listed.
+            tracing::warn!(%id, "OSV has no record for an advisory it listed");
+        }
+        outcome.found()
+    }
+
+    /// [`Self::fetch_record_single_flight`], keeping a missing record apart from a failed fetch.
+    async fn fetch_record_outcome(&self, id: &OsvId, deadline: Instant) -> RecordFetch {
         let entry = Arc::clone(
             self.record_in_flight
                 .entry(id.clone())
@@ -1222,9 +1252,11 @@ impl OsvClient {
             entry.cell.get_or_init(|| async {
                 let permit = Arc::clone(&self.record_fetch_semaphore)
                     .acquire_owned()
-                    .await
-                    .ok()?;
-                let record = self.fetch_single_record(id).await.map(Arc::new);
+                    .await;
+                let Ok(permit) = permit else {
+                    return RecordFetch::Failed;
+                };
+                let record = self.fetch_single_record(id).await;
                 drop(permit);
                 record
             }),
@@ -1269,7 +1301,7 @@ impl OsvClient {
                         .remove_if(id, |_, v| Arc::ptr_eq(v, &entry));
                 }
 
-                None
+                RecordFetch::Failed
             }
         }
     }
@@ -1282,7 +1314,7 @@ impl OsvClient {
     /// with registry responses for its byte budget for no benefit (critique
     /// M2 — nothing ever reads that copy back).
     #[tracing::instrument(skip(self), fields(url = tracing::field::Empty))]
-    async fn fetch_single_record(&self, id: &OsvId) -> Option<OsvVulnRecord> {
+    async fn fetch_single_record(&self, id: &OsvId) -> RecordFetch {
         let url = self.vuln_record_url(id);
         tracing::Span::current().record(
             "url",
@@ -1290,22 +1322,28 @@ impl OsvClient {
         );
         match self.get_bytes(&url).await {
             Ok(bytes) => match crate::parser::parse_json_checked::<OsvVulnRecord>(&bytes) {
-                Ok(record) => Some(record),
+                Ok(record) => RecordFetch::Found(Arc::new(record)),
                 Err(e) => {
                     tracing::warn!(%id, error = %e, "failed to parse OSV vulnerability record");
-                    None
+                    RecordFetch::Failed
                 }
             },
             // #756: never interpolate `e`'s `Display` — see `DepsError::safe_tracing_summary`.
             Err(e) => {
                 let (status, cause) = e.safe_tracing_summary();
-                tracing::warn!(
-                    %id,
-                    status = ?status,
-                    cause,
-                    "failed to fetch OSV vulnerability record"
-                );
-                None
+                if status == Some(404) {
+                    // An expected answer for an id a client made up.
+                    tracing::debug!(%id, "OSV has no vulnerability record with this id");
+                    RecordFetch::NotFound
+                } else {
+                    tracing::warn!(
+                        %id,
+                        status = ?status,
+                        cause,
+                        "failed to fetch OSV vulnerability record"
+                    );
+                    RecordFetch::Failed
+                }
             }
         }
     }
@@ -1349,6 +1387,53 @@ impl OsvClient {
                 None
             }
         }
+    }
+
+    /// Looks one advisory up by id.
+    ///
+    /// A record cached for less than six hours is served without a request; concurrent callers
+    /// share one request. A 404 is [`AdvisoryLookup::NotFound`] and is not cached; every other
+    /// failure, a timeout and offline mode are [`AdvisoryLookup::Unavailable`], as is a record
+    /// that answers for neither the id nor one of its aliases.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    /// use deps_core::HttpCache;
+    /// use deps_core::osv::{AdvisoryLookup, OsvClient, OsvId};
+    ///
+    /// # async fn run() {
+    /// let client = OsvClient::new(Arc::new(HttpCache::new()));
+    /// let id = OsvId::parse("RUSTSEC-2020-0071").unwrap();
+    /// let lookup = client.advisory_record(&id, Duration::from_secs(10)).await;
+    /// if let AdvisoryLookup::Found(record) = lookup {
+    ///     println!("{}", record.url);
+    /// }
+    /// # }
+    /// ```
+    pub async fn advisory_record(&self, id: &OsvId, timeout: Duration) -> AdvisoryLookup {
+        let cached = self.raw_record_cache.get(id).and_then(|entry| {
+            advisory::is_fresh(entry.fetched_at.elapsed()).then(|| Arc::clone(&entry.record))
+        });
+        let record = match cached {
+            Some(record) => record,
+            None => match self
+                .fetch_record_outcome(id, Instant::now() + timeout)
+                .await
+            {
+                RecordFetch::Found(record) => {
+                    self.store_raw_record_cache(id, &record);
+                    record
+                }
+                RecordFetch::NotFound => return AdvisoryLookup::NotFound,
+                RecordFetch::Failed => return AdvisoryLookup::Unavailable,
+            },
+        };
+        AdvisoryRecord::from_record(id, &record).map_or(AdvisoryLookup::Unavailable, |record| {
+            AdvisoryLookup::Found(Arc::new(record))
+        })
     }
 
     fn store_raw_record_cache(&self, id: &OsvId, record: &Arc<OsvVulnRecord>) {
@@ -1451,6 +1536,100 @@ mod record_cache_tests;
 
 #[cfg(test)]
 mod tests {
+    mod advisory_record {
+        use super::*;
+
+        const ID: &str = "GHSA-aaaa-bbbb-cccc";
+
+        async fn lookup(client: &OsvClient) -> AdvisoryLookup {
+            client
+                .advisory_record(&OsvId::parse(ID).unwrap(), Duration::from_secs(5))
+                .await
+        }
+
+        async fn served(
+            body: &str,
+            status: usize,
+            hits: usize,
+        ) -> (mockito::ServerGuard, mockito::Mock, OsvClient) {
+            let mut server = mockito::Server::new_async().await;
+            let mock = server
+                .mock("GET", format!("/v1/vulns/{ID}").as_str())
+                .with_status(status)
+                .with_body(body)
+                .expect(hits)
+                .create_async()
+                .await;
+            let client = OsvClient::with_base_url(Arc::new(HttpCache::new()), server.url());
+            (server, mock, client)
+        }
+
+        fn found(lookup: AdvisoryLookup) -> Arc<AdvisoryRecord> {
+            match lookup {
+                AdvisoryLookup::Found(record) => record,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_fresh_record_is_fetched_once_and_a_stale_one_again() {
+            let body = format!(r#"{{"id":"{ID}","modified":"2024-01-01T00:00:00Z"}}"#);
+            let (_server, mock, client) = served(&body, 200, 2).await;
+
+            found(lookup(&client).await);
+            found(lookup(&client).await);
+            client
+                .raw_record_cache
+                .get_mut(&OsvId::parse(ID).unwrap())
+                .unwrap()
+                .fetched_at = Instant::now().checked_sub(QUERY_CACHE_TTL).unwrap();
+            found(lookup(&client).await);
+
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_missing_record_is_not_cached() {
+            let (_server, mock, client) = served("", 404, 2).await;
+
+            for _ in 0..2 {
+                std::assert_matches!(lookup(&client).await, AdvisoryLookup::NotFound);
+            }
+
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_record_about_another_id_is_unavailable() {
+            let body = r#"{"id":"GHSA-zzzz-zzzz-zzzz","modified":"2024-01-01T00:00:00Z"}"#;
+            let (_server, _mock, client) = served(body, 200, 1).await;
+
+            std::assert_matches!(lookup(&client).await, AdvisoryLookup::Unavailable);
+        }
+
+        #[tokio::test]
+        async fn an_alias_match_is_cleaned_and_counts_unsupported_packages() {
+            let body = format!(
+                r#"{{"id":"RUSTSEC-2024-0001","aliases":["{ID}"],
+                    "modified":"2024-01-01T00:00:00Z","summary":"bad\u200bnews",
+                    "affected":[
+                        {{"package":{{"ecosystem":"Debian:11","name":"x"}}}},
+                        {{"package":{{"ecosystem":"crates.io","name":"demo"}},
+                          "ranges":[{{"type":"SEMVER","events":[
+                              {{"introduced":"0"}},{{"fixed":"1.2.0"}}]}}]}}
+                    ]}}"#
+            );
+            let (_server, _mock, client) = served(&body, 200, 1).await;
+
+            let record = found(lookup(&client).await);
+
+            assert_eq!(record.id.as_str(), "RUSTSEC-2024-0001");
+            assert_eq!(record.summary.as_deref(), Some("bad news"));
+            assert_eq!(record.unsupported_affected, 1);
+            assert_eq!(record.affected[0].fixed, [OsvVersion::new("1.2.0")]);
+        }
+    }
+
     #[test]
     fn osv_query_wire_json_carries_plain_package_name() {
         let t = ScanTarget::new(

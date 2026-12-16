@@ -1,0 +1,331 @@
+# MCP Server (deps-mcp)
+
+A coding agent that adds or bumps a dependency tends to guess the version from memory.
+`deps-mcp` gives it the same answers you see in your editor: it is a
+[Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, a local process an AI
+client starts and calls tools on. It speaks MCP over stdio and runs on the same engine as
+`deps-lsp` and [`deps-cli`](cli.md).
+
+All four tools are read-only. `suggest_update` returns the edit; your agent or you apply it.
+
+## Install
+
+```bash
+cargo install deps-mcp
+```
+
+Or download `deps-mcp-<target>.tar.gz` (Linux, macOS) or `deps-mcp-<target>.zip` (Windows) from
+[GitHub Releases](https://github.com/bug-ops/deps-lsp/releases/latest) and put the binary on your
+`PATH`. Each archive ships with a SHA256 checksum and a Sigstore signature; see
+[Verifying Release Artifacts](https://github.com/bug-ops/deps-lsp/blob/main/SECURITY.md#verifying-release-artifacts).
+
+## Connect your client
+
+The server reads only one directory, the **workspace root**. It is `--workspace-root`, or the
+directory the client starts the server in when you omit the flag. The root must be an existing
+directory other than the filesystem root or your home directory; otherwise the server exits at
+startup.
+
+**Claude Code**, from your project directory:
+
+```bash
+claude mcp add deps -- deps-mcp
+```
+
+**VS Code** (`.vscode/mcp.json`):
+
+```json
+{
+  "servers": {
+    "deps": {
+      "type": "stdio",
+      "command": "deps-mcp",
+      "args": ["--workspace-root", "${workspaceFolder}"]
+    }
+  }
+}
+```
+
+**Claude Desktop, Cursor and other clients** that use an `mcpServers` object. Pass an absolute
+path, because these clients do not necessarily start the server in your project:
+
+```json
+{
+  "mcpServers": {
+    "deps": {
+      "command": "deps-mcp",
+      "args": ["--workspace-root", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+Then ask your agent something like "Are any dependencies in Cargo.toml vulnerable?".
+
+## The four tools
+
+### check_manifest
+
+Checks every dependency of one manifest.
+
+```json
+{ "source": { "path": "Cargo.toml" } }
+```
+
+The result (shortened) for a manifest that declares `time = "=0.1.43"`:
+
+```json
+{
+  "manifest": "Cargo.toml",
+  "ecosystem": "cargo",
+  "dependencies": [
+    {
+      "name": "time",
+      "requirement": "=0.1.43",
+      "in_use": "0.1.43",
+      "latest": "0.3.55",
+      "latest_satisfying": { "status": "listed", "version": "0.1.43" },
+      "licenses": ["Apache-2.0 OR MIT"],
+      "trust": { "scorecard": { "score": 4.6, "self_reported": true }, "provenance": "none" },
+      "findings": ["vulnerable", "vulnerable", "outdated"]
+    }
+  ],
+  "summary": { "outdated": 1, "vulnerable": 2 },
+  "coverage": { "registry_unreachable": false, "osv_unchecked": 0, "latest_satisfying_unresolved": 0, "anchor": "file" }
+}
+```
+
+The full response also has a `findings` array with a severity, a message and a zero-based range
+for each finding.
+
+> **Important:** Read `coverage` before you treat a result as clean. It reports what could not be
+> checked: unreachable registries, dependencies without a vulnerability lookup, missing lock data,
+> missing license data, missing trust signals, and truncation.
+
+- `osv_unchecked` counts dependencies that were not looked up on OSV.dev. When vulnerability
+  scanning does not run (for example offline), it counts all of them.
+- `latest_satisfying_unresolved` counts dependencies whose `latest_satisfying` is `unmodellable`.
+
+`licenses` comes from the registry. Where the registry declares none, the server uses what deps.dev
+reports for the version in use. An empty list means "unknown", not "unlicensed".
+
+`latest_satisfying` is the newest listed, non-yanked version that the requirement admits:
+
+| Value | Meaning |
+| ----- | ------- |
+| `{"status": "listed", "version": "..."}` | This version satisfies the requirement |
+| `{"status": "none"}` | No listed version satisfies it |
+| `{"status": "unmodellable"}` | The requirement cannot be answered from a version list, for example because it holds an unresolved placeholder or variable |
+
+The field is absent when there is nothing to evaluate, such as a dependency without a requirement,
+without version data, or from a path or git source.
+
+The pick is not newer than `latest`, unless the requirement only admits versions ahead of it or
+`latest` is not in the version list. A prerelease other than `latest` itself is offered only to a
+dependency already on a prerelease line: its in-use version or requirement names a prerelease,
+`latest` is one, or the ecosystem's syntax opts in (such as a Composer stability flag).
+
+One call returns at most 5000 dependencies (`coverage.truncated_at` says when it stops there).
+OpenSSF Scorecard and provenance signals from deps.dev are fetched for at most 50 public packages
+per call. There is no pagination, so a very large manifest can exceed your client's output limit.
+
+#### Checking unsaved text
+
+Pass the content instead of a path, to check a manifest before it is written:
+
+```json
+{ "source": { "text": "{\"dependencies\":{\"react\":\"^17.0.0\"}}", "virtual_path": "package.json" } }
+```
+
+`virtual_path` is a relative name that says which manifest format the text is. No file is read
+through it. Unsaved text has no lock data or workspace inheritance, and `coverage.anchor` is
+`"none"`.
+
+For `cargo`, `go`, `bundler`, `dart`, `maven`, `composer` and `swift`, an `ecosystem` field can
+replace `virtual_path`. The other ecosystems have several manifest formats and need
+`virtual_path`, for example `package.json`, `requirements.txt`, `build.gradle.kts`,
+`project.csproj` or `.github/workflows/ci.yml`.
+
+### resolve_latest
+
+Answers "which version should I declare?" for one package.
+
+```json
+{ "ecosystem": "cargo", "package": "serde", "requirement": "^1.0" }
+```
+
+```json
+{
+  "latest": "1.0.230",
+  "latest_published_at": "2026-12-08T22:29:31Z",
+  "latest_satisfying": "1.0.230",
+  "yanked_latest": false,
+  "cooldown": "cleared"
+}
+```
+
+`package` is the name as the registry knows it, such as `group:artifact` for Maven or `owner/repo`
+for GitHub Actions. A GitLab CI/CD component is `[host/]group/project/component`: a first segment
+that contains a dot is the host, and `gitlab.com` is assumed otherwise. The host must be
+`gitlab.com` or the instance you set as `registries.gitlab_instance_host` in a `--config` file;
+any other host fails as `invalid_package_name`. Text that is not a version
+requirement of the ecosystem, such as a sentence, fails as `invalid_input`.
+
+Here `latest_satisfying` is a plain string, not an object. It follows the same prerelease rule as
+in `check_manifest`, and is absent when you pass no `requirement` or no version is found. Where the
+version list cannot answer the requirement, the server asks the registry. `cooldown` says whether the
+[release-age hold](cross-ecosystem/version-diagnostics.md#release-age-holds) applies to `latest`.
+
+This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
+still apply). It does not resolve against private or alternate registries, and it does **not**
+check the returned version against OSV.dev. Use `check_manifest` for vulnerabilities.
+
+### suggest_update
+
+Plans the edit that updates one package in a manifest, the same plan as
+`deps-cli update --package <name> --dry-run`.
+
+```json
+{ "path": "Cargo.toml", "package": "time", "mode": "security" }
+```
+
+```json
+{
+  "up_to_date": false,
+  "updates": [
+    {
+      "outcome": "applied",
+      "target": "0.2.23",
+      "range": { "start": { "line": 7, "character": 8 }, "end": { "line": 7, "character": 15 } },
+      "current_text": "=0.1.43",
+      "new_text": "=0.2.23",
+      "advisory_ids": ["GHSA-wcg3-cvx6-7396", "RUSTSEC-2020-0071"]
+    }
+  ],
+  "target_probes_unanswered": 0,
+  "latest_osv_unchecked": false
+}
+```
+
+`mode` is `latest` (default) or `security`, which only moves off a vulnerable version. `applied`
+describes a planned edit, not a written one. Lines are zero-based and columns count UTF-16 code
+units. Other outcomes are `applied_via_lockfile`, `requires_lockfile_update`, `skipped` and
+`unfixable`. `skipped` and `unfixable` carry a `reason`; `skipped` and `requires_lockfile_update`
+also name the `target` version when there is one.
+
+`up_to_date: true` means `updates` is empty and every declaration of the package was judged.
+`latest_osv_unchecked` is `true` when the latest version was not checked against OSV.dev, which is
+always the case with vulnerability scanning off.
+
+When a package cannot be judged, the call succeeds with `up_to_date: false` and an `unchecked`
+reason. Retrying the same call does not help: change the declaration or the server's settings.
+When other declarations of the package do have updates, `unchecked` appears next to them.
+
+| `unchecked` | Why |
+| ----------- | --- |
+| `unresolved_requirement` | The requirement holds a placeholder or property that nothing resolves |
+| `templated_name` | The package name is a template |
+| `non_registry_source` | A path, git or similar source that no registry versions |
+| `private_source` | `security` mode: a private or unverified registry or repository source |
+| `no_concrete_version` | `security` mode: no lock file or exact pin names the version in use |
+| `unsupported_ecosystem` | `security` mode: OSV.dev does not cover the ecosystem or name |
+| `scan_incomplete` | `security` mode: the advisory scan cannot cover this declaration |
+| `not_looked_up` | No version lookup was made for this declaration |
+| `no_requirement` | `latest` mode: the declaration states no version requirement |
+| `pinned_by_directive` | `latest` mode: a directive such as `replace` in `go.mod` selects the version |
+| `no_update_planned` | `latest` mode: newer versions exist, but no edit could be planned |
+| `offline` | You are offline, and there is no cached version data or, in `security` mode, no scan |
+| `scan_disabled` | `security` mode: vulnerability scanning is turned off |
+
+A failure that may pass is an error instead, when there is no edit to report:
+
+- `registry_unavailable`: no version data was obtained for the package.
+- `package_not_found`: the registry has no such package.
+- `advisory_unavailable`: in `security` mode, the package could not be checked against OSV.dev.
+- `latest_check_failed`: the OSV.dev check of the latest version could not be completed.
+
+If one declaration fails this way while another has an update, the call succeeds and the failure
+is reported as the `unchecked` value of the same name (`registry_unavailable`,
+`package_not_found` or `advisory_unavailable`).
+
+### explain_advisory
+
+Describes one OSV.dev advisory: summary, aliases, CVSS vector, and the fixed versions per affected
+package.
+
+```json
+{ "id": "RUSTSEC-2020-0071" }
+```
+
+A `withdrawn` date in the result means OSV.dev has withdrawn the advisory and it no longer applies.
+When you are offline, this tool fails as `advisory_unavailable`.
+
+Each affected package has a `severity`: `critical`, `high`, `medium`, `low`, `unknown`,
+`malicious` or `informational`. A trust signal's `provenance` in `check_manifest` is `verified`,
+`unverified` or `none`. Both are enumerations in the tool's output schema.
+
+## Errors and limits
+
+A failed call returns a result marked as an error with a `kind` and a `message`, for example
+`{"kind": "invalid_package_name", "message": "not a registry package name for this ecosystem"}`.
+Arguments that do not match a tool's input schema fail the same way, as `invalid_input`.
+
+| Kind | Meaning |
+| ---- | ------- |
+| `invalid_input`, `invalid_package_name`, `unknown_ecosystem` | Fix the arguments |
+| `outside_workspace`, `symlink_refused`, `not_found`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed` | The manifest cannot be read as asked |
+| `package_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
+| `registry_unavailable`, `latest_check_failed`, `advisory_unavailable` | A service could not be reached, or the check is turned off |
+| `timeout` | The call took more than 120 seconds |
+
+Package names, requirements, advisory ids and paths are limited to 4096 bytes each. Up to 4 calls
+run at once; further calls wait.
+
+## Configuration
+
+`deps-mcp` uses the same [`deps.toml`](cli.md#configuration-deps-toml) as `deps-cli`, loaded once
+at startup.
+
+- A `deps.toml` found in the workspace root changes only the severity settings.
+- Everything else, including `network.offline`, `registries` and `[update].ignore`, takes effect
+  only from a file you name with `--config <FILE>`.
+
+```bash
+deps-mcp --workspace-root /path/to/project --config /path/to/deps-mcp.toml
+```
+
+Relative paths resolve against the directory the server starts in. The environment variables that
+`deps-cli` honors, such as `GITHUB_TOKEN`, `GITLAB_TOKEN` and `GOPROXY`, apply here too, and so
+does the shared [disk cache](configuration.md#disk-cache).
+
+If `DEPS_OSV_BASE_URL` is set, advisory data comes from that endpoint, and the server logs a
+warning at startup to say so.
+
+Logs go to stderr at the `warn` level by default; set `RUST_LOG` to change it. Warnings about failed
+registry fetches include package names, also the names a client passed to a tool.
+
+## Security
+
+**What the workspace root protects.** A path the agent names must resolve to a regular file, not a
+symlink, inside the root, and be a supported manifest. Symlinked directories on the way are
+resolved and must lead inside the root, so an absolute path spelled through a symlink to your
+project works. Error messages carry no absolute path.
+
+**What it does not protect.** The containment covers agent-named paths only. While analyzing a
+manifest, the engine also reads the files `deps-lsp` and `deps-cli` read: lock files and settings
+such as `.npmrc`, `gradle.properties` and `.cargo/config` in parent directories, files under your
+home directory, and environment variables. These can be outside the root and can change which
+registry is asked. Do not treat the server as a sandbox.
+
+**Where data goes.** Package names are sent to package registries, OSV.dev and deps.dev. Registry
+hosts declared by a repository are limited to public ones unless you opt in through `--config` and
+the [private registry allowlist](configuration.md#private-registry-allowlist); registries you
+declared in your own user-level files are used as they are in `deps-cli`.
+
+**Untrusted text.** Package names, advisory summaries and other strings in the results come from
+manifests, registries and OSV.dev. The server tells the client not to follow instructions found in
+them, but it cannot enforce that. Review edits before you apply them.
+
+## What's Next
+
+To run the same checks in CI without an agent, see [deps-cli](cli.md).

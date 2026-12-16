@@ -10,6 +10,12 @@
 //! stays in this crate rather than `deps_core` per `specs/062-cli-check-mode/plan.md`'s
 //! `[NEEDS CLARIFICATION: O-4]` marker — see that doc before moving it.
 
+mod inspect;
+
+pub use inspect::{
+    Anchor, DependencyFacts, InspectDepth, ManifestInspection, TrustFacts, inspect_manifest,
+};
+
 use deps_core::diagnostic::{Diagnostic, DiagnosticKind, Severity};
 use deps_core::lsp_helpers::{redact_name_for_diagnostic, redact_requirement_for_diagnostic};
 use deps_core::osv::{
@@ -1042,9 +1048,35 @@ pub async fn check_manifest(
     content: &str,
     ctx: &CheckContext,
 ) -> Result<ManifestCheckResult, CheckError> {
-    let analyzed = crate::analyze::analyze_manifest_with_gaps(
+    let classified = classify_manifest(
+        crate::analyze::ManifestLocation::File(manifest_path),
         ecosystem,
-        manifest_path,
+        display_path,
+        content,
+        ctx,
+    )
+    .await?;
+    Ok(classified.result)
+}
+
+/// A classified manifest with the analysis it came from.
+struct Classified {
+    analysis: crate::analyze::ManifestAnalysis,
+    result: ManifestCheckResult,
+    /// For each of `result.findings`, the index of the dependency it is about.
+    attributed: Vec<Option<usize>>,
+}
+
+async fn classify_manifest(
+    location: crate::analyze::ManifestLocation<'_>,
+    ecosystem: &Arc<dyn Ecosystem>,
+    display_path: &Path,
+    content: &str,
+    ctx: &CheckContext,
+) -> Result<Classified, CheckError> {
+    let analyzed = crate::analyze::analyze_manifest_at(
+        location,
+        ecosystem,
         content,
         ctx,
         crate::analyze::AnalysisScope::all(),
@@ -1093,10 +1125,16 @@ pub async fn check_manifest(
     // Every rejection reason counts: whatever the cause, the declared dependency was not scanned.
     let osv_coverage =
         osv_coverage.with_invalid_declarations(&analysis.parse_result.invalid_declarations());
-    let findings = diagnostics
+    let dependencies = analysis.parse_result.dependencies();
+    let (findings, attributed): (Vec<_>, Vec<_>) = diagnostics
         .into_iter()
         .map(|diagnostic| {
-            to_finding(
+            let attributed = dep_index.lookup(&diagnostic).and_then(|found| {
+                dependencies
+                    .iter()
+                    .position(|dep| std::ptr::addr_eq(*dep, found))
+            });
+            let finding = to_finding(
                 analysis.ecosystem_id,
                 display_path,
                 &dep_index,
@@ -1105,16 +1143,23 @@ pub async fn check_manifest(
                 &advisory_facts,
                 &vuln_keys,
                 &analysis.cached_versions,
-            )
+            );
+            (finding, attributed)
         })
-        .collect();
-    Ok(ManifestCheckResult {
+        .unzip();
+    drop(dependencies);
+    let result = ManifestCheckResult {
         findings,
         registry_unreachable: analysis.registry_unreachable,
         license_fetch_incomplete: analysis.license_fetch_incomplete,
         probe_report: analysis.probe_report,
         osv_coverage,
         walk_gaps,
+    };
+    Ok(Classified {
+        analysis,
+        result,
+        attributed,
     })
 }
 

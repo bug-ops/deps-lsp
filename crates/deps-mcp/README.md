@@ -1,0 +1,104 @@
+# deps-mcp
+
+[![Crates.io](https://img.shields.io/crates/v/deps-mcp)](https://crates.io/crates/deps-mcp)
+[![docs.rs](https://img.shields.io/docsrs/deps-mcp)](https://docs.rs/deps-mcp)
+[![CI](https://github.com/bug-ops/deps-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/bug-ops/deps-lsp/actions)
+[![codecov](https://codecov.io/gh/bug-ops/deps-lsp/graph/badge.svg?token=S71PTINTGQ&component=deps-mcp)](https://codecov.io/gh/bug-ops/deps-lsp)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](../../LICENSE)
+
+Give your coding agent real dependency data instead of guessed versions. `deps-mcp` is a
+[Model Context Protocol](https://modelcontextprotocol.io) server over stdio that runs the
+dependency-health checks of [deps-lsp](https://github.com/bug-ops/deps-lsp) for 15 package
+ecosystems.
+
+## Installation
+
+```bash
+cargo install deps-mcp
+```
+
+Pre-built, signed binaries are published on
+[GitHub Releases](https://github.com/bug-ops/deps-lsp/releases/latest).
+
+## Quick start
+
+With Claude Code, from your project directory:
+
+```bash
+claude mcp add deps -- deps-mcp
+```
+
+With a client that uses an `mcpServers` object:
+
+```json
+{
+  "mcpServers": {
+    "deps": {
+      "command": "deps-mcp",
+      "args": ["--workspace-root", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+The workspace root defaults to the directory the server starts in. The filesystem root and your
+home directory are rejected.
+
+## Tools
+
+| Tool | Arguments | Returns |
+| ---- | --------- | ------- |
+| `check_manifest` | `source`: `{path}`, or `{text, virtual_path, ecosystem}` | Versions, licenses, trust signals, findings and what could not be checked |
+| `resolve_latest` | `ecosystem`, `package`, `requirement?` | Latest and latest-satisfying version from the default public registry, yanked, deprecated, cooldown |
+| `suggest_update` | `path`, `package`, `mode?` (`latest`, `security`) | The planned text edit per occurrence; nothing is written |
+| `explain_advisory` | `id` | OSV.dev summary, aliases, CVSS and fixed versions |
+
+A failed call returns `{kind, message}`. Package names, requirements, advisory ids and paths are
+limited to 4096 bytes each. A GitLab CI/CD component is named `[host/]group/project/component`,
+where the host is `gitlab.com` or your configured `registries.gitlab_instance_host`.
+
+Read `coverage` in a `check_manifest` result before you treat it as clean. For example,
+`osv_unchecked` counts the dependencies with no vulnerability lookup. An empty `licenses` list means
+unknown.
+
+- In `check_manifest`, `latest_satisfying` is `{status: listed, version}`, `{status: none}` or
+  `{status: unmodellable}`. In `resolve_latest` it is a string. Prereleases are offered only on a
+  prerelease line.
+- `resolve_latest` rejects text that is not a version requirement as `invalid_input`.
+- `suggest_update` returns `up_to_date: true` only when it judged every declaration of the package.
+  Otherwise, with no edit to report, it returns `up_to_date: false` with an `unchecked` reason,
+  including `offline` and `scan_disabled`. A failure that may pass, such as an unreachable
+  registry, is an error.
+- `explain_advisory` sets `withdrawn` for an advisory that no longer applies, and fails as
+  `advisory_unavailable` when you are offline.
+
+## Options
+
+| Flag | Meaning |
+| ---- | ------- |
+| `--workspace-root <DIR>` | The only directory a tool call may name files in |
+| `--config <FILE>` | A trusted `deps.toml`. One discovered in the workspace changes severities only |
+
+## Security
+
+- All tools are read-only.
+- Logs go to stderr at `warn` by default (`RUST_LOG` changes it), and can include package names a
+  client passed in.
+- **Containment covers agent-named paths only.** The engine also reads lock files and settings in
+  parent directories and your home directory, and environment variables, as `deps-lsp` and
+  `deps-cli` do. This is not a sandbox.
+- `resolve_latest` uses default public registry routes and does not check the version against
+  OSV.dev.
+- Repository-declared registry hosts are limited to public ones unless you opt in through
+  `--config` and `DEPS_LSP_PRIVATE_REGISTRY_HOSTS`.
+- `DEPS_OSV_BASE_URL` redirects advisory lookups; the server warns at startup when it is set.
+- Package names are sent to registries, OSV.dev and deps.dev. Text in the results is untrusted.
+
+## Documentation
+
+See the [MCP Server chapter](https://bug-ops.github.io/deps-lsp/mcp.html) for client setup,
+response examples, error kinds and limits.
+
+## License
+
+[MIT](../../LICENSE)

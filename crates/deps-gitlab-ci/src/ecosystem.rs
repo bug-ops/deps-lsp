@@ -1,8 +1,5 @@
 //! GitLab CI ecosystem implementation for deps-lsp.
 
-#[cfg(test)]
-#[cfg(feature = "lsp-responses")]
-use deps_core::PackageName;
 #[cfg(any(feature = "lsp-responses", test))]
 use deps_core::ParseResult;
 #[cfg(feature = "lsp-responses")]
@@ -26,6 +23,7 @@ use deps_core::{
         sanitize_and_truncate_for_diagnostic,
     },
 };
+use deps_core::{PackageName, RegistryLookup};
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "lsp-responses")]
 use tower_lsp_server::ls_types::{CodeAction, Position, TextEdit};
@@ -36,6 +34,8 @@ use crate::formatter::GitlabCiFormatter;
 use crate::host::GitlabInstanceHost;
 #[cfg(feature = "lsp-responses")]
 use crate::host::is_valid_gitlab_coordinate;
+use crate::host::{GitlabHost, parse_component_identity};
+use crate::parser::{build_source_and_route, host_qualified_name};
 use crate::registry::GitlabCiRegistry;
 use crate::registry::{HostProbePlan, project_path_from_name};
 use crate::types::{
@@ -306,6 +306,27 @@ impl EcosystemBase for GitlabCiEcosystem {
 
     fn registry(&self) -> Arc<dyn Registry> {
         self.registry.clone() as Arc<dyn Registry>
+    }
+
+    /// Routes a component identity to the Releases of its project. The identity may name only
+    /// `gitlab.com` or the operator-configured instance, so a caller cannot choose where
+    /// requests go. The host also passes the same policy gate as a manifest's.
+    fn registry_lookup(&self, name: &PackageName) -> Option<RegistryLookup> {
+        let identity = parse_component_identity(name.as_str())?;
+        let host = GitlabHost::parse(identity.host, &self.policy).ok()?;
+        let configured = self.instance_host.get();
+        if host.host() != GitlabHost::gitlab_com().host()
+            && configured.is_none_or(|configured| configured.host() != host.host())
+        {
+            return None;
+        }
+        let host = HostRef::Literal(host);
+        let (source, route) = build_source_and_route(&host, EndpointKind::Releases);
+        // A route refused at capacity stays unregistered, so the fetch reports a failure.
+        self.registry.register_alternate(route.as_slice());
+        let qualified =
+            host_qualified_name(&host, &identity.project_path, Some(identity.component));
+        Some(RegistryLookup::new(PackageName::new(qualified), source))
     }
 
     fn refresh_events(&self) -> Option<deps_core::RefreshEvents> {
@@ -893,6 +914,25 @@ mod probe_tests;
     )
 )]
 mod tests {
+    #[test]
+    fn registry_lookup_reaches_only_the_public_and_configured_hosts() {
+        use deps_core::net_policy::WorkspaceRegistryAccess;
+
+        let ecosystem = GitlabCiEcosystem::with_context(
+            Arc::new(HttpCache::new()),
+            Arc::new(RegistryAccessPolicy::new(
+                WorkspaceRegistryAccess::PublicOnly,
+            )),
+            Arc::new(RwLock::new(Some("gitlab.example.com".to_string()))),
+        );
+        let routed = |name: &str| ecosystem.registry_lookup(&PackageName::new(name)).is_some();
+
+        assert!(routed("group/project/component"));
+        assert!(routed("gitlab.com/group/project/component"));
+        assert!(routed("gitlab.example.com/group/project/component"));
+        assert!(!routed("gitlab.other.com/group/project/component"));
+    }
+
     use super::*;
     use crate::types::EndpointKind;
     use crate::{MUTABLE_REF_PIN_DIAGNOSTIC_CODE, UNRESOLVED_HOST_DIAGNOSTIC_CODE};

@@ -164,6 +164,8 @@ jobs:
             # #2018: tests assume specific ecosystems, so a missing `#[cfg(feature)]` gate fails
             # `-D warnings` only under a reduced feature set.
             run: cargo hack clippy -p deps-cli --each-feature --all-targets --keep-going -- -D warnings
+          - name: deps-mcp
+            run: cargo hack clippy -p deps-mcp --each-feature --all-targets --keep-going -- -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -247,6 +249,13 @@ jobs:
               cargo nextest run -p deps-cli --all-features --profile ci --no-fail-fast || status=1
               cargo hack nextest run -p deps-cli --each-feature --exclude-features "cargo,npm,pypi,go,bundler,dart,maven,gradle,swift,composer,nuget,deno,github-actions,gitlab-ci,pre-commit" --keep-going --profile ci --no-fail-fast || status=1
               exit "$status"
+          - name: deps-mcp
+            # The acceptance tests assume every ecosystem, so reduced feature sets run the unit
+            # tests only. The parity tests spawn `deps-cli`, built here with the same features.
+            run: |
+              cargo hack nextest run -p deps-mcp --each-feature --lib --keep-going --profile ci --no-fail-fast
+              cargo build -p deps-cli -p deps-mcp --features deps-mcp/test-util
+              cargo nextest run -p deps-mcp --features test-util --profile ci --no-fail-fast
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -445,6 +454,11 @@ jobs:
           grep -q 'feature "test-util"' <<<"$cli_ctl" || { echo "::error::guard self-check failed for deps-cli"; exit 1; }
           grep -q 'feature "test-util"' <<<"$cli_tree" && { echo "::error::deps-core's test-util feature is reachable from deps-cli's non-dev dependency tree"; exit 1; }
 
+          mcp_tree=$(cargo tree -p deps-mcp -e features,no-dev)
+          mcp_ctl=$(cargo tree -p deps-mcp -e features)
+          grep -q 'feature "test-util"' <<<"$mcp_ctl" || { echo "::error::guard self-check failed for deps-mcp"; exit 1; }
+          grep -q 'feature "test-util"' <<<"$mcp_tree" && { echo "::error::deps-core's test-util feature is reachable from deps-mcp's non-dev dependency tree"; exit 1; }
+
           exit 0
 
       - name: Guard against tower-lsp-server leaking into deps-cli (issue #1083, spec 064)
@@ -470,10 +484,8 @@ jobs:
 
       - name: Guard against driving-adapter crates depending on each other
         # The design's core invariant (issue #1058, architecture-decision.md §3.1): no
-        # driving-adapter crate (deps-lsp, deps-cli today; deps-mcp once it exists) may
-        # appear in another driving adapter's dependency tree. deps-mcp doesn't exist yet —
-        # added by a later PR — so its own symmetric `cargo tree -p deps-mcp -e no-dev`
-        # check is deferred until it does; add it to `adapters`/its own tree check then.
+        # driving-adapter crate may appear in another driving adapter's dependency tree. The
+        # one exception is deps-mcp, which reuses deps-cli's library by design (spec 109).
         #
         # The positive control (mirroring the test-util guard above) proves this detection
         # mechanism actually works, using a crate name (`deps-core`) known to be in the tree
@@ -513,6 +525,16 @@ jobs:
           fi
           if grep -qE '(^|[^A-Za-z0-9._-])deps-lsp v[0-9]' <<<"$cli_tree"; then
             echo "::error::deps-cli's dependency tree unexpectedly includes driving adapter deps-lsp"
+            exit 1
+          fi
+
+          mcp_tree=$(cargo tree -p deps-mcp -e no-dev)
+          if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$mcp_tree"; then
+            echo "::error::guard self-check failed: deps-core not found in deps-mcp's own tree"
+            exit 1
+          fi
+          if grep -qE '(^|[^A-Za-z0-9._-])deps-lsp v[0-9]' <<<"$mcp_tree"; then
+            echo "::error::deps-mcp's dependency tree unexpectedly includes driving adapter deps-lsp"
             exit 1
           fi
           exit 0
@@ -572,6 +594,18 @@ jobs:
           for ecosystem in "${ecosystems[@]}"; do
             if grep -qE "(^|[^A-Za-z0-9._-])${ecosystem} v[0-9]" <<<"$cli_tree"; then
               echo "::error::deps-cli directly depends on ecosystem crate $ecosystem"
+              exit 1
+            fi
+          done
+
+          mcp_tree=$(cargo tree -p deps-mcp -e no-dev --all-features --depth 1)
+          if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$mcp_tree"; then
+            echo "::error::guard self-check failed: deps-core not found among deps-mcp's direct dependencies"
+            exit 1
+          fi
+          for ecosystem in "${ecosystems[@]}"; do
+            if grep -qE "(^|[^A-Za-z0-9._-])${ecosystem} v[0-9]" <<<"$mcp_tree"; then
+              echo "::error::deps-mcp directly depends on ecosystem crate $ecosystem"
               exit 1
             fi
           done

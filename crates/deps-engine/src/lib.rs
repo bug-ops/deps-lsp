@@ -14,7 +14,7 @@
 //!
 //! This crate exists only because Cargo forbids a cycle: `deps-core` cannot depend on any
 //! `deps-<ecosystem>` crate, since all 14 already depend on `deps-core`. Every driving adapter
-//! (`deps-lsp`, `deps-cli`, and any future adapter such as `deps-mcp`) depends on `deps-engine` instead of
+//! (`deps-lsp`, `deps-cli`, `deps-mcp`) depends on `deps-engine` instead of
 //! reimplementing ecosystem registration itself — see `specs/062-cli-check-mode/
 //! architecture-decision.md` for the full design rationale (issue #1058).
 //!

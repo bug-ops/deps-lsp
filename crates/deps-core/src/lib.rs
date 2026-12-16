@@ -272,9 +272,9 @@ pub use ecosystem::{
     DependencyKind, DependencySetSource, DynamicWatch, DynamicWatchScope, Ecosystem, EcosystemBase,
     EcosystemConfig, EcosystemId, ExternalLock, IndirectVersion, InvalidDeclarationOccurrence,
     InvalidDeclarationReason, LicenseSource, NameSpan, OwnerReach, ParseResult, ParsedManifest,
-    RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass, RewriteRestriction,
-    TypedEcosystem, UserHome, VersionOverride, WatchedConfig, WatchedConfigEffect, normal_kind,
-    parse_manifest_blocking, parse_manifest_now,
+    RegistryLookup, RegistryOccurrence, RejectedRegistryOccurrence, RejectedSourceClass,
+    RewriteRestriction, TypedEcosystem, UserHome, VersionOverride, WatchedConfig,
+    WatchedConfigEffect, normal_kind, parse_manifest_blocking, parse_manifest_now,
 };
 pub use ecosystem_registry::{EcosystemRegistry, WatchedConfigMatch};
 pub use edit::{

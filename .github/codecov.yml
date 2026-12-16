@@ -102,6 +102,10 @@ component_management:
       name: deps-maven
       paths:
         - crates/deps-maven/**
+    - component_id: deps-mcp
+      name: deps-mcp
+      paths:
+        - crates/deps-mcp/**
     - component_id: deps-npm
       name: deps-npm
       paths:

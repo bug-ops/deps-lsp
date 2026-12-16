@@ -917,6 +917,14 @@ struct WorkspaceDiscovery {
 /// existence (plus a read+parse on a hit). Once the workspace root is found, every further
 /// ancestor costs exactly one stat.
 fn discover_workspace(doc_uri: &Url) -> Result<WorkspaceDiscovery> {
+    // An opaque URI (`untitled:`) names unsaved text: there is no directory to search.
+    if doc_uri.cannot_be_a_base() {
+        return Ok(WorkspaceDiscovery {
+            workspace_root: None,
+            config_paths: Vec::new(),
+            manifest_dir: PathBuf::new(),
+        });
+    }
     let path = deps_core::lockfile::resolve_manifest_file_path(doc_uri)
         .ok_or_else(|| DepsError::InvalidUri(doc_uri.as_str().into()))?;
 
@@ -1206,6 +1214,16 @@ b = 2
             Err(DepsError::InvalidUri(_)),
             "expected InvalidUri, got {result:?}"
         );
+    }
+
+    #[test]
+    fn an_opaque_uri_parses_without_workspace_discovery() {
+        let uri = Url::parse("untitled:a/Cargo.toml").unwrap();
+        let discovery = discover_workspace(&uri).unwrap();
+
+        assert_eq!(discovery.workspace_root, None);
+        assert!(discovery.config_paths.is_empty());
+        parse_cargo_toml("[dependencies]\nserde = \"1.0\"", &uri).unwrap();
     }
 
     /// #1090: `url::Url::to_file_path` already refuses a non-empty, non-`localhost` host on

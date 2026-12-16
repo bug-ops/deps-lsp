@@ -214,6 +214,12 @@ impl PackageNaming for MavenFormatter {
         }
         Ok(())
     }
+
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        self.validate_package_name(name)?;
+        (!deps_core::interpolation::package_name_is_unexpanded_template(name))
+            .ok_or_else(|| InvalidPackageName::new("coordinate holds an unresolved property"))
+    }
 }
 
 impl PackageRendering for MavenFormatter {
@@ -245,6 +251,10 @@ impl PackageRendering for MavenFormatter {
 }
 
 impl RequirementResolution for MavenFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_interval_set(requirement.as_str())
+    }
+
     fn compare_versions(
         &self,
         a: &ConcreteVersion,
@@ -339,6 +349,35 @@ impl DependencyFormatter for MavenFormatter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latest_satisfying_skips_a_candidate_and_refuses_a_property() {
+        use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+        use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
+
+        let versions = PackageVersions::new(
+            ConcreteVersion::new("2.16.0"),
+            ["2.16.0", "2.15.0-rc3", "2.14.1"]
+                .map(ConcreteVersion::new)
+                .to_vec()
+                .into(),
+        )
+        .with_prereleases(vec![ConcreteVersion::new("2.15.0-rc3")].into());
+        let pick = |requirement: &str| {
+            latest_satisfying(
+                &MavenFormatter,
+                &VersionReq::new(requirement),
+                &versions,
+                None,
+            )
+        };
+
+        assert_eq!(
+            pick("[2.0,2.15)"),
+            LatestSatisfying::Listed(ConcreteVersion::new("2.14.1"))
+        );
+        assert_eq!(pick("${log4j.version}"), LatestSatisfying::Unmodellable);
+    }
+
     use super::*;
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
@@ -955,6 +994,22 @@ mod tests {
         }
         for stable in ["[1.0,2.0)", "[1.0,2.0-beta)", "(,2.0-RC1]", "1.0"] {
             assert!(!opts(stable), "{stable} should not opt in");
+        }
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_only_shape_is_not_a_registry_identity() {
+        for name in ["${project.groupId}:core", "@group@:core"] {
+            assert!(MavenFormatter.validate_package_name(name).is_ok(), "{name}");
+            assert!(
+                MavenFormatter.validate_registry_package_name(name).is_err(),
+                "{name}"
+            );
         }
     }
 }

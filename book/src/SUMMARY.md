@@ -7,6 +7,7 @@
 - [Editor Setup](editor-setup.md)
 - [Configuration](configuration.md)
 - [deps-cli](cli.md)
+- [MCP Server (deps-mcp)](mcp.md)
 - [GitHub Action](github-action.md)
 
 # Cross-Ecosystem Features

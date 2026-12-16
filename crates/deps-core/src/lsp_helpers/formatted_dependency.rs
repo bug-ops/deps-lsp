@@ -7,13 +7,15 @@
 //! [`DependencyFormatter::Dep`], so an erased consumer can never ask a formatter about a
 //! dependency of another ecosystem.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     DependencyFormatter, DependencyGate, EcosystemFormatter, LatestVerdict, OsvNameAvailability,
     PublicContent,
 };
 use crate::edit::{PlannedUpdate, VulnFixSkip};
+use crate::lsp_helpers::RequirementTag;
+use crate::lsp_helpers::prerelease::PrereleasePolicy;
 use crate::lsp_helpers::{InUseVersions, LockSelectionMemo};
 use crate::osv::{
     CandidateStatusMap, LatestStatusMap, LockResolution, OsvPackageName, StructuralSkipReason,
@@ -26,6 +28,125 @@ use crate::{
     lsp_helpers::RequirementStatus,
     lsp_helpers::{CandidateTagSource, CommitRewrite},
 };
+
+/// Whether `requirement` states which versions it admits: false for a placeholder, a property
+/// nothing resolves, bare operators, or a form the ecosystem leaves undecided.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::VersionReq;
+/// use deps_core::lsp_helpers::is_judgeable_requirement;
+/// use deps_core::test_util::StubFormatter;
+///
+/// let judgeable = |text| {
+///     is_judgeable_requirement(&StubFormatter::DEFAULT, &VersionReq::new(text))
+/// };
+/// assert!(judgeable("^1.0"));
+/// assert!(!judgeable("$(SerilogVersion)"));
+/// assert!(!judgeable(">="));
+/// ```
+#[must_use]
+pub fn is_judgeable_requirement(
+    formatter: &dyn EcosystemFormatter,
+    requirement: &VersionReq,
+) -> bool {
+    !crate::lsp_helpers::requirement_shape::names_no_version(requirement.as_str())
+        && crate::lsp_helpers::BoundedVersionReq::new(requirement).is_some_and(|bounded| {
+            !formatter.bounded_requirement_is_placeholder(bounded)
+                && !formatter.bounded_requirement_is_unresolved(bounded)
+        })
+}
+
+/// The answer of [`latest_satisfying`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LatestSatisfying {
+    /// The newest listed, not blocking-yanked version the requirement admits.
+    Listed(ConcreteVersion),
+    /// The requirement was understood, and no listed version satisfies it.
+    NoneListed,
+    /// The requirement cannot be evaluated: the ecosystem has no matcher for it, or it is
+    /// oversized.
+    Unmodellable,
+}
+
+/// The newest listed, not blocking-yanked version `requirement` admits, without any I/O.
+///
+/// Pre-releases follow the rule of the "Update to X" actions: only a requirement or `in_use`
+/// version already on a pre-release line admits them. The pick is never newer than
+/// `versions.latest` unless the requirement only admits versions ahead of it, or `latest` is
+/// not listed. No freshness cooldown is applied.
+///
+/// A requirement holding an unexpanded placeholder is [`LatestSatisfying::Unmodellable`].
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+/// use deps_core::test_util::StubFormatter;
+/// use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
+/// use std::sync::Arc;
+///
+/// let versions = PackageVersions::new(
+///     ConcreteVersion::new("1.0.0"),
+///     Arc::from(vec![ConcreteVersion::new("1.0.0")]),
+/// );
+/// let picked =
+///     latest_satisfying(&StubFormatter::DEFAULT, &VersionReq::new("^1"), &versions, None);
+/// // `StubFormatter` compiles no requirement.
+/// assert_eq!(picked, LatestSatisfying::Unmodellable);
+/// ```
+#[must_use]
+pub fn latest_satisfying(
+    formatter: &dyn EcosystemFormatter,
+    requirement: &VersionReq,
+    versions: &crate::lsp_helpers::PackageVersions,
+    in_use: Option<&ConcreteVersion>,
+) -> LatestSatisfying {
+    match formatter.requirement_tag(requirement) {
+        Some(RequirementTag::Latest) => return LatestSatisfying::Listed(versions.latest.clone()),
+        Some(RequirementTag::Other) => return LatestSatisfying::Unmodellable,
+        None => {}
+    }
+    let Some(matcher) = crate::lsp_helpers::BoundedVersionReq::new(requirement)
+        .filter(|_| is_judgeable_requirement(formatter, requirement))
+        .and_then(|bounded| formatter.compile_bounded_requirement(bounded))
+    else {
+        return LatestSatisfying::Unmodellable;
+    };
+    let prereleases: HashSet<&str> = versions
+        .prereleases
+        .iter()
+        .map(ConcreteVersion::as_str)
+        .collect();
+    let stable_only = PrereleasePolicy::for_dependency(
+        &prereleases,
+        Some(&versions.latest),
+        in_use,
+        requirement,
+        formatter,
+    ) == PrereleasePolicy::StableOnly;
+    let latest_at = versions
+        .available
+        .iter()
+        .position(|version| *version == versions.latest)
+        .filter(|_| !super::formatter::pinned_ahead_of_latest(formatter, requirement, versions))
+        .unwrap_or(0);
+    versions
+        .available
+        .iter()
+        .skip(latest_at)
+        .find(|version| {
+            matcher.matches(version) == Some(true)
+                && !super::formatter::is_yanked(versions, version)
+                && (!stable_only
+                    || **version == versions.latest
+                    || !prereleases.contains(version.as_str()))
+        })
+        .map_or(LatestSatisfying::NoneListed, |version| {
+            LatestSatisfying::Listed(version.clone())
+        })
+}
 
 /// A dependency together with its ecosystem's formatter, behind one dyn-compatible interface.
 ///

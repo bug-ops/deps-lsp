@@ -133,6 +133,10 @@ impl PackageRendering for DartFormatter {
 }
 
 impl RequirementResolution for DartFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+    }
+
     /// pub orders `+N` build revisions as distinct releases (#1687).
     fn build_metadata_policy(&self) -> BuildMetadataPolicy {
         BuildMetadataPolicy::Significant

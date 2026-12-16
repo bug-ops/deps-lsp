@@ -6,8 +6,8 @@ use deps_core::ParseResult as ParseResultTrait;
 use deps_core::completion::Completions;
 use deps_core::diagnostic::{Diagnostic, DiagnosticKind, Severity};
 use deps_core::{
-    ConfigReach, EcosystemBase, ParsedView, Registry, Result, TypedEcosystem, WatchedConfig,
-    WatchedConfigEffect, is_safe_registry_url,
+    ConfigReach, EcosystemBase, PackageName, ParsedView, Registry, RegistryLookup, Result,
+    TypedEcosystem, WatchedConfig, WatchedConfigEffect, is_safe_registry_url,
     lsp_helpers::{
         DiagnosticSeverities, ProbeEffect, ProbePhase, ProbeReport, warn_rejected_value,
     },
@@ -448,6 +448,13 @@ const WATCHED_CONFIGS: [WatchedConfig; 1] = [WatchedConfig::new(
 )];
 
 impl EcosystemBase for SwiftEcosystem {
+    /// Only `owner/repo` can be listed by name; another repository URL has no registry route,
+    /// which a retry does not change.
+    fn registry_lookup(&self, name: &PackageName) -> Option<RegistryLookup> {
+        crate::formatter::is_valid_owner_repo(name.as_str())
+            .then(|| RegistryLookup::new(name.clone(), DependencySource::Registry))
+    }
+
     fn ecosystem_id(&self) -> deps_core::EcosystemId {
         deps_core::EcosystemId::Swift
     }

@@ -153,6 +153,35 @@ impl GitlabHost {
     }
 }
 
+/// The parts of a CI/CD component identity `[host/]group[/subgroup…]/project/component`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ComponentIdentity<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) project_path: String,
+    pub(crate) component: &'a str,
+}
+
+/// The host an identity that names none is looked up on.
+const PUBLIC_HOST: &str = "gitlab.com";
+
+/// Parses a component identity; the first segment is a host iff it contains a `.`.
+pub(crate) fn parse_component_identity(name: &str) -> Option<ComponentIdentity<'_>> {
+    let mut segments: Vec<&str> = name.split('/').collect();
+    let host = match segments.first() {
+        Some(first) if first.contains('.') => segments.remove(0),
+        _ => PUBLIC_HOST,
+    };
+    let component = segments.pop()?;
+    let project_path = segments.join("/");
+    (is_valid_gitlab_coordinate(&project_path) && is_valid_path_segment(component)).then_some(
+        ComponentIdentity {
+            host,
+            project_path,
+            component,
+        },
+    )
+}
+
 /// Whether `s` is safe to splice into a GitLab API request path and/or is a syntactically
 /// well-formed project/component coordinate.
 ///

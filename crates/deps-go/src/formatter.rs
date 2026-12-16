@@ -123,6 +123,13 @@ impl PackageRendering for GoFormatter {
 }
 
 impl RequirementResolution for GoFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        // Queries such as `>=v1.2.3` are valid too.
+        deps_core::lsp_helpers::is_version_word(
+            requirement.as_str().trim_start_matches(['<', '>', '=']),
+        )
+    }
+
     fn version_satisfies_bounded_requirement(
         &self,
         version: &ConcreteVersion,

@@ -15,32 +15,29 @@ use deps_cli::cli::{
 };
 use deps_cli::config::{self, CliConfig};
 use deps_cli::exit::{ExecutionOutcome, exit_code};
-use deps_cli::report::{CheckContext, CheckReport, CoverageGate, FailOnPolicy, check_manifest};
+use deps_cli::report::{CheckReport, CoverageGate, FailOnPolicy, check_manifest};
+use deps_cli::runtime::{RuntimeHandles, build_runtime_handles};
 use deps_cli::update;
 use deps_cli::update::group::UpdateGroup;
 use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::pr;
 use deps_cli::update::regen::{LockfileMode, LockfileOutcome};
+use deps_cli::update::run::{PlanGate, PlanRequest, RunMode, check_gates, plan_checked};
 use deps_cli::{format, walk};
-use deps_core::cache::{CacheMode, PersistenceTarget};
+use deps_core::NetworkMode;
 use deps_core::ecosystem::ClaimBound;
-use deps_core::lsp_helpers::{NormalizeName, ProbeEffect, ProbeTarget, ProbeTargets};
-use deps_core::net_policy::{EnvSource, ProcessEnv, RegistryEnvironment};
-use deps_core::osv::{OSV_BASE_URL_ENV, OsvClient, OsvEndpoint};
-use deps_core::policy_config::{PolicyConfig, WorkspaceRegistriesEffect};
-use deps_core::{EcosystemRegistry, HttpCache, NetworkMode};
-use deps_engine::manifest_probe::manifest_claimed_without_policy;
-use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
+use deps_core::net_policy::ProcessEnv;
+use deps_core::osv::{OSV_BASE_URL_ENV, OsvEndpoint};
+use deps_core::policy_config::PolicyConfig;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
-        .fmt_fields(sanitizing_field_format())
+        .fmt_fields(deps_cli::runtime::sanitizing_field_format())
         .init();
 
     let cli = Cli::parse();
@@ -76,64 +73,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Sink-level defense-in-depth against CWE-117 log forging (#1505): every field value
-/// (and the log message itself) is rendered via `Debug`, then swept for control/invisible
-/// characters via [`deps_core::redact::sanitize_invisible`], before being written to the log
-/// line — closing the class for every `tracing` call site, including third-party error
-/// `Display` text this crate does not control, not just the ones fixed individually.
-///
-/// Skips `log.*` fields entirely (critic S1): `.init()` installs `tracing-log`'s `LogTracer`
-/// bridge for the `log` crate's own events (e.g. from `reqwest`), which attaches metadata
-/// fields (`log.file`, `log.line`, `log.module_path`, `log.target`) that the default
-/// formatter hides but a custom one must hide explicitly, or every bridged event grows a
-/// `log.file="/abs/path/to/.cargo/registry/..."` suffix leaking the build machine's path.
-///
-/// Exercised by this module's own `tests` module (critic S2) rather than
-/// `deps_core::test_util::capture_tracing_output_at`, which installs its own formatter and so
-/// can't observe this one.
-fn sanitizing_field_format()
--> impl for<'writer> tracing_subscriber::fmt::FormatFields<'writer> + 'static {
-    use tracing_subscriber::field::MakeExt;
-
-    tracing_subscriber::fmt::format::debug_fn(|writer, field, value| {
-        if field.name().starts_with("log.") {
-            return Ok(());
-        }
-        let rendered = format!("{value:?}");
-        let sanitized = deps_core::redact::sanitize_invisible(&rendered);
-        if field.name() == "message" {
-            write!(writer, "{sanitized}")
-        } else {
-            write!(writer, "{}={sanitized}", field.name())
-        }
-    })
-    .delimited(" ")
-}
-
-/// Shared per-run handles: HTTP cache, OSV client, deps.dev (GOSSIP) client, lock-file
-/// cache, and the ecosystem registry — built identically for `check` and `update`.
-struct RuntimeHandles {
-    osv: Arc<OsvClient>,
-    /// Always constructed (spec 074 FR-001) — construction alone makes no network call, so
-    /// there is no cost to building this unconditionally. Every call site threads it as
-    /// `Option<&Arc<DepsDevClient>>`, `None` when `!policy.gossip.enabled`, and the reused
-    /// `deps_core::lsp_helpers::fetch_gossip_findings_batch` helper short-circuits before
-    /// any HTTP request on `None` (mirrors `deps-lsp`'s own always-built `DocumentState::deps_dev`).
-    deps_dev: Arc<deps_core::DepsDevClient>,
-    lockfile_cache: Arc<deps_core::lockfile::LockFileCache>,
-    cache: Arc<HttpCache>,
-    ecosystem_registry: EcosystemRegistry,
-}
-
-/// How long a command waits for queued disk cache writes before it exits.
-const PERSISTENCE_FLUSH_DEADLINE: Duration = Duration::from_secs(2);
-
-/// Writes queued disk cache entries before the runtime goes away; never fails the command.
-async fn flush_disk_cache(cache: &HttpCache) {
-    let outcome = cache.flush_persistence(PERSISTENCE_FLUSH_DEADLINE).await;
-    tracing::debug!(?outcome, "flushed the disk cache");
-}
-
 /// Applies `--cache-persistence` over the configured value.
 fn override_cache_persistence(config: &mut CliConfig, flag: Option<CachePersistenceArg>) {
     if let Some(flag) = flag {
@@ -141,119 +80,13 @@ fn override_cache_persistence(config: &mut CliConfig, flag: Option<CachePersiste
     }
 }
 
-/// The startup warnings about a registry setup that does not do what it says: an ineffective
-/// `workspace_registries` setting, then a system proxy that guarded registries bypass.
-fn startup_warnings(policy: &PolicyConfig, environment: &RegistryEnvironment) -> Vec<String> {
-    let effect = WorkspaceRegistriesEffect::of(
-        policy.registries.workspace_registries,
-        environment.allowlist(),
-    )
-    .user_message()
-    .map(str::to_owned);
-    effect.into_iter().collect()
-}
-
-/// Prints the "system proxy bypassed" notice on drop, once, if the run actually sent a request
-/// over a guarded (workspace-declared) transport.
-struct EgressNoticeOnExit(Arc<deps_core::net_policy::RegistryAccessPolicy>);
-
-impl Drop for EgressNoticeOnExit {
-    fn drop(&mut self) {
-        if let Some(notice) = self.0.take_egress_notice() {
-            eprintln!("deps-cli: {notice}");
-        }
+/// Builds the shared handles, printing what went wrong or is ineffective on the way.
+fn build_handles(policy: &PolicyConfig, osv_endpoint: &OsvEndpoint) -> RuntimeHandles {
+    let (handles, warnings) = build_runtime_handles(policy, &ProcessEnv, osv_endpoint);
+    for warning in warnings {
+        eprintln!("deps-cli: {warning}");
     }
-}
-
-/// Variable naming the npm public registry base for acceptance tests (feature `test-util`).
-#[cfg(all(feature = "test-util", feature = "npm"))]
-const TEST_NPM_PUBLIC_BASE_ENV: &str = "DEPS_CLI_TEST_NPM_PUBLIC_BASE";
-
-/// Points npm's public tier at the URL in [`TEST_NPM_PUBLIC_BASE_ENV`], so a binary-level test can
-/// serve packuments from a local mock. An unset variable leaves `runtime` unchanged; an unusable
-/// value is reported and ignored.
-#[cfg(all(feature = "test-util", feature = "npm"))]
-fn with_test_npm_public_base(
-    runtime: EcosystemRuntime,
-    source: &impl EnvSource,
-) -> EcosystemRuntime {
-    let Some(raw) = source.var_os(TEST_NPM_PUBLIC_BASE_ENV) else {
-        return runtime;
-    };
-    match raw.to_str().map(url::Url::parse) {
-        Some(Ok(base)) => runtime.with_npm_public_base_for_test(base),
-        _ => {
-            eprintln!("deps-cli: ignoring unusable {TEST_NPM_PUBLIC_BASE_ENV}");
-            runtime
-        }
-    }
-}
-
-/// Variable naming the loopback mock that stands in for every registry (feature `test-util`).
-#[cfg(feature = "test-util")]
-const TEST_HTTP_MIRROR_ENV: &str = "DEPS_CLI_TEST_HTTP_MIRROR";
-
-/// Sends all of `cache`'s requests to the mock named by [`TEST_HTTP_MIRROR_ENV`], if any; an
-/// unusable value is reported and ignored.
-#[cfg(feature = "test-util")]
-fn apply_test_http_mirror(cache: &HttpCache, source: &impl EnvSource) {
-    let Some(raw) = source.var_os(TEST_HTTP_MIRROR_ENV) else {
-        return;
-    };
-    match raw
-        .to_str()
-        .and_then(|raw| url::Url::parse(raw).ok())
-        .and_then(deps_core::cache::LoopbackMirror::new)
-    {
-        Some(mirror) => cache.mirror_requests_for_test(mirror),
-        None => eprintln!("deps-cli: ignoring unusable {TEST_HTTP_MIRROR_ENV}"),
-    }
-}
-
-fn build_runtime_handles(
-    policy: &PolicyConfig,
-    source: &impl EnvSource,
-    osv_endpoint: &OsvEndpoint,
-) -> RuntimeHandles {
-    let environment = RegistryEnvironment::read(source);
-    for message in startup_warnings(policy, &environment) {
-        eprintln!("deps-cli: {message}");
-    }
-    // Shared with `ecosystem_runtime` below (impl-critic #4 follow-up to #1212's S3 fix) so
-    // Composer's classification-time `composer.lock` read and this run's own in-use-version
-    // resolution hit the same mtime-keyed cache instance, instead of each parsing the lock
-    // file independently — the same double-parse `deps-lsp`'s `ServerState` avoids.
-    let lockfile_cache = Arc::new(deps_core::lockfile::LockFileCache::new());
-    let ecosystem_runtime = EcosystemRuntime::from_policy(policy, &environment)
-        .with_lockfile_cache(Arc::clone(&lockfile_cache));
-    #[cfg(all(feature = "test-util", feature = "npm"))]
-    let ecosystem_runtime = with_test_npm_public_base(ecosystem_runtime, source);
-    #[cfg(feature = "swift")]
-    ecosystem_runtime.wait_for_scm_to_registry();
-    let cache = Arc::new(HttpCache::with_policy(Arc::clone(
-        &ecosystem_runtime.policy,
-    )));
-    #[cfg(feature = "test-util")]
-    apply_test_http_mirror(&cache, source);
-    cache.set_cache_enabled(CacheMode::from_enabled_flag(policy.cache.enabled));
-    // FR-013/SC-004: offline gate lives at the shared cache, so callers degrade to
-    // cached-only data without their own per-call short-circuit.
-    cache.set_offline(NetworkMode::from_offline_flag(policy.network.offline));
-    cache.set_persistence(PersistenceTarget::from_config(
-        policy.cache.persistence,
-        source,
-    ));
-    let ecosystem_registry = EcosystemRegistry::new();
-    let _workspace_registry_ecosystems =
-        register_ecosystems(&ecosystem_registry, Arc::clone(&cache), &ecosystem_runtime);
-
-    RuntimeHandles {
-        osv: Arc::new(OsvClient::with_endpoint(Arc::clone(&cache), osv_endpoint)),
-        deps_dev: Arc::new(deps_core::DepsDevClient::new(Arc::clone(&cache))),
-        lockfile_cache,
-        cache,
-        ecosystem_registry,
-    }
+    handles
 }
 
 fn run_check_command(
@@ -265,14 +98,7 @@ fn run_check_command(
     let current_dir = std::env::current_dir()
         .ok()
         .and_then(|dir| ClaimBound::new(&dir));
-    let config_lookup = config::ConfigLookup::for_walk_paths(&walk_paths, |default| {
-        // Bounded like the walk of the directory the lookup inspects.
-        let bound = std::path::absolute(default).ok().and_then(|path| {
-            path.parent()
-                .and_then(|dir| walk::lookup_bound(dir, current_dir.as_ref()))
-        });
-        manifest_claimed_without_policy(default, bound.as_ref())
-    });
+    let config_lookup = config::check_config_lookup(&walk_paths, current_dir.as_ref());
     let mut cli_config = match config::load_for_check(args.config.as_deref(), &config_lookup) {
         Ok(config) => config::apply_overrides(
             config,
@@ -411,20 +237,13 @@ async fn run_check(
     deps_cli::report::OsvCoverage,
 ) {
     let policy = cli_config.policy;
-    let handles = build_runtime_handles(&policy, &ProcessEnv, osv_endpoint);
-    let _egress_notice = EgressNoticeOnExit(Arc::clone(handles.cache.registry_policy()));
-    let ctx = CheckContext {
-        cache: Arc::clone(&handles.cache),
-        osv: handles.osv,
-        deps_dev: handles.deps_dev,
-        lockfile_cache: handles.lockfile_cache,
-        advisory_exemptions,
-        policy,
-    };
+    let handles = build_handles(&policy, osv_endpoint);
+    let _egress_notice = handles.egress_notice_guard("deps-cli");
+    let ctx = handles.check_context(policy, advisory_exemptions);
 
     let walk_outcome = walk::walk(
         &paths,
-        &handles.ecosystem_registry,
+        handles.ecosystem_registry(),
         gitignore_policy,
         symlink_policy,
     );
@@ -559,7 +378,7 @@ async fn run_check(
         }
     }
 
-    flush_disk_cache(&handles.cache).await;
+    handles.flush_disk_cache().await;
 
     (
         CheckReport { findings },
@@ -923,39 +742,17 @@ struct UpdateOutput<'a> {
 }
 
 /// Warns when default mode wrote `latest` versions that were never checked against OSV.dev.
-fn warn_if_latest_unchecked(
-    args: &UpdateArgs,
-    analysis: &deps_cli::analyze::ManifestAnalysis,
-    plan: &update::UpdatePlan,
-    offline: bool,
-    display_path: &Path,
-) {
-    // Issue #1517 critique S3: `analysis.latest_status.is_none()` means the OSV latest-check
-    // did not run at all for this manifest — a *deliberate* offline/disabled skip (see
-    // `analyze_manifest`'s `run_latest_check` gate), not a transient per-dependency failure
-    // (those still fail closed via `has_unverified_latest_check`/`collect_update_candidates`'s
-    // own gate above and below). `latest_verdict` degrades that to `NotApplicable`, so default
-    // mode still writes the cached `latest` — silently, unless warned here. `--security-only`
-    // never reads a cached `latest` at all (its fix targets come from advisories), so this
-    // warning is default-mode only.
-    if !args.security_only
-        && analysis.latest_status.is_none()
-        && plan
-            .items
-            .iter()
-            .any(|item| matches!(item.outcome, update::Outcome::Applied { .. }))
-    {
-        let reason = if offline {
-            "network.offline is set"
-        } else {
-            "diagnostics.vulnerabilities_enabled is disabled"
-        };
-        eprintln!(
-            "deps-cli: warning: the latest version(s) applied to {} were not checked against \
-             OSV.dev ({reason}); this update proceeded on unverified data",
-            display_path.display()
-        );
-    }
+fn warn_if_latest_unchecked(offline: bool, display_path: &Path) {
+    let reason = if offline {
+        "network.offline is set"
+    } else {
+        "diagnostics.vulnerabilities_enabled is disabled"
+    };
+    eprintln!(
+        "deps-cli: warning: the latest version(s) applied to {} were not checked against \
+         OSV.dev ({reason}); this update proceeded on unverified data",
+        display_path.display()
+    );
 }
 
 /// Derives the update branch and checks it against the repository (spec 104 FR-004 to FR-006).
@@ -984,7 +781,7 @@ async fn decide_publish<'a>(
             marker: pr::RequestMarker::new(
                 repo,
                 ecosystem,
-                pr::RunMode::from_security_only(security_only),
+                RunMode::from_security_only(security_only),
                 plan,
                 formatter,
                 group,
@@ -1014,138 +811,6 @@ fn read_update_manifest(manifest: &walk::DiscoveredManifest) -> Result<String, S
     }
 }
 
-/// What one planning pass of `update` reads.
-#[derive(Clone, Copy)]
-struct PlanInputs<'a> {
-    args: &'a UpdateArgs,
-    ecosystem: &'a Arc<dyn deps_core::Ecosystem>,
-    analysis: &'a deps_cli::analyze::ManifestAnalysis,
-    content: &'a str,
-    ctx: &'a CheckContext,
-    ignore_rules: &'a IgnoreRules,
-    group: Option<&'a UpdateGroup>,
-}
-
-/// Plans, then dedups and demotes, leaving `Applied` exactly what would be written.
-async fn plan_once(inputs: PlanInputs<'_>) -> update::UpdatePlan {
-    let PlanInputs {
-        args,
-        ecosystem,
-        analysis,
-        content,
-        ctx,
-        ignore_rules,
-        group,
-    } = inputs;
-    let mut plan = if args.security_only {
-        update::security::plan_security_updates(
-            analysis,
-            ecosystem.as_ref(),
-            &ctx.osv,
-            &args.package,
-            ignore_rules,
-            ctx.policy.freshness.to_freshness(),
-            ctx.policy.cache.fetch_timeout,
-        )
-        .await
-    } else {
-        // Spec 076 FR-024/T004: production `ManifestReparse`, driving the fallback-edit guard's
-        // re-parse through the same resolved ecosystem/URI this analysis already used.
-        let reparse = deps_core::edit::EcosystemReparse {
-            ecosystem,
-            uri: &analysis.uri,
-        };
-        update::plan_updates(
-            analysis,
-            content,
-            &reparse,
-            &args.package,
-            ignore_rules,
-            ctx.policy.freshness.to_freshness(),
-            // Fix-cycle item 9/security L3: reuses the SAME `now` `analyze_manifest`'s own
-            // fallback-OSV-round gate evaluated against — never a second, independent
-            // `PublishTime::now()` call that backward clock skew could desync from it.
-            analysis.now,
-        )
-    };
-    // M2: must run before the plan is reported/rendered — `plan_security_updates` does not
-    // dedup its own `Applied` items, so this demotes any edit that would be dropped by
-    // `apply_plan`'s own dedup pass to `Skipped(OverlapsAnotherEdit)` first, so a reported
-    // `applied` outcome always matches what actually gets written.
-    update::dedup_applied_items(&mut plan.items);
-    // Spec 104 FR-017: demote after dedup and before anything is written or branched on.
-    if let Some(group) = group {
-        update::group::demote_outside_group(&mut plan.items, group, ecosystem.formatter());
-    }
-    if let Some(only) = args.only {
-        update::scope::demote_outside_scope(&mut plan.items, only.scope());
-    }
-    plan
-}
-
-/// The versions the `Applied` items of `items` would write.
-fn write_targets(
-    items: &[update::PlannedUpdateItem],
-    manifest: &dyn deps_core::ParsedManifest,
-) -> ProbeTargets {
-    let formatter = manifest.formatter();
-    let dependencies = manifest.dependencies();
-    let mut targets = ProbeTargets::default();
-    for item in items {
-        let update::Outcome::Applied { edit, target } = &item.outcome else {
-            continue;
-        };
-        let Some(dep) = dependencies.iter().find(|dep| {
-            dep.version_range()
-                .is_some_and(|range| range.start == edit.range.start)
-        }) else {
-            continue;
-        };
-        targets.insert(ProbeTarget {
-            package: formatter.normalize_package_name(dep.name()),
-            name_range: dep.name_range(),
-            version: target.clone(),
-        });
-    }
-    targets
-}
-
-/// [`plan_once`], planned a second time when probing the exact write targets proved one of them
-/// unusable (#2422). The second pass probes nothing.
-async fn plan_with_target_probes(
-    inputs: PlanInputs<'_>,
-    display_path: &Path,
-) -> update::UpdatePlan {
-    let plan = plan_once(inputs).await;
-    let manifest = inputs.analysis.parse_result.as_ref();
-    let targets = write_targets(&plan.items, manifest);
-    if targets.is_empty() {
-        return plan;
-    }
-    let report =
-        deps_engine::probe::run_target_probes(manifest, &targets, inputs.ctx.policy.network.mode())
-            .await;
-    if report.unanswered() > 0 {
-        let names: std::collections::BTreeSet<String> = plan
-            .items
-            .iter()
-            .filter(|item| matches!(item.outcome, update::Outcome::Applied { .. }))
-            .map(|item| item.name.escape_default().to_string())
-            .collect();
-        eprintln!(
-            "deps-cli: warning: {} called-path check(s) in {} went unanswered (rate budget or API \
-             error), so a target may be written unchecked among: {}; set GITHUB_TOKEN",
-            report.unanswered(),
-            display_path.display(),
-            Vec::from_iter(names).join(", ")
-        );
-    }
-    match report.effect {
-        ProbeEffect::Republish => plan_once(inputs).await,
-        ProbeEffect::Unchanged | ProbeEffect::Reparse => plan,
-    }
-}
-
 /// Walks (single-path routing, FR-002), analyzes, plans, and applies one `update` run.
 ///
 /// `ignore_config` is `Some(rules)` only when an explicit `--config` supplied `[update].ignore`
@@ -1164,10 +829,10 @@ async fn run_update<'a>(
     osv_endpoint: &OsvEndpoint,
     repo: Option<&'a pr::RepoContext>,
 ) -> Result<UpdateOutput<'a>, String> {
-    let handles = build_runtime_handles(&policy, &ProcessEnv, osv_endpoint);
+    let handles = build_handles(&policy, osv_endpoint);
     let outcome =
         plan_and_apply_update(args, policy, ignore_config, group_rule, &handles, repo).await;
-    flush_disk_cache(&handles.cache).await;
+    handles.flush_disk_cache().await;
     outcome
 }
 
@@ -1180,11 +845,11 @@ async fn plan_and_apply_update<'a>(
     handles: &RuntimeHandles,
     repo: Option<&'a pr::RepoContext>,
 ) -> Result<UpdateOutput<'a>, String> {
-    let _egress_notice = EgressNoticeOnExit(Arc::clone(handles.cache.registry_policy()));
+    let _egress_notice = handles.egress_notice_guard("deps-cli");
 
     let walk_outcome = walk::walk(
         std::slice::from_ref(&args.manifest),
-        &handles.ecosystem_registry,
+        handles.ecosystem_registry(),
         walk::GitignorePolicy::Ignore,
         walk::SymlinkPolicy::Skip,
     );
@@ -1233,80 +898,59 @@ async fn plan_and_apply_update<'a>(
     // Windows — see that function's doc for the narrower fallback on other platforms.
     let content = read_update_manifest(manifest)?;
 
-    let ctx = CheckContext {
-        cache: Arc::clone(&handles.cache),
-        osv: Arc::clone(&handles.osv),
-        deps_dev: Arc::clone(&handles.deps_dev),
-        lockfile_cache: Arc::clone(&handles.lockfile_cache),
-        advisory_exemptions: Arc::new(deps_core::lsp_helpers::exemption::OperatorExemptions::none()),
+    let ctx = handles.check_context(
         policy,
-    };
+        Arc::new(deps_core::lsp_helpers::exemption::OperatorExemptions::none()),
+    );
 
-    // Code review finding 6: `update` never reads `ManifestAnalysis::licenses` in either mode,
-    // and its default mode never reads `vulnerabilities` either — declaring the narrower scope
-    // here (vs. `check`'s `AnalysisScope::all()`) skips a wasted network round trip per
-    // dependency (license prefetch) and, for the common default-mode case, the OSV scan too.
-    let scope = if args.security_only {
-        deps_cli::analyze::AnalysisScope::vulnerabilities_only()
-    } else {
-        deps_cli::analyze::AnalysisScope::update_default()
-    };
+    // Code review finding 6: `update` reads no license data, and its default mode no
+    // vulnerabilities either, so the mode declares the narrower scope.
+    let mode = RunMode::from_security_only(args.security_only);
     let analysis = analyze_manifest(
         &manifest.ecosystem,
         &manifest.uri_path,
         &content,
         &ctx,
-        scope,
+        mode.analysis_scope(),
     )
     .await
     .map_err(|error| error.to_string())?;
-    // S2 (critic finding): a total registry outage must not silently yield an empty plan and
-    // exit 0 — spec §5's exit table lists "registry unreachable" under exit 2, and `check`
-    // already honors this same signal (see `run_check`). Aborts before planning/writing
-    // rather than proceeding on partial registry data, since an "up to date" verdict built
-    // from an incomplete fetch is actively misleading, not merely incomplete. Deliberately
-    // does not also gate on `analysis.license_fetch_incomplete`: unlike `check`, `update`'s
-    // planners never read license data at all, so that signal has no bearing on plan
-    // correctness here.
-    if analysis.registry_unreachable {
-        return Err(format!(
-            "a registry required to classify {} was unreachable; the plan would be based on \
-             incomplete data",
-            manifest.display_path.display()
-        ));
-    }
     let formatter = manifest.ecosystem.formatter();
     let ignore_rules = match ignore_config {
         Some(rules) => IgnoreRules::new(rules, formatter),
         None => IgnoreRules::empty(),
     };
-    // Issue #1517: an unverified (never checked, timed out, or failed) OSV latest-check for
-    // an outdated dependency must abort the whole run the same way a registry outage does —
-    // silently omitting just that dependency from the plan could look like "nothing to do"
-    // when the truth is "this could not be confirmed safe to write." Critique S4: scoped to
-    // default mode only, and to dependencies actually in scope for this run's plan
-    // (`--package`/`[update].ignore`) — `--security-only` never reads the default-mode plan
-    // this check exists to protect, and an unrelated, unrequested dependency's transient OSV
-    // timeout must not block it from applying fixes it already independently verified.
-    if !args.security_only && analysis.has_unverified_latest_check(&args.package, &ignore_rules) {
-        return Err(format!(
+    let group = group_rule.map(|(name, rule)| UpdateGroup::new(name, rule, formatter));
+    let request = PlanRequest::new(mode, &args.package, &ignore_rules)
+        .with_group(group.as_ref())
+        .with_scope(args.only.map(|only| only.scope()));
+    // Aborts before planning: an "up to date" verdict built from an incomplete or unverified
+    // fetch is actively misleading. `license_fetch_incomplete` does not gate: `update`'s
+    // planners never read license data.
+    let gated = check_gates(&analysis, &request).map_err(|gate| match gate {
+        PlanGate::RegistryUnreachable => format!(
+            "a registry required to classify {} was unreachable; the plan would be based on \
+             incomplete data",
+            manifest.display_path.display()
+        ),
+        PlanGate::UnverifiedLatestCheck => format!(
             "the OSV.dev latest-version check for one or more dependencies in {} could not be \
              completed (timeout or query failure); the plan would be based on unverified data",
             manifest.display_path.display()
-        ));
+        ),
+    })?;
+    let checked = plan_checked(&manifest.ecosystem, gated, &content, &ctx).await;
+    if checked.unanswered_target_probes() > 0 {
+        eprintln!(
+            "deps-cli: warning: {} called-path check(s) in {} went unanswered (rate budget or API \
+             error), so a target may be written unchecked among: {}; set GITHUB_TOKEN",
+            checked.unanswered_target_probes(),
+            manifest.display_path.display(),
+            Vec::from_iter(checked.applied_names().iter().map(String::as_str)).join(", ")
+        );
     }
-
-    let group = group_rule.map(|(name, rule)| UpdateGroup::new(name, rule, formatter));
-    let inputs = PlanInputs {
-        args,
-        ecosystem: &manifest.ecosystem,
-        analysis: &analysis,
-        content: &content,
-        ctx: &ctx,
-        ignore_rules: &ignore_rules,
-        group: group.as_ref(),
-    };
-    let plan = plan_with_target_probes(inputs, &manifest.display_path).await;
+    let latest_osv_unchecked = checked.latest_osv_unchecked();
+    let plan = checked.into_plan();
     let publish = decide_publish(
         repo,
         ecosystem_id,
@@ -1319,13 +963,9 @@ async fn plan_and_apply_update<'a>(
     let dry_run =
         format::DryRun::from_flag(args.dry_run || matches!(publish, Publish::AlreadyProposed(_)));
 
-    warn_if_latest_unchecked(
-        args,
-        &analysis,
-        &plan,
-        ctx.policy.network.offline,
-        &manifest.display_path,
-    );
+    if latest_osv_unchecked {
+        warn_if_latest_unchecked(ctx.policy.network.offline, &manifest.display_path);
+    }
 
     update::apply_plan(&plan, &manifest.path, &content, dry_run)
         .map_err(|error| error.to_string())?;
@@ -1385,415 +1025,5 @@ async fn regenerate(
             deps_cli::update::regen::regenerate_lockfile_unlistened(plan, target, gate, root).await
         }
         None => deps_cli::update::regen::regenerate_lockfile(plan, target, gate).await,
-    }
-}
-
-#[cfg(test)]
-mod runtime_handles_tests {
-    use super::*;
-    use deps_core::net_policy::MapEnv;
-    use deps_core::policy_config::CachePersistence;
-
-    /// `cache.enabled = false` reaches the shared cache, whatever the persistence setting.
-    #[tokio::test]
-    async fn cache_enabled_setting_reaches_the_http_cache() {
-        for (enabled, expected) in [(false, CacheMode::Disabled), (true, CacheMode::Enabled)] {
-            let mut policy = PolicyConfig::default();
-            policy.cache.enabled = enabled;
-            policy.cache.persistence = CachePersistence::Disk;
-
-            let handles = build_runtime_handles(&policy, &MapEnv::new(), &OsvEndpoint::Public);
-
-            assert_eq!(handles.cache.cache_mode(), expected);
-        }
-    }
-}
-
-#[cfg(test)]
-mod startup_warnings_tests {
-    use super::startup_warnings;
-    use deps_core::net_policy::{
-        MapEnv, PRIVATE_REGISTRY_HOSTS_ENV, RegistryEnvironment, SystemProxy,
-        WORKSPACE_REGISTRY_PROXY_ENV,
-    };
-    use deps_core::policy_config::{PolicyConfig, RegistriesConfig, WorkspaceRegistriesSetting};
-
-    fn proxied() -> MapEnv {
-        MapEnv::new().with_proxy(SystemProxy::for_test(Some("http://proxy.corp:3128"), None))
-    }
-
-    fn warnings(policy: &PolicyConfig, source: &MapEnv) -> Vec<String> {
-        startup_warnings(policy, &RegistryEnvironment::read(source))
-    }
-
-    #[test]
-    fn system_proxy_alone_is_not_a_startup_warning() {
-        assert!(warnings(&PolicyConfig::default(), &proxied()).is_empty());
-    }
-
-    #[test]
-    fn opt_in_or_missing_proxy_is_silent() {
-        let opted_in = proxied().with_var(WORKSPACE_REGISTRY_PROXY_ENV, "proxy");
-        assert!(warnings(&PolicyConfig::default(), &opted_in).is_empty());
-        assert!(warnings(&PolicyConfig::default(), &MapEnv::new()).is_empty());
-    }
-
-    #[test]
-    fn allowlist_wiring_reaches_the_effect_message() {
-        let policy = PolicyConfig {
-            registries: RegistriesConfig::new()
-                .with_workspace_registries(WorkspaceRegistriesSetting::All),
-            ..PolicyConfig::default()
-        };
-        let ineffective = warnings(&policy, &MapEnv::new());
-        assert!(
-            ineffective
-                .iter()
-                .any(|w| w.contains(PRIVATE_REGISTRY_HOSTS_ENV))
-        );
-        let listed = MapEnv::new().with_var(PRIVATE_REGISTRY_HOSTS_ENV, "10.0.0.0/8");
-        assert!(warnings(&policy, &listed).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod sanitizing_field_format_tests {
-    use super::sanitizing_field_format;
-    use std::io;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for BufWriter {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Installs a scoped subscriber using the real `sanitizing_field_format()`, runs `f`, and
-    /// returns everything written to its buffer as a `String`.
-    fn capture(f: impl FnOnce()) -> String {
-        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(BufWriter(Arc::clone(&buf)))
-            .with_ansi(false)
-            .without_time()
-            .with_target(false)
-            .with_level(false)
-            .fmt_fields(sanitizing_field_format())
-            .finish();
-
-        let guard = tracing::subscriber::set_default(subscriber);
-        f();
-        drop(guard);
-
-        let captured = buf.lock().unwrap().clone();
-        String::from_utf8(captured).expect("log output is valid utf8")
-    }
-
-    /// #1505: a `%`-sigil field and the message text itself must both be swept of
-    /// control/invisible characters (`\n`, `\r`, ESC, U+2028), collapsing to a single line.
-    #[test]
-    fn sanitizes_percent_field_and_message_control_chars() {
-        let payload = "evil\r\x1b[31mred\u{2028}line";
-
-        let log = capture(|| {
-            tracing::warn!(field = %payload, "message with \nnewline");
-        });
-
-        assert_eq!(
-            log.lines().count(),
-            1,
-            "a crafted field/message must not forge an extra log line: {log:?}"
-        );
-        assert!(!log.contains('\r'), "raw CR must not survive: {log:?}");
-        assert!(!log.contains('\x1b'), "raw ESC must not survive: {log:?}");
-        assert!(
-            !log.contains('\u{2028}'),
-            "raw line separator must not survive: {log:?}"
-        );
-    }
-
-    /// #1505 critic S1 regression: `tracing-log`'s `LogTracer` bridge (installed by `.init()`
-    /// in `main()`) attaches `log.*` metadata fields to every `log`-crate event. These must
-    /// be skipped entirely, not merely sanitized, or every bridged event (e.g. from
-    /// `reqwest`) leaks the build machine's absolute source path via `log.file`.
-    #[test]
-    fn skips_log_crate_bridge_fields() {
-        let log = capture(|| {
-            tracing::warn!(
-                log.file = "/home/builder/.cargo/registry/src/foo/connect.rs",
-                log.line = 929,
-                log.module_path = "reqwest::connect",
-                log.target = "reqwest::connect",
-                "bridged log-crate event"
-            );
-        });
-
-        assert!(
-            !log.contains("log.file"),
-            "log.* bridge fields must be skipped, not rendered: {log:?}"
-        );
-        assert!(
-            !log.contains(".cargo/registry"),
-            "the build machine's absolute path must not leak: {log:?}"
-        );
-        assert!(
-            log.contains("bridged log-crate event"),
-            "the event's own message must still render: {log:?}"
-        );
-    }
-
-    /// #1505: a span's own fields are rendered through the same `FormatFields` when the span
-    /// context is printed alongside an event inside it, so they must be sanitized too.
-    #[test]
-    fn sanitizes_span_field_control_chars() {
-        let log = capture(|| {
-            let span = tracing::info_span!("crafted-span", value = %"evil\nvalue");
-            let _enter = span.enter();
-            tracing::warn!("event inside span");
-        });
-
-        assert_eq!(
-            log.lines().count(),
-            1,
-            "a crafted span field must not forge an extra log line: {log:?}"
-        );
-    }
-}
-
-#[cfg(all(test, feature = "github-actions"))]
-mod target_probe_replan_tests {
-    use super::*;
-
-    const ADVISORY: &str = "GHSA-2222-2222-2222";
-
-    fn sha(c: char) -> String {
-        c.to_string().repeat(40)
-    }
-
-    /// The security plan of a workflow calling `old.yml` at `uses_ref`, where the latest
-    /// release has the file and the fix target `v2.0.0` does not (#2422).
-    #[expect(clippy::unwrap_used, reason = "test fixture")]
-    async fn plan_for(uses_ref: &str) -> update::UpdatePlan {
-        let mut github = mockito::Server::new_async().await;
-        let tags: Vec<String> = [("v1.0.0", 'a'), ("v2.0.0", 'b'), ("v3.0.0", 'c')]
-            .iter()
-            .map(|(name, c)| {
-                // The commit URL confirms the repository's canonical name for the OSV check.
-                format!(
-                    r#"{{"name":"{name}","commit":{{"sha":"{0}","url":"https://api.github.com/repos/actions/checkout/commits/{0}"}}}}"#,
-                    sha(*c)
-                )
-            })
-            .collect();
-        let _tags = github
-            .mock("GET", "/repos/actions/checkout/tags")
-            .match_query(mockito::Matcher::Any)
-            .with_body(format!("[{}]", tags.join(",")))
-            .create_async()
-            .await;
-        let mut contents = Vec::new();
-        for (git_ref, status) in [("v3.0.0", 200), ("v2.0.0", 404)] {
-            contents.push(
-                github
-                    .mock(
-                        "GET",
-                        "/repos/actions/checkout/contents/.github/workflows/old.yml",
-                    )
-                    .match_query(mockito::Matcher::UrlEncoded("ref".into(), git_ref.into()))
-                    .with_status(status)
-                    .with_body("{}")
-                    .expect(1)
-                    .create_async()
-                    .await,
-            );
-        }
-        let mut osv = mockito::Server::new_async().await;
-        let _batch = osv
-            .mock("POST", "/v1/querybatch")
-            .with_body(format!(
-                r#"{{"results":[{{"vulns":[{{"id":"{ADVISORY}","modified":"2023-01-01T00:00:00Z"}}]}}]}}"#
-            ))
-            .expect_at_least(1)
-            .create_async()
-            .await;
-        let _record = osv
-            .mock("GET", format!("/v1/vulns/{ADVISORY}").as_str())
-            .with_body(format!(
-                r#"{{"id":"{ADVISORY}","modified":"2023-01-01T00:00:00Z","summary":"s",
-                "affected":[{{"package":{{"name":"actions/checkout","ecosystem":"GitHub Actions"}},
-                "ranges":[{{"type":"SEMVER","events":[{{"introduced":"1.0.0"}},{{"fixed":"2.0.0"}}]}}]}}]}}"#
-            ))
-            .create_async()
-            .await;
-
-        let dir = tempfile::tempdir().unwrap();
-        let workflows = dir.path().join(".github/workflows");
-        std::fs::create_dir_all(&workflows).unwrap();
-        let path = workflows.join("ci.yml");
-        let content = format!(
-            "jobs:\n  b:\n    uses: actions/checkout/.github/workflows/old.yml@{uses_ref}\n"
-        );
-        std::fs::write(&path, &content).unwrap();
-
-        let cache = Arc::new(HttpCache::new());
-        let ctx = CheckContext {
-            cache: Arc::clone(&cache),
-            osv: Arc::new(OsvClient::for_test(Arc::clone(&cache), osv.url())),
-            deps_dev: Arc::new(deps_core::DepsDevClient::new(Arc::clone(&cache))),
-            lockfile_cache: Arc::new(deps_core::lockfile::LockFileCache::new()),
-            policy: PolicyConfig::default(),
-            advisory_exemptions: Arc::new(
-                deps_core::lsp_helpers::exemption::OperatorExemptions::none(),
-            ),
-        };
-        let ecosystem: Arc<dyn deps_core::Ecosystem> = Arc::new(
-            deps_github_actions::GithubActionsEcosystem::for_test(cache, github.url()),
-        );
-        let analysis = analyze_manifest(
-            &ecosystem,
-            &path,
-            &content,
-            &ctx,
-            deps_cli::analyze::AnalysisScope::vulnerabilities_only(),
-        )
-        .await
-        .unwrap();
-        let cli = Cli::try_parse_from(["deps-cli", "update", "--security-only", "ci.yml"]).unwrap();
-        let Command::Update(args) = cli.command else {
-            panic!("an update command");
-        };
-        let ignore_rules = IgnoreRules::empty();
-
-        let plan = plan_with_target_probes(
-            PlanInputs {
-                args: &args,
-                ecosystem: &ecosystem,
-                analysis: &analysis,
-                content: &content,
-                ctx: &ctx,
-                ignore_rules: &ignore_rules,
-                group: None,
-            },
-            &path,
-        )
-        .await;
-
-        for mock in contents {
-            mock.assert_async().await;
-        }
-        plan
-    }
-
-    #[tokio::test]
-    async fn an_absent_write_target_is_replanned_as_withheld() {
-        let sha_pin = format!("{} # v1.0.0", sha('a'));
-        for uses_ref in ["v1.0.0", sha_pin.as_str()] {
-            let plan = plan_for(uses_ref).await;
-
-            let [item] = plan.items.as_slice() else {
-                panic!("one item expected: {:#?}", plan.items);
-            };
-            std::assert_matches!(
-                &item.outcome,
-                update::Outcome::Skipped {
-                    reason: update::SkipReason::NotSafelyEditable(
-                        crate::update::NotEditable::CalledPathMissing
-                    ),
-                    ..
-                },
-                "{uses_ref}"
-            );
-        }
-    }
-}
-
-#[cfg(all(test, feature = "github-actions"))]
-mod write_targets_tests {
-    use super::*;
-    use deps_core::ConcreteVersion;
-
-    fn item(outcome: update::Outcome) -> update::PlannedUpdateItem {
-        update::PlannedUpdateItem::new(
-            "actions/checkout".to_string(),
-            update::CurrentVersion::Unknown,
-            outcome,
-            Vec::new(),
-            update::IgnoreRuleOverride::NotOverridden,
-            None,
-            None,
-        )
-    }
-
-    /// Only an item still `Applied` after dedup and demotion is probed (#2422).
-    #[tokio::test]
-    async fn only_applied_items_become_probe_targets() {
-        let handles = build_runtime_handles(
-            &PolicyConfig::default(),
-            &deps_core::net_policy::MapEnv::new(),
-            &OsvEndpoint::Public,
-        );
-        let path = std::env::temp_dir().join(".github/workflows/ci.yml");
-        let ecosystem = handles
-            .ecosystem_registry
-            .for_uri(&url::Url::from_file_path(&path).unwrap())
-            .unwrap();
-        let content =
-            "jobs:\n  a:\n    uses: actions/checkout@v1\n  b:\n    uses: actions/checkout@v1\n";
-        let manifest = deps_core::parse_manifest_blocking(
-            &ecosystem,
-            content,
-            &url::Url::from_file_path(&path).unwrap(),
-        )
-        .await
-        .unwrap();
-        let [first, second] = manifest.dependencies()[..] else {
-            panic!("two dependencies expected");
-        };
-        let version = ConcreteVersion::new("v2.0.0");
-        let items = [
-            item(update::Outcome::Applied {
-                edit: deps_core::edit::ManifestEdit {
-                    range: first.version_range().unwrap(),
-                    new_text: "v2".to_string(),
-                },
-                target: version.clone(),
-            }),
-            item(update::Outcome::Skipped {
-                reason: update::SkipReason::OutsideScope,
-                target: Some(version),
-            }),
-        ];
-
-        let targets = write_targets(&items, manifest.as_ref());
-
-        let package = manifest.formatter().normalize_package_name(first.name());
-        assert_eq!(
-            targets
-                .for_dependency(&package, &first.name_range())
-                .count(),
-            1
-        );
-        assert_eq!(
-            targets
-                .for_dependency(&package, &second.name_range())
-                .count(),
-            0
-        );
     }
 }
