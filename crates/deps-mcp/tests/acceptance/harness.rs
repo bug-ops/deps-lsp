@@ -49,6 +49,7 @@ pub(crate) fn isolate(command: &mut Command, home: &Path) {
     }
     command
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .env("NO_PROXY", "127.0.0.1,localhost")
