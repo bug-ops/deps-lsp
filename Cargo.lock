@@ -911,6 +911,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "deps-mcp"
+version = "8.0.0"
+dependencies = [
+ "deps-cli",
+ "mockito",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "deps-npm"
 version = "8.0.0"
 dependencies = [

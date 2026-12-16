@@ -27,6 +27,7 @@ criterion = "0.8"
 dashmap = "6.2"
 deps-bundler = { version = "8.0.0", path = "crates/deps-bundler" }
 deps-cargo = { version = "8.0.0", path = "crates/deps-cargo" }
+deps-cli = { version = "8.0.0", path = "crates/deps-cli", default-features = false }
 deps-composer = { version = "8.0.0", path = "crates/deps-composer" }
 deps-core = { version = "8.0.0", path = "crates/deps-core" }
 deps-core-macros = { version = "8.0.0", path = "crates/deps-core-macros" }
