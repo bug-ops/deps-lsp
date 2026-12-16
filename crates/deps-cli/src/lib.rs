@@ -15,6 +15,7 @@ mod dir_path;
 pub mod exit;
 pub mod format;
 pub mod report;
+pub mod runtime;
 mod sanitize;
 pub mod update;
 pub mod walk;

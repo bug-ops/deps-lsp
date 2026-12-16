@@ -928,50 +928,69 @@ impl From<&LockfileOutcome> for LockfileDocument {
 /// ```
 #[must_use]
 pub fn update_to_document(run: &crate::update::UpdateRun, dry_run: DryRun) -> UpdateReportDocument {
-    // Security-S3: `target`/`reason`/`cooldown_fallback` carry unvalidated `ConcreteVersion`
-    // text, sanitized here like `name`/`current` and `format::table::render_update`.
-    let items = run
-        .plan
-        .items
-        .iter()
-        .map(|item| UpdateItemDocument {
-            name: crate::sanitize::sanitize_message_for_display(&item.name),
-            current: crate::sanitize::sanitize_message_for_display(&item.current.render_text()),
-            target: item
-                .target()
-                .map(|v| crate::sanitize::sanitize_message_for_display(v.as_str())),
-            outcome: OutcomeToken::from(&item.outcome),
-            reason: crate::sanitize::sanitize_message_for_display(&item.reason()),
-            advisory_ids: item.advisory_ids.clone(),
-            matched_tags: item
-                .osv_sibling_match
-                .as_ref()
-                .map_or_else(Vec::new, |note| {
-                    note.tags()
-                        .iter()
-                        .map(|tag| crate::sanitize::sanitize_message_for_display(tag.as_str()))
-                        .collect()
-                }),
-            cooldown_fallback: item.cooldown_fallback.as_ref().map(|note| match note {
-                crate::update::CooldownFallbackNote::AppliedInsteadOf(latest, _) => {
-                    CooldownFallbackDocument::AppliedInsteadOf {
-                        latest: crate::sanitize::sanitize_message_for_display(latest.as_str()),
-                    }
-                }
-                crate::update::CooldownFallbackNote::Blocked { version } => {
-                    CooldownFallbackDocument::Blocked {
-                        version: crate::sanitize::sanitize_message_for_display(version.as_str()),
-                    }
-                }
-            }),
-        })
-        .collect();
+    let items = run.plan.items.iter().map(update_item_document).collect();
 
     UpdateReportDocument {
         schema_version: UPDATE_SCHEMA_VERSION,
         dry_run: dry_run == DryRun::Yes,
         items,
         lockfile: LockfileDocument::from(&run.lockfile),
+    }
+}
+
+/// The sanitized form of one plan item, as it appears in [`UpdateReportDocument::items`].
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::format::json::update_item_document;
+/// use deps_cli::update::{CurrentVersion, IgnoreRuleOverride, Outcome, PlannedUpdateItem, SkipReason};
+///
+/// let item = PlannedUpdateItem::new(
+///     "serde".to_string(),
+///     CurrentVersion::Unknown,
+///     Outcome::Skipped { reason: SkipReason::OutsideScope, target: None },
+///     Vec::new(),
+///     IgnoreRuleOverride::NotOverridden,
+///     None,
+///     None,
+/// );
+/// assert_eq!(update_item_document(&item).name, "serde");
+/// ```
+#[must_use]
+pub fn update_item_document(item: &crate::update::PlannedUpdateItem) -> UpdateItemDocument {
+    // Security-S3: `target`/`reason`/`cooldown_fallback` carry unvalidated `ConcreteVersion`
+    // text, sanitized here like `name`/`current` and `format::table::render_update`.
+    UpdateItemDocument {
+        name: crate::sanitize::sanitize_message_for_display(&item.name),
+        current: crate::sanitize::sanitize_message_for_display(&item.current.render_text()),
+        target: item
+            .target()
+            .map(|v| crate::sanitize::sanitize_message_for_display(v.as_str())),
+        outcome: OutcomeToken::from(&item.outcome),
+        reason: crate::sanitize::sanitize_message_for_display(&item.reason()),
+        advisory_ids: item.advisory_ids.clone(),
+        matched_tags: item
+            .osv_sibling_match
+            .as_ref()
+            .map_or_else(Vec::new, |note| {
+                note.tags()
+                    .iter()
+                    .map(|tag| crate::sanitize::sanitize_message_for_display(tag.as_str()))
+                    .collect()
+            }),
+        cooldown_fallback: item.cooldown_fallback.as_ref().map(|note| match note {
+            crate::update::CooldownFallbackNote::AppliedInsteadOf(latest, _) => {
+                CooldownFallbackDocument::AppliedInsteadOf {
+                    latest: crate::sanitize::sanitize_message_for_display(latest.as_str()),
+                }
+            }
+            crate::update::CooldownFallbackNote::Blocked { version } => {
+                CooldownFallbackDocument::Blocked {
+                    version: crate::sanitize::sanitize_message_for_display(version.as_str()),
+                }
+            }
+        }),
     }
 }
 

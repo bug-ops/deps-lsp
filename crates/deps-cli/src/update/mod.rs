@@ -7,6 +7,7 @@ pub mod group;
 pub mod ignore;
 pub mod pr;
 pub mod regen;
+pub mod run;
 pub mod scope;
 pub mod security;
 

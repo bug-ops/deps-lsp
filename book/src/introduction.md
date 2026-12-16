@@ -11,6 +11,9 @@ routing every manifest through the identical classification pipeline — for CI 
 pre-commit hooks, and shell scripts where an editor isn't involved. A ready-made
 [GitHub Action](github-action.md) wraps it for CI with zero setup beyond a workflow file.
 
+For AI coding agents, [`deps-mcp`](mcp.md) exposes the same engine as a Model Context Protocol
+server with four read-only tools.
+
 For installation, editor setup, and LSP configuration options, see the root
 [`README.md`](https://github.com/bug-ops/deps-lsp#readme). This book does not duplicate that
 material; it covers instead:
@@ -20,6 +23,7 @@ material; it covers instead:
   that apply the same way across most or all of them.
 - **`deps-cli` and CI integration** — the [command-line reference](cli.md) for CI/pre-commit/shell
   use, and the ready-made [GitHub Action](github-action.md) that wraps it.
+- **AI agent integration** — the [MCP Server](mcp.md) chapter.
 - **How it's built** — [Architecture & Internals](architecture.md), for the `Ecosystem` trait,
   registry clients, caching, and the LSP handler dispatch underneath the behaviors above.
 - **How to add support for a new ecosystem** — the

@@ -89,6 +89,30 @@ impl OsvEcosystem {
         }
     }
 
+    /// The ecosystem OSV.dev names `wire`, or `None` when this workspace does not support it.
+    pub(super) fn from_wire(wire: &str) -> Option<Self> {
+        std::iter::successors(Some(Self::CratesIo), |ecosystem| ecosystem.successor())
+            .find(|ecosystem| ecosystem.as_str() == wire)
+    }
+
+    /// The next variant in declaration order. The exhaustive match forces a new variant to take
+    /// its place in the chain `from_wire` walks.
+    const fn successor(self) -> Option<Self> {
+        match self {
+            Self::CratesIo => Some(Self::Npm),
+            Self::Npm => Some(Self::PyPI),
+            Self::PyPI => Some(Self::Go),
+            Self::Go => Some(Self::RubyGems),
+            Self::RubyGems => Some(Self::Pub),
+            Self::Pub => Some(Self::Maven),
+            Self::Maven => Some(Self::Packagist),
+            Self::Packagist => Some(Self::SwiftURL),
+            Self::SwiftURL => Some(Self::NuGet),
+            Self::NuGet => Some(Self::GitHubActions),
+            Self::GitHubActions => None,
+        }
+    }
+
     /// How OSV.dev evaluates a queried version for this ecosystem — the single place a new
     /// ecosystem is forced (by exhaustiveness) to declare whether the server can be trusted to
     /// version-match, or whether affected ranges must be matched locally (issue #1675).
@@ -2124,6 +2148,61 @@ pub enum SkipReason {
     VersionSelector,
 }
 
+/// What a [`SkipReason`] means for someone asking whether to try again.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::osv::{SkipReason, UnscannedClass};
+///
+/// assert_eq!(SkipReason::Truncated.unscanned_class(), UnscannedClass::Transient);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnscannedClass {
+    /// A later scan may succeed.
+    Transient,
+    /// A path, git or similar source.
+    NonRegistrySource,
+    /// A registry that is never queried.
+    PrivateSource,
+    /// No version in use is known.
+    NoConcreteVersion,
+    /// The package name is a template placeholder.
+    TemplatedName,
+    /// OSV.dev cannot name this package or ecosystem.
+    UnsupportedEcosystem,
+    /// The scan cannot cover this declaration.
+    ScanIncomplete,
+}
+
+impl SkipReason {
+    /// Sorts this reason by whether, and why not, a retry could clear it. Defined here so a
+    /// new variant cannot be classified by a wildcard elsewhere.
+    #[must_use]
+    pub const fn unscanned_class(self) -> UnscannedClass {
+        match self {
+            Self::QueryFailed
+            | Self::Truncated
+            | Self::SiblingTagsUnknown
+            | Self::CanonicalNameUnconfirmed => UnscannedClass::Transient,
+            Self::NonRegistrySource => UnscannedClass::NonRegistrySource,
+            Self::PrivateRegistrySource
+            | Self::UnverifiedRegistrySource
+            | Self::UnresolvedRepositorySource => UnscannedClass::PrivateSource,
+            Self::NoConcreteVersion | Self::ResolvedTagNotFullVersion | Self::VersionSelector => {
+                UnscannedClass::NoConcreteVersion
+            }
+            Self::TemplatedName => UnscannedClass::TemplatedName,
+            Self::UnmappableName | Self::UnmappableEcosystem => {
+                UnscannedClass::UnsupportedEcosystem
+            }
+            Self::UnmatchableVersion
+            | Self::UnevaluableAdvisoryRange
+            | Self::LockAlternativesUnchecked => UnscannedClass::ScanIncomplete,
+        }
+    }
+}
+
 /// Whether a lock file backed a manifest's version resolution; decides whether
 /// [`SkipReason::NoConcreteVersion`] is a coverage gap (#1946).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3389,6 +3468,8 @@ pub(super) struct OsvVulnRecord {
     #[serde(default)]
     pub(super) summary: Option<String>,
     #[serde(default)]
+    pub(super) withdrawn: Option<String>,
+    #[serde(default)]
     pub(super) aliases: Vec<String>,
     #[serde(default)]
     pub(super) severity: Vec<OsvSeverityEntry>,
@@ -3596,6 +3677,15 @@ impl OsvVulnRecord {
             .collect()
     }
 
+    /// The CVSS v3 vector, else the first severity entry's score.
+    pub(super) fn cvss_vector(&self) -> Option<String> {
+        self.severity
+            .iter()
+            .find(|s| s.kind == "CVSS_V3")
+            .or_else(|| self.severity.first())
+            .map(|s| s.score.clone())
+    }
+
     /// Converts a raw wire record into the `deps-lsp`-facing [`Advisory`],
     /// or `None` if the record's id fails [`OsvId::parse`] (dropped, same
     /// as a 404 on `/v1/vulns/{id}` — the dependency renders with whichever
@@ -3648,12 +3738,7 @@ impl OsvVulnRecord {
             osv_name,
             osv_eco,
         );
-        let cvss_vector = self
-            .severity
-            .iter()
-            .find(|s| s.kind == "CVSS_V3")
-            .or_else(|| self.severity.first())
-            .map(|s| s.score.clone());
+        let cvss_vector = self.cvss_vector();
 
         // #1482 impl-critic M2: `Git` is routine (every scanned ecosystem has real GIT-range
         // advisories) and warrants no log, but an `Unknown` range carrying a `fixed` event is a
@@ -4061,6 +4146,7 @@ mod osv_version_validation_tests {
             id: "RUSTSEC-2020-0071".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4179,6 +4265,7 @@ mod osv_version_validation_tests {
             id: "..".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4203,6 +4290,7 @@ mod osv_version_validation_tests {
             id: malicious_id.to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4280,6 +4368,7 @@ mod osv_version_validation_tests {
             id: "GHSA-hrfv-mqp8-q5rw".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4305,6 +4394,7 @@ mod osv_version_validation_tests {
             id: "PYSEC-2023-74".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4354,6 +4444,7 @@ mod osv_version_validation_tests {
             id: "PYSEC-2023-74".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4406,6 +4497,7 @@ mod osv_version_validation_tests {
             id: "GHSA-all-git".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,
@@ -4447,6 +4539,7 @@ mod osv_version_validation_tests {
             id: "GHSA-unknown-type".to_string(),
             modified: "2023-01-01T00:00:00Z".to_string(),
             summary: None,
+            withdrawn: None,
             aliases: vec![],
             severity: vec![],
             database_specific: None,

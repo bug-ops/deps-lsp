@@ -155,6 +155,12 @@ impl PackageNaming for NuGetFormatter {
         Ok(())
     }
 
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        self.validate_package_name(name)?;
+        (!crate::parser::is_msbuild_reference(name))
+            .ok_or_else(|| InvalidPackageName::new("id holds an unresolved MSBuild reference"))
+    }
+
     /// NuGet package ids are case-insensitive and every V3 API path segment is lowercased.
     fn normalized_spelling(&self, name: &PackageName) -> String {
         name.as_str().to_lowercase()
@@ -200,6 +206,10 @@ impl PackageRendering for NuGetFormatter {
 }
 
 impl RequirementResolution for NuGetFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_interval_set(requirement.as_str())
+    }
+
     fn compare_versions(
         &self,
         a: &ConcreteVersion,
@@ -455,6 +465,73 @@ impl DependencyFormatter for NuGetFormatter {
 
 #[cfg(test)]
 mod tests {
+    /// Pre-releases are offered only to a requirement or in-use version already on such a
+    /// line, and never anything newer than `latest` unless the requirement is pinned ahead.
+    #[test]
+    fn latest_satisfying_offers_prereleases_only_to_a_prerelease_line() {
+        use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+        use deps_core::{ConcreteVersion, PackageVersions};
+
+        let listed = |latest: &str, available: &[&str]| {
+            PackageVersions::new(
+                ConcreteVersion::new(latest),
+                available.iter().map(|v| ConcreteVersion::new(*v)).collect(),
+            )
+            .with_prereleases(
+                available
+                    .iter()
+                    .filter(|v| v.contains('-'))
+                    .map(|v| ConcreteVersion::new(*v))
+                    .collect(),
+            )
+        };
+        let serilog: &[&str] = &["4.4.3-dev-02524", "4.4.2", "4.0.0-dev-02201", "3.1.1"];
+        for (requirement, latest, available, in_use, expected) in [
+            ("[3.0.0,4.0.0)", "4.4.2", serilog, None, "3.1.1"),
+            ("[3.0.0,5.0.0)", "4.4.2", serilog, None, "4.4.2"),
+            (
+                "12.0.1",
+                "13.0.4",
+                &["14.0.1-beta2", "13.0.4", "12.0.1"],
+                None,
+                "13.0.4",
+            ),
+            (
+                "[4.4.3-dev-02524,)",
+                "4.4.2",
+                serilog,
+                None,
+                "4.4.3-dev-02524",
+            ),
+            (
+                "[3.0.0,4.0.0)",
+                "4.4.2",
+                serilog,
+                Some("4.0.0-dev-02201"),
+                "4.0.0-dev-02201",
+            ),
+            (
+                "[1.0.0,)",
+                "2.0.0-rc.1",
+                &["2.0.0-rc.1", "1.0.0"],
+                None,
+                "2.0.0-rc.1",
+            ),
+        ] {
+            let in_use = in_use.map(ConcreteVersion::new);
+            assert_eq!(
+                latest_satisfying(
+                    &NuGetFormatter,
+                    &VersionReq::new(requirement),
+                    &listed(latest, available),
+                    in_use.as_ref(),
+                ),
+                LatestSatisfying::Listed(ConcreteVersion::new(expected)),
+                "{requirement}"
+            );
+        }
+    }
+
     use super::*;
     use deps_core::Dependency;
     use deps_core::NormalizeName;
@@ -1345,5 +1422,17 @@ mod tests {
         ] {
             assert_eq!(f.non_public_route(&dep(route)), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_only_shape_is_not_a_registry_identity() {
+        let name = "$(PackageName)";
+        assert!(NuGetFormatter.validate_package_name(name).is_ok());
+        assert!(NuGetFormatter.validate_registry_package_name(name).is_err());
     }
 }

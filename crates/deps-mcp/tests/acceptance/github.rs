@@ -236,7 +236,7 @@ fn resolve_latest_distinguishes_a_miss_from_a_failed_registry() {
     assert_eq!(failed.kind(), "registry_unavailable");
 }
 
-/// No requirement matcher exists for GitHub Actions, so the field is absent and counted.
+/// No requirement matcher exists for GitHub Actions, so the status says so and is counted.
 #[test]
 fn check_manifest_reports_latest_and_counts_an_unmodellable_requirement() {
     let m = mocks(WORKFLOW, Tags::Served, Osv::Vulnerable);
@@ -251,7 +251,11 @@ fn check_manifest_reports_latest_and_counts_an_unmodellable_requirement() {
             .is_some_and(|v| v.ends_with("5.0.0")),
         "{checkout:#}"
     );
-    assert!(checkout.get("latest_satisfying").is_none(), "{checkout:#}");
+    assert_eq!(
+        checkout.get("latest_satisfying"),
+        Some(&json!({"status": "unmodellable"})),
+        "{checkout:#}"
+    );
     assert!(
         checkout.get("trust").is_none(),
         "supply chain disabled: {checkout:#}"

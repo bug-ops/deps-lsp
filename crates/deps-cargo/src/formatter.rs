@@ -203,6 +203,10 @@ impl DependencyFormatter for CargoFormatter {
 }
 
 impl RequirementResolution for CargoFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+    }
+
     /// Precise `semver::VersionReq` range semantics (`^`, `~`, comparator lists) through
     /// `CargoGrammar`, the same crate `deps-cargo`'s registry uses for matching, unlike the
     /// default `version_satisfies_requirement` heuristic this method deliberately does not reuse
@@ -869,5 +873,36 @@ mod tests {
             "1".repeat(deps_core::lsp_helpers::MAX_REQUIREMENT_LEN)
         );
         assert!(cargo_up_to_date(&oversized, "1.5.0"));
+    }
+
+    #[test]
+    fn latest_satisfying_is_the_newest_listed_unyanked_match() {
+        use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+        use deps_core::{ConcreteVersion, PackageVersions, RemovalStatus, VersionReq};
+
+        let available: Vec<_> = ["2.0.0", "1.3.0", "1.2.0"].map(ConcreteVersion::new).into();
+        let versions = PackageVersions::new(ConcreteVersion::new("2.0.0"), available.into())
+            .with_yanked(
+                vec![(
+                    ConcreteVersion::new("1.3.0"),
+                    RemovalStatus::from_yanked(true),
+                )]
+                .into(),
+            );
+        let pick = |requirement: &str| {
+            latest_satisfying(
+                &CargoFormatter,
+                &VersionReq::new(requirement),
+                &versions,
+                None,
+            )
+        };
+
+        assert_eq!(
+            pick("^1"),
+            LatestSatisfying::Listed(ConcreteVersion::new("1.2.0"))
+        );
+        assert_eq!(pick("^3"), LatestSatisfying::NoneListed);
+        assert_eq!(pick("not a requirement"), LatestSatisfying::Unmodellable);
     }
 }

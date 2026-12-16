@@ -1865,6 +1865,43 @@ pub enum DependencySetSource {
     ManifestAndLockfile,
 }
 
+/// The name and source one [`EcosystemBase::registry_lookup`] answer is fetched under.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::parser::DependencySource;
+/// use deps_core::{PackageName, RegistryLookup};
+///
+/// let lookup = RegistryLookup::new(PackageName::new("serde"), DependencySource::Registry);
+/// assert_eq!(lookup.name().as_str(), "serde");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryLookup {
+    name: crate::PackageName,
+    source: crate::parser::DependencySource,
+}
+
+impl RegistryLookup {
+    /// A lookup of `name` through `source`.
+    #[must_use]
+    pub const fn new(name: crate::PackageName, source: crate::parser::DependencySource) -> Self {
+        Self { name, source }
+    }
+
+    /// The name in the spelling the registry client expects.
+    #[must_use]
+    pub const fn name(&self) -> &crate::PackageName {
+        &self.name
+    }
+
+    /// The route the lookup goes through.
+    #[must_use]
+    pub const fn source(&self) -> &crate::parser::DependencySource {
+        &self.source
+    }
+}
+
 /// The parse-result-free surface of a package ecosystem: identity, manifest routing, registry
 /// access, lock files, fallback completion and license sourcing.
 ///
@@ -2055,6 +2092,35 @@ pub trait EcosystemBase: Send + Sync + private::Sealed {
     ///
     /// The registry provides version lookup and package search capabilities.
     fn registry(&self) -> Arc<dyn Registry>;
+
+    /// Where to look up a package known only by its name, with no manifest declaring it.
+    ///
+    /// `name` must already pass
+    /// [`validate_registry_package_name`](crate::lsp_helpers::PackageNaming::validate_registry_package_name).
+    /// `None` means the name cannot be looked up, and no request was made.
+    ///
+    /// # Default Implementation
+    ///
+    /// The ecosystem's default registry, under `name` itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::parser::DependencySource;
+    /// use deps_core::test_util::{StubEcosystem, StubParseResult};
+    /// use deps_core::{EcosystemBase, PackageName};
+    ///
+    /// let lookup = StubEcosystem::<StubParseResult>::new()
+    ///     .registry_lookup(&PackageName::new("serde"))
+    ///     .unwrap();
+    /// assert_eq!(*lookup.source(), DependencySource::Registry);
+    /// ```
+    fn registry_lookup(&self, name: &crate::PackageName) -> Option<RegistryLookup> {
+        Some(RegistryLookup::new(
+            name.clone(),
+            crate::parser::DependencySource::Registry,
+        ))
+    }
 
     /// Get the lock file provider for this ecosystem.
     ///

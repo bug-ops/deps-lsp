@@ -734,6 +734,20 @@ impl PackageRendering for NpmFormatter {
 }
 
 impl RequirementResolution for NpmFormatter {
+    fn requirement_tag(
+        &self,
+        requirement: &deps_core::VersionReq,
+    ) -> Option<deps_core::lsp_helpers::RequirementTag> {
+        deps_core::lsp_helpers::dist_tag(requirement.as_str())
+    }
+
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        let text = requirement.as_str();
+        // A bare word is a dist-tag.
+        deps_core::lsp_helpers::is_version_word(text)
+            || deps_core::lsp_helpers::is_comparator_list(text)
+    }
+
     /// Precise npm semver range semantics through [`NodeSemverGrammar`], unlike the default
     /// `version_satisfies_requirement` heuristic this method deliberately does not reuse (see
     /// that method's docs). The unresolved-placeholder guard (#1374/#1377) lives inside the
@@ -856,6 +870,34 @@ impl DependencyFormatter for NpmFormatter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latest_satisfying_prefers_the_stable_latest_and_survives_it_being_unlisted() {
+        use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+        use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
+
+        let listed = |latest: &str, available: &[&str]| {
+            PackageVersions::new(
+                ConcreteVersion::new(latest),
+                available.iter().map(|v| ConcreteVersion::new(*v)).collect(),
+            )
+        };
+        for (latest, available) in [
+            ("1.2.0", &["1.3.0-beta.1", "1.2.0"][..]),
+            ("9.9.9", &["1.2.0", "1.0.0"]),
+        ] {
+            assert_eq!(
+                latest_satisfying(
+                    &NpmFormatter,
+                    &VersionReq::new("^1.0.0-beta.1"),
+                    &listed(latest, available),
+                    None,
+                ),
+                LatestSatisfying::Listed(ConcreteVersion::new("1.2.0")),
+                "{latest}"
+            );
+        }
+    }
+
     use super::*;
     use deps_core::NormalizeName;
     use deps_core::lsp_helpers::RequirementGate;

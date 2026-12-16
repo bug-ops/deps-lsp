@@ -170,12 +170,14 @@ jobs:
         run: |
           cross build --package deps-lsp --release --target ${{ matrix.target }}
           cross build --package deps-cli --release --target ${{ matrix.target }}
+          cross build --package deps-mcp --release --target ${{ matrix.target }}
 
       - name: Build release (native)
         if: "!matrix.use_cross"
         run: |
           cargo build --package deps-lsp --release --target ${{ matrix.target }}
           cargo build --package deps-cli --release --target ${{ matrix.target }}
+          cargo build --package deps-mcp --release --target ${{ matrix.target }}
 
       - name: Get binary names
         id: binary
@@ -183,9 +185,11 @@ jobs:
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
             echo "lsp_name=deps-lsp.exe" >> $GITHUB_OUTPUT
             echo "cli_name=deps-cli.exe" >> $GITHUB_OUTPUT
+            echo "mcp_name=deps-mcp.exe" >> $GITHUB_OUTPUT
           else
             echo "lsp_name=deps-lsp" >> $GITHUB_OUTPUT
             echo "cli_name=deps-cli" >> $GITHUB_OUTPUT
+            echo "mcp_name=deps-mcp" >> $GITHUB_OUTPUT
           fi
         shell: bash
 
@@ -194,6 +198,7 @@ jobs:
         run: |
           strip target/${{ matrix.target }}/release/${{ steps.binary.outputs.lsp_name }}
           strip target/${{ matrix.target }}/release/${{ steps.binary.outputs.cli_name }}
+          strip target/${{ matrix.target }}/release/${{ steps.binary.outputs.mcp_name }}
 
       - name: Create archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -201,9 +206,11 @@ jobs:
           cd target/${{ matrix.target }}/release
           tar czf ../../../deps-lsp-${{ matrix.target }}.tar.gz ${{ steps.binary.outputs.lsp_name }}
           tar czf ../../../deps-cli-${{ matrix.target }}.tar.gz ${{ steps.binary.outputs.cli_name }}
+          tar czf ../../../deps-mcp-${{ matrix.target }}.tar.gz ${{ steps.binary.outputs.mcp_name }}
           cd ../../..
           shasum -a 256 deps-lsp-${{ matrix.target }}.tar.gz > deps-lsp-${{ matrix.target }}.tar.gz.sha256
           shasum -a 256 deps-cli-${{ matrix.target }}.tar.gz > deps-cli-${{ matrix.target }}.tar.gz.sha256
+          shasum -a 256 deps-mcp-${{ matrix.target }}.tar.gz > deps-mcp-${{ matrix.target }}.tar.gz.sha256
 
       - name: Create archive (Windows)
         if: matrix.archive == 'zip'
@@ -211,9 +218,11 @@ jobs:
           cd target/${{ matrix.target }}/release
           7z a ../../../deps-lsp-${{ matrix.target }}.zip ${{ steps.binary.outputs.lsp_name }}
           7z a ../../../deps-cli-${{ matrix.target }}.zip ${{ steps.binary.outputs.cli_name }}
+          7z a ../../../deps-mcp-${{ matrix.target }}.zip ${{ steps.binary.outputs.mcp_name }}
           cd ../../..
           certUtil -hashfile deps-lsp-${{ matrix.target }}.zip SHA256 > deps-lsp-${{ matrix.target }}.zip.sha256
           certUtil -hashfile deps-cli-${{ matrix.target }}.zip SHA256 > deps-cli-${{ matrix.target }}.zip.sha256
+          certUtil -hashfile deps-mcp-${{ matrix.target }}.zip SHA256 > deps-mcp-${{ matrix.target }}.zip.sha256
         shell: cmd
 
       - name: Install cosign
@@ -229,7 +238,7 @@ jobs:
         # independently requires --bundle if left enabled).
         shell: bash
         run: |
-          for f in "deps-lsp-${{ matrix.target }}.${{ matrix.archive }}" "deps-cli-${{ matrix.target }}.${{ matrix.archive }}"; do
+          for f in "deps-lsp-${{ matrix.target }}.${{ matrix.archive }}" "deps-cli-${{ matrix.target }}.${{ matrix.archive }}" "deps-mcp-${{ matrix.target }}.${{ matrix.archive }}"; do
             cosign sign-blob --yes --new-bundle-format=false --use-signing-config=false --output-signature "${f}.sig" --output-certificate "${f}.pem" "$f"
           done
 
@@ -240,6 +249,7 @@ jobs:
           files: |
             deps-lsp-${{ matrix.target }}.*
             deps-cli-${{ matrix.target }}.*
+            deps-mcp-${{ matrix.target }}.*
 
   generate-sbom:
     name: Generate SBOM
@@ -263,17 +273,20 @@ jobs:
           tool: cargo-cyclonedx
 
       - name: Generate CycloneDX SBOM for release binaries
-        # `--describe binaries`: model the released deps-lsp/deps-cli binaries as actually
+        # `--describe binaries`: model the released deps-lsp/deps-cli/deps-mcp binaries as actually
         # built by build-binaries (default features), not every workspace crate. Output
         # filename is `<crate>_bin.cdx.json` (cargo-cyclonedx 0.5.9's fixed naming for a
         # `[[bin]]` target under --describe binaries), verified locally before relying on it.
         run: |
           cargo cyclonedx --format json --spec-version 1.5 --describe binaries --manifest-path crates/deps-lsp/Cargo.toml
           cargo cyclonedx --format json --spec-version 1.5 --describe binaries --manifest-path crates/deps-cli/Cargo.toml
+          cargo cyclonedx --format json --spec-version 1.5 --describe binaries --manifest-path crates/deps-mcp/Cargo.toml
           mv crates/deps-lsp/deps-lsp_bin.cdx.json deps-lsp.cdx.json
           mv crates/deps-cli/deps-cli_bin.cdx.json deps-cli.cdx.json
+          mv crates/deps-mcp/deps-mcp_bin.cdx.json deps-mcp.cdx.json
           shasum -a 256 deps-lsp.cdx.json > deps-lsp.cdx.json.sha256
           shasum -a 256 deps-cli.cdx.json > deps-cli.cdx.json.sha256
+          shasum -a 256 deps-mcp.cdx.json > deps-mcp.cdx.json.sha256
 
       - name: Upload SBOM to release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -282,6 +295,7 @@ jobs:
           files: |
             deps-lsp.cdx.json*
             deps-cli.cdx.json*
+            deps-mcp.cdx.json*
 
   scan-github-action-image:
     name: Scan GitHub Action Image
@@ -675,6 +689,15 @@ jobs:
 
             ```bash
             cargo install deps-cli
+            ```
+
+            ### deps-mcp
+
+            A Model Context Protocol server over stdio. Download `deps-mcp-<target>.tar.gz` (Linux, macOS)
+            or `deps-mcp-<target>.zip` (Windows) from the assets below, or install it with Cargo:
+
+            ```bash
+            cargo install deps-mcp
             ```
 
             ## Checksums

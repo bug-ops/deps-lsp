@@ -38,7 +38,7 @@ fn requirement_contains_unresolved_interpolation(requirement: &str) -> bool {
 /// Delegates to [`crate::is_valid_github_identity`], shared with `registry`'s
 /// credential-bearing fetch-URL gate, so a `.`/`..` segment is rejected here too (#357 M1) —
 /// otherwise this display-URL gate could still render `https://github.com/apple/..`.
-fn is_valid_owner_repo(name: &str) -> bool {
+pub(crate) fn is_valid_owner_repo(name: &str) -> bool {
     crate::is_valid_github_identity(name)
 }
 
@@ -207,6 +207,12 @@ impl PackageNaming for SwiftFormatter {
         (is_valid_owner_repo(name) || bare_name_ok || is_non_github_registry_url(name))
             .ok_or_else(|| InvalidPackageName::new("name must be a GitHub 'owner/repo' identifier"))
     }
+
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        (is_valid_owner_repo(name) || is_non_github_registry_url(name)).ok_or_else(|| {
+            InvalidPackageName::new("name must be 'owner/repo' or a non-GitHub repository URL")
+        })
+    }
 }
 
 impl PackageRendering for SwiftFormatter {
@@ -239,6 +245,10 @@ impl PackageRendering for SwiftFormatter {
 }
 
 impl RequirementResolution for SwiftFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+    }
+
     /// `SwiftPM` orders versions by `major.minor.patch` and pre-release; build metadata is ignored.
     fn compare_versions(
         &self,
@@ -1335,5 +1345,25 @@ mod tests {
         assert_eq!(order("1.0.0+a", "1.0.0+b"), Some(Ordering::Equal));
         assert_eq!(order("1.0", "1.0.0"), None);
         assert_eq!(order("main", "1.0.0"), None);
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_only_shape_is_not_a_registry_identity() {
+        let name = "swift-nio";
+        assert!(
+            SwiftFormatter::default()
+                .validate_package_name(name)
+                .is_ok()
+        );
+        assert!(
+            SwiftFormatter::default()
+                .validate_registry_package_name(name)
+                .is_err()
+        );
     }
 }

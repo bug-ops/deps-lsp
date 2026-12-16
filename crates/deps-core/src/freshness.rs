@@ -100,6 +100,25 @@ impl PublishTime {
             .map(|dt| Self(dt.unix_timestamp()))
     }
 
+    /// Formats this instant as an RFC 3339 UTC timestamp, or `None` when it lies outside the
+    /// calendar range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::PublishTime;
+    ///
+    /// let t = PublishTime::from_unix_secs(0);
+    /// assert_eq!(t.to_rfc3339().as_deref(), Some("1970-01-01T00:00:00Z"));
+    /// ```
+    #[must_use]
+    pub fn to_rfc3339(self) -> Option<String> {
+        OffsetDateTime::from_unix_timestamp(self.0)
+            .ok()?
+            .format(&Rfc3339)
+            .ok()
+    }
+
     /// Returns this instant as Unix epoch seconds.
     ///
     /// # Examples
@@ -424,6 +443,15 @@ impl FreshnessSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn to_rfc3339_round_trips_through_parse_rfc3339() {
+        for text in ["1970-01-01T00:00:00Z", "2024-02-29T23:59:59Z"] {
+            let time = PublishTime::parse_rfc3339(text).unwrap();
+            let rendered = time.to_rfc3339().unwrap();
+            assert_eq!(PublishTime::parse_rfc3339(&rendered), Some(time), "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

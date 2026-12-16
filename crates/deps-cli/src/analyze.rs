@@ -348,6 +348,61 @@ impl ManifestAnalysis {
     }
 }
 
+/// A manifest that exists only as text, identified by an opaque URI that reads no file.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::analyze::UnsavedManifest;
+///
+/// let uri = url::Url::parse("untitled:package.json")?;
+/// assert!(UnsavedManifest::new(uri, "package.json".into()).is_some());
+///
+/// let uri = url::Url::parse("file:///tmp/package.json")?;
+/// assert!(UnsavedManifest::new(uri, "package.json".into()).is_none());
+/// # Ok::<(), url::ParseError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct UnsavedManifest {
+    uri: url::Url,
+    display_path: std::path::PathBuf,
+}
+
+impl UnsavedManifest {
+    /// `None` when `uri` could be resolved against a directory or names a file.
+    #[must_use]
+    pub fn new(uri: url::Url, display_path: std::path::PathBuf) -> Option<Self> {
+        (uri.cannot_be_a_base() && uri.to_file_path().is_err())
+            .then_some(Self { uri, display_path })
+    }
+}
+
+/// Where the manifest being analyzed lives.
+#[derive(Debug, Clone, Copy)]
+pub enum ManifestLocation<'a> {
+    /// A file: lock files and workspace configuration are resolved next to it.
+    File(&'a Path),
+    /// Unsaved text: no path is derived from it and no file is read for it.
+    Unsaved(&'a UnsavedManifest),
+}
+
+impl ManifestLocation<'_> {
+    /// The URI the parser sees, or `None` when a path has no file URI.
+    fn uri(self) -> Option<url::Url> {
+        match self {
+            Self::File(path) => crate::report::path_to_uri(path),
+            Self::Unsaved(manifest) => Some(manifest.uri.clone()),
+        }
+    }
+
+    fn error_path(self) -> std::path::PathBuf {
+        match self {
+            Self::File(path) => path.to_path_buf(),
+            Self::Unsaved(manifest) => manifest.display_path.clone(),
+        }
+    }
+}
+
 /// Parses `content`, resolves in-use/lock-file versions, and fetches latest registry versions.
 ///
 /// Per `scope`, also runs the tier-3 license prefetch and/or an OSV scan (each additionally
@@ -401,13 +456,35 @@ pub async fn analyze_manifest(
 /// # Errors
 ///
 /// Same as [`analyze_manifest`]: returns [`CheckError::InvalidPath`] or [`CheckError::Parse`].
+pub async fn analyze_manifest_with_gaps(
+    ecosystem: &Arc<dyn Ecosystem>,
+    manifest_path: &Path,
+    content: &str,
+    ctx: &CheckContext,
+    scope: AnalysisScope,
+) -> Result<AnalyzedManifest, CheckError> {
+    analyze_manifest_at(
+        ManifestLocation::File(manifest_path),
+        ecosystem,
+        content,
+        ctx,
+        scope,
+    )
+    .await
+}
+
+/// [`analyze_manifest_with_gaps`] for a [`ManifestLocation`]; unsaved text has no lock data.
+///
+/// # Errors
+///
+/// Same as [`analyze_manifest`].
 #[expect(
     clippy::too_many_lines,
     reason = "parse, fetch, OSV and report stages share one CheckContext borrow"
 )]
-pub async fn analyze_manifest_with_gaps(
+pub async fn analyze_manifest_at(
+    location: ManifestLocation<'_>,
     ecosystem: &Arc<dyn Ecosystem>,
-    manifest_path: &Path,
     content: &str,
     ctx: &CheckContext,
     scope: AnalysisScope,
@@ -416,28 +493,34 @@ pub async fn analyze_manifest_with_gaps(
     // fallback-OSV-round gate below and stored on the returned `ManifestAnalysis` for
     // `plan_updates` to reuse — never a second independent `PublishTime::now()` call.
     let now = PublishTime::now();
-    let uri = crate::report::path_to_uri(manifest_path).ok_or_else(|| CheckError::InvalidPath {
-        path: manifest_path.to_path_buf(),
+    let uri = location.uri().ok_or_else(|| CheckError::InvalidPath {
+        path: location.error_path(),
     })?;
     let network = ctx.policy.network.mode();
     let (parse_result, pre_fetch_report) =
         deps_engine::probe::parse_with_pre_fetch_probes(ecosystem, content, &uri, network)
             .await
             .map_err(|source| CheckError::Parse {
-                path: manifest_path.to_path_buf(),
+                path: location.error_path(),
                 source,
             })?;
     let formatter = ecosystem.formatter();
     let ecosystem_id = ecosystem.ecosystem_id();
 
-    let lock_outcome =
-        load_resolved_versions_with_gaps(&uri, &ctx.lockfile_cache, ecosystem.as_ref()).await;
-    let lock_presence = match &lock_outcome.load {
+    let (load, walk_gaps) = match location {
+        ManifestLocation::File(_) => {
+            let outcome =
+                load_resolved_versions_with_gaps(&uri, &ctx.lockfile_cache, ecosystem.as_ref())
+                    .await;
+            (outcome.load, outcome.gaps)
+        }
+        ManifestLocation::Unsaved(_) => (LockfileLoad::Absent, Default::default()),
+    };
+    let lock_presence = match &load {
         LockfileLoad::Absent => deps_core::osv::LockPresence::Absent,
         LockfileLoad::Loaded { .. } | LockfileLoad::Failed => deps_core::osv::LockPresence::Found,
     };
-    let (resolved_versions, resolved_version_candidates) = lock_outcome.load.into_maps();
-    let walk_gaps = lock_outcome.gaps;
+    let (resolved_versions, resolved_version_candidates) = load.into_maps();
 
     let prep = prepare_fetch(
         parse_result.as_ref(),

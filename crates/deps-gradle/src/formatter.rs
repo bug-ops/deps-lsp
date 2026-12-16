@@ -228,6 +228,12 @@ impl PackageNaming for GradleFormatter {
         }
         Ok(())
     }
+
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        self.validate_package_name(name)?;
+        (!is_placeholder(name))
+            .ok_or_else(|| InvalidPackageName::new("coordinate holds an unresolved value"))
+    }
 }
 
 impl PackageRendering for GradleFormatter {
@@ -304,6 +310,10 @@ impl PackageRendering for GradleFormatter {
 }
 
 impl RequirementResolution for GradleFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_interval_set(strip_strict_marker(requirement.as_str()))
+    }
+
     fn compare_versions(
         &self,
         a: &ConcreteVersion,
@@ -368,6 +378,29 @@ impl DependencyFormatter for GradleFormatter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latest_satisfying_refuses_an_unresolved_variable() {
+        use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+        use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
+
+        let versions = PackageVersions::new(
+            ConcreteVersion::new("33.8.0-jre"),
+            vec![ConcreteVersion::new("33.8.0-jre")].into(),
+        );
+        for requirement in ["$guavaVersion", "${guavaVersion}"] {
+            assert_eq!(
+                latest_satisfying(
+                    &GradleFormatter,
+                    &VersionReq::new(requirement),
+                    &versions,
+                    None
+                ),
+                LatestSatisfying::Unmodellable,
+                "{requirement}"
+            );
+        }
+    }
+
     use super::*;
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
@@ -1211,6 +1244,22 @@ mod tests {
             Err(VulnFixSkip::UnresolvedPlaceholder),
             "the real GradleFormatter must suppress the fix for #1390's unexpanded \
              guava_version template placeholder, got {planned:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_only_shape_is_not_a_registry_identity() {
+        let name = "${group}:core";
+        assert!(GradleFormatter.validate_package_name(name).is_ok());
+        assert!(
+            GradleFormatter
+                .validate_registry_package_name(name)
+                .is_err()
         );
     }
 }

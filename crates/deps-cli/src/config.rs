@@ -10,6 +10,8 @@ use deps_core::policy_config::{
 use serde::Deserialize;
 
 use crate::dir_path::parent_dir_or_dot;
+use deps_core::ecosystem::ClaimBound;
+use deps_engine::manifest_probe::manifest_claimed_without_policy;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -393,6 +395,37 @@ fn is_default_config_file(file: &Path) -> bool {
     file.file_name()
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|name| name.eq_ignore_ascii_case(DEFAULT_CONFIG_FILENAME))
+}
+
+/// The [`ConfigLookup`] `check` uses for `walk_paths`, bounding the manifest probe of a
+/// discovered default file like the walk of the directory it sits in.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cli::config::{ConfigLookup, check_config_lookup};
+///
+/// let dir = tempfile::tempdir()?;
+/// let paths = [dir.path().to_path_buf()];
+///
+/// assert_eq!(
+///     check_config_lookup(&paths, None),
+///     ConfigLookup::Discover(dir.path().to_path_buf())
+/// );
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[must_use]
+pub fn check_config_lookup(
+    walk_paths: &[PathBuf],
+    current_dir: Option<&ClaimBound>,
+) -> ConfigLookup {
+    ConfigLookup::for_walk_paths(walk_paths, |default| {
+        let bound = std::path::absolute(default).ok().and_then(|path| {
+            path.parent()
+                .and_then(|dir| crate::walk::lookup_bound(dir, current_dir))
+        });
+        manifest_claimed_without_policy(default, bound.as_ref())
+    })
 }
 
 /// Loads `check`'s [`CliConfig`] according to `lookup`.

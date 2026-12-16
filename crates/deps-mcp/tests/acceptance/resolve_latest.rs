@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use serde_json::json;
 
 use crate::harness::{OFFLINE, Reply, Server, Setup, Tree};
@@ -56,8 +58,9 @@ fn every_ecosystem_accepts_its_registry_identity() {
             } => {}
             reply => {
                 let (kind, message) = reply.failure();
-                assert!(
-                    matches!(kind.as_str(), "registry_unavailable" | "package_not_found"),
+                assert_matches!(
+                    kind.as_str(),
+                    "registry_unavailable" | "package_not_found",
                     "{ecosystem} {package}: {kind}: {message}"
                 );
             }

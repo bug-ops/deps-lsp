@@ -776,6 +776,37 @@ impl DepsDevClient {
         }
     }
 
+    /// The lookup target for `dep`'s trust signal, or `None` when it must not be sent to
+    /// deps.dev: offline, an ecosystem deps.dev does not cover, a source that is not public
+    /// registry content, or a name with an unexpanded placeholder. Issues no request.
+    ///
+    /// Pass the result to [`Self::trust_signal`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::deps_dev::DepsDevClient;
+    /// use deps_core::test_util::{StubDependency, StubFormatter};
+    /// use deps_core::{EcosystemId, NetworkMode};
+    ///
+    /// let target = DepsDevClient::trust_target(
+    ///     EcosystemId::Cargo,
+    ///     NetworkMode::Offline,
+    ///     &StubDependency::new("serde"),
+    ///     &StubFormatter::DEFAULT,
+    /// );
+    /// assert!(target.is_none());
+    /// ```
+    #[must_use]
+    pub fn trust_target(
+        ecosystem: EcosystemId,
+        network: crate::NetworkMode,
+        dep: &dyn crate::Dependency,
+        formatter: &dyn crate::lsp_helpers::EcosystemFormatter,
+    ) -> Option<DepsDevTarget> {
+        DepsDevScope::new(ecosystem, network)?.target(dep, formatter)
+    }
+
     /// Returns the supply-chain trust signal for one resolved
     /// `(target, version)`, or `None` when nothing is available to
     /// render.
@@ -4658,6 +4689,29 @@ mod tests {
             findings.is_none(),
             "must not return defaultVersion's (8.3.1) low-usage finding for the requested \
              (7.0.0) version — got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn trust_target_is_none_for_a_non_public_source() {
+        use crate::lsp_helpers::ProbeDependency;
+        use crate::test_util::{StubDependency, StubFormatter};
+
+        let target = |source| {
+            DepsDevClient::trust_target(
+                EcosystemId::Cargo,
+                crate::NetworkMode::Online,
+                &StubDependency::probe(crate::PackageName::new("serde"), source),
+                &StubFormatter::DEFAULT,
+            )
+        };
+
+        assert!(target(crate::parser::DependencySource::Registry).is_some());
+        assert!(
+            target(crate::parser::DependencySource::Path {
+                path: "../serde".to_string()
+            })
+            .is_none()
         );
     }
 }

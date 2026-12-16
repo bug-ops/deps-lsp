@@ -337,6 +337,37 @@ pub fn read_to_string_capped_no_follow(
     read_capped(file, max_bytes, path, completeness)
 }
 
+/// [`read_to_string_capped_no_follow`] for a path that must be a regular file.
+///
+/// The open does not block, so a FIFO swapped in after the caller looked at the path fails
+/// instead of hanging the reading thread. The check runs on the opened handle.
+///
+/// # Errors
+///
+/// Same as [`read_to_string_capped_no_follow`], and `InvalidInput` for anything that is not a
+/// regular file.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::fs_probe::read_to_string_capped_regular_no_follow;
+///
+/// let missing = read_to_string_capped_regular_no_follow("no/such/file".as_ref(), 16);
+/// assert!(missing.is_err());
+/// ```
+pub fn read_to_string_capped_regular_no_follow(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Option<String>> {
+    #[cfg(any(test, feature = "test-util"))]
+    counting::record_read();
+    let mut read_only = std::fs::OpenOptions::new();
+    read_only.read(true);
+    let (file, _metadata) = open_regular_no_follow(path, read_only)?;
+    let completeness = ReadCompleteness::of_no_follow_handle(&file)?;
+    read_capped(file, max_bytes, path, completeness)
+}
+
 /// Reads `path` without following a symlinked final component, returning raw bytes.
 ///
 /// `Ok(None)` means the file is larger than `max_bytes`. No UTF-8 validation is done.

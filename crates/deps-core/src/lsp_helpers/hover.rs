@@ -19,10 +19,11 @@ use super::diagnostics::{MAX_DIAGNOSTIC_NAME_CHARS, MAX_DIAGNOSTIC_VALUE_CHARS};
 // Only referenced from this module's own tests now that the corresponding
 // `push_*_hover_section` functions go through a `FieldKind` instead of the raw
 // constant (#1310).
-use super::code_actions::{FetchedVersions, PrereleasePolicy, code_actions_offered};
+use super::code_actions::{FetchedVersions, code_actions_offered};
 #[cfg(test)]
 use super::diagnostics::{MAX_DIAGNOSTIC_PROSE_CHARS, MAX_VERSION_DIAGNOSTIC_CHARS};
 use super::hover_markdown::{FieldKind, HoverMarkdown};
+use super::prerelease::PrereleasePolicy;
 use super::{
     AuxiliaryLookup, CooldownBlocker, CooldownPrecedence, DependencyFormatter, DiagnosticMessages,
     EcosystemFormatter, FetchContext, HOVER_RECENT_VERSIONS, HoverProvenance, InteractiveFetch,
@@ -4767,6 +4768,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -4820,6 +4822,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -4867,6 +4870,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -4925,6 +4929,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -4969,6 +4974,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5058,6 +5064,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5106,6 +5113,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5155,6 +5163,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5228,6 +5237,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();

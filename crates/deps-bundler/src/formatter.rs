@@ -369,6 +369,10 @@ fn render_bundler_requirement(
 }
 
 impl RequirementResolution for BundlerFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+    }
+
     /// #1354 hardening: an unresolved requirement (see
     /// [`Self::bounded_requirement_is_unresolved`]) returns `true` (treated as satisfied) rather than
     /// falling into `version_matches_requirement`, which would otherwise compare the raw

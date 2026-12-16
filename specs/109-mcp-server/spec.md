@@ -1,0 +1,327 @@
+---
+aliases:
+  - MCP server mode
+  - deps-mcp
+tags:
+  - sdd
+  - spec
+  - enhancement
+  - mcp
+  - ai-agents
+  - priority/p4
+created: 2026-12-16
+status: shipped
+related:
+  - "[[constitution]]"
+  - "[[062-cli-check-mode/architecture-decision|062 CLI check mode architecture decision]]"
+  - "[[068-cli-update-subcommand/spec|068 deps-cli update]]"
+  - "[[037-deps-dev-trust-signals/spec|037 deps.dev trust signals]]"
+---
+
+# Feature: MCP server (`deps-mcp`) exposing dependency health tools to AI agents
+
+> [!info] Metadata
+> **Issue**: #710 (research/enhancement, P4)
+> **Branch**: `710-mcp-server-mode`
+> **Delivery**: one PR (number to follow)
+> **Plan**: [[plan]] · **Tasks**: [[tasks]]
+
+## 1. Overview
+
+### Problem Statement
+
+AI coding agents that add or bump dependencies guess versions or shell out to per-ecosystem tools. The engine behind `deps-lsp` already resolves declared requirements for 15 ecosystems, but it is reachable only through an editor (LSP) or `deps-cli`.
+
+### Goal
+
+A separate `deps-mcp` stdio binary exposes the existing engine to MCP clients through four read-only tools: `check_manifest`, `resolve_latest`, `suggest_update`, `explain_advisory`.
+
+### Out of Scope
+
+- Zed context server wiring in `crates/deps-zed` (separate repository).
+- A `--mcp` flag on `deps-lsp`. The only accepted `deps-lsp` behaviour change is FR-018.
+- A `--offline` flag (`--config` with `network.offline = true` covers it).
+- Write tools, HTTP/SSE transport, MCP registry listing, pagination.
+- OSV verification of the version picked by `resolve_latest`.
+- `resolve_latest` against private or alternate registries.
+
+## 2. User Stories
+
+### US-001: Check a manifest
+AS A coding agent
+I WANT the health of every declared dependency of a manifest, from a file or from text
+SO THAT I can act on the same verdicts a developer sees in the editor
+
+```
+GIVEN a workspace with a Cargo.toml containing an outdated dependency
+WHEN check_manifest is called with {"source": {"path": "Cargo.toml"}}
+THEN the result lists that dependency with in-use, latest and latest-satisfying versions and an "outdated" finding
+```
+
+### US-002: Resolve a version
+AS A coding agent
+I WANT the latest version of a package satisfying a requirement
+SO THAT I declare a real, current version
+
+```
+GIVEN ecosystem "npm" and a public package name
+WHEN resolve_latest is called with a requirement
+THEN latest, latest_satisfying, publish date and cooldown verdict are returned
+```
+
+### US-003: Suggest an update
+AS A coding agent
+I WANT the exact text edit that would update one dependency
+SO THAT I can apply it myself
+
+```
+GIVEN a manifest declaring package P
+WHEN suggest_update is called for P
+THEN each occurrence returns an outcome with range, current_text and new_text
+AND no file is modified
+```
+
+### US-004: Explain an advisory
+AS A coding agent
+I WANT the details of an OSV advisory id
+SO THAT I can judge severity and the fixed version
+
+```
+GIVEN a valid OSV id
+WHEN explain_advisory is called
+THEN summary, severity and fixed versions per affected package are returned
+```
+
+## 3. Functional Requirements
+
+### FR-001
+
+WHEN an MCP client launches `deps-mcp` over stdio THE SYSTEM SHALL serve exactly the tools `check_manifest`, `resolve_latest`, `suggest_update` and `explain_advisory`, writing only protocol messages to stdout.
+
+**Priority**: must
+
+### FR-002
+
+WHEN `deps-mcp` starts THE SYSTEM SHALL canonicalize `--workspace-root` (default: the current directory) without changing the process working directory, and SHALL exit with a fixed message naming `--workspace-root <project directory>` if the root is missing, not a directory, the filesystem root or the home directory.
+
+**Priority**: must
+
+### FR-003
+
+WHEN `deps-mcp` starts THE SYSTEM SHALL load configuration once with the same guarded lookup as `deps-cli` (`load_for_check`), so that a manifest named `deps.toml` is never parsed as configuration.
+
+**Priority**: must
+
+### FR-004
+
+WHEN a tool receives a path THE SYSTEM SHALL read it only if it resolves to a regular, non-symlink, routable manifest file inside the workspace root, through the capped no-follow reader.
+
+**Priority**: must
+
+### FR-005
+
+WHEN `check_manifest` runs THE SYSTEM SHALL return, per dependency, name, requirement, in-use version, latest, latest publish date, latest-satisfying, licenses, trust signal and attributed finding categories, plus all findings, a per-category summary and a coverage block; verdicts SHALL come only from engine findings. Licenses come from registry list data (or the configured license policy lookup), else from deps.dev for the in-use version; an empty list means unknown, never unlicensed.
+
+**Priority**: must
+
+### FR-006
+
+WHEN `check_manifest` computes latest-satisfying THE SYSTEM SHALL pick, from the version list the analysis already holds and with no additional request, the newest listed, non-blocking-yanked version the requirement admits that is not newer than `latest`, and SHALL report it as `{status: listed, version}`, `{status: none}` or `{status: unmodellable}`.
+
+- A version newer than `latest` is picked only if the requirement admits only newer versions or `latest` is not listed.
+- A prerelease other than `latest` itself is offered only to a dependency already on a prerelease line (the existing code-action `PrereleasePolicy`).
+- An unresolved placeholder or variable, or a requirement the version list cannot answer (such as a ref pin), is `unmodellable`; `resolve_latest` may still answer it from the registry.
+- npm and Deno dist-tags are never read as ranges: `latest` means `latest`, any other tag is `unmodellable`.
+- The field is absent when there is nothing to evaluate. No cooldown filter is applied.
+
+**Priority**: must
+
+### FR-007
+
+WHEN `check_manifest` runs with supply-chain signals enabled and online THE SYSTEM SHALL fetch deps.dev trust signals for at most 50 distinct public packages per call, in manifest order, with concurrency 4, counting eligible dependencies without a signal in `trust_unavailable` and reporting `trust_cap_reached`.
+
+**Priority**: must
+
+### FR-008
+
+WHEN `check_manifest` receives `{text, ecosystem?, virtual_path?}` THE SYSTEM SHALL analyze the text without reading any file derived from the virtual path, and SHALL report `anchor: "none"`. At least one of `ecosystem` and `virtual_path` is required.
+
+**Priority**: must
+
+### FR-009
+
+WHEN a text source has `ecosystem` but no `virtual_path` THE SYSTEM SHALL accept it only if that ecosystem's routing surface is exactly one file name (one manifest filename, no patterns, extensions or directory patterns); otherwise it SHALL fail with `invalid_input` whose message names the exact `virtual_path` value to retry with (for example `package.json` for npm). The tool description SHALL state up front which ecosystems accept a hint alone and give the `virtual_path` to use for the others.
+
+**Priority**: must
+
+### FR-010
+
+WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route (operator environment such as `GOPROXY` or configured mirrors still applies) and return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
+
+**Priority**: must
+
+### FR-011
+
+WHEN `resolve_latest` receives a name that is not a registry identity for the ecosystem (local path, `docker://`, unresolved placeholder or property, a Swift value that is neither `owner/repo` nor a URL with a configured registry, or a GitLab CI component without a project or on a host other than `gitlab.com` or the configured instance) THE SYSTEM SHALL fail with `invalid_package_name` before any network request.
+
+**Priority**: must
+
+### FR-012
+
+WHEN `suggest_update` is called with a path, a package and `mode` (`latest`, default, or `security`) THE SYSTEM SHALL return, per planned occurrence, the outcome that `deps-cli update --package <p> [--security-only] --dry-run` plans for the same file and configuration, including applied entries' `range` (zero-based line and UTF-16 character), `current_text` and `new_text`, and SHALL NOT write any file.
+
+**Priority**: must
+
+### FR-013
+
+WHEN `suggest_update` has no edit to report THE SYSTEM SHALL set `up_to_date: true` only if every requested declaration was positively judged; otherwise:
+
+- a permanent state SHALL succeed with `up_to_date: false` and `unchecked: <reason>` (`unresolved_requirement`, `templated_name`, `non_registry_source`, `private_source`, `no_concrete_version`, `unsupported_ecosystem`, `scan_incomplete`, `not_looked_up`, `no_requirement`, `pinned_by_directive`, `no_update_planned`, `offline`, `scan_disabled`);
+- a transient failure SHALL fail with `registry_unavailable` or `advisory_unavailable`;
+- a package the registry does not know SHALL fail with `package_not_found`.
+
+WHEN other declarations do have updates, those three error reasons SHALL appear in `unchecked` instead. WHEN the OSV latest check ran and failed in `latest` mode THE SYSTEM SHALL fail with `latest_check_failed`; WHEN it was skipped (offline or vulnerabilities disabled) THE SYSTEM SHALL set `latest_osv_unchecked`.
+
+**Priority**: must
+
+### FR-014
+
+WHEN `explain_advisory` receives a valid OSV id THE SYSTEM SHALL return id, modification time, withdrawal time when withdrawn, summary, aliases, CVSS vector, OSV URL and per-package severity and fixed versions, counting affected entries of unsupported ecosystems. A cached record older than 6 hours SHALL be fetched again. Offline, it SHALL fail with `advisory_unavailable`.
+
+**Priority**: must
+
+### FR-015
+
+WHEN a tool call fails THE SYSTEM SHALL return a tool result with `isError: true` and a structured `{kind, message}` from a closed set of failure kinds, including argument errors; messages SHALL contain no absolute path. Package names, requirements, advisory ids and paths are limited to 4096 bytes.
+
+**Priority**: must
+
+### FR-016
+
+WHEN more than 4 tool calls are in flight THE SYSTEM SHALL queue the excess; WHEN a call exceeds 120 seconds THE SYSTEM SHALL fail it with `timeout`; WHEN the client cancels a call THE SYSTEM SHALL stop it without logging a warning.
+
+**Priority**: must
+
+### FR-017
+
+WHEN a release is built THE SYSTEM SHALL ship `deps-mcp` through the same channels as the other binaries (release archives, checksums, signatures, SBOM) and publish the crate.
+
+**Priority**: must
+
+### FR-018
+
+WHEN this feature ships THE SYSTEM SHALL leave the observable behaviour of `deps-lsp` and `deps-cli` (output bytes, request counts, exit codes) unchanged, with one accepted exception: an unsaved (`untitled:`) `Cargo.toml` is now analyzed by the shared Cargo parser, so `deps-lsp` analyzes it as it already does `package.json`.
+
+**Priority**: must
+
+## 4. Non-Functional Requirements
+
+### NFR-SEC-001
+
+Agent-named paths are confined to the workspace root (FR-004). What `deps-mcp` itself emits (tool results, failure messages and its own log lines) carries no absolute path, secret or raw client payload. Operator logs written to stderr by the shared engine are outside this guarantee: they may carry lockfile paths and client-given package names. Server instructions state that every string derived from manifests, registries or OSV is untrusted data.
+
+### NFR-SEC-002
+
+No new cryptography dependency: `cargo tree -i ring --workspace --all-features --target all` stays empty and `cargo deny check` passes. `test-util` stays out of every non-dev dependency tree.
+
+### NFR-PERF-001
+
+`latest_satisfying` adds zero registry requests. Trust lookups issue at most 100 deps.dev requests per call. The limit exists because [[037-deps-dev-trust-signals/spec|spec 037]] NFR-001 assumes no rate-limit budget.
+
+### NFR-REL-001
+
+Incomplete checks are never presented as clean: the coverage block reports `registry_unreachable`, `license_fetch_incomplete`, `osv_unchecked`, `ref_probes_unanswered`, `identity_lookups_incomplete`, `lock_gaps`, `latest_satisfying_unresolved`, `trust_unavailable`, `anchor` and `truncated_at`.
+
+## 5. Data Model
+
+| Entity | Description | Key Attributes |
+|--------|-------------|----------------|
+| Workspace root | The only tree agent-named paths may target | canonical directory |
+| Manifest source | Input of `check_manifest` | path, or text with ecosystem hint and virtual path |
+| Virtual path | Agent-given relative name of unsaved text | printable ASCII, relative, at most 4096 bytes |
+| Dependency report | One row of `check_manifest` | name, requirement, in-use, latest, latest-satisfying, licenses, trust, findings |
+| Tool failure | Structured error | kind, message |
+
+`check_manifest` returns at most 5000 dependencies per manifest and reports `truncated_at` beyond that. There is no pagination, so a very large result may exceed a client's tool-output limit.
+
+## 6. Edge Cases and Error Handling
+
+| Scenario | Expected Behavior |
+|----------|-------------------|
+| Path escapes the root (`..`, absolute, symlinked directory), whether or not the target exists | `outside_workspace` |
+| Final path component is a symlink | `symlink_refused` |
+| Missing file, directory or special file | `not_found` / `not_a_file` |
+| File or text above the manifest size cap | `too_large` |
+| Unroutable file or virtual path | `not_a_manifest` |
+| Ecosystem hint disagrees with routing | `ecosystem_mismatch` |
+| Ecosystem not compiled into this build | `unknown_ecosystem` (release binaries include all) |
+| `virtual_path` with `..`, `?`, `#`, `%`, `\`, leading `/`, drive prefix or non-ASCII | `invalid_input` |
+| Package absent from the registry | `package_not_found` |
+| Package not declared in the manifest | `not_declared` |
+| Root spelled through a symlink | accepted |
+| Unknown advisory id / OSV unreachable or offline | `advisory_not_found` / `advisory_unavailable` |
+| Offline configuration | No network requests; coverage and `unchecked` fields say what was not checked |
+| Text source | No lock data, no workspace inheritance; in-use is absent |
+
+Failure kinds: `invalid_input`, `outside_workspace`, `not_found`, `symlink_refused`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed`, `unknown_ecosystem`, `invalid_package_name`, `package_not_found`, `not_declared`, `registry_unavailable`, `latest_check_failed`, `advisory_not_found`, `advisory_unavailable`, `timeout`.
+
+## 7. Accepted Boundaries and Amendments
+
+> [!warning] Containment covers agent-named paths only
+> Engine reads of fixed file names are unchanged from `deps-cli` and `deps-lsp`: ancestor lockfiles, `.npmrc`, `gradle.properties` and `.cargo/config` up to `MAX_CONFIG_ANCESTOR_DEPTH`, plus files under `$HOME` and environment variables. These may lie outside the workspace root and may influence registry routing. User decision, 2026-12-16.
+
+> [!important] Explicit configuration only for non-severity keys
+> An auto-discovered `deps.toml` keeps severities only. `[update].ignore`, `network.offline` and every other non-severity key take effect only through an explicit `--config` (a relative path resolves against the launch directory).
+
+> [!note] Amendment to the hover-only trust rule
+> Trust signals were hover-only by construction. They are now available in hover and in MCP `check_manifest`. `deps-cli check` still does not fetch them.
+
+## 8. Success Criteria
+
+| ID | Metric | Target |
+|----|--------|--------|
+| SC-001 | Live MCP client session against real registries succeeds for all four tools | 4/4 |
+| SC-002 | Text mode parses and produces findings per ecosystem | 15/15 |
+| SC-003 | Existing `deps-cli` snapshots changed by the refactoring | 0 |
+| SC-004 | Extra registry requests caused by `Full` over `Findings` inspection | 0 |
+
+## 9. Agent Boundaries
+
+### Always (without asking)
+- Run the full check suite from `.claude/rules/branching.md`.
+- Reuse the `deps-cli` library and `deps-engine`; keep existing snapshots byte-identical.
+
+### Ask First
+- Any dependency beyond `rmcp` and its transitive tree.
+- Any breaking change to a published crate API.
+- Any scope change to the four tools.
+
+### Never
+- Change `deps-lsp` behaviour beyond the accepted FR-018 exception (`untitled:Cargo.toml` analysis), or edit `crates/deps-zed`.
+- Make `deps-mcp` depend on `deps-lsp` or on a `deps-<ecosystem>` crate.
+- Write to any workspace file from a tool.
+
+## 10. Open Questions
+
+None.
+
+### Known limitations (follow-up issues)
+
+| Issue | Limitation |
+|-------|------------|
+| #2563 | First `deps-mcp` publish needs a manual step under trusted publishing |
+| #2564 | `deps-cli update --security-only` exits 0 when OSV is unreachable |
+| #2565 | Composer `.x` wildcard reads as unsatisfiable |
+| #2566 | Security update replaces a Maven property reference |
+| #2567 | Exact Git tag treated as a caret requirement |
+| #2568 | `go.mod` branch query yields `none` |
+| #2569 | NuGet floating prerelease capped at `latest` |
+| #2570 | `test-util` CI guard misses feature forwarding |
+| #2571, #2572 | `deps-cli --help` prints rustdoc examples; offline notice names `deps-lsp` |
+| #2573, #2574, #2575 | Zed context server; OSV check of `resolve_latest`; private registries in `resolve_latest` |
+
+## 11. See Also
+
+- [[plan]] — technical plan
+- [[tasks]] — implementation tasks
+- [[MOC-specs]] — all specifications

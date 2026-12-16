@@ -5740,6 +5740,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7420,6 +7421,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7481,6 +7483,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7550,6 +7553,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7623,6 +7627,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7778,6 +7783,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7842,6 +7848,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8035,6 +8042,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         // The lock file resolves this dependency to exactly the flagged `latest`.
@@ -8134,6 +8142,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         // The lock file resolves this dependency to exactly the flagged `latest`.
@@ -8235,6 +8244,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         // The lock file resolves this dependency to an older version than the flagged latest.
@@ -8621,6 +8631,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8775,6 +8786,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8843,6 +8855,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8894,6 +8907,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8949,6 +8963,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -9007,6 +9022,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let resolved_versions = HashMap::new();
@@ -9873,6 +9889,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             m
@@ -9931,6 +9948,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             m
@@ -9982,6 +10000,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             m
@@ -10039,6 +10058,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             m
@@ -10124,6 +10144,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             m
@@ -10969,6 +10990,7 @@ mod tests {
                 cooldown_candidates: Default::default(),
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
+                prereleases: std::sync::Arc::from(Vec::new()),
             },
         );
         let mut resolved_versions = HashMap::new();
@@ -12302,6 +12324,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12360,6 +12383,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12436,6 +12460,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12511,6 +12536,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12596,6 +12622,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12667,6 +12694,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12719,6 +12747,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12820,6 +12849,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12887,6 +12917,7 @@ mod tests {
                     cooldown_candidates: Default::default(),
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
+                    prereleases: std::sync::Arc::from(Vec::new()),
                 },
             );
             let resolved_versions = HashMap::new();

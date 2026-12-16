@@ -76,6 +76,7 @@ test-util = ["deps-engine/test-util"]
 deps-core.workspace = true
 deps-engine.workspace = true
 clap = { workspace = true, features = ["derive"] }
+futures.workspace = true
 ignore.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde-sarif.workspace = true

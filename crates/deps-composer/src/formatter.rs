@@ -1219,6 +1219,10 @@ impl DependencyFormatter for ComposerFormatter {
 }
 
 impl RequirementResolution for ComposerFormatter {
+    fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
+        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+    }
+
     /// A `@dev`/`@alpha`/`@beta`/`@RC` stability flag on any term, or a comparator that
     /// itself names a pre-release (`2.0RC1`, `1.0-beta`). `@stable` and upper bounds
     /// (`<`, `<=`, `!=`) never opt in.

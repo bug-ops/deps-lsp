@@ -190,9 +190,37 @@ See [`crates/deps-cli/README.md`](crates/deps-cli/README.md) for other install o
 (`cargo install`, pre-built binaries, from source), the full flag reference, `deps.toml` schema,
 and exit-code contract.
 
+## AI agents (MCP)
+
+[`deps-mcp`](crates/deps-mcp/README.md) is a
+[Model Context Protocol](https://modelcontextprotocol.io) server that lets a coding agent use the
+same checks instead of guessing versions.
+
+```bash
+cargo install deps-mcp
+claude mcp add deps -- deps-mcp   # Claude Code, from your project directory
+```
+
+Other clients start `deps-mcp --workspace-root <project directory>` over stdio. It offers four
+read-only tools:
+
+- **`check_manifest`**: outdated, yanked, vulnerable and license findings for a manifest file or
+  unsaved text
+- **`resolve_latest`**: the latest version of a package, optionally satisfying a requirement, from
+  the default public registry
+- **`suggest_update`**: the edit that would update one dependency, without writing it
+- **`explain_advisory`**: the details of an OSV.dev advisory
+
+> [!IMPORTANT]
+> The workspace root confines only the paths the agent names. The engine still reads lock files,
+> registry settings and environment variables outside it, as `deps-lsp` does.
+
+Client configuration and security details are in the book's
+[**MCP Server**](https://bug-ops.github.io/deps-lsp/mcp.html) chapter.
+
 ## Configuration
 
-Everything is configured through LSP `initializationOptions` — no separate config file. A typical
+`deps-lsp` is configured through LSP `initializationOptions` — no separate config file. A typical
 setup only touches a handful of options:
 
 ```json

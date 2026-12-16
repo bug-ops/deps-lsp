@@ -1045,7 +1045,11 @@ fn widened_literal(content: &str, pin: &PinStyle, start: usize, end: usize) -> O
     }
 }
 
-fn host_qualified_name(host: &HostRef, project_path: &str, component_name: Option<&str>) -> String {
+pub(crate) fn host_qualified_name(
+    host: &HostRef,
+    project_path: &str,
+    component_name: Option<&str>,
+) -> String {
     let base = match host {
         HostRef::Literal(h) => format!("{}/{project_path}", h.host()),
         HostRef::Unresolved(_) | HostRef::CapacityRefused(_) | HostRef::PolicyBlocked { .. } => {
@@ -1058,7 +1062,7 @@ fn host_qualified_name(host: &HostRef, project_path: &str, component_name: Optio
     }
 }
 
-fn build_source_and_route(
+pub(crate) fn build_source_and_route(
     host: &HostRef,
     endpoint: EndpointKind,
 ) -> (DependencySource, Option<(String, GitlabRoute)>) {

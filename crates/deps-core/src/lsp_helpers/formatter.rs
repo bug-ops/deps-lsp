@@ -69,6 +69,33 @@ pub trait PackageNaming: Send + Sync {
     fn validate_package_name(&self, _name: &str) -> Result<(), InvalidPackageName> {
         Ok(())
     }
+
+    /// Checks that `name` is an identity this ecosystem's registry can be asked about.
+    ///
+    /// Unlike [`validate_package_name`](Self::validate_package_name), which accepts shapes that
+    /// are valid in a manifest (local paths, container references, unresolved properties), this
+    /// is the gate for a caller that has only a bare name and is about to send it to a
+    /// registry. An implementor must keep `Ok` a subset of `validate_package_name`'s `Ok`.
+    ///
+    /// Default: identical to `validate_package_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidPackageName`] with the reason `name` is not a registry identity.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::PackageNaming;
+    ///
+    /// struct PermissiveFormatter;
+    /// impl PackageNaming for PermissiveFormatter {}
+    ///
+    /// assert!(PermissiveFormatter.validate_registry_package_name("serde").is_ok());
+    /// ```
+    fn validate_registry_package_name(&self, name: &str) -> Result<(), InvalidPackageName> {
+        self.validate_package_name(name)
+    }
 }
 
 mod sealed {
@@ -1681,6 +1708,47 @@ pub fn up_to_date_via_compiled_matcher<F: RequirementResolution + ?Sized>(
 /// needing the tri-state distinction use
 /// [`RequirementGate::requirement_status`], not the boolean method.
 pub trait RequirementResolution: Send + Sync {
+    /// The release channel `requirement` names, for an ecosystem with dist-tags; `None` for a
+    /// version requirement.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::VersionReq;
+    /// use deps_core::lsp_helpers::RequirementResolution;
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// assert_eq!(DefaultFormatter.requirement_tag(&VersionReq::new("latest")), None);
+    /// ```
+    fn requirement_tag(&self, _requirement: &VersionReq) -> Option<super::RequirementTag> {
+        None
+    }
+
+    /// Whether `requirement` is something this ecosystem's grammar can read at all.
+    ///
+    /// Only for ecosystems whose registry answers "nothing matches" instead of an error for
+    /// text it cannot parse. GitHub Actions overrides it: a ref there is a full commit SHA or
+    /// a (possibly partial) version tag such as `v3`.
+    ///
+    /// Default: `true`, leaving the registry to reject the requirement.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::VersionReq;
+    /// use deps_core::lsp_helpers::RequirementResolution;
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// assert!(DefaultFormatter.is_well_formed_requirement(&VersionReq::new("anything")));
+    /// ```
+    fn is_well_formed_requirement(&self, _requirement: &VersionReq) -> bool {
+        true
+    }
+
     /// Whether `+build` suffixes distinguish versions in this ecosystem's comparisons.
     ///
     /// Default: [`BuildMetadataPolicy::Ignored`] (SemVer 2.0.0). `deps-dart` overrides it with
@@ -3373,7 +3441,7 @@ pub(super) fn matcher_floor_index(
         .rposition(|v| matcher.matches(v) == Some(true))
 }
 
-fn is_yanked(versions: &PackageVersions, version: &ConcreteVersion) -> bool {
+pub(super) fn is_yanked(versions: &PackageVersions, version: &ConcreteVersion) -> bool {
     versions
         .yanked
         .iter()

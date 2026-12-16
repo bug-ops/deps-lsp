@@ -898,6 +898,11 @@ async fn fetch_and_classify_package(
                 .iter()
                 .map(|v| v.version_string().clone())
                 .collect();
+            let prereleases: Arc<[ConcreteVersion]> = versions
+                .iter()
+                .filter(|v| v.is_prerelease())
+                .map(|v| v.version_string().clone())
+                .collect();
             // Per-version release ages parallel to `available`; empty when no version is dated.
             let release_ages: Arc<[deps_core::ReleaseAge]> =
                 if versions.iter().any(|v| v.published_at().is_some()) {
@@ -1064,6 +1069,7 @@ async fn fetch_and_classify_package(
                     ..
                 }) => {
                     let mut versions = PackageVersions::new(version, available)
+                        .with_prereleases(prereleases)
                         .with_yanked(yanked_list)
                         .with_release_ages(release_ages);
                     if let Some(published_at) = published_at {
