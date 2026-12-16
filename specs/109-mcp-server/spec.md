@@ -23,7 +23,7 @@ related:
 > [!info] Metadata
 > **Issue**: #710 (research/enhancement, P4)
 > **Branch**: `710-mcp-server-mode`
-> **Delivery**: one PR (number to follow)
+> **Delivery**: one PR (#2578)
 > **Plan**: [[plan]] · **Tasks**: [[tasks]]
 
 ## 1. Overview
@@ -319,6 +319,7 @@ None.
 | #2570 | `test-util` CI guard misses feature forwarding |
 | #2571, #2572 | `deps-cli --help` prints rustdoc examples; offline notice names `deps-lsp` |
 | #2573, #2574, #2575 | Zed context server; OSV check of `resolve_latest`; private registries in `resolve_latest` |
+| #2577 | T006: registry request parity `Findings` vs `Full` is automated for Cargo only |
 
 ## 11. See Also
 

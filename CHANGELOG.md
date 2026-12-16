@@ -8,12 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **deps-mcp**: new stdio MCP server binary exposing `check_manifest`, `resolve_latest`, `suggest_update`, and `explain_advisory` to AI agents
-- **deps-core**: `OsvClient::advisory_record`, `PublishTime::to_rfc3339`, and lookup, trust, and capped-read helpers used by deps-mcp
-- **deps-cli**: library modules `runtime` and `update::run`, and `report::inspect_manifest`
+- **deps-mcp**: new stdio MCP server binary exposing `check_manifest`, `resolve_latest`, `suggest_update`, and `explain_advisory` to AI agents (#2578)
+- **deps-core**: `OsvClient::advisory_record`, `PublishTime::to_rfc3339`, and lookup, trust, and capped-read helpers used by deps-mcp (#2578)
+- **deps-cli**: library modules `runtime` and `update::run`, and `report::inspect_manifest` (#2578)
 
 ### Changed
-- **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json`
+- **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
 
 ## [8.0.0] - 2026-12-11
 
