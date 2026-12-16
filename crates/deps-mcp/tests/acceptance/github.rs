@@ -40,9 +40,10 @@ fn mocks(workflow: &str, tags: Tags, osv_mode: Osv) -> Mocks {
         .iter()
         .zip(['a', 'b', 'c'])
         .map(|(name, sha)| {
+            let sha = sha.to_string().repeat(40);
+            // Without `commit.url` the canonical repository name stays unconfirmed.
             format!(
-                r#"{{"name":"{name}","commit":{{"sha":"{}"}}}}"#,
-                sha.to_string().repeat(40)
+                r#"{{"name":"{name}","commit":{{"sha":"{sha}","url":"https://api.github.com/repos/actions/checkout/commits/{sha}"}}}}"#
             )
         })
         .collect::<Vec<_>>()
