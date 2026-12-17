@@ -681,7 +681,7 @@ fn library_docs_markdown_is_sanitised() {
         "red",
         "green",
         "https://ok.example/d",
-        "Vec<String>",
+        "Vec< String>",
         "Title",
         "Second",
         "plain",

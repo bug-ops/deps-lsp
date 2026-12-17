@@ -295,26 +295,28 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
     }
 
     let (name, selected) = match manifest {
-        Some(manifest) => match declared(state, &ecosystem, &manifest, &name).await? {
-            Declared::Private => return Ok(private(id, package)),
-            Declared::Public {
-                name,
-                source,
-                occurrences,
-                locked_by_file,
-            } => {
-                let selected = select(
-                    state,
-                    &ecosystem,
-                    (&name, &source),
-                    &occurrences,
+        Some(manifest) => {
+            match declared(state, &ecosystem, &manifest, &name, explicit.is_some()).await? {
+                Declared::Private => return Ok(private(id, package)),
+                Declared::Public {
+                    name,
+                    source,
+                    occurrences,
                     locked_by_file,
-                    explicit,
-                )
-                .await?;
-                (name, selected)
+                } => {
+                    let selected = select(
+                        state,
+                        &ecosystem,
+                        (&name, &source),
+                        &occurrences,
+                        locked_by_file,
+                        explicit,
+                    )
+                    .await?;
+                    (name, selected)
+                }
             }
-        },
+        }
         None => {
             let lookup = ecosystem
                 .registry_lookup(&name)
@@ -404,11 +406,13 @@ fn repository_url(ecosystem: &dyn Ecosystem, name: &PackageName) -> String {
 }
 
 /// The declarations of `name` in the manifest, with the versions its lock file holds.
+/// `has_version` is whether the caller named one.
 async fn declared(
     state: &Arc<State>,
     ecosystem: &Arc<dyn Ecosystem>,
     manifest: &LoadedManifest,
     name: &PackageName,
+    has_version: bool,
 ) -> Result<Declared, Failure> {
     let unparsed = || Failure::new(FailureKind::ParseFailed, "the manifest could not be parsed");
     let uri = url::Url::from_file_path(&manifest.uri_path).map_err(|()| unparsed())?;
@@ -449,6 +453,10 @@ async fn declared(
         ));
     }
     let locked_by_file = resolved.contains_key(wanted.normalized());
+    // One private declaration names the package, whatever the others say.
+    if scan.private {
+        return Ok(Declared::Private);
+    }
     if scan.public.is_some() && reroutes(state, manifest).await? {
         return Ok(Declared::Private);
     }
@@ -459,9 +467,11 @@ async fn declared(
             occurrences: scan.occurrences,
             locked_by_file,
         }),
-        None if scan.inherited => Err(Failure::new(
+        // Where an unresolved inherited dependency comes from is unknown, so a `version` does not
+        // make its name safe to send.
+        None if scan.inherited && !has_version => Err(Failure::new(
             FailureKind::VersionUnselectable,
-            "inherited from the workspace; pass the workspace root manifest or a `version`",
+            "inherited from the workspace; pass the workspace root manifest",
         )),
         None => Ok(Declared::Private),
     }
@@ -545,7 +555,10 @@ impl Scan {
             }
             self.found = true;
             let source = dep.source();
-            self.inherited |= source == DependencySource::Workspace;
+            // Only Cargo's `workspace = true` is inherited; npm's `workspace:`, `patch:` and
+            // `exec:` are local packages.
+            let inherited = id == EcosystemId::Cargo && source == DependencySource::Workspace;
+            self.inherited |= inherited;
             // A Go proxy named by `GOPROXY` is an alternate source even when it is the public one;
             // the routing check below decides.
             let listed = source == DependencySource::Registry
@@ -555,7 +568,7 @@ impl Scan {
                 .then(|| ecosystem.registry_lookup(dep.name()))
                 .flatten()
             else {
-                self.private |= source != DependencySource::Workspace;
+                self.private |= !inherited;
                 return;
             };
             if *lookup.source() != DependencySource::Registry {

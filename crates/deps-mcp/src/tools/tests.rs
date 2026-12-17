@@ -1084,3 +1084,48 @@ async fn library_docs_revalidates_an_oversized_packument_on_every_call() {
     let input = json!({"package": "widget", "ecosystem": "npm", "version": "1.0.0"});
     assert!(library_docs(&state, input).await.is_err());
 }
+
+/// Any private declaration wins, npm's local protocols are private, and so is an inherited Cargo
+/// dependency whose root cannot be read, even with a version.
+#[tokio::test]
+async fn library_docs_classifies_mixed_local_and_inherited_declarations() {
+    let fixture = Fixture::new().await;
+    fixture.write(
+        "package.json",
+        r#"{"dependencies": {"both": "file:../both", "local": "workspace:*",
+            "patched": "patch:left-pad@1.0.0"}, "devDependencies": {"both": "^1.0.0"}}"#,
+    );
+    fixture.write(
+        "Cargo.toml",
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\n\
+         serde = { workspace = true }\n",
+    );
+    let state = fixture.state(|_| {});
+
+    for package in ["both", "local", "patched"] {
+        let input = json!({"package": package, "path": "package.json", "version": "1.0.0"});
+        let body = library_docs(&state, input).await.unwrap();
+        assert_eq!(body["availability"], "private_source", "{package}: {body}");
+    }
+    let input = json!({"package": "serde", "path": "Cargo.toml", "version": "1.0.1"});
+    let body = library_docs(&state, input).await.unwrap();
+    assert_eq!(body["availability"], "private_source", "{body}");
+}
+
+#[tokio::test]
+async fn library_docs_reads_composer_branches_from_the_dev_document() {
+    let mut fixture = Fixture::new().await;
+    let document = json!({"packages": {"acme/widget": [
+        {"version": "dev-main", "description": "a branch"},
+    ]}});
+    let dev = fixture
+        .serve("/p2/acme/widget~dev.json", &document.to_string())
+        .await;
+    let state = fixture.state(|_| {});
+
+    let input = json!({"package": "acme/widget", "ecosystem": "composer", "version": "dev-main"});
+    let body = library_docs(&state, input).await.unwrap();
+
+    assert_eq!(body["untrusted"]["description"], "a branch", "{body}");
+    dev.assert_async().await;
+}

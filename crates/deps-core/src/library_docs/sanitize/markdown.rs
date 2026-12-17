@@ -115,9 +115,11 @@ pub(super) fn strip_images(text: &str, removed: &mut RemovedContent) -> String {
 
 pub(super) fn filter_links(text: &str, removed: &mut RemovedContent) -> String {
     let mut out = String::with_capacity(text.len());
+    // Only a real fence: what merely looks like code is rendered as links.
+    let mut open: Option<(char, usize)> = None;
     let mut prose = String::new();
     let mut after_definition = false;
-    for (line, code) in code_lines(text) {
+    for line in text.split_inclusive('\n') {
         // A title on the line below a definition is shown only on hover.
         let title = std::mem::take(&mut after_definition)
             && line.starts_with([' ', '\t'])
@@ -125,9 +127,16 @@ pub(super) fn filter_links(text: &str, removed: &mut RemovedContent) -> String {
         if title {
             continue;
         }
-        if code {
+        let found = fence(line);
+        if let Some((c, len)) = open {
+            if found.is_some_and(|(next, n)| next == c && n >= len) {
+                open = None;
+            }
+            out.push_str(line);
+        } else if found.is_some() {
             out.push_str(&filter_prose(&prose, removed));
             prose.clear();
+            open = found;
             out.push_str(line);
         } else if let Some(definition) = reference_definition(line) {
             out.push_str(&filter_prose(&prose, removed));

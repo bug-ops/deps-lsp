@@ -518,7 +518,10 @@ impl DocsSources {
         const BASE: &str = "https://repo.packagist.org/p2/";
         let lower = name.to_ascii_lowercase();
         let (vendor, package) = lower.split_once('/').ok_or(DocsError::VersionNotFound)?;
-        let url = join(BASE, &[vendor, &format!("{package}.json")])?;
+        // Packagist lists branches apart from tagged releases.
+        let branch = version.starts_with("dev-") || version.ends_with("-dev");
+        let suffix = if branch { "~dev" } else { "" };
+        let url = join(BASE, &[vendor, &format!("{package}{suffix}.json")])?;
         let fetched = self.mutable(url, BASE, MAX_COMPOSER_BYTES).await?;
         let wanted = version.to_string();
         let (fetched, docs) = tokio::task::spawn_blocking(move || {

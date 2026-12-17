@@ -147,9 +147,47 @@ fn declares_repository(pom: &str) -> bool {
 
 fn declares_gradle_repository(script: &str) -> bool {
     let compact: String = script.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = without_publishing(&compact);
     ["maven{", "maven(", "ivy{", "ivy(", "flatDir"]
         .iter()
         .any(|declaration| compact.contains(declaration))
+}
+
+/// `compact` without its `publishing` blocks, which say where the project is published to, not
+/// where its dependencies come from. A block whose end cannot be found stays.
+#[expect(
+    clippy::string_slice,
+    reason = "bounds are ASCII positions or come from char-boundary searches"
+)]
+fn without_publishing(compact: &str) -> String {
+    const OPENINGS: [&str; 3] = [
+        "publishing{",
+        "publishing.repositories{",
+        "publishing.publications{",
+    ];
+    let mut out = String::with_capacity(compact.len());
+    let mut rest = compact;
+    while let Some((start, body)) = OPENINGS
+        .iter()
+        .filter_map(|opening| rest.find(opening).map(|at| (at, at + opening.len())))
+        .min()
+    {
+        let mut depth = 1_usize;
+        let end = rest[body..].bytes().position(|b| {
+            match b {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(end) = end else { break };
+        out.push_str(&rest[..start]);
+        rest = &rest[body + end + 1..];
+    }
+    out.push_str(rest);
+    // A publication, not a repository.
+    out.replace("maven(MavenPublication)", "")
 }
 
 #[cfg(test)]
@@ -250,6 +288,24 @@ mod tests {
         ] {
             let error = reads(name, Path::new(to)).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+        }
+    }
+
+    #[test]
+    fn publishing_blocks_name_no_dependency_repository() {
+        for script in [
+            "publishing { publications { maven(MavenPublication) { from(components[\"java\"]) } } }",
+            "publishing {\n  repositories {\n    maven { url = \"${repo}\" }\n  }\n}",
+            "publishing.repositories { maven { url = uri(\"x\") } }",
+            "publications.maven(MavenPublication)",
+        ] {
+            assert!(!declares_gradle_repository(script), "{script}");
+        }
+        for script in [
+            "publishing { repositories { maven {} } }\nrepositories { maven { url = uri(\"x\") } }",
+            "publishing { \nrepositories { maven { url = uri(\"x\") } }",
+        ] {
+            assert!(declares_gradle_repository(script), "{script}");
         }
     }
 }

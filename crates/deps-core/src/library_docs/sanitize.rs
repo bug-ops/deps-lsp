@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_removes_hidden_and_active_content_and_keeps_code_generics() {
+    fn markdown_removes_hidden_and_active_content() {
         let raw = "# T\r\n\r\nvis\u{200b}ible \u{1b}[31mred &#27;[32mg\u{fe0f}\u{3164}\n\
                    <!-- S1 --><script>S2</script><div hidden><div></div>S3</div>\n\
                    <span style=\"display: none\">S4</span>\n\
@@ -256,8 +256,8 @@ mod tests {
             "red g",
             "alt",
             "[ok](https://ok.example/d)",
-            "Vec<String>",
-            "HashMap<K, V>",
+            "Vec< String>",
+            "HashMap< K, V>",
             "## Second",
         ] {
             assert!(text.contains(kept), "{kept}: {text}");
@@ -302,7 +302,7 @@ mod tests {
         }
         assert!(text.starts_with("# Widget"), "{text}");
         assert!(
-            text.contains("shown & kept <T>") && text.contains("click"),
+            text.contains("shown & kept < T>") && text.contains("click"),
             "{text}"
         );
     }
@@ -395,8 +395,6 @@ mod tests {
         let lower = text.to_ascii_lowercase();
         for live in [
             "![",
-            "<!",
-            "<?",
             "](http:",
             "](//",
             "](javascript:",
@@ -406,27 +404,13 @@ mod tests {
         ] {
             assert!(!lower.contains(live), "{live} from {raw:?}: {text:?}");
         }
-        for tag in lower.split('<').skip(1) {
-            let end = tag
-                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
-                .unwrap_or(tag.len());
-            let name = tag.get(..end).unwrap_or_default();
+        // Nothing that can start a tag survives.
+        for (at, _) in lower.match_indices('<') {
+            let next = lower.get(at + 1..).and_then(|after| after.chars().next());
             assert!(
-                ![
-                    "img", "image", "iframe", "video", "audio", "script", "style", "object",
-                    "embed", "svg", "link", "source",
-                ]
-                .contains(&name),
-                "<{name} from {raw:?}: {text:?}"
+                !next.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')),
+                "< from {raw:?}: {text:?}"
             );
-            let tag = tag.split_once('>').map_or(tag, |(tag, _)| tag);
-            {
-                let named = tag.starts_with(|c: char| c.is_ascii_alphabetic());
-                assert!(
-                    !(named && tag.contains('=')),
-                    "<{tag}> from {raw:?}: {text:?}"
-                );
-            }
         }
     }
 
@@ -501,6 +485,42 @@ mod tests {
     }
 
     #[test]
+    fn a_blockquote_marker_on_the_next_line_does_not_close_a_tag() {
+        for name in [
+            "dialog", "body", "address", "fieldset", "search", "menu", "legend", "x-foo",
+        ] {
+            let raw = format!("> <{name}\n> style=background:url(https://e.example/p)\n\ntext");
+            for format in [DocFormat::Markdown, DocFormat::Plain, DocFormat::Rst] {
+                let text = clean(&raw, format);
+                assert!(!text.contains(&format!("<{name}")), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_with_credentials_is_defused_wherever_it_hides() {
+        for raw in [
+            "para\n    [x](https://github.com@evil.example/p)",
+            "intro\n\n   [x](https://u:p@evil.example/p)",
+            "para\n    [x](<https://u:p@evil.example/p>)",
+            "> ```\n\n[x](https://u(y)@evil.example/p)",
+            "para\n    [x](https://github.com&#64;evil.example/p)",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(
+                !text.contains("](https") && !text.contains("](<"),
+                "{raw:?}: {text:?}"
+            );
+        }
+        let plain = "para\n    [x](https://en.wikipedia.org/wiki/A_(b) \"t\")";
+        // The title goes, as every link title does.
+        assert_eq!(
+            clean(plain, DocFormat::Markdown),
+            "para\n    [x](https://en.wikipedia.org/wiki/A_(b))"
+        );
+    }
+
+    #[test]
     fn no_link_reference_definition_survives() {
         for raw in [
             "> [//]: # (S)",
@@ -534,6 +554,9 @@ mod tests {
                 " ", "\"", "'", "-", "&", ";", "#", "lt", "img", "script", "div", "hidden",
                 "x", "http", "https", "data", "javascript", ".. ", "::", "image", "_",
                 "<!--", "-->", "![", "](", "https://ok.example/a", "\u{200b}", "\u{1b}",
+                "dialog", "body", "x-foo", "\n> ", "> ", "- ", "style=", "\n\n",
+                "> <dialog\n> style=background:url(https://evil.example/p)\n\ntext",
+                "\n    ", "u:p@evil.example",
             ]),
             0..40,
         )) {
