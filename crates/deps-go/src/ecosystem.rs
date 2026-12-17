@@ -248,11 +248,6 @@ mod tests {
         deps_core::PackageName::new(s)
     }
 
-    /// Spec 076 FR-022/SC-020 (T005): `fallback_edit_excludes_newer` against Go's REAL
-    /// formatter and a real `EcosystemReparse` — Go's `require` directive is always an exact
-    /// version, so `GoGrammar` alone (no `manifest_requirement_is_resolved_version` bypass,
-    /// removed by FR-022) is sufficient: this inverts spec 075's Go-bypass-specific test, and
-    /// pins the unconditional `Writable` outcome the bypass used to short-circuit to.
     #[test]
     fn a_private_module_is_never_routed_through_the_public_proxy() {
         let lookup = |vars: &[(&str, &str)]| {
@@ -274,6 +269,14 @@ mod tests {
 
         for vars in [
             &[("GOPROXY", public), ("GONOSUMDB", pattern)][..],
+            &[
+                ("GOPROXY", "https://proxy.golang.org./"),
+                ("GONOSUMDB", pattern),
+            ],
+            &[
+                ("GOPROXY", "https://Proxy.Golang.org/cached-only"),
+                ("GONOSUMDB", pattern),
+            ],
             &[
                 ("GOPROXY", public),
                 ("GOPRIVATE", pattern),
@@ -297,6 +300,11 @@ mod tests {
         std::assert_matches!(own, DependencySource::AlternateRegistry { .. });
     }
 
+    /// Spec 076 FR-022/SC-020 (T005): `fallback_edit_excludes_newer` against Go's REAL
+    /// formatter and a real `EcosystemReparse` — Go's `require` directive is always an exact
+    /// version, so `GoGrammar` alone (no `manifest_requirement_is_resolved_version` bypass,
+    /// removed by FR-022) is sufficient: this inverts spec 075's Go-bypass-specific test, and
+    /// pins the unconditional `Writable` outcome the bypass used to short-circuit to.
     #[tokio::test]
     async fn test_fallback_edit_excludes_newer_pins_writable_exact_matcher_no_bypass() {
         let ecosystem = GoEcosystem::new(Arc::new(deps_core::HttpCache::new()));

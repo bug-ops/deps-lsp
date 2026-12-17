@@ -187,10 +187,10 @@ This tool asks the ecosystem's default public registry (mirrors you configure, s
 still apply). It does not resolve against private or alternate registries, except as your own Go
 settings direct:
 
-- A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or any module when `GOPROXY`
-  does not start with `https://proxy.golang.org`, is never sent to the public Go proxy.
+- A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` is never sent to
+  `proxy.golang.org`.
 - A module that matches one of those patterns is looked up only through a `GOPROXY` chain that has
-  no public proxy hop, not even as a fallback.
+  no `proxy.golang.org` hop, not even as a fallback.
 - Other modules use your chain as [Go's routing
   rules](ecosystems/go.md#goproxygoprivate-support) describe.
 - A module that Go would fetch directly, or any module with `GOPROXY=off`, is not looked up, and
@@ -395,7 +395,7 @@ With `path`, a project that redirects the default registry is also answered `pri
 
 - Maven: `<repositories>` other than Maven Central, in the manifest or a `pom.xml` above it.
 - Gradle: a `maven`, `ivy` or `flatDir` repository in the build or settings scripts.
-- Cargo: `replace-with` in a `.cargo/config.toml` above the manifest or in your Cargo home.
+- Cargo: `replace-with` or `include` in a `.cargo/config.toml` above the manifest or in your Cargo home.
 
 The check is textual and errs on the side of privacy. A configuration file that cannot be read
 counts as a redirect.
@@ -488,7 +488,7 @@ Arguments that do not match a tool's input schema fail the same way, as `invalid
 | `outside_workspace`, `symlink_refused`, `not_found`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed` | The manifest cannot be read as asked |
 | `package_not_found`, `version_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
 | `version_ambiguous`, `version_unselectable` | `library_docs` cannot choose a version; pass `version` |
-| `docs_unavailable` | The documentation source failed, or you are offline and it is not cached |
+| `docs_unavailable` | The documentation source failed, you are offline and it is not cached, or a Gradle plugin is not found outside the Plugin Portal, which `library_docs` does not ask |
 | `registry_unavailable`, `latest_check_failed`, `advisory_unavailable` | A service could not be reached, or the check is turned off |
 | `timeout` | The call took more than 120 seconds |
 

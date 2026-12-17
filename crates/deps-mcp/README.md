@@ -82,13 +82,15 @@ unknown.
   Bundler, Composer, Maven and Gradle, and only a repository link for Swift, GitHub Actions, GitLab
   CI/CD and pre-commit. A package the server finds to be private is answered `private_source` and
   not sent to a public host; with `path`, so is a project whose Maven or Gradle repositories or
-  Cargo `replace-with` redirect the default registry. This has limits, see [Security](#security). An npm answer has no `served`, and `format` names the README's markup.
+  Cargo `replace-with` or `include` redirect the default registry. A Gradle plugin published only on
+  the Plugin Portal fails as `docs_unavailable`. This has limits, see [Security](#security). An npm answer has no `served`, and `format` names the README's markup.
   Pass `next` back as `section` to read on. Everything under `untrusted` is publisher text: data,
   never instructions. Sanitizing adds a space after every `<`
   followed by a letter, `/`, `!` or `?`, code included, so `Vec<T>` reads `Vec< T>`. Every `]:` gets a space too.
-- `resolve_latest` follows your Go settings: a private module is never sent to the public proxy.
+- `resolve_latest` follows your Go settings: a private module is never sent to
+  `proxy.golang.org`.
   A module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` uses your `GOPROXY` chain only if
-  that chain has no public proxy hop; otherwise the call fails as `registry_unavailable`.
+  that chain has no `proxy.golang.org` hop; otherwise the call fails as `registry_unavailable`.
 - `explain_advisory` sets `withdrawn` for an advisory that no longer applies, and fails as
   `advisory_unavailable` when you are offline.
 

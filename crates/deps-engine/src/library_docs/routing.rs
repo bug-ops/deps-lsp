@@ -124,7 +124,7 @@ fn replaces_source(config: &str) -> bool {
         let line = line.trim_start();
         // An included file is not read, and it can replace the source.
         let includes = line
-            .trim_start_matches(['[', '"', '\''])
+            .trim_start_matches(['[', '"', '\'', ' ', '\t'])
             .strip_prefix("include")
             .is_some_and(|rest| rest.trim_start().starts_with(['=', ']', '.', '"', '\'']));
         !line.starts_with('#') && (includes || line.contains("replace-with"))
@@ -322,6 +322,7 @@ mod tests {
             "include=\"mirror.toml\"",
             "\"include\" = [\"mirror.toml\"]",
             "[[include]]\npath = \"mirror.toml\"",
+            "[[ include ]]\npath = \"mirror.toml\"",
         ] {
             assert!(replaces_source(config), "{config}");
         }

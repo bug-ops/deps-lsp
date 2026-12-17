@@ -809,6 +809,19 @@ const PATH_GOENV_LABEL: &str = "go.env found through PATH (untrusted)";
 /// cannot be read: it may declare any of them private.
 const UNREADABLE_GOENV_LABEL: &str = "unreadable $GOENV";
 
+/// Whether a validated proxy URL is served by the public proxy, under any path (`cached-only`)
+/// or spelling of its host.
+fn is_public_proxy(url: &str) -> bool {
+    let host = |url: &str| {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default();
+        host.trim_end_matches('.').to_ascii_lowercase()
+    };
+    host(url) == host(GO_DEFAULT_PROXY_URL)
+}
+
 /// The first non-empty pattern list of `layers` (most specific first), compiled.
 fn first_patterns<'a>(
     layers: impl IntoIterator<Item = Option<&'a PatternList>>,
@@ -976,9 +989,10 @@ impl GoEnvConfig {
         private
             && !any_match(&self.noproxy, module_path)
             && self.goproxy_chain().is_some_and(|chain| {
-                chain.hops.iter().any(|hop| {
-                    matches!(hop, GoProxyHop::Url(url) if url.as_str() == GO_DEFAULT_PROXY_URL)
-                })
+                chain
+                    .hops
+                    .iter()
+                    .any(|hop| matches!(hop, GoProxyHop::Url(url) if is_public_proxy(url.as_str())))
             })
     }
 
