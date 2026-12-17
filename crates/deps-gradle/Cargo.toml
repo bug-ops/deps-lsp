@@ -37,7 +37,6 @@ lsp-responses = ["dep:tower-lsp-server", "deps-core/lsp-responses", "deps-maven/
 [dependencies]
 deps-core.workspace = true
 deps-maven.workspace = true
-quick-xml.workspace = true
 regex.workspace = true
 tokio.workspace = true
 toml-span.workspace = true
