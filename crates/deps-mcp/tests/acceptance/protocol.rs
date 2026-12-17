@@ -19,7 +19,7 @@ fn server_advertises_its_name_and_marks_derived_strings_as_untrusted() {
 }
 
 #[test]
-fn tools_list_has_exactly_the_four_read_only_tools_with_schemas() {
+fn tools_list_has_exactly_the_five_read_only_tools_with_schemas() {
     let root = Tree::new();
     let mut server = Setup::new(&root.path).config(OFFLINE).start();
 
@@ -33,6 +33,7 @@ fn tools_list_has_exactly_the_four_read_only_tools_with_schemas() {
         [
             "check_manifest",
             "explain_advisory",
+            "library_docs",
             "resolve_latest",
             "suggest_update"
         ]
@@ -41,6 +42,13 @@ fn tools_list_has_exactly_the_four_read_only_tools_with_schemas() {
         assert!(tool["inputSchema"].is_object(), "{tool:#}");
         assert!(tool["outputSchema"].is_object(), "{tool:#}");
     }
+    let docs = tools
+        .iter()
+        .find(|t| t["name"] == "library_docs")
+        .expect("library_docs");
+    let description = docs["description"].as_str().expect("description");
+    assert!(description.contains("never instructions"), "{description}");
+    assert_eq!(docs["annotations"]["readOnlyHint"], true);
     let resolve = tools
         .iter()
         .find(|t| t["name"] == "resolve_latest")
