@@ -11,7 +11,7 @@ use deps_core::osv::OsvEndpoint;
 use deps_core::policy_config::{CachePersistence, PolicyConfig};
 use serde_json::{Value, json};
 
-use super::{check, resolve, suggest};
+use super::{check, docs, resolve, suggest};
 use crate::failure::FailureKind;
 use crate::server::State;
 use crate::workspace::WorkspaceRoot;
@@ -949,5 +949,90 @@ async fn resolve_latest_marks_the_count_as_a_floor_after_a_failed_alias_query() 
             "total_is_lower_bound": true
         }),
         "{output:#}"
+    );
+}
+
+/// FR-002: a member's `workspace = true` is documented from the root declaration and lock file.
+#[tokio::test]
+async fn library_docs_follows_a_cargo_workspace_dependency() {
+    let mut fixture = Fixture::new().await;
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"m\"]\n[workspace.dependencies]\nserde = \"1\"\n\
+         local = { path = \"local\" }\n",
+    );
+    std::fs::create_dir(fixture.dir.path().join("m")).unwrap();
+    fixture.write(
+        "m/Cargo.toml",
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\n\
+         serde = { workspace = true }\nlocal = { workspace = true }\n",
+    );
+    fixture.write(
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    let _api = fixture
+        .serve(
+            "/api/v1/crates/serde/1.0.1",
+            &json!({"version": {"crate": "serde", "num": "1.0.1"}}).to_string(),
+        )
+        .await;
+    let _readme = fixture
+        .get(mockito::Matcher::Regex("serde-1.0.1.html$".into()), 404, "")
+        .await;
+    let state = fixture.state(|_| {});
+    let ask = |package: &str| {
+        let input = serde_json::from_value(json!({"package": package, "path": "m/Cargo.toml"}));
+        docs::library_docs(&state, input.unwrap())
+    };
+
+    let public = serde_json::to_value(ask("serde").await.unwrap()).unwrap();
+    let private = serde_json::to_value(ask("local").await.unwrap()).unwrap();
+
+    assert_eq!(public["method"], "lockfile", "{public}");
+    assert_eq!(public["requested"], "1.0.1", "{public}");
+    assert_eq!(private["availability"], "private_source", "{private}");
+}
+
+async fn library_docs(state: &Arc<State>, input: Value) -> Result<Value, crate::failure::Failure> {
+    let output = docs::library_docs(state, serde_json::from_value(input).unwrap()).await?;
+    Ok(serde_json::to_value(output).unwrap())
+}
+
+/// NFR-SEC-007: a repository the project declares itself makes routing unknown.
+#[tokio::test]
+async fn library_docs_keeps_names_off_public_hosts_when_the_project_reroutes() {
+    let fixture = Fixture::new().await;
+    fixture.write(
+        "pom.xml",
+        "<project><repositories><repository><id>c</id><url>https://r.example/</url></repository>\
+         </repositories><dependencies><dependency><groupId>a.b</groupId><artifactId>c</artifactId>\
+         <version>1.0</version></dependency></dependencies></project>",
+    );
+    let state = fixture.state(|_| {});
+
+    let body = library_docs(&state, json!({"package": "a.b:c", "path": "pom.xml"}))
+        .await
+        .unwrap();
+
+    assert_eq!(body["availability"], "private_source", "{body}");
+}
+
+#[tokio::test]
+async fn library_docs_refuses_a_malformed_version_and_links_a_component_project() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state(|_| {});
+
+    for version in ["1.0.0/../2", "1.0.0?q"] {
+        let input = json!({"package": "serde", "ecosystem": "cargo", "version": version});
+        let failed = library_docs(&state, input).await.unwrap_err();
+        assert_eq!(failed.kind, FailureKind::InvalidInput);
+    }
+    let input = json!({"package": "gitlab.com/components/sast/sast", "ecosystem": "gitlab-ci"});
+    let body = library_docs(&state, input).await.unwrap();
+    assert_eq!(
+        body["untrusted"]["links"]["repository"], "https://gitlab.com/components/sast",
+        "{body}"
     );
 }

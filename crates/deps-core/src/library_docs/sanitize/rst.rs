@@ -70,12 +70,14 @@ fn keeps_markup(rest: &str, removed: &mut RemovedContent) -> bool {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
         });
-    match name {
+    let name = name.map(str::to_ascii_lowercase);
+    match name.as_deref() {
         Some("image" | "figure") => {
             removed.images += 1;
             false
         }
-        Some("raw") => {
+        // `csv-table` can read its rows from a URL.
+        Some("raw" | "csv-table" | "include") => {
             removed.elements += 1;
             false
         }

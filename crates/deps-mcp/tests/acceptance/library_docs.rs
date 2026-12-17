@@ -451,7 +451,8 @@ fn library_docs_nested_npm_copy_is_not_ambiguous() {
 
     let body = docs(&mut server, in_project("npm")).ok();
 
-    assert_field(&body, "served", "1.0.0");
+    assert_field(&body, "requested", "1.0.0");
+    assert_eq!(find(&body, "served"), None, "{body:#}");
 }
 
 #[test]
@@ -933,11 +934,8 @@ fn library_docs_npm_readme_is_labelled_package_level() {
 
         assert_field(&body, "exactness", "package_level");
         assert!(untrusted(&body).contains("npm readme"), "{body:#}");
-        assert_ne!(
-            find(&body, "served").and_then(Value::as_str),
-            Some("2.0.0"),
-            "{body:#}"
-        );
+        assert_field(&body, "requested", "1.0.0");
+        assert_eq!(find(&body, "served"), None, "{body:#}");
         assert_eq!(mirror.requests().len(), 1, "{:?}", mirror.requests());
     }
 }
@@ -1074,6 +1072,12 @@ fn library_docs_nuget_cold_list_path_omits_the_readme_once() {
 
     assert!(requests.len() <= 3, "{requests:?}");
     assert!(cold.to_string().contains("request_budget"), "{cold:#}");
+    assert!(
+        find(&cold, "omitted_fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| fields.contains(&json!("readme"))),
+        "{cold:#}"
+    );
     assert!(!untrusted(&cold).contains("nuget readme"), "{cold:#}");
     assert!(untrusted(&warm).contains("nuget readme"), "{warm:#}");
 }

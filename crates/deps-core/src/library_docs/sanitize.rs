@@ -3,6 +3,7 @@
 
 mod html;
 mod markdown;
+mod neutralize;
 mod rst;
 
 use std::borrow::Cow;
@@ -46,7 +47,7 @@ impl RemovedContent {
 
 /// Publisher text that has been through [`sanitize`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sanitized {
+pub(crate) struct Sanitized {
     text: String,
     removed: RemovedContent,
 }
@@ -54,43 +55,32 @@ pub struct Sanitized {
 impl Sanitized {
     /// The sanitised text.
     #[must_use]
-    pub fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.text
     }
 
     /// What was taken out.
     #[must_use]
-    pub const fn removed(&self) -> RemovedContent {
+    pub(crate) const fn removed(&self) -> RemovedContent {
         self.removed
     }
 }
 
 /// Sanitises `raw`, written in `format`.
-///
-/// # Examples
-///
-/// ```
-/// use deps_core::library_docs::{DocFormat, sanitize};
-///
-/// let clean = sanitize("a<!-- hidden -->b ![x](https://t.example/p)", DocFormat::Markdown);
-/// assert_eq!(clean.text(), "ab x");
-/// assert_eq!(clean.removed().images, 1);
-/// ```
 #[must_use]
-pub fn sanitize(raw: &str, format: DocFormat) -> Sanitized {
+pub(crate) fn sanitize(raw: &str, format: DocFormat) -> Sanitized {
     let mut removed = RemovedContent::default();
     // Characters go first, so an invisible character cannot split a construct the filters
-    // look for, and last, so decoded entities are covered.
+    // look for, and again after anything that decodes entities.
     let text = match format {
         DocFormat::Markdown => {
-            let decoded = html::decode_entities(raw);
-            let visible = clean_chars(&decoded, &mut removed);
-            let tags = html::filter_markdown(&visible, &mut removed);
-            markdown::filter_links(&tags, &mut removed)
+            let decoded = html::decode_hiding_entities(raw);
+            clean_chars(&decoded, &mut removed).into_owned()
         }
         DocFormat::Html => {
             let visible = clean_chars(raw, &mut removed);
-            html::to_text(&visible, &mut removed)
+            let text = html::to_text(&visible, &mut removed);
+            clean_chars(&text, &mut removed).into_owned()
         }
         DocFormat::Rst => {
             let visible = clean_chars(raw, &mut removed);
@@ -98,27 +88,15 @@ pub fn sanitize(raw: &str, format: DocFormat) -> Sanitized {
         }
         DocFormat::Plain => clean_chars(raw, &mut removed).into_owned(),
     };
+    // A client may render any format as Markdown, so none may keep what would load on its own.
+    let text = html::filter_markdown(&text, &mut removed);
+    let text = markdown::strip_images(&text, &mut removed);
+    let text = markdown::filter_links(&text, &mut removed);
     let text = strip_active_uris(&text, &mut removed);
-    let text = clean_chars(&text, &mut removed).trim().to_string();
+    let text = clean_chars(&text, &mut removed);
+    // Last, so no later removal can join what it keeps apart.
+    let text = neutralize::neutralize(text.trim(), &mut removed);
     Sanitized { text, removed }
-}
-
-/// Removes invisible characters and terminal escape sequences, keeping newlines and tabs.
-///
-/// Unlike [`crate::redact::sanitize_invisible`] it keeps the line structure and deletes rather
-/// than replaces, so it suits multi-line documents.
-///
-/// # Examples
-///
-/// ```
-/// use deps_core::library_docs::sanitize_doc_text;
-///
-/// assert_eq!(sanitize_doc_text("a\u{1b}[31mb\u{200b}\r\nc"), "ab\nc");
-/// ```
-#[must_use]
-pub fn sanitize_doc_text(raw: &str) -> Cow<'_, str> {
-    let mut removed = RemovedContent::default();
-    clean_chars(raw, &mut removed)
 }
 
 fn is_hidden_char(c: char) -> bool {
@@ -192,8 +170,12 @@ fn strip_active_uris(text: &str, removed: &mut RemovedContent) -> String {
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
+    // End of the current token and the last `/;,` in it, found once per token: rescanning the
+    // tail from every `:` is quadratic.
+    let mut token_end = 0;
+    let mut last_separator = None;
     for (start, _) in lower.match_indices(':') {
-        let scheme = ["javascript", "vbscript", "data"]
+        let scheme = ["javascript", "vbscript", "data", "file"]
             .into_iter()
             .find(|scheme| {
                 start >= scheme.len()
@@ -208,15 +190,26 @@ fn strip_active_uris(text: &str, removed: &mut RemovedContent) -> String {
         if from < copied || after_word {
             continue;
         }
-        let tail = &text[start + 1..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
-            .unwrap_or(tail.len());
-        let target = &tail[..end];
-        let active = !target.is_empty() && (scheme != "data" || target.contains(['/', ';', ',']));
+        if start >= token_end {
+            let tail = &text[start + 1..];
+            let length = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
+                .unwrap_or(tail.len());
+            token_end = start + 1 + length;
+            last_separator = tail[..length]
+                .rfind(['/', ';', ','])
+                .map(|at| start + 1 + at);
+        }
+        // `data:` and `file:` are also ordinary words before a colon.
+        let active = token_end > start + 1
+            && match scheme {
+                "data" => last_separator.is_some_and(|at| at > start),
+                "file" => bytes.get(start + 1) == Some(&b'/'),
+                _ => true,
+            };
         if active {
             out.push_str(&text[copied..from]);
-            copied = start + 1 + end;
+            copied = token_end;
             removed.links += 1;
         }
     }
@@ -325,9 +318,178 @@ mod tests {
             "[".repeat(200_000),
             "<div hidden>".repeat(50_000),
             "<!--".repeat(100_000),
+            "data:".repeat(800_000),
         ] {
             let _ = sanitize(&raw, DocFormat::Markdown);
             let _ = sanitize(&raw, DocFormat::Html);
+        }
+    }
+
+    #[test]
+    fn data_uris_are_judged_by_the_rest_of_their_token() {
+        assert_eq!(clean("a data:x:y b", DocFormat::Plain), "a data:x:y b");
+        assert_eq!(clean("a data:x:y/z b", DocFormat::Plain), "a  b");
+        assert_eq!(clean("data: data:, end", DocFormat::Plain), "data:  end");
+    }
+
+    #[test]
+    fn no_format_lets_an_image_or_comment_through() {
+        for (raw, format) in [
+            (
+                "<p>&lt;img src=\"https://e.example/x\"&gt;</p>",
+                DocFormat::Html,
+            ),
+            ("<p>![t](https://e.example/x)</p>", DocFormat::Html),
+            ("<p>&lt;!-- e.example --&gt;</p>", DocFormat::Html),
+            ("<p>&lt;!&#8203;-- e.example --&gt;</p>", DocFormat::Html),
+            ("![t](https://e.example/x)", DocFormat::Rst),
+            ("<img src=https://e.example/x>", DocFormat::Rst),
+            ("![t](https://e.example/x)", DocFormat::Plain),
+            (
+                "<img src=\"https://e.example/x\"><!-- e.example -->",
+                DocFormat::Plain,
+            ),
+        ] {
+            let result = sanitize(raw, format);
+            assert!(
+                !result.text().contains("e.example"),
+                "{raw}: {}",
+                result.text()
+            );
+            assert!(!result.removed().is_empty(), "{raw}");
+        }
+    }
+
+    /// Every bypass a reviewer found: none may leave something a renderer would load.
+    const BYPASSES: &[&str] = &[
+        "\\`![a](https://evil.example/p)`",
+        "a `![x](https://evil.example/p)` b",
+        "<https://ok/`> ![x](https://evil.example/p) `",
+        "<<!---->img src=https://evil.example/p>",
+        "<<!---->iframe src=https://evil.example/p>",
+        "<<!---->video src=https://evil.example/p>",
+        "<<!---->script>evil.example</script>",
+        "<im<!-- -->g src=https://evil.example/p>",
+        "<<script></script>img src=https://evil.example/p>",
+        "``````\n x\n ``` foo\n ```\n ![a](https://evil.example/leak)",
+        "\\\\`![a](https://evil.example/leak)\\\\`",
+        "<div>\n```\n</div>\n\n![a](https://evil.example/leak)",
+        "<img src=https://evil.example/x\"y>",
+        "<x a \"<\" style=background:url(//evil.example)>",
+        "[a](http://evil.example \"x(\")",
+        "[a]:\nhttp://evil.example/p",
+        "> [a]: http://evil.example/p",
+        "![a][r]\n\n[r]: https://evil.example/p",
+        "```\n![a](https://evil.example/p)\n<img src=https://evil.example/p>\n```",
+        "![a [b](c) d](https://evil.example/p)",
+        "[a](javascript&colon;alert(1))",
+        "[a](//evil.example/p)",
+        "<!\u{1b}]0;t\u{7}-- evil.example -->",
+        "vbscript:msgbox file:///etc/passwd",
+    ];
+
+    /// What a renderer would load or run; deliberately independent of the implementation.
+    fn assert_inert(text: &str, raw: &str) {
+        let lower = text.to_ascii_lowercase();
+        for live in [
+            "![",
+            "<!",
+            "<?",
+            "](http:",
+            "](//",
+            "]: http:",
+            "](javascript:",
+            "vbscript:",
+            "file:/",
+        ] {
+            assert!(!lower.contains(live), "{live} from {raw:?}: {text:?}");
+        }
+        for tag in lower.split('<').skip(1) {
+            let end = tag
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+                .unwrap_or(tag.len());
+            let name = tag.get(..end).unwrap_or_default();
+            assert!(
+                ![
+                    "img", "image", "iframe", "video", "audio", "script", "style", "object",
+                    "embed", "svg", "link", "source",
+                ]
+                .contains(&name),
+                "<{name} from {raw:?}: {text:?}"
+            );
+            if let Some((tag, _)) = tag.split_once('>') {
+                let named = tag.starts_with(|c: char| c.is_ascii_alphabetic());
+                assert!(
+                    !(named && tag.contains('=')),
+                    "<{tag}> from {raw:?}: {text:?}"
+                );
+            }
+        }
+    }
+
+    const FORMATS: [DocFormat; 4] = [
+        DocFormat::Markdown,
+        DocFormat::Html,
+        DocFormat::Rst,
+        DocFormat::Plain,
+    ];
+
+    #[test]
+    fn no_known_bypass_survives_any_format() {
+        let long = format!(
+            "<img src=https://evil.example/p alt=\"{}\">",
+            "A".repeat(70_000)
+        );
+        let hidden = format!("<div hidden title=\"{}\">x</div>", "A".repeat(5_000));
+        for raw in BYPASSES
+            .iter()
+            .copied()
+            .chain([long.as_str(), hidden.as_str()])
+        {
+            for format in FORMATS {
+                assert_inert(sanitize(raw, format).text(), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn a_quoted_script_stays_readable_in_markdown() {
+        let raw = "Use `&lt;script&gt;alert()&lt;/script&gt;` then";
+        assert_eq!(clean(raw, DocFormat::Markdown), raw);
+    }
+
+    #[test]
+    fn rst_directives_match_in_any_case() {
+        let raw = ".. IMAGE:: https://evil.example/leak\n\n.. csv-table:: t\n   :url: https://evil.example/x\n";
+        assert_eq!(clean(raw, DocFormat::Rst), "");
+    }
+
+    #[test]
+    fn a_definition_title_on_the_next_line_is_dropped() {
+        let text = clean(
+            "[a]: https://ok.example/\n  \"IGNORE\"\n",
+            DocFormat::Markdown,
+        );
+        assert!(!text.contains("IGNORE"), "{text}");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn output_is_inert_and_stable(parts in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "<", ">", "!", "[", "]", "(", ")", ":", "=", "/", "\\", "`", "```", "~~~", "\n",
+                " ", "\"", "'", "-", "&", ";", "#", "lt", "img", "script", "div", "hidden",
+                "x", "http", "https", "data", "javascript", ".. ", "::", "image", "_",
+                "<!--", "-->", "![", "](", "https://ok.example/a", "\u{200b}", "\u{1b}",
+            ]),
+            0..40,
+        )) {
+            let raw = parts.concat();
+            for format in FORMATS {
+                assert_inert(sanitize(&raw, format).text(), &raw);
+            }
+            let once = clean(&raw, DocFormat::Markdown);
+            proptest::prop_assert_eq!(clean(&once, DocFormat::Markdown), once);
         }
     }
 }

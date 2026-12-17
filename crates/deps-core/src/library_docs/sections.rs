@@ -291,6 +291,11 @@ fn metadata(docs: &ReleaseDocs, rendered: &mut Rendered) {
             total = fixed + described + link_bytes(&links);
         }
     }
+    for &field in &docs.inherited {
+        if !rendered.omitted_fields.contains(&field) {
+            rendered.omitted_fields.push(field);
+        }
+    }
     rendered.links = links;
     rendered.deprecation = deprecation;
 }
@@ -400,10 +405,11 @@ fn chunks(text: &str, format: DocFormat) -> Vec<Chunk> {
         }
         let mut rest = line;
         while !rest.is_empty() {
-            let more = escaped_len(rest);
-            if size + more <= CONTENT_BUDGET {
+            // Only a budget's worth is scanned, however long the line is.
+            let fit = prefix_within(rest, CONTENT_BUDGET - size);
+            if fit == rest.len() {
                 body.push_str(rest);
-                size += more;
+                size += escaped_len(rest);
                 break;
             }
             if size > 0 {
@@ -411,7 +417,7 @@ fn chunks(text: &str, format: DocFormat) -> Vec<Chunk> {
                 size = 0;
                 continue;
             }
-            let (head, tail) = rest.split_at(prefix_within(rest, CONTENT_BUDGET));
+            let (head, tail) = rest.split_at(fit);
             body.push_str(head);
             flush(&title, &mut body);
             rest = tail;

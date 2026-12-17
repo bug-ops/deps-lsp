@@ -86,14 +86,33 @@ const KNOWN: &[&str] = &[
     "var",
     "wbr",
 ];
-const MAX_TAG_BYTES: usize = 4096;
+const MAX_TAG_BYTES: usize = 64 * 1024;
+
+/// Whether an element of this name loads or runs something by being there.
+pub(super) fn is_active_element(name: &[u8]) -> bool {
+    DROPPED
+        .iter()
+        .chain(DROPPED_VOID)
+        .chain(&["image"])
+        .any(|active| name.eq_ignore_ascii_case(active.as_bytes()))
+}
+
+/// Decodes the character references of Markdown, except those a renderer shows as text and never
+/// as markup: decoding `&lt;` would turn quoted code into a tag.
+pub(super) fn decode_hiding_entities(text: &str) -> Cow<'_, str> {
+    decode_where(text, |c| !matches!(c, '<' | '>' | '&'))
+}
 
 /// Decodes the character references that matter for hiding markup or control characters.
+pub(super) fn decode_entities(text: &str) -> Cow<'_, str> {
+    decode_where(text, |_| true)
+}
+
 #[expect(
     clippy::string_slice,
     reason = "bounds are ASCII positions or come from char-boundary searches"
 )]
-pub(super) fn decode_entities(text: &str) -> Cow<'_, str> {
+fn decode_where(text: &str, keep: impl Fn(char) -> bool) -> Cow<'_, str> {
     if !text.contains('&') {
         return Cow::Borrowed(text);
     }
@@ -106,7 +125,7 @@ pub(super) fn decode_entities(text: &str) -> Cow<'_, str> {
             .bytes()
             .take(12)
             .position(|b| b == b';')
-            .and_then(|end| Some((entity(&rest[1..end])?, end)));
+            .and_then(|end| Some((entity(&rest[1..end]).filter(|&c| keep(c))?, end)));
         if let Some((c, end)) = decoded {
             out.push(c);
             rest = &rest[end + 1..];
@@ -365,7 +384,7 @@ fn scan(
     clippy::string_slice,
     reason = "bounds are ASCII positions or come from char-boundary searches"
 )]
-fn autolink(text: &str) -> Option<(&str, usize)> {
+pub(super) fn autolink(text: &str) -> Option<(&str, usize)> {
     let body = text.strip_prefix('<')?;
     let colon = body
         .bytes()

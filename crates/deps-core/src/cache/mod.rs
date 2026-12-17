@@ -67,15 +67,15 @@ const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// cache; larger bodies are still returned to the caller, just never
 /// stored.
 ///
-/// Without this cap, [`MAX_CACHE_BYTES`] alone lets a handful of
-/// large-but-legitimate responses (up to [`MAX_RESPONSE_BYTES`](self::body::MAX_RESPONSE_BYTES), 32 MiB
+/// Without this cap, `MAX_CACHE_BYTES` alone lets a handful of
+/// large-but-legitimate responses (up to `MAX_RESPONSE_BYTES`, 32 MiB
 /// each) evict the *entire* rest of the cache: at a 2x ratio between the
 /// two constants, just two max-size entries would saturate the whole
-/// budget. Set to an eighth of [`MAX_CACHE_BYTES`] (8 MiB) so no single
+/// budget. Set to an eighth of `MAX_CACHE_BYTES` (8 MiB) so no single
 /// entry can claim more than 1/8 of the budget — a handful of large
 /// responses degrade to "not cached" instead of "evicts the small-payload
 /// working set".
-const MAX_CACHEABLE_ENTRY_BYTES: usize = MAX_CACHE_BYTES / 8;
+pub const MAX_CACHEABLE_ENTRY_BYTES: usize = MAX_CACHE_BYTES / 8;
 
 /// Whether [`HttpCache`] may issue outbound network requests (issue #483).
 ///

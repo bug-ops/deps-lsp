@@ -4,8 +4,10 @@
 //! the caller adds.
 
 use std::collections::HashMap;
+use std::fmt;
 
-use serde::Deserialize;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::{DocFormat, RawLinks, Readme, ReadmeScope, ReleaseDocs};
@@ -182,17 +184,6 @@ pub fn go_module(body: &[u8]) -> Result<ReleaseDocs> {
 }
 
 /// A `repository` value: a string or `{"url": …}`.
-fn repository_url(value: Option<Value>) -> Option<String> {
-    match value? {
-        Value::String(url) => Some(url),
-        Value::Object(mut object) => match object.remove("url")? {
-            Value::String(url) => Some(url),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn string(value: Option<Value>) -> Option<String> {
     match value? {
         Value::String(text) => Some(text),
@@ -207,39 +198,214 @@ fn string(value: Option<Value>) -> Option<String> {
 /// [`SourceError::VersionNotListed`] when `version` is not in the packument, else
 /// [`SourceError::Malformed`].
 pub fn npm(body: &[u8], version: &str) -> Result<ReleaseDocs> {
-    #[derive(Deserialize)]
-    struct Packument {
-        readme: Option<Value>,
-        #[serde(default)]
-        versions: HashMap<String, Manifest>,
-    }
-    #[derive(Deserialize)]
-    struct Manifest {
-        description: Option<Value>,
-        homepage: Option<Value>,
-        repository: Option<Value>,
-        deprecated: Option<Value>,
-    }
-    let mut packument: Packument = serde_json::from_slice(body)?;
-    let manifest = packument
-        .versions
-        .remove(version)
-        .ok_or(SourceError::VersionNotListed)?;
-    let readme = string(packument.readme).filter(|readme| !readme.starts_with("ERROR: No README"));
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let packument = PackumentSeed { version }.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    let manifest = packument.manifest.ok_or(SourceError::VersionNotListed)?;
+    let readme = packument
+        .readme
+        .0
+        .filter(|readme| !readme.starts_with("ERROR: No README"));
     Ok(ReleaseDocs {
-        description: text(string(manifest.description)),
+        description: text(manifest.description.0),
         links: RawLinks {
-            repository: repository_url(manifest.repository),
-            homepage: string(manifest.homepage),
+            repository: manifest.repository.0,
+            homepage: manifest.homepage.0,
             ..RawLinks::default()
         },
-        deprecation: text(string(manifest.deprecated)),
+        deprecation: text(manifest.deprecated.0),
         ..ReleaseDocs::new(published(
             readme,
             DocFormat::Markdown,
             ReadmeScope::PackageLevel,
         ))
     })
+}
+
+/// What [`npm`] keeps of a packument: nothing of any version but the wanted one is built.
+struct Packument {
+    readme: Text,
+    manifest: Option<Manifest>,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    description: Text,
+    #[serde(default)]
+    homepage: Text,
+    #[serde(default)]
+    repository: Url,
+    #[serde(default)]
+    deprecated: Text,
+}
+
+/// A string, or nothing for a value of any other shape, which is skipped unbuilt.
+#[derive(Default)]
+struct Text(Option<String>);
+
+/// A repository URL: a string, or the `url` of an object.
+#[derive(Default)]
+struct Url(Option<String>);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(Lenient { url_key: false })
+            .map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Url {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(Lenient { url_key: true })
+            .map(Self)
+    }
+}
+
+struct Lenient {
+    url_key: bool,
+}
+
+impl<'de> Visitor<'de> for Lenient {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any value")
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut url = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if self.url_key && key == "url" {
+                url = map.next_value::<Text>()?.0;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(url)
+    }
+}
+
+struct PackumentSeed<'a> {
+    version: &'a str,
+}
+
+struct VersionsSeed<'a> {
+    version: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for PackumentSeed<'_> {
+    type Value = Packument;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PackumentSeed<'_> {
+    type Value = Packument;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a packument")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut packument = Packument {
+            readme: Text::default(),
+            manifest: None,
+        };
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "readme" => packument.readme = map.next_value()?,
+                "versions" => {
+                    packument.manifest = map.next_value_seed(VersionsSeed {
+                        version: self.version,
+                    })?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(packument)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for VersionsSeed<'_> {
+    type Value = Option<Manifest>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for VersionsSeed<'_> {
+    type Value = Option<Manifest>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the versions of a packument")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == self.version {
+                found = Some(map.next_value()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// The path of the README a JSR `{version}_meta.json` lists, without its leading `/`.
@@ -348,9 +514,25 @@ pub fn rubygems(body: &[u8]) -> Result<ReleaseDocs> {
 ///
 /// As [`npm`].
 pub fn composer(body: &[u8], name: &str, version: &str) -> Result<ReleaseDocs> {
+    // Keys that are not read (`require`, `autoload`, ...) are never built.
     #[derive(Deserialize)]
     struct Document {
-        packages: HashMap<String, Vec<serde_json::Map<String, Value>>>,
+        packages: HashMap<String, Vec<Entry>>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default, deserialize_with = "present")]
+        version: Option<Value>,
+        #[serde(default, deserialize_with = "present")]
+        description: Option<Value>,
+        #[serde(default, deserialize_with = "present")]
+        homepage: Option<Value>,
+        #[serde(default, deserialize_with = "present")]
+        source: Option<Value>,
+        #[serde(default, deserialize_with = "present")]
+        support: Option<Value>,
+        #[serde(default, deserialize_with = "present")]
+        abandoned: Option<Value>,
     }
     let mut document: Document = serde_json::from_slice(body)?;
     let entries = document
@@ -360,11 +542,22 @@ pub fn composer(body: &[u8], name: &str, version: &str) -> Result<ReleaseDocs> {
     let wanted = version.trim_start_matches('v');
     let mut current = serde_json::Map::new();
     for entry in entries {
-        for (key, value) in entry {
-            if value.as_str() == Some("__unset") {
-                current.remove(&key);
-            } else {
-                current.insert(key, value);
+        for (key, value) in [
+            ("version", entry.version),
+            ("description", entry.description),
+            ("homepage", entry.homepage),
+            ("source", entry.source),
+            ("support", entry.support),
+            ("abandoned", entry.abandoned),
+        ] {
+            match value {
+                Some(value) if value.as_str() == Some("__unset") => {
+                    current.remove(key);
+                }
+                Some(value) => {
+                    current.insert(key.to_string(), value);
+                }
+                None => {}
             }
         }
         let found = current.get("version").and_then(Value::as_str);
@@ -403,11 +596,31 @@ pub fn composer(body: &[u8], name: &str, version: &str) -> Result<ReleaseDocs> {
     Err(SourceError::VersionNotListed)
 }
 
+/// A key that is there, even as `null`.
+fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    #[test]
+    fn npm_reads_one_version_and_tolerates_other_shapes() {
+        let body = br#"{"readme":{"not":"text"},"versions":{
+            "1.0.0":{"description":["x"],"repository":{"type":"git","url":"https://r.example/"}},
+            "2.0.0":{"description":"other"}}}"#;
+
+        let docs = npm(body, "1.0.0").unwrap();
+
+        assert_eq!(docs.description, None);
+        assert_eq!(docs.links.repository.as_deref(), Some("https://r.example/"));
+        assert_matches!(npm(body, "3.0.0"), Err(SourceError::VersionNotListed));
+    }
 
     #[test]
     fn composer_expands_the_minified_entries() {

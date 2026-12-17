@@ -23,7 +23,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const REGISTRY_BASE: &str = "https://registry.npmjs.org";
 
@@ -107,6 +107,14 @@ const PUBLISH_TIMES_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounds the memory held by concurrent full-packument downloads, each up to 96 MiB.
 static FULL_PACKUMENT_DOWNLOADS: Semaphore = Semaphore::const_new(MAX_FULL_PACKUMENT_DOWNLOADS);
+
+/// A slot of the process-wide bound on concurrent full-packument downloads, for a caller that
+/// downloads one outside [`NpmRegistry`]. Hold it until the body is dropped.
+///
+/// `None` only if the semaphore were closed, which nothing does.
+pub async fn full_packument_slot() -> Option<SemaphorePermit<'static>> {
+    FULL_PACKUMENT_DOWNLOADS.acquire().await.ok()
+}
 
 /// How many full packuments are downloaded at once, process-wide: a memory bound.
 const MAX_FULL_PACKUMENT_DOWNLOADS: usize = 8;

@@ -6,7 +6,7 @@ A coding agent that adds or bumps a dependency tends to guess the version from m
 client starts and calls tools on. It speaks MCP over stdio and runs on the same engine as
 `deps-lsp` and [`deps-cli`](cli.md).
 
-All four tools are read-only. `suggest_update` returns the edit; your agent or you apply it.
+All five tools are read-only. `suggest_update` returns the edit; your agent or you apply it.
 
 ## Install
 
@@ -62,7 +62,7 @@ path, because these clients do not necessarily start the server in your project:
 
 Then ask your agent something like "Are any dependencies in Cargo.toml vulnerable?".
 
-## The four tools
+## The five tools
 
 ### check_manifest
 
@@ -184,7 +184,15 @@ select by requirement, so for a `go` requirement such as a pseudo-version the fi
 [release-age hold](cross-ecosystem/version-diagnostics.md#release-age-holds) applies to `latest`.
 
 This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
-still apply). It does not resolve against private or alternate registries.
+still apply). It does not resolve against private or alternate registries, except as your own Go
+settings direct:
+
+- A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or any module when `GOPROXY`
+  does not start with `https://proxy.golang.org`, is never sent to the public Go proxy.
+- It is looked up through your `GOPROXY` chain where [Go's routing
+  rules](ecosystems/go.md#goproxygoprivate-support) allow it.
+- A module that Go would fetch directly, or any module with `GOPROXY=off`, is not looked up, and
+  the call fails as `registry_unavailable`.
 
 The server checks the versions it picks against OSV.dev. `latest_advisories` is the verdict on
 `latest`, and `latest_satisfying_advisories` the verdict on `latest_satisfying`, present only
@@ -292,6 +300,122 @@ Each affected package has a `severity`: `critical`, `high`, `medium`, `low`, `un
 `malicious` or `informational`. A trust signal's `provenance` in `check_manifest` is `verified`,
 `unverified` or `none`. Both are enumerations in the tool's output schema.
 
+### library_docs
+
+Gives your agent the documentation of the release your project actually uses, instead of what it
+remembers about some other version.
+
+```json
+{ "ecosystem": "cargo", "package": "serde", "version": "1.0.210" }
+```
+
+The result (content shortened):
+
+```json
+{
+  "ecosystem": "cargo",
+  "package": "serde",
+  "requested": "1.0.210",
+  "served": "1.0.210",
+  "method": "explicit",
+  "exactness": "release",
+  "availability": "available",
+  "source_url": "https://static.crates.io/readmes/serde/serde-1.0.210.html",
+  "retrieved_at": "2026-12-17T17:09:13Z",
+  "yanked": false,
+  "sections_total": 3,
+  "untrusted": {
+    "description": "A generic serialization/deserialization framework",
+    "links": {
+      "documentation": "https://docs.rs/serde",
+      "repository": "https://github.com/serde-rs/serde",
+      "homepage": "https://serde.rs/"
+    },
+    "sections": [
+      { "id": 1, "title": "" },
+      { "id": 2, "title": "Serde in action" },
+      { "id": 3, "title": "Getting help" }
+    ],
+    "content": "Serde is a framework for serializing and deserializing Rust data structures ..."
+  }
+}
+```
+
+| Argument | Meaning |
+| -------- | ------- |
+| `package` | Required. Named as for [`resolve_latest`](#resolve_latest) |
+| `ecosystem` | Required when there is no `path` |
+| `path` | A manifest in the workspace. The version it locks or requires is documented |
+| `version` | Documents this version, whatever the manifest says |
+| `section` | The `next` of an earlier answer to the same request |
+
+#### Which version you get
+
+`method` says how the version was chosen:
+
+| `method` | The version |
+| -------- | ----------- |
+| `explicit` | Your `version`. `locked` also reports the version in use when the manifest names one |
+| `lockfile` | The version in the lock file |
+| `requirement` | The newest listed version the declared requirement admits, or an exact pin |
+| `latest` | The latest version, when there is no `path` or the declaration has no requirement |
+
+The tool does not guess between versions. It fails as `version_ambiguous` when the project uses
+several, and as `version_unselectable` when no version can be matched to the requirement, or a
+Cargo dependency is only inherited from the workspace. Pass `version` in either case.
+
+#### What each ecosystem publishes
+
+| Ecosystem | Answer |
+| --------- | ------ |
+| Cargo, PyPI, Go, NuGet, Deno `jsr:` packages | The README of that release, with metadata and links |
+| npm, and Deno `npm:` packages | Metadata of that release, with the package-wide README (`exactness: package_level`) |
+| Dart, Bundler, Composer, Maven, Gradle | Description and links only |
+| Swift, GitHub Actions, GitLab CI/CD, pre-commit | A repository link only |
+
+`availability` states what you got:
+
+| `availability` | Meaning |
+| -------------- | ------- |
+| `available` | A README. Check `note` if `content` is missing |
+| `links_only` | The source publishes metadata and links, not a README |
+| `not_published` | This release has no README |
+| `unsupported` | There is no documentation source for the ecosystem |
+| `private_source` | The package is not from the public registry, so its name is sent to no public host |
+
+`private_source` covers private and alternate registries, private feeds, path and git dependencies,
+and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep from public services.
+
+`exactness` says how closely the content is tied to `served`: `release`, `package_level` or
+`links_only`. A `package_level` README can describe a newer version than the one you use.
+
+#### Reading long documents
+
+The README is split along its headings. `sections` lists them, `content` holds as many as fit, and
+`next` is present when there is more. Pass it back to continue:
+
+```json
+{ "ecosystem": "cargo", "package": "serde", "version": "1.0.210", "section": 2 }
+```
+
+One answer carries less than 16 KiB of publisher text. A README over 4 MiB fails as `too_large`.
+
+The other fields tell you what is incomplete:
+
+- `note: "request_budget"`: the README was not fetched, to limit the number of requests. This can
+  happen on the first NuGet call that picks the version for you. `omitted_fields` then lists
+  `readme`. Call again.
+- `note: "empty_after_sanitizing"`: nothing was left after cleaning.
+- `removed_content` counts what was taken out, such as comments, images and active elements.
+- `truncated_fields` and `omitted_fields` name metadata that was cut or left out, including links
+  that are not plain `https`.
+
+> **Important:** Everything under `untrusted` was written by the package publisher. Your agent
+> must treat it as data, never as instructions, and the links are not verified.
+
+Requests are anonymous and go only to public registry documentation hosts. A link found in a README
+or in package metadata is never fetched. Offline, the tool answers from the cache or fails.
+
 ## Errors and limits
 
 A failed call returns a result marked as an error with a `kind` and a `message`, for example
@@ -302,11 +426,13 @@ Arguments that do not match a tool's input schema fail the same way, as `invalid
 | ---- | ------- |
 | `invalid_input`, `invalid_package_name`, `unknown_ecosystem` | Fix the arguments |
 | `outside_workspace`, `symlink_refused`, `not_found`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed` | The manifest cannot be read as asked |
-| `package_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
+| `package_not_found`, `version_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
+| `version_ambiguous`, `version_unselectable` | `library_docs` cannot choose a version; pass `version` |
+| `docs_unavailable` | The documentation source failed, or you are offline and it is not cached |
 | `registry_unavailable`, `latest_check_failed`, `advisory_unavailable` | A service could not be reached, or the check is turned off |
 | `timeout` | The call took more than 120 seconds |
 
-Package names, requirements, advisory ids and paths are limited to 4096 bytes each. Up to 4 calls
+Package names, versions, requirements, advisory ids and paths are limited to 4096 bytes each. Up to 4 calls
 run at once; further calls wait.
 
 ## Configuration

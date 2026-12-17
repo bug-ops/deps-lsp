@@ -797,6 +797,8 @@ pub struct GoEnvConfig {
     /// ([`GorootEnvFile::PathLookup`]). Never merged into the trusted lists above: they can only
     /// mark a module unverified, never hide a trusted match.
     untrusted: Vec<GlobPattern>,
+    /// `$GOENV` exists but could not be read, so whatever it keeps private is unknown.
+    env_unreadable: bool,
 }
 
 /// Non-URL label of the `CustomRegistry` source given to a module matched only by an untrusted
@@ -926,6 +928,7 @@ impl GoEnvConfig {
                 .or_else(|| trusted_goroot_raw.and_then(|raw| raw.gosumdb))
                 .unwrap_or_default(),
             untrusted: untrusted_goroot_raw.map_or_else(Vec::new, untrusted_patterns),
+            env_unreadable: false,
         }
     }
 
@@ -945,7 +948,7 @@ impl GoEnvConfig {
     #[must_use]
     pub(crate) fn allows_public_lookup(&self, module_path: &str) -> bool {
         let patterns = [&self.noproxy, &self.untrusted, &self.private, &self.nosumdb];
-        if patterns.iter().any(|list| any_match(list, module_path)) {
+        if self.env_unreadable || patterns.iter().any(|list| any_match(list, module_path)) {
             return false;
         }
         match &self.goproxy {
@@ -1598,12 +1601,22 @@ fn resolve_at(
 ) -> GoEnvConfig {
     let file = path.and_then(|path| cache.get_or_parse(path.as_path()).map(|raw| (raw, path)));
     let goroot = goroot.and_then(|file| cache.get_or_parse(file.path()).map(|raw| (raw, file)));
-    GoEnvConfig::from_layers(
-        process,
-        file.as_ref().map(|(raw, path)| (raw.as_ref(), *path)),
-        goroot.as_ref().map(|(raw, file)| (raw.as_ref(), *file)),
-        policy,
-    )
+    let env_unreadable = file.is_none()
+        && path.is_some_and(|path| {
+            !matches!(
+                deps_core::fs_probe::metadata(path.as_path()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        });
+    GoEnvConfig {
+        env_unreadable,
+        ..GoEnvConfig::from_layers(
+            process,
+            file.as_ref().map(|(raw, path)| (raw.as_ref(), *path)),
+            goroot.as_ref().map(|(raw, file)| (raw.as_ref(), *file)),
+            policy,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1623,6 +1636,26 @@ mod tests {
 
     fn off_policy() -> RegistryAccessPolicy {
         RegistryAccessPolicy::new(WorkspaceRegistryAccess::Off)
+    }
+
+    #[test]
+    fn an_unreadable_goenv_forbids_public_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = |name: &str| {
+            let path = OperatorPath::for_test(dir.path().join(name).to_str().unwrap());
+            resolve_at(
+                &GoEnvCache::default(),
+                &off_policy(),
+                Some(&path),
+                &GoProcessEnv::default(),
+                None,
+            )
+            .allows_public_lookup("example.com/m")
+        };
+        std::fs::create_dir(dir.path().join("not-a-file")).unwrap();
+
+        assert!(public("absent"));
+        assert!(!public("not-a-file"));
     }
 
     // --- GoProxyUrl ---

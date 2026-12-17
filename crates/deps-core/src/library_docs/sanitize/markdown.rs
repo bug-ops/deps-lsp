@@ -23,11 +23,60 @@ pub(crate) fn fence(line: &str) -> Option<(char, usize)> {
     (len >= 3 && !(c == '`' && info.contains('`'))).then_some((c, len))
 }
 
+/// A link's URL with its brackets encoded, so no image or link syntax can sit inside it.
+fn target_of(link: &PublisherLink) -> String {
+    link.as_str().replace('[', "%5B").replace(']', "%5D")
+}
+
+/// Images become their alt text, inside code blocks too (NFR-SEC-002). Code is not recognised,
+/// so an image cannot hide behind something that only looks like it.
+#[expect(
+    clippy::string_slice,
+    reason = "bounds are ASCII positions or come from char-boundary searches"
+)]
+pub(super) fn strip_images(text: &str, removed: &mut RemovedContent) -> String {
+    if !text.contains("![") {
+        return text.to_string();
+    }
+    let matched = brackets(text, &HashMap::new());
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    // The closing bracket of an image's alt text, and where its target ends.
+    let mut skips: HashMap<usize, usize> = HashMap::new();
+    for (at, byte) in text.bytes().enumerate() {
+        if at < copied {
+            continue;
+        }
+        if let Some(resume) = skips.remove(&at) {
+            out.push_str(&text[copied..at]);
+            copied = resume;
+        } else if byte == b'!'
+            && let Some(&close) = matched.get(&(at + 1))
+            && let Some(&end) = matched.get(&(close + 1))
+        {
+            out.push_str(&text[copied..at]);
+            copied = at + 2;
+            skips.insert(close, end + 1);
+            removed.images += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 pub(super) fn filter_links(text: &str, removed: &mut RemovedContent) -> String {
     let mut out = String::with_capacity(text.len());
     let mut open: Option<(char, usize)> = None;
     let mut prose = String::new();
+    let mut after_definition = false;
     for line in text.split_inclusive('\n') {
+        // A title on the line below a definition is shown only on hover.
+        let title = std::mem::take(&mut after_definition)
+            && line.starts_with([' ', '\t'])
+            && line.trim_start().starts_with(['"', '\'', '(']);
+        if title {
+            continue;
+        }
         let found = fence(line);
         if let Some((c, len)) = open {
             if found.is_some_and(|(next, n)| next == c && n >= len) {
@@ -43,11 +92,12 @@ pub(super) fn filter_links(text: &str, removed: &mut RemovedContent) -> String {
             out.push_str(&filter_prose(&prose, removed));
             prose.clear();
             let (label, url) = definition;
+            after_definition = true;
             match PublisherLink::parse(url) {
                 Some(link) => {
                     out.push_str(label);
                     out.push(' ');
-                    out.push_str(link.as_str());
+                    out.push_str(&target_of(&link));
                     out.push('\n');
                 }
                 None => removed.links += 1,
@@ -121,6 +171,12 @@ fn pairs(text: &str) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
         }
     }
 
+    (brackets(text, &code), code)
+}
+
+/// The position of the closer of every `[` or `(` outside the `code` ranges.
+fn brackets(text: &str, code: &HashMap<usize, usize>) -> HashMap<usize, usize> {
+    let bytes = text.as_bytes();
     let mut matched = HashMap::new();
     let (mut brackets, mut parens) = (Vec::new(), Vec::new());
     let mut at = 0;
@@ -147,7 +203,7 @@ fn pairs(text: &str) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
         }
         at += 1;
     }
-    (matched, code)
+    matched
 }
 
 #[expect(
@@ -197,7 +253,7 @@ fn filter_prose(text: &str, removed: &mut RemovedContent) -> String {
                 copied = open + 1;
                 if let Some(link) = link {
                     out.push('[');
-                    pending.insert(close, (format!("]({})", link.as_str()), end + 1));
+                    pending.insert(close, (format!("]({})", target_of(&link)), end + 1));
                 } else {
                     removed.images += usize::from(image);
                     removed.links += usize::from(!image);

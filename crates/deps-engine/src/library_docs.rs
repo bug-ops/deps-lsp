@@ -4,10 +4,13 @@
 //! decides whether a package may be named to a public host before calling in: nothing here
 //! looks at routing.
 
-use std::sync::Arc;
-use std::time::SystemTime;
+mod routing;
 
-use deps_core::cache::{BodyLimit, Bytes, Dated};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use deps_core::cache::{BodyLimit, Bytes, Dated, MAX_CACHEABLE_ENTRY_BYTES};
 use deps_core::library_docs::sources::{self, SourceError};
 use deps_core::library_docs::{DocFormat, MAX_DOCUMENT_BYTES, Readme, ReadmeScope, ReleaseDocs};
 use deps_core::net_policy::TrustedPrefix;
@@ -17,7 +20,54 @@ use url::Url;
 /// npm packuments carry every version, so they are far larger than the README inside.
 const MAX_PACKUMENT_BYTES: usize = 96 * 1024 * 1024;
 const MAX_VERSION_BYTES: usize = 128;
+/// The limit Composer's registry client reads the same document with.
+const MAX_COMPOSER_BYTES: usize = 32 * 1024 * 1024;
+pub use routing::reroutes_default_registry;
+
 const JSON: Option<&str> = Some("application/json");
+/// How long the extract of an uncacheable packument answers before it is downloaded again.
+const EXTRACT_TTL: Duration = Duration::from_mins(5);
+/// How many such extracts are kept; each holds at most one README.
+const MAX_EXTRACTS: usize = 8;
+
+/// One release read from a packument too large for the HTTP cache.
+struct Extract {
+    name: String,
+    version: String,
+    docs: ReleaseDocs,
+    taken: Instant,
+}
+
+/// The extracts of recent oversized packuments, so paging through a README downloads it once.
+#[derive(Default)]
+struct Extracts(Mutex<VecDeque<Extract>>);
+
+impl Extracts {
+    fn entries(&self) -> MutexGuard<'_, VecDeque<Extract>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, name: &str, version: &str) -> Option<ReleaseDocs> {
+        self.entries()
+            .iter()
+            .find(|e| e.name == name && e.version == version && e.taken.elapsed() < EXTRACT_TTL)
+            .map(|e| e.docs.clone())
+    }
+
+    fn put(&self, name: &str, version: &str, docs: ReleaseDocs) {
+        let mut entries = self.entries();
+        entries.retain(|e| e.name != name || e.version != version);
+        if entries.len() >= MAX_EXTRACTS {
+            entries.pop_front();
+        }
+        entries.push_back(Extract {
+            name: name.to_string(),
+            version: version.to_string(),
+            docs,
+            taken: Instant::now(),
+        });
+    }
+}
 
 /// How the version being documented is known to exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +201,7 @@ fn with_readme(
 #[derive(Clone)]
 pub struct DocsSources {
     cache: Arc<HttpCache>,
+    extracts: Arc<Extracts>,
     #[cfg(feature = "nuget")]
     nuget: Arc<deps_nuget::NuGetRegistry>,
 }
@@ -177,6 +228,7 @@ impl DocsSources {
         Self {
             #[cfg(feature = "nuget")]
             nuget: Arc::new(deps_nuget::NuGetRegistry::new(Arc::clone(&cache))),
+            extracts: Arc::default(),
             cache,
         }
     }
@@ -363,16 +415,34 @@ impl DocsSources {
 
     async fn npm(&self, name: &str, version: &str) -> Result<ReleaseDocs, DocsError> {
         const BASE: &str = "https://registry.npmjs.org/";
+        if let Some(docs) = self.extracts.get(name, version) {
+            return Ok(docs);
+        }
+        // Packuments are large: they share deps-npm's bound on how many are held at once.
+        #[cfg(any(feature = "npm", feature = "deno"))]
+        let _slot = deps_npm::full_packument_slot().await;
         // A scoped name is one path segment with an encoded slash.
         let url = join(BASE, &[name])?;
         let fetched = self.mutable(url, BASE, MAX_PACKUMENT_BYTES).await?;
-        let docs = sources::npm(&fetched.body.body, version)?;
+        let cached = fetched.body.body.len() <= MAX_CACHEABLE_ENTRY_BYTES;
+        let wanted = version.to_string();
+        let (fetched, docs) = tokio::task::spawn_blocking(move || {
+            let docs = sources::npm(&fetched.body.body, &wanted);
+            (fetched, docs)
+        })
+        .await
+        .map_err(|_| DocsError::Unavailable)?;
+        let docs = docs?;
         if let Readme::Text { raw, .. } = &docs.readme
             && raw.len() > MAX_DOCUMENT_BYTES
         {
             return Err(DocsError::TooLarge);
         }
-        Ok(fetched.docs(docs))
+        let docs = fetched.docs(docs);
+        if !cached {
+            self.extracts.put(name, version, docs.clone());
+        }
+        Ok(docs)
     }
 
     async fn jsr(&self, name: &str, version: &str) -> Result<ReleaseDocs, DocsError> {
@@ -416,8 +486,15 @@ impl DocsSources {
         let lower = name.to_ascii_lowercase();
         let (vendor, package) = lower.split_once('/').ok_or(DocsError::VersionNotFound)?;
         let url = join(BASE, &[vendor, &format!("{package}.json")])?;
-        let fetched = self.mutable(url, BASE, MAX_PACKUMENT_BYTES).await?;
-        Ok(fetched.docs(sources::composer(&fetched.body.body, &lower, version)?))
+        let fetched = self.mutable(url, BASE, MAX_COMPOSER_BYTES).await?;
+        let wanted = version.to_string();
+        let (fetched, docs) = tokio::task::spawn_blocking(move || {
+            let docs = sources::composer(&fetched.body.body, &lower, &wanted);
+            (fetched, docs)
+        })
+        .await
+        .map_err(|_| DocsError::Unavailable)?;
+        Ok(fetched.docs(docs?))
     }
 
     #[cfg(feature = "go")]
@@ -480,6 +557,26 @@ impl DocsSources {
         docs.description = pom.description;
         docs.links.homepage = pom.url;
         docs.links.repository = pom.scm_url;
+        if pom.parent.is_some() {
+            // Only this POM is read: what it leaves to its parent is reported as left out.
+            docs.inherited = [
+                (
+                    deps_core::library_docs::MetadataField::Description,
+                    docs.description.is_none(),
+                ),
+                (
+                    deps_core::library_docs::MetadataField::Homepage,
+                    docs.links.homepage.is_none(),
+                ),
+                (
+                    deps_core::library_docs::MetadataField::Repository,
+                    docs.links.repository.is_none(),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(field, missing)| missing.then_some(field))
+            .collect();
+        }
         Ok(fetched.docs(docs))
     }
 
@@ -526,6 +623,22 @@ fn within(url: String, body: Dated<Bytes>, limit: usize) -> Result<Fetched, Docs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_are_kept_per_release_and_bounded() {
+        let extracts = Extracts::default();
+        for n in 0..=MAX_EXTRACTS {
+            extracts.put(
+                "pkg",
+                &n.to_string(),
+                ReleaseDocs::new(Readme::NotPublished),
+            );
+        }
+
+        assert_eq!(extracts.get("pkg", "0"), None);
+        assert!(extracts.get("pkg", &MAX_EXTRACTS.to_string()).is_some());
+        assert_eq!(extracts.get("other", "1"), None);
+    }
 
     #[test]
     fn join_encodes_separators_and_refuses_dot_segments() {

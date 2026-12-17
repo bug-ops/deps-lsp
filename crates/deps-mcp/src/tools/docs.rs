@@ -1,6 +1,7 @@
 //! `library_docs`: what the exact release a project uses publishes about itself (spec 110).
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use deps_core::library_docs::{
@@ -12,11 +13,12 @@ use deps_core::lsp_helpers::{
 };
 use deps_core::parser::DependencySource;
 use deps_core::{
-    ConcreteVersion, Ecosystem, EcosystemId, PackageKey, PackageName, PublishTime, VersionReq,
-    find_latest_stable, parse_manifest_blocking,
+    ConcreteVersion, Ecosystem, EcosystemId, PackageKey, PackageName, ParsedManifest, PublishTime,
+    VersionReq, find_latest_stable, parse_manifest_blocking,
 };
+use deps_core::{ResolvedCandidatesMap, ResolvedVersionsMap};
 use deps_engine::classify::resolved::load_resolved_versions_with_gaps;
-use deps_engine::library_docs::{Confirmation, DocsError};
+use deps_engine::library_docs::{Confirmation, DocsError, reroutes_default_registry};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +155,9 @@ pub(crate) struct Output {
     locked: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exactness: Option<Exactness>,
+    /// The markup the README was published in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
     availability: Availability,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_url: Option<String>,
@@ -278,12 +283,15 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
         .validate_registry_package_name(name.as_str())
         .map_err(|_| invalid_package_name())?;
     let package = clean(identity_name(id, name.as_str()));
-    let explicit = input.version.map(ConcreteVersion::new);
+    let explicit = input
+        .version
+        .map(|version| checked_version(id, version))
+        .transpose()?;
 
     if has_no_source(id) {
         let mut docs = ReleaseDocs::new(Readme::Unsupported);
-        docs.links.repository = Some(ecosystem.formatter().package_url(&name));
-        return answer(id, package, explicit.map(explicit_only), &docs, section);
+        docs.links.repository = Some(repository_url(ecosystem.as_ref(), &name));
+        return answer(id, package, explicit.map(explicit_only), docs, section).await;
     }
 
     let (name, selected) = match manifest {
@@ -335,7 +343,23 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
     if docs.deprecation.is_none() {
         docs.deprecation.clone_from(&selected.deprecation);
     }
-    answer(id, package, Some(selected), &docs, section)
+    answer(id, package, Some(selected), docs, section).await
+}
+
+/// A version that could only be a mistake or an attempt to reach another URL is refused before
+/// any request. Composer's `dev-` branches may contain a slash.
+fn checked_version(id: EcosystemId, version: String) -> Result<ConcreteVersion, Failure> {
+    let bad = version.contains("..")
+        || version.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '?' | '#' | '\\' | '%')
+                || (c == '/' && id != EcosystemId::Composer)
+        });
+    if bad {
+        return Err(Failure::invalid_input("that is not a version"));
+    }
+    Ok(ConcreteVersion::new(version))
 }
 
 fn explicit_only(version: ConcreteVersion) -> Selected {
@@ -364,21 +388,31 @@ async fn load(state: &Arc<State>, path: String) -> Result<LoadedManifest, Failur
     .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))?
 }
 
+/// The project page of a package that is a repository. A GitLab component's name ends in the
+/// component, which the project's URL does not.
+fn repository_url(ecosystem: &dyn Ecosystem, name: &PackageName) -> String {
+    let component = (ecosystem.ecosystem_id() == EcosystemId::GitlabCi)
+        .then(|| ecosystem.registry_lookup(name))
+        .flatten();
+    let project = component
+        .as_ref()
+        .and_then(|lookup| lookup.name().as_str().rsplit_once('/'))
+        .map(|(project, _)| PackageName::new(project));
+    ecosystem
+        .formatter()
+        .package_url(project.as_ref().unwrap_or(name))
+}
+
 /// The declarations of `name` in the manifest, with the versions its lock file holds.
 async fn declared(
-    state: &State,
+    state: &Arc<State>,
     ecosystem: &Arc<dyn Ecosystem>,
     manifest: &LoadedManifest,
     name: &PackageName,
 ) -> Result<Declared, Failure> {
     let unparsed = || Failure::new(FailureKind::ParseFailed, "the manifest could not be parsed");
     let uri = url::Url::from_file_path(&manifest.uri_path).map_err(|()| unparsed())?;
-    let parsed = parse_manifest_blocking(ecosystem, &manifest.content, &uri)
-        .await
-        .map_err(|error| {
-            tracing::debug!(%error, "manifest parse failed");
-            unparsed()
-        })?;
+    let parsed = parse(ecosystem, manifest, &uri).await?;
     let context = state.context();
     let (resolved, candidates) =
         load_resolved_versions_with_gaps(&uri, &context.lockfile_cache, ecosystem.as_ref())
@@ -386,74 +420,163 @@ async fn declared(
             .load
             .into_maps();
 
-    let formatter = ecosystem.formatter();
     let id = ecosystem.ecosystem_id();
-    let wanted = PackageKey::new(name, formatter);
-    let mut memo = LockSelectionMemo::default();
-    let mut public: Option<(PackageName, DependencySource)> = None;
-    let mut occurrences = Vec::new();
-    let mut inherited = false;
-    let mut found = false;
-    parsed.for_each_formatted_dependency(&mut |bound| {
-        let dep = bound.dependency();
-        let key = PackageKey::new(dep.name(), bound.formatter());
-        if key.normalized() != wanted.normalized() {
-            return;
-        }
-        found = true;
-        let source = dep.source();
-        inherited |= source == DependencySource::Workspace;
-        // A Go proxy named by `GOPROXY` is an alternate source even when it is the public one;
-        // the routing check below decides.
-        let listed = source == DependencySource::Registry
-            || (id == EcosystemId::Go
-                && matches!(source, DependencySource::AlternateRegistry { .. }));
-        let Some(lookup) = listed
-            .then(|| ecosystem.registry_lookup(dep.name()))
-            .flatten()
-        else {
-            return;
-        };
-        if *lookup.source() != DependencySource::Registry {
-            return;
-        }
-        public.get_or_insert_with(|| (lookup.name().clone(), lookup.source().clone()));
-        let in_use = bound.resolve_in_use_versions_memoized(
-            &key,
-            &resolved,
-            Some(&candidates),
-            id,
-            &mut memo,
-        );
-        occurrences.push(Occurrence {
-            requirement: dep.version_requirement().cloned(),
-            alternatives: in_use
-                .as_ref()
-                .map(|in_use| in_use.lock_alternatives().to_vec())
-                .unwrap_or_default(),
-            in_use: in_use.map(deps_core::lsp_helpers::InUseVersions::into_primary),
-        });
-    });
+    let wanted = PackageKey::new(name, ecosystem.formatter());
+    let mut scan = Scan::default();
+    scan.read(
+        parsed.as_ref(),
+        ecosystem,
+        &wanted,
+        (&resolved, &candidates),
+    );
 
-    if !found {
+    // A Cargo member names the declaration in the workspace root; its lock file is this one.
+    if id == EcosystemId::Cargo
+        && scan.inherited
+        && !scan.private
+        && scan.public.is_none()
+        && let Some(root) = parsed.workspace_root()
+        && let Some(root_scan) =
+            workspace_scan(state, ecosystem, root, &wanted, (&resolved, &candidates)).await
+    {
+        scan = root_scan;
+    }
+
+    if !scan.found {
         return Err(Failure::new(
             FailureKind::NotDeclared,
             "the manifest does not declare this package",
         ));
     }
     let locked_by_file = resolved.contains_key(wanted.normalized());
-    match public {
+    if scan.public.is_some() && reroutes(manifest).await? {
+        return Ok(Declared::Private);
+    }
+    match scan.public {
         Some((name, source)) => Ok(Declared::Public {
             name,
             source,
-            occurrences,
+            occurrences: scan.occurrences,
             locked_by_file,
         }),
-        None if inherited => Err(Failure::new(
+        None if scan.inherited => Err(Failure::new(
             FailureKind::VersionUnselectable,
             "inherited from the workspace; pass the workspace root manifest or a `version`",
         )),
         None => Ok(Declared::Private),
+    }
+}
+
+/// Whether the project's own configuration routes default-registry names elsewhere.
+async fn reroutes(manifest: &LoadedManifest) -> Result<bool, Failure> {
+    let id = manifest.ecosystem.ecosystem_id();
+    let path = manifest.uri_path.clone();
+    let content = manifest.content.clone();
+    tokio::task::spawn_blocking(move || reroutes_default_registry(id, &path, &content))
+        .await
+        .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))
+}
+
+async fn parse(
+    ecosystem: &Arc<dyn Ecosystem>,
+    manifest: &LoadedManifest,
+    uri: &url::Url,
+) -> Result<Box<dyn ParsedManifest>, Failure> {
+    parse_manifest_blocking(ecosystem, &manifest.content, uri)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "manifest parse failed");
+            Failure::new(FailureKind::ParseFailed, "the manifest could not be parsed")
+        })
+}
+
+/// What the workspace root manifest at `root` declares for `wanted`, or `None` when it cannot be
+/// read or does not declare it. One private declaration there makes the package private.
+async fn workspace_scan(
+    state: &Arc<State>,
+    ecosystem: &Arc<dyn Ecosystem>,
+    root: &Path,
+    wanted: &PackageKey,
+    locked: Locked<'_>,
+) -> Option<Scan> {
+    let path = root.join("Cargo.toml").to_str()?.to_string();
+    let manifest = load(state, path).await.ok()?;
+    let uri = url::Url::from_file_path(&manifest.uri_path).ok()?;
+    let parsed = parse(ecosystem, &manifest, &uri).await.ok()?;
+    let mut scan = Scan::default();
+    scan.read(parsed.as_ref(), ecosystem, wanted, locked);
+    if scan.private {
+        scan.public = None;
+        scan.inherited = false;
+    }
+    (scan.private || scan.public.is_some()).then_some(scan)
+}
+
+type Locked<'a> = (&'a ResolvedVersionsMap, &'a ResolvedCandidatesMap);
+
+/// The declarations of one package found in a manifest.
+#[derive(Default)]
+struct Scan {
+    found: bool,
+    inherited: bool,
+    private: bool,
+    public: Option<(PackageName, DependencySource)>,
+    occurrences: Vec<Occurrence>,
+}
+
+impl Scan {
+    fn read(
+        &mut self,
+        parsed: &dyn ParsedManifest,
+        ecosystem: &Arc<dyn Ecosystem>,
+        wanted: &PackageKey,
+        (resolved, candidates): Locked<'_>,
+    ) {
+        let id = ecosystem.ecosystem_id();
+        let mut memo = LockSelectionMemo::default();
+        parsed.for_each_formatted_dependency(&mut |bound| {
+            let dep = bound.dependency();
+            let key = PackageKey::new(dep.name(), bound.formatter());
+            if key.normalized() != wanted.normalized() {
+                return;
+            }
+            self.found = true;
+            let source = dep.source();
+            self.inherited |= source == DependencySource::Workspace;
+            // A Go proxy named by `GOPROXY` is an alternate source even when it is the public one;
+            // the routing check below decides.
+            let listed = source == DependencySource::Registry
+                || (id == EcosystemId::Go
+                    && matches!(source, DependencySource::AlternateRegistry { .. }));
+            let Some(lookup) = listed
+                .then(|| ecosystem.registry_lookup(dep.name()))
+                .flatten()
+            else {
+                self.private |= source != DependencySource::Workspace;
+                return;
+            };
+            if *lookup.source() != DependencySource::Registry {
+                self.private = true;
+                return;
+            }
+            self.public
+                .get_or_insert_with(|| (lookup.name().clone(), lookup.source().clone()));
+            let in_use = bound.resolve_in_use_versions_memoized(
+                &key,
+                resolved,
+                Some(candidates),
+                id,
+                &mut memo,
+            );
+            self.occurrences.push(Occurrence {
+                requirement: dep.version_requirement().cloned(),
+                alternatives: in_use
+                    .as_ref()
+                    .map(|in_use| in_use.lock_alternatives().to_vec())
+                    .unwrap_or_default(),
+                in_use: in_use.map(deps_core::lsp_helpers::InUseVersions::into_primary),
+            });
+        });
     }
 }
 
@@ -520,14 +643,9 @@ async fn select(
                 picks.insert(version.as_str().to_string());
             }
             LatestSatisfying::NoneListed | LatestSatisfying::Unmodellable => {
-                let newest = versions.latest.as_str();
                 return Err(Failure::new(
                     FailureKind::VersionUnselectable,
-                    format!(
-                        "no published version can be matched to the requirement; pass `version` \
-                         (latest is {})",
-                        clean(newest)
-                    ),
+                    "no published version can be matched to the requirement; pass `version`",
                 ));
             }
         }
@@ -566,7 +684,17 @@ async fn listing(
     match state.docs.listing(ecosystem.ecosystem_id(), name).await {
         None => {
             let key = PackageKey::new(name, ecosystem.formatter());
-            let listing = list_versions(state, ecosystem.as_ref(), key, source).await?;
+            let listing = list_versions(state, ecosystem.as_ref(), key, source)
+                .await
+                .map_err(|failed| {
+                    if state.policy.network.offline
+                        && failed.kind == FailureKind::RegistryUnavailable
+                    {
+                        failure(DocsError::Offline)
+                    } else {
+                        failed
+                    }
+                })?;
             Ok((listing, Confirmation::Listed))
         }
         Some(listed) => {
@@ -615,6 +743,7 @@ fn private(id: EcosystemId, package: String) -> Output {
         method: None,
         locked: None,
         exactness: None,
+        format: None,
         availability: Availability::PrivateSource,
         source_url: None,
         retrieved_at: None,
@@ -655,41 +784,73 @@ fn links(links: &Links) -> UnverifiedLinks {
     }
 }
 
-fn answer(
+async fn answer(
     id: EcosystemId,
     package: String,
     selected: Option<Selected>,
-    docs: &ReleaseDocs,
+    docs: ReleaseDocs,
     section: Option<SectionId>,
 ) -> Result<Output, Failure> {
-    let rendered: Rendered = render(docs, section).map_err(|_| unknown_section())?;
+    // Off the async workers, so the call deadline can fire while a large document renders.
+    let (docs, rendered) = tokio::task::spawn_blocking(move || {
+        let rendered = render(&docs, section);
+        (docs, rendered)
+    })
+    .await
+    .map_err(|_| {
+        Failure::new(
+            FailureKind::DocsUnavailable,
+            "rendering the document failed",
+        )
+    })?;
+    let rendered: Rendered = rendered.map_err(|_| unknown_section())?;
+    // Without a README in the answer there is no text to be exact about.
+    let links_only = Some(Exactness::LinksOnly);
     let (availability, exactness, note) = match &docs.readme {
+        Readme::Text { .. } if rendered.emptied => {
+            let note = Some(Note::EmptyAfterSanitizing);
+            (Availability::NotPublished, links_only, note)
+        }
         Readme::Text { scope, .. } => {
             let exactness = match scope {
                 ReadmeScope::Release => Exactness::Release,
                 ReadmeScope::PackageLevel => Exactness::PackageLevel,
             };
-            if rendered.emptied {
-                let note = Some(Note::EmptyAfterSanitizing);
-                (Availability::NotPublished, Some(exactness), note)
-            } else {
-                (Availability::Available, Some(exactness), None)
-            }
+            (Availability::Available, Some(exactness), None)
         }
-        Readme::NotPublished => (Availability::NotPublished, Some(Exactness::Release), None),
-        Readme::LinksOnly => (Availability::LinksOnly, Some(Exactness::LinksOnly), None),
+        Readme::NotPublished => (Availability::NotPublished, links_only, None),
+        Readme::LinksOnly => (Availability::LinksOnly, links_only, None),
         Readme::Unsupported => (Availability::Unsupported, None, None),
         Readme::OmittedForBudget => (
             Availability::Available,
-            Some(Exactness::Release),
+            links_only,
             Some(Note::RequestBudget),
         ),
     };
+    let mut omitted_fields = names(&rendered.omitted_fields);
+    if matches!(docs.readme, Readme::OmittedForBudget) {
+        omitted_fields.push("readme");
+    }
     let requested = selected.as_ref().map(|s| clean(s.version.as_str()));
     // `exactness` says whether the content, unlike the metadata, is this release's own.
+    // A text the registry keeps for the whole package has no version of its own (FR-005).
+    let package_level = matches!(
+        docs.readme,
+        Readme::Text {
+            scope: ReadmeScope::PackageLevel,
+            ..
+        }
+    );
     let served = requested
         .clone()
-        .filter(|_| !matches!(availability, Availability::Unsupported));
+        .filter(|_| !matches!(availability, Availability::Unsupported) && !package_level);
+    let format = match &docs.readme {
+        Readme::Text { format, .. } => Some(format.as_str()),
+        Readme::NotPublished
+        | Readme::LinksOnly
+        | Readme::Unsupported
+        | Readme::OmittedForBudget => None,
+    };
     let locked = selected
         .as_ref()
         .and_then(|s| s.locked.as_ref())
@@ -702,14 +863,15 @@ fn answer(
         method: selected.as_ref().map(|s| s.method),
         locked,
         exactness,
+        format,
         availability,
-        source_url: docs.source_url.clone(),
+        source_url: docs.source_url,
         retrieved_at: docs.retrieved_at.and_then(rfc3339),
         yanked: docs.yanked,
         note,
         removed_content: removed(rendered.removed),
         truncated_fields: names(&rendered.truncated_fields),
-        omitted_fields: names(&rendered.omitted_fields),
+        omitted_fields,
         sections_total: rendered.sections_total,
         next: rendered.next.map(SectionId::get),
         untrusted: Untrusted {
@@ -732,4 +894,20 @@ fn answer(
 fn rfc3339(time: std::time::SystemTime) -> Option<String> {
     let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     PublishTime::from_unix_secs(i64::try_from(seconds).ok()?).to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_readme_left_out_for_the_budget_is_listed_as_omitted() {
+        let docs = ReleaseDocs::new(Readme::OmittedForBudget);
+
+        let output = answer(EcosystemId::NuGet, "Widget".into(), None, docs, None)
+            .await
+            .unwrap();
+
+        assert_eq!(output.omitted_fields, ["readme"]);
+    }
 }

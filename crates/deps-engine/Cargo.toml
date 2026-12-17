@@ -46,7 +46,7 @@ gitlab-ci = ["dep:deps-gitlab-ci"]
 pre-commit = ["dep:deps-precommit", "dep:deps-github-actions"]
 # Pulls in deps-npm transitively (DenoRegistry delegates npm: specifiers to it, D3) even
 # when the "npm" feature itself is disabled.
-deno = ["dep:deps-deno"]
+deno = ["dep:deps-deno", "dep:deps-npm"]
 
 # Exposes `test_util` (a minimal, network-free tier-3 `Ecosystem` test double) to other
 # workspace crates' own test builds — mirrors deps-core's own `test-util` feature and its

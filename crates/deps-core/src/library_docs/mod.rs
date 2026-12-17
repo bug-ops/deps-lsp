@@ -13,7 +13,8 @@ pub mod sources;
 use std::time::SystemTime;
 
 pub use link::PublisherLink;
-pub use sanitize::{RemovedContent, Sanitized, sanitize, sanitize_doc_text};
+pub use sanitize::RemovedContent;
+pub(crate) use sanitize::sanitize;
 pub use sections::{
     Links, MetadataField, Rendered, SectionEntry, SectionId, UnknownSection, render,
 };
@@ -144,6 +145,8 @@ pub struct ReleaseDocs {
     pub source_url: Option<String>,
     /// Oldest retrieval time among the inputs; `None` when nothing was read.
     pub retrieved_at: Option<SystemTime>,
+    /// Fields the release takes from elsewhere, which was not read.
+    pub inherited: Vec<MetadataField>,
 }
 
 impl ReleaseDocs {
@@ -158,6 +161,7 @@ impl ReleaseDocs {
             readme,
             source_url: None,
             retrieved_at: None,
+            inherited: Vec::new(),
         }
     }
 }
