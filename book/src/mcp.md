@@ -189,8 +189,10 @@ settings direct:
 
 - A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or any module when `GOPROXY`
   does not start with `https://proxy.golang.org`, is never sent to the public Go proxy.
-- It is looked up through your `GOPROXY` chain where [Go's routing
-  rules](ecosystems/go.md#goproxygoprivate-support) allow it.
+- A module that matches one of those patterns is looked up only through a `GOPROXY` chain that has
+  no public proxy hop, not even as a fallback.
+- Other modules use your chain as [Go's routing
+  rules](ecosystems/go.md#goproxygoprivate-support) describe.
 - A module that Go would fetch directly, or any module with `GOPROXY=off`, is not looked up, and
   the call fails as `registry_unavailable`.
 
@@ -384,7 +386,7 @@ either case. A `version` that cannot be one, for example with spaces or `..`, fa
 | `links_only` | The source publishes metadata and links, not a README |
 | `not_published` | This release has no README |
 | `unsupported` | There is no documentation source for the ecosystem |
-| `private_source` | The package is not from the public registry, so its name is sent to no public host |
+| `private_source` | The server found the package to be private and did not send its name to a public host. See [the limits](#what-private_source-does-not-cover) |
 
 `private_source` covers private and alternate registries, private feeds, path and git dependencies,
 and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep from public services.
@@ -397,6 +399,35 @@ With `path`, a project that redirects the default registry is also answered `pri
 
 The check is textual and errs on the side of privacy. A configuration file that cannot be read
 counts as a redirect.
+
+##### What `private_source` does not cover
+
+`private_source` is not a guarantee that a private name stays private. It depends on what the server
+reads.
+
+**Without `path`**, only Go settings and your GitLab instance setting route a name. For every other
+ecosystem with a documentation source, the name goes to the public registry, even if your project
+maps it to a private one. For example, an `.npmrc` that maps `@acme` to a private registry does not
+stop `{"ecosystem": "npm", "package": "@acme/internal"}` from asking `registry.npmjs.org`
+([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). `resolve_latest` has the same limit.
+Pass `path` for private packages.
+
+**With `path`**, some settings outside the manifest and the files above it are still not read
+([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)):
+
+| Ecosystem | Not read |
+| --------- | -------- |
+| PyPI | `PIP_INDEX_URL`, `pip.conf` |
+| npm | The `npm_config_registry` environment variable |
+| Dart | `PUB_HOSTED_URL` |
+| Bundler | Mirrors set with `bundle config` |
+| Composer | Repositories in `$COMPOSER_HOME/config.json` |
+| Maven | Mirrors and profile repositories in `~/.m2/settings.xml`; a parent POM outside the directories above the manifest |
+| Gradle | Init scripts; `mavenLocal()` |
+| Cargo | `[patch]` of a crates.io dependency |
+
+With any of these, do not call `library_docs` for a private package: its name reaches the public
+registry, and a public package of the same name can be returned as yours.
 
 `exactness` says how closely the content is tied to the version:
 
@@ -438,7 +469,8 @@ The other fields tell you what is incomplete:
 The text is not byte-for-byte the publisher's, code samples included. To stop it from loading or
 running anything when rendered, the server inserts a space after every `<` that is followed by a
 letter, `/`, `!` or `?`, in prose and in code alike. For example, `Vec<T>` becomes `Vec< T>` and
-`</div>` becomes `< /div>`. Images and links that are not plain `https` are broken up the same way.
+`</div>` becomes `< /div>`. Images and links that are not plain `https` are broken up the same way, and
+every `]:` gets a space after `]`, code included.
 Remove the added spaces before you copy such code.
 
 Requests are anonymous and go only to public registry documentation hosts. A link found in a README
@@ -502,7 +534,9 @@ registry is asked. Do not treat the server as a sandbox.
 **Where data goes.** Package names are sent to package registries, OSV.dev and deps.dev. Registry
 hosts declared by a repository are limited to public ones unless you opt in through `--config` and
 the [private registry allowlist](configuration.md#private-registry-allowlist); registries you
-declared in your own user-level files are used as they are in `deps-cli`.
+declared in your own user-level files are used as they are in `deps-cli`. Private package names can
+still reach public registries: see [what `private_source` does not
+cover](#what-private_source-does-not-cover).
 
 **Untrusted text.** Package names, advisory summaries and other strings in the results come from
 manifests, registries and OSV.dev. The server tells the client not to follow instructions found in

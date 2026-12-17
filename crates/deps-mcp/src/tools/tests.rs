@@ -1129,3 +1129,22 @@ async fn library_docs_reads_composer_branches_from_the_dev_document() {
     assert_eq!(body["untrusted"]["description"], "a branch", "{body}");
     dev.assert_async().await;
 }
+
+/// A plugin marker absent from Central may still exist on the Plugin Portal, which is not asked.
+#[tokio::test]
+async fn library_docs_does_not_deny_a_plugin_marker_missing_from_central() {
+    let mut fixture = Fixture::new().await;
+    let _missing = fixture
+        .get(mockito::Matcher::Regex(r"\.pom$".into()), 404, "")
+        .await;
+    let state = fixture.state(|_| {});
+
+    let input = json!({
+        "package": "com.example.plug:com.example.plug.gradle.plugin",
+        "ecosystem": "gradle",
+        "version": "1.0.0",
+    });
+    let failure = library_docs(&state, input).await.unwrap_err();
+
+    assert_eq!(failure.kind, crate::failure::FailureKind::DocsUnavailable);
+}

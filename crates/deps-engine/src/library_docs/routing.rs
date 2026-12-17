@@ -18,7 +18,7 @@ const CENTRAL: [&str; 2] = [
 ///
 /// Looked for in `content`, the manifest at `manifest`, and in the configuration files above it:
 /// Maven `<repositories>` other than Central, a Gradle `maven`, `ivy` or `flatDir` repository, or
-/// a Cargo `replace-with`. `cargo_home` is the operator's Cargo home, whose configuration counts
+/// a Cargo `replace-with` or `include`. `cargo_home` is the operator's Cargo home, whose configuration counts
 /// as well.
 ///
 /// The check is textual and errs towards `true`. Reads files; call it off the async workers.
@@ -120,9 +120,15 @@ fn read_config(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 fn replaces_source(config: &str) -> bool {
-    config
-        .lines()
-        .any(|line| !line.trim_start().starts_with('#') && line.contains("replace-with"))
+    config.lines().any(|line| {
+        let line = line.trim_start();
+        // An included file is not read, and it can replace the source.
+        let includes = line
+            .trim_start_matches(['[', '"', '\''])
+            .strip_prefix("include")
+            .is_some_and(|rest| rest.trim_start().starts_with(['=', ']', '.', '"', '\'']));
+        !line.starts_with('#') && (includes || line.contains("replace-with"))
+    })
 }
 
 fn declares_repository(pom: &str) -> bool {
@@ -306,6 +312,25 @@ mod tests {
             "publishing { \nrepositories { maven { url = uri(\"x\") } }",
         ] {
             assert!(declares_gradle_repository(script), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_cargo_include_counts_as_a_replacement() {
+        for config in [
+            "include = [\"mirror.toml\"]",
+            "include=\"mirror.toml\"",
+            "\"include\" = [\"mirror.toml\"]",
+            "[[include]]\npath = \"mirror.toml\"",
+        ] {
+            assert!(replaces_source(config), "{config}");
+        }
+        for config in [
+            "# include = []",
+            "[build]\nincluded = 1",
+            "rustflags = [\"include\"]",
+        ] {
+            assert!(!replaces_source(config), "{config}");
         }
     }
 }

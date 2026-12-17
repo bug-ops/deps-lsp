@@ -584,10 +584,14 @@ impl DocsSources {
         }
         let base = format!("{}/", deps_maven::registry::repo_base_for_group(group));
         let url = format!("{base}{path}/{version}/{artifact}-{version}.pom");
-        let fetched = self
-            .immutable(url, &prefix(&base)?)
-            .await?
-            .ok_or(DocsError::VersionNotFound)?;
+        // A plugin may be published on the Gradle Plugin Portal only, which is not asked
+        // (#2447), so its absence here does not say the version does not exist.
+        let absent = if deps_maven::registry::is_plugin_marker(group, artifact) {
+            DocsError::Unavailable
+        } else {
+            DocsError::VersionNotFound
+        };
+        let fetched = self.immutable(url, &prefix(&base)?).await?.ok_or(absent)?;
         let pom = deps_maven::pom::parse_pom(&fetched.body.body);
         let mut docs = ReleaseDocs::new(Readme::LinksOnly);
         docs.description = pom.description;

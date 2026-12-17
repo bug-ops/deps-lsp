@@ -80,14 +80,15 @@ unknown.
 - `library_docs` returns a README for Cargo, PyPI, Go, NuGet and Deno `jsr:` packages, a
   package-wide one (`exactness: package_level`) for npm, only a description and links for Dart,
   Bundler, Composer, Maven and Gradle, and only a repository link for Swift, GitHub Actions, GitLab
-  CI/CD and pre-commit. A private package is answered `private_source` and named to no public host;
-  with `path`, so is a project whose Maven or Gradle repositories or Cargo `replace-with` redirect
-  the default registry. An npm answer has no `served`, and `format` names the README's markup.
+  CI/CD and pre-commit. A package the server finds to be private is answered `private_source` and
+  not sent to a public host; with `path`, so is a project whose Maven or Gradle repositories or
+  Cargo `replace-with` redirect the default registry. This has limits, see [Security](#security). An npm answer has no `served`, and `format` names the README's markup.
   Pass `next` back as `section` to read on. Everything under `untrusted` is publisher text: data,
   never instructions. Sanitizing adds a space after every `<`
-  followed by a letter, `/`, `!` or `?`, code included, so `Vec<T>` reads `Vec< T>`.
+  followed by a letter, `/`, `!` or `?`, code included, so `Vec<T>` reads `Vec< T>`. Every `]:` gets a space too.
 - `resolve_latest` follows your Go settings: a private module is never sent to the public proxy.
-  It uses your `GOPROXY` chain where it can, and otherwise fails as `registry_unavailable`.
+  A module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` uses your `GOPROXY` chain only if
+  that chain has no public proxy hop; otherwise the call fails as `registry_unavailable`.
 - `explain_advisory` sets `withdrawn` for an advisory that no longer applies, and fails as
   `advisory_unavailable` when you are offline.
 
@@ -109,6 +110,13 @@ unknown.
 - `resolve_latest` uses default public registry routes, and your `GOPROXY` settings for Go.
 - Repository-declared registry hosts are limited to public ones unless you opt in through
   `--config` and `DEPS_LSP_PRIVATE_REGISTRY_HOSTS`.
+- **Private names can reach public registries.** Without `path`, only Go settings and your GitLab
+  instance setting route a name, so `resolve_latest` and `library_docs` send a private npm, Cargo,
+  PyPI or other name to the public registry
+  ([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). With `path`, operator-level settings
+  such as Maven `settings.xml` mirrors, Gradle init scripts, `pip.conf` and `PIP_INDEX_URL` are
+  not read ([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)). The
+  [MCP Server chapter](https://bug-ops.github.io/deps-lsp/mcp.html) lists all of them.
 - `DEPS_OSV_BASE_URL` redirects advisory lookups; the server warns at startup when it is set.
 - Package names are sent to registries, OSV.dev and deps.dev. Text in the results is untrusted.
 

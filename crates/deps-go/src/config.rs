@@ -965,6 +965,23 @@ impl GoEnvConfig {
         }
     }
 
+    /// Whether the `GOPROXY` chain would name `module_path`, which a private pattern matches,
+    /// to the public proxy on any hop. `go` does so for a `GONOSUMDB` module; a name-only
+    /// lookup must not.
+    #[must_use]
+    pub(crate) fn chain_names_private_module_publicly(&self, module_path: &str) -> bool {
+        let private =
+            any_match(&self.private, module_path) || any_match(&self.nosumdb, module_path);
+        // A `GONOPROXY` match never reaches the chain.
+        private
+            && !any_match(&self.noproxy, module_path)
+            && self.goproxy_chain().is_some_and(|chain| {
+                chain.hops.iter().any(|hop| {
+                    matches!(hop, GoProxyHop::Url(url) if url.as_str() == GO_DEFAULT_PROXY_URL)
+                })
+            })
+    }
+
     /// FR-002/FR-007/FR-008/FR-009: resolves one module's [`DependencySource`].
     ///
     /// - A module matching the effective `GONOPROXY` (defaulting to `GOPRIVATE`) bypasses

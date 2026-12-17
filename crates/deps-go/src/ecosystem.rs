@@ -125,11 +125,13 @@ impl EcosystemBase for GoEcosystem {
         for chain in config.resolved_chains() {
             GoRegistry::register_alternate(&self.registry, &chain);
         }
+        // The public route is not allowed here; fail closed.
+        let private = || DependencySource::CustomRegistry {
+            url: "private Go module".to_string(),
+        };
         let source = match config.resolve_source_for(path) {
-            // The public route is not allowed here; fail closed.
-            DependencySource::Registry => DependencySource::CustomRegistry {
-                url: "private Go module".to_string(),
-            },
+            DependencySource::Registry => private(),
+            _ if config.chain_names_private_module_publicly(path) => private(),
             routed => routed,
         };
         Some(RegistryLookup::new(name.clone(), source))
@@ -251,6 +253,50 @@ mod tests {
     /// version, so `GoGrammar` alone (no `manifest_requirement_is_resolved_version` bypass,
     /// removed by FR-022) is sufficient: this inverts spec 075's Go-bypass-specific test, and
     /// pins the unconditional `Writable` outcome the bypass used to short-circuit to.
+    #[test]
+    fn a_private_module_is_never_routed_through_the_public_proxy() {
+        let lookup = |vars: &[(&str, &str)]| {
+            let env = vars.iter().fold(
+                deps_core::net_policy::MapEnv::new(),
+                |env, (name, value)| env.with_var(name, value),
+            );
+            let context = GoParseContext {
+                process_env: Arc::new(crate::config::GoProcessEnv::from_env(&env)),
+                ..GoParseContext::default()
+            };
+            let registry = Arc::new(GoRegistry::new(Arc::new(deps_core::HttpCache::new())));
+            let ecosystem = GoEcosystem::with_context(registry, context);
+            let name = PackageName::new("github.com/acme/internal");
+            ecosystem.registry_lookup(&name).unwrap().source().clone()
+        };
+        let public = "https://proxy.golang.org";
+        let pattern = "github.com/acme/*";
+
+        for vars in [
+            &[("GOPROXY", public), ("GONOSUMDB", pattern)][..],
+            &[
+                ("GOPROXY", public),
+                ("GOPRIVATE", pattern),
+                ("GONOPROXY", "none"),
+            ],
+            &[
+                (
+                    "GOPROXY",
+                    "https://proxy.corp.example,https://proxy.golang.org",
+                ),
+                ("GONOSUMDB", pattern),
+            ],
+        ] {
+            let source = lookup(vars);
+            std::assert_matches!(source, DependencySource::CustomRegistry { .. }, "{vars:?}");
+        }
+        let own = lookup(&[
+            ("GOPROXY", "https://proxy.corp.example"),
+            ("GONOSUMDB", pattern),
+        ]);
+        std::assert_matches!(own, DependencySource::AlternateRegistry { .. });
+    }
+
     #[tokio::test]
     async fn test_fallback_edit_excludes_newer_pins_writable_exact_matcher_no_bypass() {
         let ecosystem = GoEcosystem::new(Arc::new(deps_core::HttpCache::new()));

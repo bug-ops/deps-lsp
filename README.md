@@ -217,6 +217,13 @@ read-only tools:
 > The workspace root confines only the paths the agent names. The engine still reads lock files,
 > registry settings and environment variables outside it, as `deps-lsp` does.
 
+> [!WARNING]
+> Private package names can reach public registries. Without a manifest `path`, only Go settings and
+> your GitLab instance setting route a name
+> ([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). With `path`, `library_docs` does not
+> read operator-level settings such as Maven `settings.xml` mirrors, Gradle init scripts or
+> `pip.conf` ([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)).
+
 Client configuration and security details are in the book's
 [**MCP Server**](https://bug-ops.github.io/deps-lsp/mcp.html) chapter.
 
