@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **deps-mcp**: `library_docs` tool returns the sanitized README, or metadata and links, of the dependency version a project uses (#2592)
-- **deps-core, deps-maven, deps-nuget, deps-npm**: `library_docs` module, `pom` and `nuspec` parsers, and dated cache reads (#2592)
+- **deps-mcp**: `library_docs` tool returns the sanitized README, or metadata and links, of the dependency version a project uses (#2592, #2609)
+- **deps-core, deps-maven, deps-nuget, deps-npm**: `library_docs` module, `pom` and `nuspec` parsers, and dated cache reads (#2592, #2609)
 - **deps-mcp**: new stdio MCP server binary exposing `check_manifest`, `resolve_latest`, `suggest_update`, and `explain_advisory` to AI agents (#2578)
 - **deps-core**: `OsvClient::advisory_record`, `PublishTime::to_rfc3339`, and lookup, trust, and capped-read helpers used by deps-mcp (#2578)
 - **deps-cli**: library modules `runtime` and `update::run`, and `report::inspect_manifest` (#2578)
@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: advisory results set `total_is_lower_bound` when part of the scan did not complete (#2588, #2601)
 
 ### Fixed
-- **deps-go, deps-mcp**: Go modules that are private, or whose routing cannot be determined, are no longer sent to the public proxy (#2599)
+- **deps-go, deps-mcp**: Go modules that are private, or whose routing cannot be determined, are no longer sent to the public proxy (#2599, #2609)
 - **deps-cli**: `update --security-only` no longer replaces a property or variable reference with a literal version (#2566, #2591)
 - **deps-cli**: `--help` no longer prints the rustdoc examples (#2571, #2591)
 - **deps-composer**: `.x` wildcard requirements are matched like `.*` (#2565, #2591)
