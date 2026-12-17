@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use deps_core::parser::DependencySource;
-use deps_core::{HttpCache, TypedEcosystem};
+use deps_core::{EcosystemBase, HttpCache, TypedEcosystem};
 use deps_gradle::GradleEcosystem;
 
 fn write_file(path: &std::path::Path, content: &str) {
@@ -61,6 +61,29 @@ async fn settings_file_five_ancestors_up_and_three_levels_down_govern_declared_c
         !matches!(parsed.dependencies[0].source, DependencySource::Registry),
         "com.acme:secret must stay off public Registry when governed 5 settings-ancestors up: {:?}",
         parsed.dependencies[0].source
+    );
+
+    // Kotlin DSL: an unrouted name, claimed below five intermediate settings files.
+    let kts_dir = tempfile::tempdir().expect("tempdir");
+    let kts_root = kts_dir.path().canonicalize().expect("canonical");
+    let kts_catalog_rel = "a/b/c/d/e/deps.toml";
+    write_file(
+        &kts_root.join("settings.gradle.kts"),
+        &format!(
+            "dependencyResolutionManagement {{\n    versionCatalogs {{\n        create(\"deps\") {{\n            from(files(\"{kts_catalog_rel}\"))\n        }}\n    }}\n}}\n"
+        ),
+    );
+    for nested in ["a", "a/b", "a/b/c", "a/b/c/d", "a/b/c/d/e"] {
+        write_file(
+            &kts_root.join(nested).join("settings.gradle.kts"),
+            "rootProject.name = \"nested\"\n",
+        );
+    }
+    let kts_catalog = kts_root.join(kts_catalog_rel);
+    write_file(&kts_catalog, "[libraries]\n");
+    assert!(
+        ecosystem().claims_unrouted_manifest(&kts_catalog, None),
+        ".kts catalog below five settings-bearing ancestors must still be claimed"
     );
 
     // Also check forward governance 3 levels below a shared ancestor.

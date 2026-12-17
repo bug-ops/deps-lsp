@@ -28,7 +28,8 @@ satisfies zero versions" question to ask) — and is deliberately conservative:
   package literally named `flutter`).
 - **Suppressed for an unresolved requirement** — a dangling Gradle version-catalog
   `version.ref` alias or an unexpanded Maven `${property}` was never actually checked
-  against anything.
+  against anything. The same applies to a `go.mod` query that only `go` can resolve (a branch
+  name, a commit, `latest`, `>=v1.2.3`), which gets no "outdated" diagnostic or hint either.
 - **A prerelease-only or yanked-only match still counts as satisfied** — neither triggers
   this WARNING. `foo = "2.0.0-beta.1"` is a deliberate opt-in, and a yanked version is still
   installable when pinned (Cargo resolves yanked versions present in the lock file); flagging

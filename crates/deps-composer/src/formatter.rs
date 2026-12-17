@@ -260,8 +260,9 @@ impl ComposerRequirement {
 
 /// Strips a leading `v`/`V` and a trailing `@stability` flag from one OR-branch (or the
 /// whole requirement, before any `||` split), returning `None` for the wildcard sentinel
-/// (empty, or `*`) — shared by [`walk_requirement`] and the OR-gap bound derivation
-/// ([`or_gap_branches`]), which both need this per-branch normalization.
+/// (empty, or only wildcard segments such as `*`, `x` or `*.*`) — shared by
+/// [`walk_requirement`] and the OR-gap bound derivation ([`or_gap_branches`]), which both need
+/// this per-branch normalization.
 fn strip_branch_affixes(branch: &str) -> Option<&str> {
     let branch = branch.trim();
     // Only strip when it leaves something behind — a bare "v"/"V" branch must fall through
@@ -274,11 +275,28 @@ fn strip_branch_affixes(branch: &str) -> Option<&str> {
     // part of the numeric core (#424).
     let (branch, _stability_flag) = strip_stability_flag(branch);
     let branch = branch.trim();
-    if branch.is_empty() || branch == "*" {
+    if branch.is_empty() || branch.split('.').all(is_wildcard_segment) {
         None
     } else {
         Some(branch)
     }
+}
+
+/// Composer spells a wildcard segment `*`, `x` or `X`.
+fn is_wildcard_segment(segment: &str) -> bool {
+    matches!(segment, "*" | "x" | "X")
+}
+
+/// The part of `clause` before its trailing wildcard segments (`"3.x"` -> `"3"`), or `None`
+/// without one.
+fn wildcard_prefix(clause: &str) -> Option<&str> {
+    let mut prefix = clause;
+    while let Some((head, last)) = prefix.rsplit_once('.')
+        && is_wildcard_segment(last)
+    {
+        prefix = head;
+    }
+    (prefix.len() < clause.len()).then_some(prefix)
 }
 
 /// Normalizes a top-level comma AND-separator to whitespace — Composer treats the two
@@ -623,8 +641,6 @@ impl RequirementLeaf for AdmitLeaf {
         }
     }
 
-    // `version.starts_with(prefix)` short-circuits before `prefix.len()` is used as a slice
-    // bound, so it is always a char boundary.
     fn eval_leaf(&self, version: &str, requirement: &str) -> bool {
         if let Some(req) = requirement.strip_prefix('^') {
             let req = strip_bound_v(req);
@@ -651,14 +667,10 @@ impl RequirementLeaf for AdmitLeaf {
             };
         }
 
-        if requirement.ends_with(".*") {
-            let prefix = requirement.trim_end_matches(".*");
-            #[expect(
-                clippy::string_slice,
-                reason = "`prefix.len()` is a boundary once `starts_with(prefix)` holds"
-            )]
-            let matched = version.starts_with(prefix) && version[prefix.len()..].starts_with('.');
-            return matched;
+        if let Some(prefix) = wildcard_prefix(requirement) {
+            return version
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'));
         }
 
         let requirement = &*trim_fourth_zero(requirement);
@@ -852,7 +864,7 @@ fn clause_bound(clause: &str) -> Option<VersionRange<String>> {
             CmpOp::Ne => None,
         };
     }
-    if let Some(prefix) = clause.strip_suffix(".*") {
+    if let Some(prefix) = wildcard_prefix(clause) {
         // `increment_last_segment` itself rejects a non-numeric/empty prefix (code-review
         // finding: a malformed/typo'd clause like `"abc.*"` must fall through to `None`
         // (unknown shape) the same as caret/tilde/bare-partial, not silently treat `"abc"` as
@@ -2391,6 +2403,45 @@ mod tests {
         // Outside the union's overall span entirely — uncovered, not excluded.
         assert!(!composer_explicitly_excludes("0.5.0", req));
         assert!(!composer_explicitly_excludes("2.5.0", req));
+    }
+
+    /// #2565: `.x`/`.X` is Composer's other spelling of the `.*` wildcard, in every position.
+    #[test]
+    fn test_x_wildcard_matches_like_asterisk_2565() {
+        let admits =
+            |version: &str, requirement: &str| walk_requirement(&AdmitLeaf, version, requirement);
+        for requirement in [
+            "3.x",
+            "3.X",
+            "v3.x",
+            "3.x.x",
+            "3.*.*",
+            "3.x@stable",
+            "^1.0 || 3.x",
+            "1.x|3.X",
+        ] {
+            assert!(admits("3.14.0", requirement), "{requirement}");
+            assert!(admits("v3.0.0", requirement), "{requirement}");
+            assert!(!admits("4.0.0", requirement), "{requirement}");
+            assert!(!admits("30.0.0", requirement), "{requirement}");
+        }
+        assert!(admits("1.2.7", "1.2.x >=1.2.3"));
+        for requirement in ["x", "X", "*.*", "x.x"] {
+            assert!(admits("4.0.0", requirement), "{requirement}");
+            assert!(
+                !composer_explicitly_excludes("4.0.0", requirement),
+                "{requirement}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_composer_explicitly_excludes_or_gap_x_wildcard_clause_2565() {
+        let req = "1.0.x || 1.2.X";
+        assert!(composer_explicitly_excludes("1.1.5", req));
+        assert!(!composer_explicitly_excludes("1.0.99", req));
+        assert!(!composer_explicitly_excludes("1.2.5", req));
+        assert!(!composer_explicitly_excludes("1.3.0", req));
     }
 
     /// Tester follow-up: `clause_bound`'s wildcard (`.* `) branch and

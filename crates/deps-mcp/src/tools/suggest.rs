@@ -64,8 +64,9 @@ pub(crate) struct Output {
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "snake_case")]
-enum Unchecked {
-    /// The requirement holds a placeholder or property nothing resolves.
+pub(super) enum Unchecked {
+    /// The requirement holds a placeholder or property nothing resolves, or is a query no
+    /// version list answers (a go.mod branch, commit, `latest` or `>=` comparison).
     UnresolvedRequirement,
     TemplatedName,
     /// A path, git or similar source no registry versions.
@@ -90,6 +91,15 @@ enum Unchecked {
 }
 
 impl Unchecked {
+    /// Why the advisory scan is not running at all.
+    pub(super) fn scan_inactive(state: &State) -> Self {
+        if state.policy.network.mode().is_online() {
+            Self::ScanDisabled
+        } else {
+            Self::Offline
+        }
+    }
+
     /// The tool failure this is when there is no update to report instead.
     fn failure(self) -> Option<Failure> {
         let (kind, message) = match self {
@@ -235,11 +245,7 @@ pub(crate) async fn suggest(state: &Arc<State>, input: Input) -> Result<Output, 
     if mode == RunMode::SecurityOnly && !state.policy.osv_checks().is_active() {
         return Ok(Output {
             up_to_date: false,
-            unchecked: Some(if state.policy.network.mode().is_online() {
-                Unchecked::ScanDisabled
-            } else {
-                Unchecked::Offline
-            }),
+            unchecked: Some(Unchecked::scan_inactive(state)),
             updates: Vec::new(),
             target_probes_unanswered: 0,
             latest_osv_unchecked: true,
@@ -363,7 +369,7 @@ fn missing_versions(analysis: &ManifestAnalysis, key: &PackageKey) -> Unchecked 
     }
 }
 
-fn scanned(outcome: Option<&ScanOutcome>, ecosystem: EcosystemId) -> Option<Unchecked> {
+pub(super) fn scanned(outcome: Option<&ScanOutcome>, ecosystem: EcosystemId) -> Option<Unchecked> {
     let reason = match outcome {
         Some(ScanOutcome::Clean | ScanOutcome::Vulnerable(_)) => return None,
         None if ecosystem.osv_ecosystem().is_none() => Unchecked::UnsupportedEcosystem,

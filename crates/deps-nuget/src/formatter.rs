@@ -233,6 +233,21 @@ impl RequirementResolution for NuGetFormatter {
         crate::version::is_prerelease(lower_bound.trim())
     }
 
+    /// `*-*`, `13.0.*-*` and `1.2.0-rc.*` restore to the newest admitted version, stable or not.
+    fn requirement_floats_over_prereleases(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        use crate::version::FloatPattern;
+        match crate::version::parse_float(requirement.as_str()) {
+            Some(
+                FloatPattern::Any { include_prerelease }
+                | FloatPattern::NumericPrefix {
+                    include_prerelease, ..
+                },
+            ) => include_prerelease,
+            Some(FloatPattern::PrereleaseLabelPrefix { .. }) => true,
+            None => false,
+        }
+    }
+
     /// Overridden because the default npm caret/tilde semantics do not apply to NuGet's
     /// interval-notation ranges (`[1.0,2.0)`) and floating patterns (`1.1.*`).
     ///
@@ -465,6 +480,45 @@ impl DependencyFormatter for NuGetFormatter {
 
 #[cfg(test)]
 mod tests {
+    /// #2569: a floating pre-release pattern restores to the newest admitted version, above
+    /// `latest`.
+    #[test]
+    fn a_floating_prerelease_requirement_is_not_capped_at_latest() {
+        use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
+        use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
+
+        let available = ["14.0.1-beta2", "13.0.5-beta1", "13.0.4", "12.0.1"];
+        let versions = PackageVersions::new(
+            ConcreteVersion::new("13.0.4"),
+            available.iter().map(|v| ConcreteVersion::new(*v)).collect(),
+        )
+        .with_prereleases(
+            available
+                .iter()
+                .filter(|v| v.contains('-'))
+                .map(|v| ConcreteVersion::new(*v))
+                .collect(),
+        );
+        for (requirement, expected) in [
+            ("*-*", "14.0.1-beta2"),
+            ("13.0.*-*", "13.0.5-beta1"),
+            ("13.0.5-beta.*", "13.0.5-beta1"),
+            ("*", "13.0.4"),
+            ("13.*", "13.0.4"),
+        ] {
+            assert_eq!(
+                latest_satisfying(
+                    &super::NuGetFormatter,
+                    &VersionReq::new(requirement),
+                    &versions,
+                    None,
+                ),
+                LatestSatisfying::Listed(ConcreteVersion::new(expected)),
+                "{requirement}"
+            );
+        }
+    }
+
     /// Pre-releases are offered only to a requirement or in-use version already on such a
     /// line, and never anything newer than `latest` unless the requirement is pinned ahead.
     #[test]

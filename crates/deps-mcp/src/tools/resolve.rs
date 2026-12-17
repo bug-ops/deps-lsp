@@ -6,15 +6,17 @@ use deps_core::lsp_helpers::{
     CooldownBlocker, CooldownDisposition, LatestSatisfying, NewestEligible, PackageVersions,
     cooldown_disposition, is_judgeable_requirement, latest_satisfying,
 };
+use deps_core::osv::ScanOutcome;
 use deps_core::parser::DependencySource;
 use deps_core::{
-    DepsError, PackageKey, PackageName, PublishTime, PublishTimeDemand, SelectionContext,
-    VersionReq,
+    ConcreteVersion, DepsError, Ecosystem, EcosystemId, PackageKey, PackageName, PublishTime,
+    PublishTimeDemand, SelectionContext, VersionReq,
 };
 use deps_engine::classify::fetch::fetch_latest_versions_parallel;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::suggest::{Unchecked, scanned};
 use super::{EcosystemParam, bounded, manifest_name, unknown_ecosystem};
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
@@ -44,6 +46,28 @@ pub(crate) struct Output {
     #[serde(skip_serializing_if = "Option::is_none")]
     deprecated: Option<String>,
     cooldown: Cooldown,
+    /// What OSV.dev knows about `latest`.
+    latest_advisories: AdvisoryCheck,
+    /// What OSV.dev knows about `latest_satisfying`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_satisfying_advisories: Option<AdvisoryCheck>,
+}
+
+/// The OSV.dev verdict on one picked version. Only `clean` states that no advisory is known.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum AdvisoryCheck {
+    Clean,
+    Vulnerable {
+        advisory_ids: Vec<String>,
+        /// How many advisories affect the version. `advisory_ids` omits those beyond the fetch
+        /// cap and those whose record could not be fetched.
+        total_advisories: usize,
+    },
+    Unchecked {
+        reason: Unchecked,
+    },
 }
 
 /// What holds `latest` back.
@@ -95,6 +119,7 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
     bounded(input.requirement.as_deref().unwrap_or_default())?;
     let formatter = ecosystem.formatter();
     let name = PackageName::new(manifest_name(id, input.package));
+    let declared_name = name.clone();
     let invalid_name = || {
         Failure::new(
             FailureKind::InvalidPackageName,
@@ -162,7 +187,7 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
         .as_ref()
         .map(|requirement| latest_satisfying(formatter, requirement, &versions, None));
     let latest_satisfying = match (&requirement, listed) {
-        (_, Some(LatestSatisfying::Listed(version))) => Some(clean(version.as_str())),
+        (_, Some(LatestSatisfying::Listed(version))) => Some(version),
         (Some(requirement), Some(unlisted))
             if *lookup.source() == DependencySource::Registry
                 && is_judgeable_requirement(formatter, requirement)
@@ -177,7 +202,7 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
             match matched {
                 Ok(Err(DepsError::InvalidVersionReq(_))) => return Err(not_a_requirement()),
                 Ok(Ok(version)) if unmodellable => {
-                    version.map(|version| clean(version.version_string().as_str()))
+                    version.map(|version| version.version_string().clone())
                 }
                 Ok(Err(_)) | Err(_) if unmodellable => return Err(unavailable()),
                 _ => None,
@@ -209,17 +234,99 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
         },
     };
 
+    let (latest_advisories, latest_satisfying_advisories) = pick_advisories(
+        state,
+        ecosystem.as_ref(),
+        &declared_name,
+        lookup.source(),
+        &versions.latest,
+        latest_satisfying.as_ref(),
+    )
+    .await;
+
     Ok(Output {
         latest: Some(clean(versions.latest.as_str())),
         latest_published_at: versions.published_at.and_then(PublishTime::to_rfc3339),
-        latest_satisfying,
+        latest_satisfying: latest_satisfying.map(|version| clean(version.as_str())),
         yanked_latest: is_latest_yanked(&versions),
         deprecated: fetched
             .deprecations
             .get(&normalized)
             .map(|deprecation| clean(deprecation.reason.as_deref().unwrap_or("deprecated"))),
         cooldown,
+        latest_advisories,
+        latest_satisfying_advisories,
     })
+}
+
+/// The verdicts on `latest` and on `satisfying`, queried concurrently and once when they are
+/// the same version.
+async fn pick_advisories(
+    state: &State,
+    ecosystem: &dyn Ecosystem,
+    name: &PackageName,
+    source: &DependencySource,
+    latest: &ConcreteVersion,
+    satisfying: Option<&ConcreteVersion>,
+) -> (AdvisoryCheck, Option<AdvisoryCheck>) {
+    let check = |version: ConcreteVersion| {
+        advisories(state, ecosystem, name.clone(), source.clone(), version)
+    };
+    let (of_latest, of_other) = tokio::join!(check(latest.clone()), async {
+        match satisfying {
+            Some(version) if version != latest => Some(check(version.clone()).await),
+            _ => None,
+        }
+    });
+    let of_satisfying = satisfying.map(|_| of_other.unwrap_or_else(|| of_latest.clone()));
+    (of_latest, of_satisfying)
+}
+
+/// Asks OSV.dev about one version. Anything short of an answer is `unchecked`, never `clean`.
+async fn advisories(
+    state: &State,
+    ecosystem: &dyn Ecosystem,
+    name: PackageName,
+    source: DependencySource,
+    version: ConcreteVersion,
+) -> AdvisoryCheck {
+    let unchecked = |reason| AdvisoryCheck::Unchecked { reason };
+    if !state.policy.osv_checks().is_active() {
+        return unchecked(Unchecked::scan_inactive(state));
+    }
+    let id: EcosystemId = ecosystem.ecosystem_id();
+    if id.osv_ecosystem().is_none() {
+        return unchecked(Unchecked::UnsupportedEcosystem);
+    }
+    let target = match ecosystem.name_only_scan_target(name, source, version) {
+        Ok(target) => target,
+        Err(reason) => {
+            let skipped = ScanOutcome::Skipped(reason);
+            return unchecked(scanned(Some(&skipped), id).unwrap_or(Unchecked::ScanIncomplete));
+        }
+    };
+    let key = target.key.clone();
+    let outcomes = state
+        .context()
+        .osv
+        .scan(
+            id,
+            &[target],
+            state.policy.cache.fetch_timeout.as_duration(),
+        )
+        .await;
+    match outcomes.get(&key) {
+        Some(ScanOutcome::Vulnerable(found)) => AdvisoryCheck::Vulnerable {
+            advisory_ids: found
+                .advisories
+                .items()
+                .iter()
+                .map(|advisory| clean(advisory.id().as_str()))
+                .collect(),
+            total_advisories: found.advisories.total(),
+        },
+        outcome => scanned(outcome, id).map_or(AdvisoryCheck::Clean, unchecked),
+    }
 }
 
 fn is_latest_yanked(versions: &PackageVersions) -> bool {

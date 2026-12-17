@@ -1480,7 +1480,7 @@ fn offline_notice<D: Dependency>(
                     start: Position::new(0, 0),
                     end: Position::new(0, 0),
                 },
-                "deps-lsp is offline (network.offline): dependency and vulnerability data \
+                "The session is offline (network.offline): dependency and vulnerability data \
                  reflects only what was already cached, not the current registry state",
             )
             .with_severity(Severity::Information),
@@ -6071,6 +6071,12 @@ mod tests {
             1,
             "expected exactly one file-level offline diagnostic, not one per dependency; \
              got: {diagnostics:?}"
+        );
+        // #2572: the text is shared by every binary, so it names none.
+        assert_eq!(
+            offline_diagnostics[0].message(),
+            "The session is offline (network.offline): dependency and vulnerability data \
+             reflects only what was already cached, not the current registry state"
         );
     }
 

@@ -683,3 +683,215 @@ async fn a_dist_tag_is_answered_without_being_parsed_as_a_range() {
         assert_eq!(output["latest_satisfying"], satisfying, "{requirement}");
     }
 }
+
+/// #2574: both picks carry an OSV.dev verdict.
+#[cfg(feature = "cargo")]
+#[tokio::test]
+async fn resolve_latest_reports_the_advisories_of_each_pick() {
+    let mut fixture = Fixture::new().await;
+    fixture.crate_versions("demo", &["1.0.0", "1.0.1"]).await;
+    fixture.osv(Some("1.0.1")).await;
+    let state = fixture.state(|_| {});
+
+    let output = resolve_latest(
+        &state,
+        json!({"ecosystem": "cargo", "package": "demo", "requirement": "=1.0.0"}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output["latest_advisories"], json!({"status": "clean"}));
+    assert_eq!(
+        output["latest_satisfying_advisories"],
+        json!({"status": "vulnerable", "advisory_ids": [ADVISORY], "total_advisories": 1})
+    );
+}
+
+#[cfg(feature = "cargo")]
+#[tokio::test]
+async fn resolve_latest_never_reads_an_unanswered_query_as_clean() {
+    for (disabled, reason) in [(false, "advisory_unavailable"), (true, "scan_disabled")] {
+        let mut fixture = Fixture::new().await;
+        fixture.crate_versions("demo", &["1.0.0"]).await;
+        fixture
+            .server
+            .mock(
+                "POST",
+                mockito::Matcher::Regex("/v1/querybatch$".to_string()),
+            )
+            .with_status(500)
+            .expect_at_least(usize::from(!disabled))
+            .create_async()
+            .await;
+        let state = fixture.state(|policy| {
+            if disabled {
+                policy.diagnostics.vulnerabilities_enabled = false;
+            }
+        });
+
+        let output = resolve_latest(&state, json!({"ecosystem": "cargo", "package": "demo"}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output["latest_advisories"],
+            json!({"status": "unchecked", "reason": reason})
+        );
+    }
+}
+
+/// `actions/checkout` tags `v4.2.9` and `v4.3.0` share one commit and only `4.2.9` is affected.
+/// `commit_url` is what confirms the repository's canonical casing.
+#[cfg(feature = "github-actions")]
+async fn resolve_tagged_action(commit_url: bool) -> Value {
+    let mut fixture = Fixture::new().await;
+    let sha = "a".repeat(40);
+    let tags: Vec<Value> = ["v4.3.0", "v4.2.9"]
+        .iter()
+        .map(|name| {
+            let mut commit = json!({"sha": sha});
+            if commit_url {
+                commit.as_object_mut().unwrap().insert(
+                    "url".to_string(),
+                    json!(format!(
+                        "https://api.github.com/repos/actions/checkout/commits/{sha}"
+                    )),
+                );
+            }
+            json!({"name": name, "commit": commit})
+        })
+        .collect();
+    fixture
+        .serve("/repos/actions/checkout/tags", &json!(tags).to_string())
+        .await;
+    fixture
+        .server
+        .mock(
+            "POST",
+            mockito::Matcher::Regex("/v1/querybatch$".to_string()),
+        )
+        .with_body_from_request(|request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let hit = json!({"vulns": [{"id": ADVISORY, "modified": "2024-01-01T00:00:00Z"}]});
+            let count = body.get("queries").and_then(Value::as_array).unwrap().len();
+            json!({"results": vec![hit; count]})
+                .to_string()
+                .into_bytes()
+        })
+        .expect_at_least(0)
+        .create_async()
+        .await;
+    let record = json!({
+        "id": ADVISORY,
+        "modified": "2024-01-01T00:00:00Z",
+        "affected": [{
+            "package": {"ecosystem": "GitHub Actions", "name": "actions/checkout"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "4.2.9"}, {"fixed": "4.3.0"}]}]
+        }]
+    });
+    fixture
+        .serve(&format!("/v1/vulns/{ADVISORY}"), &record.to_string())
+        .await;
+    let state = fixture.state(|_| {});
+
+    resolve_latest(
+        &state,
+        json!({"ecosystem": "github-actions", "package": "actions/checkout"}),
+    )
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "github-actions")]
+#[tokio::test]
+async fn resolve_latest_sees_an_advisory_under_a_sibling_tag() {
+    let output = resolve_tagged_action(true).await;
+
+    assert_eq!(
+        output["latest_advisories"],
+        json!({"status": "vulnerable", "advisory_ids": [ADVISORY], "total_advisories": 1}),
+        "{output:#}"
+    );
+}
+
+#[cfg(feature = "github-actions")]
+#[tokio::test]
+async fn resolve_latest_reports_an_unconfirmed_name_as_unavailable() {
+    let output = resolve_tagged_action(false).await;
+
+    assert_eq!(
+        output["latest_advisories"],
+        json!({"status": "unchecked", "reason": "advisory_unavailable"}),
+        "{output:#}"
+    );
+}
+
+/// A name-only Swift query has no repository URL, so no retry could ever confirm its name.
+#[cfg(feature = "swift")]
+#[tokio::test]
+async fn resolve_latest_reports_swift_advisories_as_unsupported() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .serve(
+            "/repos/apple/swift-nio/tags",
+            &json!([{"name": "2.0.0", "commit": {"sha": "a".repeat(40)}}]).to_string(),
+        )
+        .await;
+    let state = fixture.state(|_| {});
+
+    let output = resolve_latest(
+        &state,
+        json!({"ecosystem": "swift", "package": "apple/swift-nio"}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        output["latest_advisories"],
+        json!({"status": "unchecked", "reason": "unsupported_ecosystem"}),
+        "{output:#}"
+    );
+}
+
+/// An advisory whose record cannot be fetched is missing from the ids but not from the total.
+#[cfg(feature = "cargo")]
+#[tokio::test]
+async fn resolve_latest_counts_the_advisories_it_cannot_list() {
+    let mut fixture = Fixture::new().await;
+    fixture.crate_versions("demo", &["1.0.0"]).await;
+    fixture.osv(None).await;
+    let unfetched = "GHSA-3333-3333-3333";
+    fixture
+        .server
+        .mock(
+            "POST",
+            mockito::Matcher::Regex("/v1/querybatch$".to_string()),
+        )
+        .with_body(
+            json!({"results": [{"vulns": [
+                {"id": ADVISORY, "modified": "2024-01-01T00:00:00Z"},
+                {"id": unfetched, "modified": "2024-01-01T00:00:00Z"}
+            ]}]})
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    fixture
+        .get(
+            mockito::Matcher::Regex(format!("/v1/vulns/{unfetched}$")),
+            500,
+            "",
+        )
+        .await;
+    let state = fixture.state(|_| {});
+
+    let output = resolve_latest(&state, json!({"ecosystem": "cargo", "package": "demo"}))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        output["latest_advisories"],
+        json!({"status": "vulnerable", "advisory_ids": [ADVISORY], "total_advisories": 2}),
+        "{output:#}"
+    );
+}

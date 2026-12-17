@@ -401,15 +401,47 @@ fn child_directories(dir: &Path, max_entries: usize, gaps: &mut Gaps) -> Vec<Pat
     children
 }
 
-fn is_temp_root(dir: &Path) -> bool {
-    let raw = std::env::temp_dir();
-    let normalized = fs_probe::lexically_normalize(&raw);
-    let raw_match = normalized.as_deref().unwrap_or(&raw);
-    if dir == raw_match {
-        return true;
+/// The system temporary directory, resolved once per walk rather than once per ancestor.
+struct TempRoot {
+    path: PathBuf,
+    /// The canonical form, kept only when it has the same file name.
+    canonical: Option<PathBuf>,
+}
+
+impl TempRoot {
+    fn resolve() -> Self {
+        let raw = std::env::temp_dir();
+        let canonical = std::fs::canonicalize(&raw)
+            .ok()
+            .filter(|canonical| canonical.file_name() == raw.file_name());
+        let path = fs_probe::lexically_normalize(&raw).unwrap_or(raw);
+        Self { path, canonical }
     }
-    raw_match.file_name() == dir.file_name()
-        && std::fs::canonicalize(&raw).is_ok_and(|canonical| canonical == dir)
+
+    fn is(&self, dir: &Path) -> bool {
+        dir == self.path || self.canonical.as_deref() == Some(dir)
+    }
+}
+
+/// The ancestors of `parent` searched forward: those under `limit`, or without one those below
+/// a root, the home directory and the temporary directory.
+fn forward_ancestors<'a>(parent: &'a Path, limit: Option<&Path>) -> Vec<&'a Path> {
+    let ancestors = fs_probe::config_ancestors(parent);
+    match limit {
+        Some(limit) => ancestors
+            .take_while(|ancestor| ancestor.starts_with(limit))
+            .take(MAX_SETTINGS_ANCESTORS)
+            .collect(),
+        None => {
+            let temp_root = TempRoot::resolve();
+            ancestors
+                .take_while(|ancestor| {
+                    ClaimBound::new(ancestor).is_some() && !temp_root.is(ancestor)
+                })
+                .take(MAX_SETTINGS_ANCESTORS)
+                .collect()
+        }
+    }
 }
 
 pub(crate) fn modified(path: &Path) -> Option<SystemTime> {
@@ -559,13 +591,7 @@ impl SettingsCatalogCache {
                 .filter(|_| parent.file_name().is_some_and(|name| name == "gradle"))
                 .unwrap_or(parent)
         });
-        let ancestors: Vec<&Path> = fs_probe::config_ancestors(parent)
-            .take_while(|ancestor| match &limit {
-                Some(limit) => ancestor.starts_with(limit),
-                None => ClaimBound::new(ancestor).is_some() && !is_temp_root(ancestor),
-            })
-            .take(MAX_SETTINGS_ANCESTORS)
-            .collect();
+        let ancestors = forward_ancestors(parent, limit.as_deref());
         for ancestor in &ancestors {
             let (listing, lookup) = self.forward_declarations(ancestor, ForwardScope::Governance);
             // Without a limit, `.git` or other, the search also walks unrelated neighbors.

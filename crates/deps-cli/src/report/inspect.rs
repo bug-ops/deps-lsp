@@ -445,6 +445,28 @@ async fn fetch_trust(
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "test-util",
+    feature = "cargo",
+    feature = "npm",
+    feature = "pypi",
+    feature = "go",
+    feature = "bundler",
+    feature = "dart",
+    feature = "maven",
+    feature = "gradle",
+    feature = "swift",
+    feature = "composer",
+    feature = "nuget",
+    feature = "deno",
+    feature = "github-actions",
+    feature = "gitlab-ci",
+    feature = "pre-commit"
+))]
+#[path = "../../tests/fixtures/ecosystems.rs"]
+mod ecosystem_fixtures;
+
 #[cfg(all(test, feature = "test-util", feature = "cargo"))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -631,6 +653,106 @@ mod tests {
 
             assert_eq!(hits, 0);
             assert_eq!(inspection.trust_unavailable(), 0);
+        }
+    }
+
+    #[cfg(all(
+        feature = "npm",
+        feature = "pypi",
+        feature = "go",
+        feature = "bundler",
+        feature = "dart",
+        feature = "maven",
+        feature = "gradle",
+        feature = "swift",
+        feature = "composer",
+        feature = "nuget",
+        feature = "deno",
+        feature = "github-actions",
+        feature = "gitlab-ci",
+        feature = "pre-commit"
+    ))]
+    mod depth_parity {
+        use super::super::ecosystem_fixtures::{MANIFESTS, responses};
+        use super::*;
+
+        /// Inspects `manifest` against a mock standing in for every registry, returning the
+        /// request count and the inspection.
+        #[expect(clippy::unwrap_used, reason = "test fixture")]
+        async fn requests_for(
+            manifest: (&str, &str),
+            depth: InspectDepth,
+        ) -> (usize, ManifestInspection) {
+            let (relative, content) = manifest;
+            let mut server = mockito::Server::new_async().await;
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&hits);
+            let bodies: HashMap<&str, String> = responses().into_iter().collect();
+            let found = bodies.clone();
+            let _any = server
+                .mock("GET", mockito::Matcher::Any)
+                .with_status_code_from_request(move |request| {
+                    let path = request.path();
+                    if found.contains_key(path) { 200 } else { 404 }
+                })
+                .with_body_from_request(move |request| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    bodies
+                        .get(request.path())
+                        .map(|body| body.clone().into_bytes())
+                        .unwrap_or_default()
+                })
+                .expect_at_least(0)
+                .create_async()
+                .await;
+            let mut policy = PolicyConfig::default();
+            policy.cache.persistence = CachePersistence::Memory;
+            policy.supply_chain.enabled = false;
+            policy.diagnostics.vulnerabilities_enabled = false;
+            let env = MapEnv::new().with_var("DEPS_CLI_TEST_HTTP_MIRROR", &server.url());
+            let (handles, _) = build_runtime_handles(&policy, &env, &OsvEndpoint::Public);
+            let ctx = handles.check_context(
+                policy,
+                Arc::new(deps_core::lsp_helpers::exemption::OperatorExemptions::none()),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            let ecosystem = handles
+                .ecosystem_registry()
+                .for_uri(&url::Url::from_file_path(&path).unwrap())
+                .unwrap();
+
+            let inspection = inspect_manifest(
+                ManifestLocation::File(&path),
+                &ecosystem,
+                Path::new(relative),
+                content,
+                &ctx,
+                depth,
+            )
+            .await
+            .unwrap();
+            (hits.load(Ordering::SeqCst), inspection)
+        }
+
+        #[tokio::test]
+        async fn full_depth_adds_no_registry_request_in_any_ecosystem() {
+            for manifest in MANIFESTS {
+                let (findings_hits, _) = requests_for(manifest, InspectDepth::Findings).await;
+                let (full_hits, full) = requests_for(manifest, InspectDepth::Full).await;
+
+                let name = manifest.0;
+                assert!(findings_hits > 0, "{name}");
+                assert_eq!(findings_hits, full_hits, "{name}");
+                // Without a fetched version list the parity would hold vacuously.
+                assert!(full.dependencies()[0].latest().is_some(), "{name}");
+                assert!(
+                    full.dependencies()[0].latest_satisfying().is_some(),
+                    "{name}"
+                );
+            }
         }
     }
 }

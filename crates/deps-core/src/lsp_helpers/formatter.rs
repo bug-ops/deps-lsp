@@ -1828,6 +1828,30 @@ pub trait RequirementResolution: Send + Sync {
         false
     }
 
+    /// Whether `requirement` floats to the newest version it admits, pre-releases included
+    /// (NuGet's `*-*`, `13.0.*-*`), so [`latest_satisfying`](super::latest_satisfying) must not
+    /// cap its pick at the registry's `latest` nor drop pre-releases (#2569).
+    ///
+    /// Default: `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::{BoundedVersionReq, RequirementResolution};
+    /// use deps_core::VersionReq;
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// let requirement = VersionReq::new("*-*");
+    /// let bounded = BoundedVersionReq::new(&requirement).unwrap();
+    /// assert!(!DefaultFormatter.requirement_floats_over_prereleases(bounded));
+    /// ```
+    fn requirement_floats_over_prereleases(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        let _ = requirement;
+        false
+    }
+
     /// Check if a version satisfies a requirement string.
     ///
     /// General constraint check (e.g. for completion/candidate filtering) — not the

@@ -2378,6 +2378,40 @@ pub trait Ecosystem: EcosystemBase + typed::BlanketOnly {
         uri: &url::Url,
     ) -> Option<Box<dyn ParsedManifest>>;
 
+    /// The OSV.dev query for `version` of a package known only by its name, with no manifest
+    /// declaring it (see [`EcosystemBase::registry_lookup`] for `source`). The target is keyed
+    /// by the normalized name. For git-tag ecosystems it carries the sibling tags of `version`
+    /// from the index the registry fetch filled.
+    ///
+    /// # Errors
+    ///
+    /// The [`SkipReason`](crate::osv::SkipReason) why the package must not or cannot be
+    /// queried: `source` is not public content, the name has no OSV spelling or its canonical
+    /// casing is unconfirmed, or the sibling tags of `version` are unknown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::parser::DependencySource;
+    /// use deps_core::test_util::{StubEcosystem, StubParseResult};
+    /// use deps_core::{ConcreteVersion, Ecosystem, PackageName};
+    ///
+    /// let target = StubEcosystem::<StubParseResult>::new()
+    ///     .name_only_scan_target(
+    ///         PackageName::new("serde"),
+    ///         DependencySource::Registry,
+    ///         ConcreteVersion::new("1.0.0"),
+    ///     )
+    ///     .unwrap();
+    /// assert_eq!(target.display_version.as_str(), "1.0.0");
+    /// ```
+    fn name_only_scan_target(
+        &self,
+        name: crate::PackageName,
+        source: crate::parser::DependencySource,
+        version: crate::ConcreteVersion,
+    ) -> Result<crate::osv::ScanTarget, crate::osv::SkipReason>;
+
     /// How this ecosystem's own formatter routes a dependency named `name` that resolves from
     /// `source` (see [`DependencyFormatter::non_public_route`]).
     ///
@@ -3068,4 +3102,33 @@ mod tests {
             declaration_key: crate::conformance::CREDENTIAL_PROBE_KEY.to_string(),
         },
     );
+
+    #[test]
+    fn name_only_scan_target_refuses_a_private_source() {
+        use crate::test_util::{StubEcosystem, StubParseResult};
+
+        let ecosystem = StubEcosystem::<StubParseResult>::new();
+        let target = |source| {
+            ecosystem.name_only_scan_target(
+                crate::PackageName::new("internal"),
+                source,
+                crate::ConcreteVersion::new("1.0.0"),
+            )
+        };
+
+        for source in [
+            crate::parser::DependencySource::CustomRegistry {
+                url: "https://registry.corp.example".into(),
+            },
+            crate::parser::DependencySource::AlternateRegistry {
+                index: "corp".to_string(),
+                mirrors_public_registry: false,
+            },
+        ] {
+            assert_eq!(
+                target(source).err(),
+                Some(crate::osv::SkipReason::PrivateRegistrySource)
+            );
+        }
+    }
 }

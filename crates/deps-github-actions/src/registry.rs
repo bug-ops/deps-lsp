@@ -135,6 +135,31 @@ fn evict_in_flight_if_full(map: &DashMap<PackageName, Arc<tokio::sync::Mutex<()>
     }
 }
 
+/// What a version requirement asks of a repository's tags.
+///
+/// A full `vX.Y.Z` tag names exactly one release, so it must not widen to the caret range a
+/// bare semver requirement would mean; anything else (`v4`, `v4.2`, `^1.0`) is a range (#2567).
+enum TagRequirement {
+    Exact(semver::Version),
+    Range(semver::VersionReq),
+}
+
+impl TagRequirement {
+    fn parse(requirement: &str) -> std::result::Result<Self, semver::Error> {
+        let text = normalize_tag(requirement);
+        semver::Version::parse(text)
+            .map(Self::Exact)
+            .or_else(|_| semver::VersionReq::parse(text).map(Self::Range))
+    }
+
+    fn matches(&self, tag: &str) -> bool {
+        semver::Version::parse(normalize_tag(tag)).is_ok_and(|version| match self {
+            Self::Exact(exact) => version == *exact,
+            Self::Range(range) => range.matches(&version),
+        })
+    }
+}
+
 /// Client for fetching GitHub Actions version information from the GitHub tags API.
 #[derive(Clone)]
 pub struct GithubActionsRegistry {
@@ -494,7 +519,10 @@ impl GithubActionsRegistry {
         Ok(versions)
     }
 
-    /// Finds the latest version satisfying the given semver requirement.
+    /// Finds the latest version satisfying the given requirement.
+    ///
+    /// A full tag (`v4.0.0`, with or without the `v`) matches only that release; a floating or
+    /// operator requirement (`v4`, `v4.2`, `^4.0.0`) matches the newest release in its range.
     ///
     /// # Errors
     ///
@@ -507,17 +535,16 @@ impl GithubActionsRegistry {
         req_str: &str,
     ) -> Result<Option<GithubActionsVersion>> {
         let versions = self.get_versions(name).await?;
-        let req = match semver::VersionReq::parse(normalize_tag(req_str)) {
+        let req = match TagRequirement::parse(req_str) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(req = ?req_str, error = %e, "failed to parse version req");
                 return Ok(None);
             }
         };
-        Ok(versions.into_iter().find(|v| {
-            semver::Version::parse(normalize_tag(v.version.as_str()))
-                .is_ok_and(|ver| req.matches(&ver))
-        }))
+        Ok(versions
+            .into_iter()
+            .find(|v| req.matches(v.version.as_str())))
     }
 }
 
@@ -695,11 +722,10 @@ impl deps_core::Registry for GithubActionsRegistry {
         if deps_core::is_existence_wildcard(req) {
             return deps_core::select_latest_for_existence(versions, |v| v.as_ref());
         }
-        let parsed_req = semver::VersionReq::parse(normalize_tag(req.as_str())).ok()?;
-        versions.iter().position(|v| {
-            semver::Version::parse(normalize_tag(v.version_string().as_str()))
-                .is_ok_and(|ver| parsed_req.matches(&ver))
-        })
+        let req = TagRequirement::parse(req.as_str()).ok()?;
+        versions
+            .iter()
+            .position(|v| req.matches(v.version_string().as_str()))
     }
 
     /// GitHub's tags API exposes no yank/deprecation signal for actions.
@@ -1474,6 +1500,65 @@ mod tests {
             latest.map(|v| v.version.to_string()),
             Some("v1.0.0".to_string())
         );
+    }
+
+    /// #2567: a full `vX.Y.Z` tag names one release, while a floating tag keeps its range.
+    #[tokio::test]
+    async fn test_2567_full_tag_requirement_matches_only_that_tag() {
+        use deps_core::{PackageName, Registry, SelectionContext, VersionReq};
+
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/repos/owner/repo/tags")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(tags_body(&[
+                ("v4.6.0", &"a".repeat(40)),
+                ("v4.0.1-rc.1", &"b".repeat(40)),
+                ("v4.0.0", &"c".repeat(40)),
+                ("3.0.0", &"d".repeat(40)),
+                ("v3.6.0", &"e".repeat(40)),
+            ]))
+            .create_async()
+            .await;
+        let registry = mock_registry(&server.url(), false);
+        let name = PackageName::new("owner/repo");
+        let selection = SelectionContext::none();
+        let versions: Vec<Box<dyn deps_core::Version>> = registry
+            .get_versions("owner/repo")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
+            .collect();
+
+        for (requirement, expected) in [
+            ("v4.0.0", Some("v4.0.0")),
+            ("4.0.0", Some("v4.0.0")),
+            ("v3.0.0", Some("3.0.0")),
+            ("v4.0.1-rc.1", Some("v4.0.1-rc.1")),
+            ("v4.0.2", None),
+            ("v4.0.0+build", None),
+            ("v4", Some("v4.6.0")),
+            ("v4.0", Some("v4.6.0")),
+            ("^4.0.0", Some("v4.6.0")),
+        ] {
+            let req = VersionReq::new(requirement);
+            let latest = Registry::get_latest_matching(&registry, &name, &req, &selection)
+                .await
+                .unwrap()
+                .map(|v| v.version_string().as_str().to_string());
+            assert_eq!(
+                latest.as_deref(),
+                expected,
+                "get_latest_matching {requirement}"
+            );
+
+            let selected = registry
+                .select_latest_matching(&versions, &req, &selection)
+                .map(|i| versions[i].version_string().as_str());
+            assert_eq!(selected, expected, "select_latest_matching {requirement}");
+        }
     }
 
     /// #1505 finding 3: an unparseable `req_str` used to be interpolated raw into the warn

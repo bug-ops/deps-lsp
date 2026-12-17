@@ -207,7 +207,7 @@ read-only tools:
 - **`check_manifest`**: outdated, yanked, vulnerable and license findings for a manifest file or
   unsaved text
 - **`resolve_latest`**: the latest version of a package, optionally satisfying a requirement, from
-  the default public registry
+  the default public registry, with the OSV.dev verdict on each pick
 - **`suggest_update`**: the edit that would update one dependency, without writing it
 - **`explain_advisory`**: the details of an OSV.dev advisory
 

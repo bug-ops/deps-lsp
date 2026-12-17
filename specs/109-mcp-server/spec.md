@@ -23,7 +23,7 @@ related:
 > [!info] Metadata
 > **Issue**: #710 (research/enhancement, P4)
 > **Branch**: `710-mcp-server-mode`
-> **Delivery**: one PR (#2578)
+> **Delivery**: one PR (#2578); delta [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]]
 > **Plan**: [[plan]] · **Tasks**: [[tasks]]
 
 ## 1. Overview
@@ -42,7 +42,7 @@ A separate `deps-mcp` stdio binary exposes the existing engine to MCP clients th
 - A `--mcp` flag on `deps-lsp`. The only accepted `deps-lsp` behaviour change is FR-018.
 - A `--offline` flag (`--config` with `network.offline = true` covers it).
 - Write tools, HTTP/SSE transport, MCP registry listing, pagination.
-- OSV verification of the version picked by `resolve_latest`.
+- Offering an unaffected version in place of a vulnerable `resolve_latest` pick.
 - `resolve_latest` against private or alternate registries.
 
 ## 2. User Stories
@@ -66,7 +66,7 @@ SO THAT I declare a real, current version
 ```
 GIVEN ecosystem "npm" and a public package name
 WHEN resolve_latest is called with a requirement
-THEN latest, latest_satisfying, publish date and cooldown verdict are returned
+THEN latest, latest_satisfying, publish date, cooldown verdict and the advisory verdict of each pick are returned
 ```
 
 ### US-003: Suggest an update
@@ -126,11 +126,13 @@ WHEN `check_manifest` runs THE SYSTEM SHALL return, per dependency, name, requir
 
 ### FR-006
 
-WHEN `check_manifest` computes latest-satisfying THE SYSTEM SHALL pick, from the version list the analysis already holds and with no additional request, the newest listed, non-blocking-yanked version the requirement admits that is not newer than `latest`, and SHALL report it as `{status: listed, version}`, `{status: none}` or `{status: unmodellable}`.
+WHEN `check_manifest` computes latest-satisfying THE SYSTEM SHALL pick, from the version list the analysis already holds and with no additional request, the newest listed, non-blocking-yanked version the requirement admits that is not newer than `latest` (except for a floating prerelease requirement, below), and SHALL report it as `{status: listed, version}`, `{status: none}` or `{status: unmodellable}`.
 
 - A version newer than `latest` is picked only if the requirement admits only newer versions or `latest` is not listed.
 - A prerelease other than `latest` itself is offered only to a dependency already on a prerelease line (the existing code-action `PrereleasePolicy`).
-- An unresolved placeholder or variable, or a requirement the version list cannot answer (such as a ref pin), is `unmodellable`; `resolve_latest` may still answer it from the registry.
+- A requirement that floats over prereleases (NuGet `*-*`, `13.0.*-*`, `1.2.0-rc.*`) is exempt from both rules above: the newest listed, non-blocking-yanked version it admits is picked, prerelease or not. Floating forms whose wildcard does not follow a dot are not recognised (#2581).
+- An unresolved placeholder or variable, or a requirement the version list cannot answer (such as a ref pin), is `unmodellable`; `resolve_latest` may still answer it from the registry, unless the requirement cannot be judged at all.
+- A `go.mod` query that is not a version (`master`, a commit, `latest`, `>=v1.2.3`) is such a requirement: it is `unmodellable`, never `none`.
 - npm and Deno dist-tags are never read as ranges: `latest` means `latest`, any other tag is `unmodellable`.
 - The field is absent when there is nothing to evaluate. No cooldown filter is applied.
 
@@ -158,6 +160,14 @@ WHEN a text source has `ecosystem` but no `virtual_path` THE SYSTEM SHALL accept
 
 WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route (operator environment such as `GOPROXY` or configured mirrors still applies) and return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
 
+It SHALL also return `latest_advisories`, the OSV verdict on `latest`, and, when `latest_satisfying` is present, `latest_satisfying_advisories`, each one of:
+
+- `{status: clean}`: OSV reports no advisory for this version. Only this status asserts that none is known.
+- `{status: vulnerable, advisory_ids, total_advisories}`: `advisory_ids` may be shorter than `total_advisories`, or empty, because it omits advisories beyond the fetch cap and those whose record could not be fetched.
+- `{status: unchecked, reason}`: no verdict was obtained; `reason` is from the FR-013 set (such as `offline`, `scan_disabled` or `advisory_unavailable`). The call still succeeds.
+
+The verdict SHALL cover advisories recorded under sibling release tags of the version. Unknown sibling tags or an unconfirmed canonical repository name SHALL give `unchecked: advisory_unavailable`. Swift picks are always `unchecked: unsupported_ecosystem` (#2585).
+
 **Priority**: must
 
 ### FR-011
@@ -169,6 +179,8 @@ WHEN `resolve_latest` receives a name that is not a registry identity for the ec
 ### FR-012
 
 WHEN `suggest_update` is called with a path, a package and `mode` (`latest`, default, or `security`) THE SYSTEM SHALL return, per planned occurrence, the outcome that `deps-cli update --package <p> [--security-only] --dry-run` plans for the same file and configuration, including applied entries' `range` (zero-based line and UTF-16 character), `current_text` and `new_text`, and SHALL NOT write any file.
+
+Parity is per planned occurrence. When an OSV query fails, `deps-cli update --security-only` aborts the whole run (exit 2, nothing written); `suggest_update` still reports the updates it planned and lists the failed check under FR-013.
 
 **Priority**: must
 
@@ -260,6 +272,7 @@ Incomplete checks are never presented as clean: the coverage block reports `regi
 | Package not declared in the manifest | `not_declared` |
 | Root spelled through a symlink | accepted |
 | Unknown advisory id / OSV unreachable or offline | `advisory_not_found` / `advisory_unavailable` |
+| `resolve_latest` cannot get an advisory verdict | success with `{status: unchecked, reason}`, never `clean` |
 | Offline configuration | No network requests; coverage and `unchecked` fields say what was not checked |
 | Text source | No lock data, no workspace inheritance; in-use is absent |
 
@@ -310,16 +323,16 @@ None.
 | Issue | Limitation |
 |-------|------------|
 | #2563 | First `deps-mcp` publish needs a manual step under trusted publishing |
-| #2564 | `deps-cli update --security-only` exits 0 when OSV is unreachable |
-| #2565 | Composer `.x` wildcard reads as unsatisfiable |
-| #2566 | Security update replaces a Maven property reference |
-| #2567 | Exact Git tag treated as a caret requirement |
-| #2568 | `go.mod` branch query yields `none` |
-| #2569 | NuGet floating prerelease capped at `latest` |
-| #2570 | `test-util` CI guard misses feature forwarding |
-| #2571, #2572 | `deps-cli --help` prints rustdoc examples; offline notice names `deps-lsp` |
-| #2573, #2574, #2575 | Zed context server; OSV check of `resolve_latest`; private registries in `resolve_latest` |
-| #2577 | T006: registry request parity `Findings` vs `Full` is automated for Cargo only |
+| #2573 | No Zed context server |
+| #2575 | `resolve_latest` cannot use private or alternate registries |
+| #2579 | A `go.mod` commit hash is scanned on OSV as a version |
+| #2580 | `resolve_latest` answers a Go pseudo-version requirement with the newest release |
+| #2581 | NuGet floating forms such as `14.0.1-beta*` and `13.0.5-*` are not recognised |
+| #2582 | Security mode reports a NuGet property declaration as `requires_lockfile_update` |
+| #2585 | `resolve_latest` gives no advisory verdict for Swift |
+| #2586 | The dependency-tree guards (NFR-SEC-002) resolve the host target only |
+| #2587 | A failed OSV query can be masked when several versions of a dependency are locked |
+| #2588 | A Go module path in the wrong letter case is reported clean |
 
 ## 11. See Also
 

@@ -800,20 +800,7 @@ impl OsvCoverage {
     ) -> Self {
         let mut coverage = Self::default();
         for (key, outcome) in vulnerabilities.into_iter().flat_map(|map| map.iter()) {
-            let gap = match outcome {
-                ScanOutcome::Skipped(reason) => reason.coverage_gap(if unlocked.contains(key) {
-                    LockPresence::Absent
-                } else {
-                    lock
-                }),
-                ScanOutcome::Vulnerable(found)
-                    if matches!(found.advisories.overflow(), Some(AdvisoryCount::AtLeast(_))) =>
-                {
-                    Some(CoverageGap::LockAlternativesUnchecked)
-                }
-                ScanOutcome::Vulnerable(_) | ScanOutcome::Clean => None,
-            };
-            if let Some(gap) = gap {
+            if let Some(gap) = outcome_gap(outcome, key, lock, unlocked) {
                 *coverage.slot(gap) += 1;
             }
         }
@@ -1194,10 +1181,35 @@ pub fn format_walk_gap(gap: &deps_core::fs_probe::WalkGap) -> String {
     }
 }
 
+/// The coverage gap the scan of `key` left, if any.
+pub(crate) fn outcome_gap(
+    outcome: &ScanOutcome,
+    key: &VulnKey,
+    lock: LockPresence,
+    unlocked: &HashSet<VulnKey>,
+) -> Option<CoverageGap> {
+    match outcome {
+        ScanOutcome::Skipped(reason) => reason.coverage_gap(if unlocked.contains(key) {
+            LockPresence::Absent
+        } else {
+            lock
+        }),
+        ScanOutcome::Vulnerable(found)
+            if matches!(found.advisories.overflow(), Some(AdvisoryCount::AtLeast(_))) =>
+        {
+            Some(CoverageGap::LockAlternativesUnchecked)
+        }
+        ScanOutcome::Vulnerable(_) | ScanOutcome::Clean => None,
+    }
+}
+
 /// Scan keys whose every occurrence is declared where no lock file lists it (an npm peer
 /// dependency), so a missing concrete version there is not a coverage gap. A key shared with a
 /// lockable occurrence is not exempt.
-fn unlocked_keys(parse_result: &dyn ParsedManifest, vuln_keys: &VulnKeys) -> HashSet<VulnKey> {
+pub(crate) fn unlocked_keys(
+    parse_result: &dyn ParsedManifest,
+    vuln_keys: &VulnKeys,
+) -> HashSet<VulnKey> {
     let mut all_unlocked: HashMap<VulnKey, bool> = HashMap::new();
     parse_result.for_each_formatted_dependency(&mut |bound| {
         let key =

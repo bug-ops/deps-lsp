@@ -5,14 +5,14 @@
 use deps_core::PackageKey;
 use deps_core::policy_config::FetchTimeout;
 
-use deps_core::Ecosystem;
 use deps_core::edit::{
-    FixTargetContext, VulnFixSkip, resolve_recommended_fix, resolve_verified_fix,
+    FixTargetContext, UnplannableReason, VulnFixSkip, resolve_recommended_fix, resolve_verified_fix,
 };
 use deps_core::lsp_helpers::CommitRewrite;
 use deps_core::lsp_helpers::{FixTargetAge, fix_target_age};
 use deps_core::lsp_helpers::{FormattedDependency, RequirementGate, resolve_scan_outcome};
 use deps_core::osv::{OsvClient, OsvId, ScanOutcome};
+use deps_core::{Ecosystem, IndirectVersion};
 
 use crate::analyze::ManifestAnalysis;
 use crate::update::ignore::IgnoreRules;
@@ -455,6 +455,19 @@ fn classify_vulnerable_dependency(
         // GOSSIP-filtered registry `latest` (issue #1521 item 1) — `gossip_excluded_version`
         // and `cooldown_fallback` both stay `None` (PlannedUpdateItem::new's defaults).
         Ok(planned) => {
+            // #2566: writing over a reference would detach the declaration from its definition.
+            if let Some(reason) = dep.indirect_version().and_then(unwritable_spelling) {
+                return declined_fix_item(
+                    dep,
+                    current,
+                    crate::update::SkipReason::NotSafelyEditable(
+                        crate::update::NotEditable::Unplannable(reason),
+                    ),
+                    &version_native,
+                    fix.advisory_ids,
+                    ignore_rule_overridden,
+                );
+            }
             let target = deps_core::ConcreteVersion::new(version_native);
             PlannedUpdateItem::new(
                 dep.name().as_str().to_string(),
@@ -637,6 +650,17 @@ fn classify_vulnerable_dependency(
             ignore_rule_overridden,
         )
         .with_osv_sibling_match(sibling_match_note(dv, formatter)),
+    }
+}
+
+/// Why a fix must not be written over a version spelled as `indirect`, matching the reason the
+/// default planner reports for the same declaration. An alias specifier keeps the version itself
+/// in the version range, so it stays writable.
+const fn unwritable_spelling(indirect: IndirectVersion) -> Option<UnplannableReason> {
+    match indirect {
+        IndirectVersion::Property => Some(UnplannableReason::NonLiteralSpan),
+        IndirectVersion::CharacterReferences => Some(UnplannableReason::EntityEncodedLiteral),
+        IndirectVersion::Alias => None,
     }
 }
 

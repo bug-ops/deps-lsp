@@ -269,7 +269,10 @@ github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
   candidate is refused and the run exits non-zero.
 - **`--security-only`** rewrites to each advisory's recommended fix, independently re-verified
   against OSV, and classifies every vulnerable dependency as `applied`,
-  `requires-lockfile-update`, or `unfixable`. It overrides every `[update].ignore` rule. When the
+  `requires-lockfile-update`, or `unfixable`. It overrides every `[update].ignore` rule. If an OSV.dev
+  query fails or times out for a dependency in scope, the run exits `2` and writes nothing. Other
+  coverage gaps (for example a truncated result, an unconfirmed repository name or unknown sibling
+  tags) print a `notice:` on stderr and do not change the exit code. When the
   declared requirement already admits the fix, `--lockfile regenerate` moves only the lock file
   (Cargo, npm, pnpm, Yarn Berry, Bun, Go, PyPI, Pipenv, Bundler, Deno, Composer, Dart, Gradle, SwiftPM; NuGet for edited pins and for lock-file-only pins of floating `*` declarations): the item becomes `applied` (exit `0`) once the lock file holds the fix
   or, for npm and pnpm, a newer in-range version that every advisory affecting the locked

@@ -35,6 +35,18 @@ fn go_version_matches(version: &str, requirement: &str) -> bool {
     false
 }
 
+/// Whether `requirement` names versions rather than a query such as a branch name, a commit,
+/// `latest` or a `>=` comparison, none of which a version list can answer.
+fn is_version_requirement(requirement: &str) -> bool {
+    let Some(rest) = requirement.strip_prefix('v') else {
+        return false;
+    };
+    crate::version::strict_semver(requirement).is_some()
+        || rest
+            .split('.')
+            .all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Go's version grammar: exact/pseudo-version comparison. Every candidate is decidable — Go
 /// module version strings need no external parser, just [`go_version_matches`]'s string
 /// comparison — so this never skips a candidate the way ecosystems with a real version parser
@@ -50,12 +62,12 @@ impl VersionGrammar for GoGrammar {
         Some(version.clone())
     }
 
-    /// `None` for a pseudo-version or an unresolved external-templating placeholder, see
+    /// `None` for a pseudo-version, a query or an unresolved external-templating placeholder, see
     /// [`GoFormatter::compile_bounded_requirement`].
     fn compile(&self, requirement: BoundedVersionReq<'_>) -> Option<String> {
         let text = requirement.as_str();
         if crate::version::is_pseudo_version(text)
-            || GoFormatter.bounded_requirement_is_placeholder(requirement)
+            || GoFormatter.bounded_requirement_is_unresolved(requirement)
         {
             return None;
         }
@@ -157,14 +169,15 @@ impl RequirementResolution for GoFormatter {
         available.len() <= 1
     }
 
-    // #1370/#1377/#1379/#1391: `go.mod`'s own grammar has no placeholder syntax of its own (a
-    // `require` line's version field is always a single, space-free token) —
-    // `RequirementResolution::bounded_requirement_is_placeholder`'s shared default (the
-    // `requirement_contains_template_placeholder` detector) already covers the only
-    // unresolved shape Go has (a value pre-processed and left unexpanded by tooling outside
-    // `go`, e.g. `envsubst` or a Go `text/template` pass), so neither `requirement_is_unresolved`
-    // nor `requirement_is_placeholder` needs an override here — both defaults already
-    // delegate to the same shared detector.
+    /// A query (`master`, a commit, `latest`, `>=v1.2.3`) is resolved by `go` itself, so no
+    /// version list can judge it (#2568).
+    fn bounded_requirement_is_unresolved(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        self.bounded_requirement_is_placeholder(requirement)
+            || !is_version_requirement(requirement.as_str())
+    }
+
+    // `go.mod` has no placeholder syntax of its own, so the shared template detector behind
+    // `bounded_requirement_is_placeholder`'s default is the only placeholder shape.
 
     /// Compiles `requirement` into a `GoGrammar` requirement using the same exact/pseudo-version
     /// comparison `version_satisfies_requirement` uses — Go's requirement syntax has no
@@ -590,6 +603,58 @@ mod tests {
                 .compile_requirement(&VersionReq::new("v0.0.0-20191109021931-daa7c04131f5"))
                 .is_none()
         );
+    }
+
+    /// #2568: a query cannot be judged from a version list, so it is neither "no listed
+    /// version", outdated nor unsatisfiable.
+    #[test]
+    fn a_query_requirement_is_unresolved() {
+        use deps_core::lsp_helpers::{
+            LatestSatisfying, RequirementStatus, is_judgeable_requirement, latest_satisfying,
+            requirement_is_unsatisfiable,
+        };
+        use deps_core::{PackageVersions, VersionReq};
+
+        let available = vec![
+            ConcreteVersion::new("v0.30.0"),
+            ConcreteVersion::new("v0.29.0"),
+        ];
+        let versions =
+            PackageVersions::new(ConcreteVersion::new("v0.30.0"), available.clone().into());
+        for query in ["master", "v2-dev", "daa7c04131f5", "latest", ">=v0.29.0"] {
+            let requirement = VersionReq::new(query);
+            assert_eq!(
+                latest_satisfying(&GoFormatter, &requirement, &versions, None),
+                LatestSatisfying::Unmodellable,
+                "{query}"
+            );
+            assert!(
+                !is_judgeable_requirement(&GoFormatter, &requirement),
+                "{query}"
+            );
+            assert!(
+                !requirement_is_unsatisfiable(&GoFormatter, &requirement, &available),
+                "{query}"
+            );
+            let bounded = BoundedVersionReq::new(&requirement).unwrap();
+            assert_eq!(
+                GoFormatter.classify_requirement_status(bounded, &versions.latest),
+                RequirementStatus::Unresolved,
+                "{query}"
+            );
+        }
+        for version in [
+            "v0.29.0",
+            "v0",
+            "v0.29",
+            "v2.0.0+incompatible",
+            "v1.2.3-rc.1",
+        ] {
+            assert!(
+                is_judgeable_requirement(&GoFormatter, &VersionReq::new(version)),
+                "{version}"
+            );
+        }
     }
 
     /// A `+incompatible`-suffixed *tag* is a real, enumerable `/@v/list` entry (not a
