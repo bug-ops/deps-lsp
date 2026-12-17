@@ -77,6 +77,12 @@ impl ValidatedAt {
         Self(at)
     }
 
+    /// The wrapped time, for reporting when a restored body was last validated.
+    #[must_use]
+    pub(in crate::cache) const fn system_time(self) -> SystemTime {
+        self.0
+    }
+
     /// The wrapped instant.
     #[must_use]
     pub(super) const fn time(self) -> SystemTime {

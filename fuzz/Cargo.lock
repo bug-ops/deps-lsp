@@ -415,6 +415,7 @@ dependencies = [
  "clap",
  "deps-core",
  "deps-engine",
+ "futures",
  "ignore",
  "rustix",
  "serde",
@@ -574,7 +575,6 @@ version = "8.0.0"
 dependencies = [
  "deps-core",
  "deps-maven",
- "quick-xml",
  "regex",
  "tokio",
  "toml-span",

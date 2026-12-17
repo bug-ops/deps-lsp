@@ -15,6 +15,7 @@ pub mod ecosystem;
 pub mod formatter;
 pub mod interval;
 pub mod parser;
+pub mod pom;
 pub mod range;
 pub mod registry;
 pub mod types;

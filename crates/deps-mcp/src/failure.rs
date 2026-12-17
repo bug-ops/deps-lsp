@@ -31,6 +31,10 @@ pub(crate) enum FailureKind {
     LatestCheckFailed,
     AdvisoryNotFound,
     AdvisoryUnavailable,
+    VersionNotFound,
+    VersionAmbiguous,
+    VersionUnselectable,
+    DocsUnavailable,
     Timeout,
 }
 

@@ -19,6 +19,7 @@ fn test_cache_clear() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
     assert_eq!(cache.len(), 1);
@@ -40,6 +41,7 @@ fn test_cache_len() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
 

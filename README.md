@@ -194,14 +194,14 @@ and exit-code contract.
 
 [`deps-mcp`](crates/deps-mcp/README.md) is a
 [Model Context Protocol](https://modelcontextprotocol.io) server that lets a coding agent use the
-same checks instead of guessing versions.
+same checks instead of guessing versions, and read the documentation of the version in use.
 
 ```bash
 cargo install deps-mcp
 claude mcp add deps -- deps-mcp   # Claude Code, from your project directory
 ```
 
-Other clients start `deps-mcp --workspace-root <project directory>` over stdio. It offers four
+Other clients start `deps-mcp --workspace-root <project directory>` over stdio. It offers five
 read-only tools:
 
 - **`check_manifest`**: outdated, yanked, vulnerable and license findings for a manifest file or
@@ -210,10 +210,19 @@ read-only tools:
   the default public registry, with the OSV.dev verdict on each pick
 - **`suggest_update`**: the edit that would update one dependency, without writing it
 - **`explain_advisory`**: the details of an OSV.dev advisory
+- **`library_docs`**: the README, or metadata and links, of the exact dependency version your
+  project uses
 
 > [!IMPORTANT]
 > The workspace root confines only the paths the agent names. The engine still reads lock files,
 > registry settings and environment variables outside it, as `deps-lsp` does.
+
+> [!WARNING]
+> Private package names can reach public registries. Without a manifest `path`, only Go settings and
+> your GitLab instance setting route a name
+> ([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). With `path`, `library_docs` does not
+> read operator-level settings such as Maven `settings.xml` mirrors, Gradle init scripts or
+> `pip.conf` ([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)).
 
 Client configuration and security details are in the book's
 [**MCP Server**](https://bug-ops.github.io/deps-lsp/mcp.html) chapter.

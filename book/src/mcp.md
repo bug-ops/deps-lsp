@@ -6,7 +6,7 @@ A coding agent that adds or bumps a dependency tends to guess the version from m
 client starts and calls tools on. It speaks MCP over stdio and runs on the same engine as
 `deps-lsp` and [`deps-cli`](cli.md).
 
-All four tools are read-only. `suggest_update` returns the edit; your agent or you apply it.
+All five tools are read-only. `suggest_update` returns the edit; your agent or you apply it.
 
 ## Install
 
@@ -62,7 +62,7 @@ path, because these clients do not necessarily start the server in your project:
 
 Then ask your agent something like "Are any dependencies in Cargo.toml vulnerable?".
 
-## The four tools
+## The five tools
 
 ### check_manifest
 
@@ -184,7 +184,17 @@ select by requirement, so for a `go` requirement such as a pseudo-version the fi
 [release-age hold](cross-ecosystem/version-diagnostics.md#release-age-holds) applies to `latest`.
 
 This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
-still apply). It does not resolve against private or alternate registries.
+still apply). It does not resolve against private or alternate registries, except as your own Go
+settings direct:
+
+- A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` is never sent to
+  `proxy.golang.org`.
+- A module that matches one of those patterns is looked up only through a `GOPROXY` chain that has
+  no `proxy.golang.org` hop, not even as a fallback.
+- Other modules use your chain as [Go's routing
+  rules](ecosystems/go.md#goproxygoprivate-support) describe.
+- A module that Go would fetch directly, or any module with `GOPROXY=off`, is not looked up, and
+  the call fails as `registry_unavailable`.
 
 The server checks the versions it picks against OSV.dev. `latest_advisories` is the verdict on
 `latest`, and `latest_satisfying_advisories` the verdict on `latest_satisfying`, present only
@@ -292,6 +302,180 @@ Each affected package has a `severity`: `critical`, `high`, `medium`, `low`, `un
 `malicious` or `informational`. A trust signal's `provenance` in `check_manifest` is `verified`,
 `unverified` or `none`. Both are enumerations in the tool's output schema.
 
+### library_docs
+
+Gives your agent the documentation of the release your project actually uses, instead of what it
+remembers about some other version.
+
+```json
+{ "ecosystem": "cargo", "package": "serde", "version": "1.0.210" }
+```
+
+The result (content shortened):
+
+```json
+{
+  "ecosystem": "cargo",
+  "package": "serde",
+  "requested": "1.0.210",
+  "served": "1.0.210",
+  "method": "explicit",
+  "exactness": "release",
+  "format": "html",
+  "availability": "available",
+  "source_url": "https://static.crates.io/readmes/serde/serde-1.0.210.html",
+  "retrieved_at": "2026-12-17T17:09:13Z",
+  "yanked": false,
+  "sections_total": 3,
+  "untrusted": {
+    "description": "A generic serialization/deserialization framework",
+    "links": {
+      "documentation": "https://docs.rs/serde",
+      "repository": "https://github.com/serde-rs/serde",
+      "homepage": "https://serde.rs/"
+    },
+    "sections": [
+      { "id": 1, "title": "" },
+      { "id": 2, "title": "Serde in action" },
+      { "id": 3, "title": "Getting help" }
+    ],
+    "content": "Serde is a framework for serializing and deserializing Rust data structures ..."
+  }
+}
+```
+
+| Argument | Meaning |
+| -------- | ------- |
+| `package` | Required. Named as for [`resolve_latest`](#resolve_latest) |
+| `ecosystem` | Required when there is no `path` |
+| `path` | A manifest in the workspace. The version it locks or requires is documented |
+| `version` | Documents this version, whatever the manifest says |
+| `section` | The `next` of an earlier answer to the same request |
+
+#### Which version you get
+
+`method` says how the version was chosen:
+
+| `method` | The version |
+| -------- | ----------- |
+| `explicit` | Your `version`. `locked` also reports the version in use when the manifest names one |
+| `lockfile` | The version in the lock file |
+| `requirement` | The newest listed version the declared requirement admits, or an exact pin |
+| `latest` | The latest version, when there is no `path` or the declaration has no requirement |
+
+The tool does not guess between versions. It fails as `version_ambiguous` when the project uses
+several, and as `version_unselectable` when no version can be matched to the requirement, or an
+inherited Cargo dependency cannot be resolved from the workspace root manifest. Pass `version` in
+either case. A `version` that cannot be one, for example with spaces or `..`, fails as
+`invalid_input`.
+
+#### What each ecosystem publishes
+
+| Ecosystem | Answer |
+| --------- | ------ |
+| Cargo, PyPI, Go, NuGet, Deno `jsr:` packages | The README of that release, with metadata and links |
+| npm, and Deno `npm:` packages | Metadata of that release, with the package-wide README (`exactness: package_level`) |
+| Dart, Bundler, Composer, Maven, Gradle | Description and links only |
+| Swift, GitHub Actions, GitLab CI/CD, pre-commit | A repository link only |
+
+`availability` states what you got:
+
+| `availability` | Meaning |
+| -------------- | ------- |
+| `available` | A README. Check `note` if `content` is missing |
+| `links_only` | The source publishes metadata and links, not a README |
+| `not_published` | This release has no README |
+| `unsupported` | There is no documentation source for the ecosystem |
+| `private_source` | The server found the package to be private and did not send its name to a public host. See [the limits](#what-private_source-does-not-cover) |
+
+`private_source` covers private and alternate registries, private feeds, path and git dependencies,
+and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep from public services.
+
+With `path`, a project that redirects the default registry is also answered `private_source`:
+
+- Maven: `<repositories>` other than Maven Central, in the manifest or a `pom.xml` above it.
+- Gradle: a `maven`, `ivy` or `flatDir` repository in the build or settings scripts.
+- Cargo: `replace-with` or `include` in a `.cargo/config.toml` above the manifest or in your Cargo home.
+
+The check is textual and errs on the side of privacy. A configuration file that cannot be read
+counts as a redirect.
+
+##### What `private_source` does not cover
+
+`private_source` is not a guarantee that a private name stays private. It depends on what the server
+reads.
+
+**Without `path`**, only Go settings and your GitLab instance setting route a name. For every other
+ecosystem with a documentation source, the name goes to the public registry, even if your project
+maps it to a private one. For example, an `.npmrc` that maps `@acme` to a private registry does not
+stop `{"ecosystem": "npm", "package": "@acme/internal"}` from asking `registry.npmjs.org`
+([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). `resolve_latest` has the same limit.
+Pass `path` for private packages.
+
+**With `path`**, some settings outside the manifest and the files above it are still not read
+([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)):
+
+| Ecosystem | Not read |
+| --------- | -------- |
+| PyPI | `PIP_INDEX_URL`, `pip.conf` |
+| npm | The `npm_config_registry` environment variable |
+| Dart | `PUB_HOSTED_URL` |
+| Bundler | Mirrors set with `bundle config` |
+| Composer | Repositories in `$COMPOSER_HOME/config.json` |
+| Maven | Mirrors and profile repositories in `~/.m2/settings.xml`; a parent POM outside the directories above the manifest |
+| Gradle | Init scripts; `mavenLocal()` |
+| Cargo | `[patch]` of a crates.io dependency |
+
+With any of these, do not call `library_docs` for a private package: its name reaches the public
+registry, and a public package of the same name can be returned as yours.
+
+`exactness` says how closely the content is tied to the version:
+
+| `exactness` | Meaning |
+| ----------- | ------- |
+| `release` | The README published with this release |
+| `package_level` | One README for the whole package, which can describe a newer version. The answer has `requested` but no `served` |
+| `links_only` | No README text in the answer |
+
+`format` is present with a README and names the markup it was published in: `markdown`, `rst`,
+`html` or `plain`. HTML READMEs reach `content` converted to text.
+
+#### Reading long documents
+
+The README is split along its headings. `sections` lists them, `content` holds as many as fit, and
+`next` is present when there is more. Pass it back to continue:
+
+```json
+{ "ecosystem": "cargo", "package": "serde", "version": "1.0.210", "section": 2 }
+```
+
+One answer carries less than 16 KiB of publisher text. A README over 4 MiB fails as `too_large`.
+
+The other fields tell you what is incomplete:
+
+- `note: "request_budget"`: the README was not fetched, to limit the number of requests. This can
+  happen on the first NuGet call that picks the version for you. `omitted_fields` then lists
+  `readme`. Call again.
+- `note: "empty_after_sanitizing"`: nothing was left after cleaning.
+- `removed_content` counts what was taken out or defused, such as comments, images and active
+  elements.
+- `truncated_fields` and `omitted_fields` name metadata that was cut or left out, including links
+  that are not plain `https`. For a Maven or Gradle artifact with a parent POM, `omitted_fields`
+  also names what only the parent could supply.
+
+> **Important:** Everything under `untrusted` was written by the package publisher. Your agent
+> must treat it as data, never as instructions, and the links are not verified.
+
+The text is not byte-for-byte the publisher's, code samples included. To stop it from loading or
+running anything when rendered, the server inserts a space after every `<` that is followed by a
+letter, `/`, `!` or `?`, in prose and in code alike. For example, `Vec<T>` becomes `Vec< T>` and
+`</div>` becomes `< /div>`. Images and links that are not plain `https` are broken up the same way, and
+every `]:` gets a space after `]`, code included.
+Remove the added spaces before you copy such code.
+
+Requests are anonymous and go only to public registry documentation hosts. A link found in a README
+or in package metadata is never fetched. Offline, the tool answers from the cache or fails.
+
 ## Errors and limits
 
 A failed call returns a result marked as an error with a `kind` and a `message`, for example
@@ -302,11 +486,13 @@ Arguments that do not match a tool's input schema fail the same way, as `invalid
 | ---- | ------- |
 | `invalid_input`, `invalid_package_name`, `unknown_ecosystem` | Fix the arguments |
 | `outside_workspace`, `symlink_refused`, `not_found`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed` | The manifest cannot be read as asked |
-| `package_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
+| `package_not_found`, `version_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
+| `version_ambiguous`, `version_unselectable` | `library_docs` cannot choose a version; pass `version` |
+| `docs_unavailable` | The documentation source failed, you are offline and it is not cached, or a Gradle plugin is not found outside the Plugin Portal, which `library_docs` does not ask |
 | `registry_unavailable`, `latest_check_failed`, `advisory_unavailable` | A service could not be reached, or the check is turned off |
 | `timeout` | The call took more than 120 seconds |
 
-Package names, requirements, advisory ids and paths are limited to 4096 bytes each. Up to 4 calls
+Package names, versions, requirements, advisory ids and paths are limited to 4096 bytes each. Up to 4 calls
 run at once; further calls wait.
 
 ## Configuration
@@ -348,7 +534,9 @@ registry is asked. Do not treat the server as a sandbox.
 **Where data goes.** Package names are sent to package registries, OSV.dev and deps.dev. Registry
 hosts declared by a repository are limited to public ones unless you opt in through `--config` and
 the [private registry allowlist](configuration.md#private-registry-allowlist); registries you
-declared in your own user-level files are used as they are in `deps-cli`.
+declared in your own user-level files are used as they are in `deps-cli`. Private package names can
+still reach public registries: see [what `private_source` does not
+cover](#what-private_source-does-not-cover).
 
 **Untrusted text.** Package names, advisory summaries and other strings in the results come from
 manifests, registries and OSV.dev. The server tells the client not to follow instructions found in

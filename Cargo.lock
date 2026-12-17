@@ -914,7 +914,6 @@ dependencies = [
  "deps-core",
  "deps-maven",
  "mockito",
- "quick-xml",
  "regex",
  "tempfile",
  "tokio",

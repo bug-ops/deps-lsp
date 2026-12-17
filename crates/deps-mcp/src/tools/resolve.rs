@@ -1,7 +1,5 @@
 //! `resolve_latest`.
 
-use std::collections::HashMap;
-
 use deps_core::lsp_helpers::{
     CooldownBlocker, CooldownDisposition, LatestSatisfying, NewestEligible, PackageVersions,
     cooldown_disposition, is_judgeable_requirement, latest_satisfying,
@@ -10,15 +8,17 @@ use deps_core::osv::{AdvisoryCount, ScanOutcome};
 use deps_core::parser::DependencySource;
 use deps_core::{
     ConcreteVersion, DepsError, Ecosystem, EcosystemId, PackageKey, PackageName, PublishTime,
-    PublishTimeDemand, SelectionContext, VersionReq,
+    SelectionContext, VersionReq,
 };
-use deps_engine::classify::fetch::fetch_latest_versions_parallel;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::suggest::{Unchecked, scanned};
-use super::{EcosystemParam, bounded, manifest_name, unknown_ecosystem};
-use crate::failure::{Failure, FailureKind};
+use super::{
+    EcosystemParam, Listing, bounded, invalid_package_name, list_versions, manifest_name,
+    registry_unavailable, unknown_ecosystem,
+};
+use crate::failure::Failure;
 use crate::server::State;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -124,15 +124,9 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
     let formatter = ecosystem.formatter();
     let name = PackageName::new(manifest_name(id, input.package));
     let declared_name = name.clone();
-    let invalid_name = || {
-        Failure::new(
-            FailureKind::InvalidPackageName,
-            "not a registry package name for this ecosystem",
-        )
-    };
     formatter
         .validate_registry_package_name(name.as_str())
-        .map_err(|_| invalid_name())?;
+        .map_err(|_| invalid_package_name())?;
     let requirement = input.requirement.as_deref().map(VersionReq::new);
     let not_a_requirement =
         || Failure::invalid_input("not a version requirement of this ecosystem");
@@ -142,7 +136,9 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
     {
         return Err(not_a_requirement());
     }
-    let lookup = ecosystem.registry_lookup(&name).ok_or_else(invalid_name)?;
+    let lookup = ecosystem
+        .registry_lookup(&name)
+        .ok_or_else(invalid_package_name)?;
     let name = lookup.name().clone();
 
     let key = PackageKey::new(&name, formatter);
@@ -151,39 +147,10 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
     let freshness = state.policy.freshness.to_freshness();
     let timeout = state.policy.cache.fetch_timeout;
     let selection = SelectionContext::none();
-    let mut fetched = fetch_latest_versions_parallel(
-        id,
-        std::sync::Arc::clone(&registry),
-        vec![(key, lookup.source().clone())],
-        &HashMap::new(),
-        None,
-        freshness,
-        PublishTimeDemand::NotRequired,
-        timeout,
-        state.policy.cache.max_concurrent_fetches,
-        &selection,
-        None,
-    )
-    .await;
-
-    let unavailable = || {
-        Failure::new(
-            FailureKind::RegistryUnavailable,
-            "the registry could not be reached",
-        )
-    };
-    let Some(versions) = fetched.versions.remove(&normalized) else {
-        return Err(match fetched.lookup_misses.get(&normalized) {
-            Some(
-                deps_core::lsp_helpers::LookupMiss::NotFound
-                | deps_core::lsp_helpers::LookupMiss::NoComparableVersions,
-            ) => Failure::new(
-                FailureKind::PackageNotFound,
-                "the registry has no such package",
-            ),
-            _ => unavailable(),
-        });
-    };
+    let Listing {
+        versions,
+        deprecation,
+    } = list_versions(state, ecosystem.as_ref(), key, lookup.source()).await?;
 
     // The same pick `check_manifest` makes. The registry is asked only where the version list
     // cannot answer, or to reject a requirement that matched nothing.
@@ -209,7 +176,7 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
                 Ok(Ok(version)) if unmodellable => {
                     version.map(|version| version.version_string().clone())
                 }
-                Ok(Err(_)) | Err(_) if unmodellable => return Err(unavailable()),
+                Ok(Err(_)) | Err(_) if unmodellable => return Err(registry_unavailable()),
                 _ => None,
             }
         }
@@ -254,10 +221,7 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
         latest_published_at: versions.published_at.and_then(PublishTime::to_rfc3339),
         latest_satisfying: latest_satisfying.map(|version| clean(version.as_str())),
         yanked_latest: is_latest_yanked(&versions),
-        deprecated: fetched
-            .deprecations
-            .get(&normalized)
-            .map(|deprecation| clean(deprecation.reason.as_deref().unwrap_or("deprecated"))),
+        deprecated: deprecation.map(|reason| clean(&reason)),
         cooldown,
         latest_advisories,
         latest_satisfying_advisories,

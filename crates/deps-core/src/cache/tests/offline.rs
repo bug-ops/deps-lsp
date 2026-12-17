@@ -86,6 +86,7 @@ async fn test_offline_warm_serves_cached_body_without_network() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
     cache.set_offline(NetworkMode::Offline);

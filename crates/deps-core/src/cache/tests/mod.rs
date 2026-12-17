@@ -103,6 +103,7 @@ fn dummy_response(size: usize) -> CachedResponse {
         link: None,
         fetched_at: Instant::now(),
         origin: crate::cache::persist::EntryOrigin::Network,
+        retrieved_at: std::time::SystemTime::now(),
     }
 }
 

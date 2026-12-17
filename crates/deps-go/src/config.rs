@@ -797,11 +797,30 @@ pub struct GoEnvConfig {
     /// ([`GorootEnvFile::PathLookup`]). Never merged into the trusted lists above: they can only
     /// mark a module unverified, never hide a trusted match.
     untrusted: Vec<GlobPattern>,
+    /// `$GOENV` exists but could not be read, so whatever it keeps private is unknown.
+    env_unreadable: bool,
 }
 
 /// Non-URL label of the `CustomRegistry` source given to a module matched only by an untrusted
 /// `PATH`-derived `go.env`; no request is ever made for it.
 const PATH_GOENV_LABEL: &str = "go.env found through PATH (untrusted)";
+
+/// Non-URL label of the `CustomRegistry` source given to every module while `$GOENV` exists but
+/// cannot be read: it may declare any of them private.
+const UNREADABLE_GOENV_LABEL: &str = "unreadable $GOENV";
+
+/// Whether a validated proxy URL is served by the public proxy, under any path (`cached-only`)
+/// or spelling of its host.
+fn is_public_proxy(url: &str) -> bool {
+    let host = |url: &str| {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default();
+        host.trim_end_matches('.').to_ascii_lowercase()
+    };
+    host(url) == host(GO_DEFAULT_PROXY_URL)
+}
 
 /// The first non-empty pattern list of `layers` (most specific first), compiled.
 fn first_patterns<'a>(
@@ -926,6 +945,7 @@ impl GoEnvConfig {
                 .or_else(|| trusted_goroot_raw.and_then(|raw| raw.gosumdb))
                 .unwrap_or_default(),
             untrusted: untrusted_goroot_raw.map_or_else(Vec::new, untrusted_patterns),
+            env_unreadable: false,
         }
     }
 
@@ -939,11 +959,49 @@ impl GoEnvConfig {
             && !any_match(&self.private, module_path)
     }
 
+    /// Whether `module_path` may be named to the public Go services (`proxy.golang.org`,
+    /// `pkg.go.dev`): no private pattern matches it and `GOPROXY` is unset or starts with the
+    /// public proxy. A disabled (`off`, `direct`) or private `GOPROXY` answers `false`.
+    #[must_use]
+    pub(crate) fn allows_public_lookup(&self, module_path: &str) -> bool {
+        let patterns = [&self.noproxy, &self.untrusted, &self.private, &self.nosumdb];
+        if self.env_unreadable || patterns.iter().any(|list| any_match(list, module_path)) {
+            return false;
+        }
+        match &self.goproxy {
+            None => true,
+            Some(Ok(chain)) => matches!(
+                chain.hops.first(),
+                Some(GoProxyHop::Url(url)) if url.as_str() == GO_DEFAULT_PROXY_URL
+            ),
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Whether the `GOPROXY` chain would name `module_path`, which a private pattern matches,
+    /// to the public proxy on any hop. `go` does so for a `GONOSUMDB` module; a name-only
+    /// lookup must not.
+    #[must_use]
+    pub(crate) fn chain_names_private_module_publicly(&self, module_path: &str) -> bool {
+        let private =
+            any_match(&self.private, module_path) || any_match(&self.nosumdb, module_path);
+        // A `GONOPROXY` match never reaches the chain.
+        private
+            && !any_match(&self.noproxy, module_path)
+            && self.goproxy_chain().is_some_and(|chain| {
+                chain
+                    .hops
+                    .iter()
+                    .any(|hop| matches!(hop, GoProxyHop::Url(url) if is_public_proxy(url.as_str())))
+            })
+    }
+
     /// FR-002/FR-007/FR-008/FR-009: resolves one module's [`DependencySource`].
     ///
     /// - A module matching the effective `GONOPROXY` (defaulting to `GOPRIVATE`) bypasses
     ///   `GOPROXY` entirely, routing to the fixed [`GOPRIVATE_CHAIN_KEY`] chain (FR-008) —
     ///   checked first, regardless of `GOPROXY`.
+    /// - With a `$GOENV` that exists but cannot be read -> [`DependencySource::CustomRegistry`].
     /// - A module matched only by the patterns of a `go.env` found through `PATH` (untrusted) ->
     ///   [`DependencySource::CustomRegistry`] labelled `PATH_GOENV_LABEL`: unverified, never
     ///   fetched, and never able to override a trusted match above.
@@ -965,6 +1023,11 @@ impl GoEnvConfig {
         };
         if any_match(&self.noproxy, module_path) {
             return bypass();
+        }
+        if self.env_unreadable {
+            return DependencySource::CustomRegistry {
+                url: UNREADABLE_GOENV_LABEL.to_string(),
+            };
         }
         if any_match(&self.untrusted, module_path)
             && !any_match(&self.private, module_path)
@@ -1579,12 +1642,22 @@ fn resolve_at(
 ) -> GoEnvConfig {
     let file = path.and_then(|path| cache.get_or_parse(path.as_path()).map(|raw| (raw, path)));
     let goroot = goroot.and_then(|file| cache.get_or_parse(file.path()).map(|raw| (raw, file)));
-    GoEnvConfig::from_layers(
-        process,
-        file.as_ref().map(|(raw, path)| (raw.as_ref(), *path)),
-        goroot.as_ref().map(|(raw, file)| (raw.as_ref(), *file)),
-        policy,
-    )
+    let env_unreadable = file.is_none()
+        && path.is_some_and(|path| {
+            !matches!(
+                deps_core::fs_probe::metadata(path.as_path()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        });
+    GoEnvConfig {
+        env_unreadable,
+        ..GoEnvConfig::from_layers(
+            process,
+            file.as_ref().map(|(raw, path)| (raw.as_ref(), *path)),
+            goroot.as_ref().map(|(raw, file)| (raw.as_ref(), *file)),
+            policy,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1604,6 +1677,44 @@ mod tests {
 
     fn off_policy() -> RegistryAccessPolicy {
         RegistryAccessPolicy::new(WorkspaceRegistryAccess::Off)
+    }
+
+    #[test]
+    fn an_unreadable_goenv_forbids_public_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = |name: &str| {
+            let path = OperatorPath::for_test(dir.path().join(name).to_str().unwrap());
+            resolve_at(
+                &GoEnvCache::default(),
+                &off_policy(),
+                Some(&path),
+                &GoProcessEnv::default(),
+                None,
+            )
+            .allows_public_lookup("example.com/m")
+        };
+        std::fs::create_dir(dir.path().join("not-a-file")).unwrap();
+
+        assert!(public("absent"));
+        assert!(!public("not-a-file"));
+    }
+
+    #[test]
+    fn an_unreadable_goenv_leaves_no_module_on_the_public_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = OperatorPath::for_test(dir.path().to_str().unwrap());
+        let config = resolve_at(
+            &GoEnvCache::default(),
+            &off_policy(),
+            Some(&path),
+            &GoProcessEnv::default(),
+            None,
+        );
+
+        assert_matches!(
+            config.resolve_source_for("example.com/m"),
+            DependencySource::CustomRegistry { .. }
+        );
     }
 
     // --- GoProxyUrl ---
@@ -3438,5 +3549,31 @@ mod tests {
         let config = GoEnvConfig::from_layers(&GoProcessEnv::default(), None, None, &all_policy());
         assert!(config.goproxy_chain().is_none());
         assert!(!config.registers_bypass_chain());
+    }
+
+    #[test]
+    fn public_lookup_needs_the_public_proxy_and_no_private_pattern() {
+        let module = "corp.example/secret";
+        let allowed = |env: MapEnv| layered(&env, None).allows_public_lookup(module);
+        assert!(allowed(MapEnv::new()));
+        assert!(allowed(
+            MapEnv::new().with_var("GOPROXY", "https://proxy.golang.org")
+        ));
+        for (name, value) in [
+            ("GOPRIVATE", "corp.example/*"),
+            ("GONOPROXY", "corp.example"),
+            ("GONOSUMDB", "corp.example"),
+            ("GOPROXY", "off"),
+            ("GOPROXY", "direct"),
+            (
+                "GOPROXY",
+                "https://goproxy.mycorp.example,https://proxy.golang.org",
+            ),
+        ] {
+            assert!(
+                !allowed(MapEnv::new().with_var(name, value)),
+                "{name}={value}"
+            );
+        }
     }
 }

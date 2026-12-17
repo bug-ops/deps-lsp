@@ -73,6 +73,19 @@ fn all_bases() -> Vec<(EcosystemId, &'static str)> {
     EcosystemId::ALL
         .iter()
         .flat_map(|&id| default_bases(id).into_iter().map(move |base| (id, base)))
+        .chain(
+            deps_core::library_docs::DOCUMENTATION_BASES
+                .iter()
+                // Documentation hosts serve Cargo and Go releases only.
+                .map(|&base| {
+                    let id = if base == "https://pkg.go.dev" {
+                        EcosystemId::Go
+                    } else {
+                        EcosystemId::Cargo
+                    };
+                    (id, base)
+                }),
+        )
         .collect()
 }
 

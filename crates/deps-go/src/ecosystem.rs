@@ -5,9 +5,10 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
+use deps_core::parser::DependencySource;
 use deps_core::{
-    ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
-    WatchedConfigEffect,
+    ConfigReach, EcosystemBase, PackageName, Registry, RegistryLookup, Result, TypedEcosystem,
+    WatchedConfig, WatchedConfigEffect,
 };
 #[cfg(feature = "lsp-responses")]
 use std::future::Future;
@@ -70,7 +71,7 @@ impl GoEcosystem {
     #[cfg(feature = "lsp-responses")]
     fn complete_features(
         &self,
-        _package_name: &deps_core::PackageName,
+        _package_name: &PackageName,
         _prefix: &str,
     ) -> impl Future<Output = Vec<CompletionItem>> {
         std::future::ready(vec![])
@@ -108,6 +109,32 @@ impl EcosystemBase for GoEcosystem {
 
     fn registry(&self) -> Arc<dyn Registry> {
         self.registry.clone() as Arc<dyn Registry>
+    }
+
+    /// Routes a name-only lookup by the Go environment, so a `GOPRIVATE` module is never named
+    /// to a public host (#2599).
+    fn registry_lookup(&self, name: &PackageName) -> Option<RegistryLookup> {
+        let config = crate::config::resolve_with_context(&self.context);
+        let path = name.as_str();
+        if config.allows_public_lookup(path) {
+            return Some(RegistryLookup::new(
+                name.clone(),
+                DependencySource::Registry,
+            ));
+        }
+        for chain in config.resolved_chains() {
+            GoRegistry::register_alternate(&self.registry, &chain);
+        }
+        // The public route is not allowed here; fail closed.
+        let private = || DependencySource::CustomRegistry {
+            url: "private Go module".to_string(),
+        };
+        let source = match config.resolve_source_for(path) {
+            DependencySource::Registry => private(),
+            _ if config.chain_names_private_module_publicly(path) => private(),
+            routed => routed,
+        };
+        Some(RegistryLookup::new(name.clone(), source))
     }
 
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
@@ -219,6 +246,58 @@ mod tests {
 
     fn pkg(s: &str) -> deps_core::PackageName {
         deps_core::PackageName::new(s)
+    }
+
+    #[test]
+    fn a_private_module_is_never_routed_through_the_public_proxy() {
+        let lookup = |vars: &[(&str, &str)]| {
+            let env = vars.iter().fold(
+                deps_core::net_policy::MapEnv::new(),
+                |env, (name, value)| env.with_var(name, value),
+            );
+            let context = GoParseContext {
+                process_env: Arc::new(crate::config::GoProcessEnv::from_env(&env)),
+                ..GoParseContext::default()
+            };
+            let registry = Arc::new(GoRegistry::new(Arc::new(deps_core::HttpCache::new())));
+            let ecosystem = GoEcosystem::with_context(registry, context);
+            let name = PackageName::new("github.com/acme/internal");
+            ecosystem.registry_lookup(&name).unwrap().source().clone()
+        };
+        let public = "https://proxy.golang.org";
+        let pattern = "github.com/acme/*";
+
+        for vars in [
+            &[("GOPROXY", public), ("GONOSUMDB", pattern)][..],
+            &[
+                ("GOPROXY", "https://proxy.golang.org./"),
+                ("GONOSUMDB", pattern),
+            ],
+            &[
+                ("GOPROXY", "https://Proxy.Golang.org/cached-only"),
+                ("GONOSUMDB", pattern),
+            ],
+            &[
+                ("GOPROXY", public),
+                ("GOPRIVATE", pattern),
+                ("GONOPROXY", "none"),
+            ],
+            &[
+                (
+                    "GOPROXY",
+                    "https://proxy.corp.example,https://proxy.golang.org",
+                ),
+                ("GONOSUMDB", pattern),
+            ],
+        ] {
+            let source = lookup(vars);
+            std::assert_matches!(source, DependencySource::CustomRegistry { .. }, "{vars:?}");
+        }
+        let own = lookup(&[
+            ("GOPROXY", "https://proxy.corp.example"),
+            ("GONOSUMDB", pattern),
+        ]);
+        std::assert_matches!(own, DependencySource::AlternateRegistry { .. });
     }
 
     /// Spec 076 FR-022/SC-020 (T005): `fallback_edit_excludes_newer` against Go's REAL

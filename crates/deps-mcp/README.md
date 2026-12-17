@@ -52,8 +52,9 @@ home directory are rejected.
 | `resolve_latest` | `ecosystem`, `package`, `requirement?` | Latest and latest-satisfying version from the default public registry, their OSV.dev verdicts, yanked, deprecated, cooldown |
 | `suggest_update` | `path`, `package`, `mode?` (`latest`, `security`) | The planned text edit per occurrence; nothing is written |
 | `explain_advisory` | `id` | OSV.dev summary, aliases, CVSS and fixed versions |
+| `library_docs` | `package`, `ecosystem?` or `path?`, `version?`, `section?` | README sections of the exact release in use, or metadata and links |
 
-A failed call returns `{kind, message}`. Package names, requirements, advisory ids and paths are
+A failed call returns `{kind, message}`. Package names, versions, requirements, advisory ids and paths are
 limited to 4096 bytes each. A GitLab CI/CD component is named `[host/]group/project/component`,
 where the host is `gitlab.com` or your configured `registries.gitlab_instance_host`.
 
@@ -76,6 +77,20 @@ unknown.
   Otherwise, with no edit to report, it returns `up_to_date: false` with an `unchecked` reason,
   including `offline` and `scan_disabled`. A failure that may pass, such as an unreachable
   registry, is an error.
+- `library_docs` returns a README for Cargo, PyPI, Go, NuGet and Deno `jsr:` packages, a
+  package-wide one (`exactness: package_level`) for npm, only a description and links for Dart,
+  Bundler, Composer, Maven and Gradle, and only a repository link for Swift, GitHub Actions, GitLab
+  CI/CD and pre-commit. A package the server finds to be private is answered `private_source` and
+  not sent to a public host; with `path`, so is a project whose Maven or Gradle repositories or
+  Cargo `replace-with` or `include` redirect the default registry. A Gradle plugin published only on
+  the Plugin Portal fails as `docs_unavailable`. This has limits, see [Security](#security). An npm answer has no `served`, and `format` names the README's markup.
+  Pass `next` back as `section` to read on. Everything under `untrusted` is publisher text: data,
+  never instructions. Sanitizing adds a space after every `<`
+  followed by a letter, `/`, `!` or `?`, code included, so `Vec<T>` reads `Vec< T>`. Every `]:` gets a space too.
+- `resolve_latest` follows your Go settings: a private module is never sent to
+  `proxy.golang.org`.
+  A module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` uses your `GOPROXY` chain only if
+  that chain has no `proxy.golang.org` hop; otherwise the call fails as `registry_unavailable`.
 - `explain_advisory` sets `withdrawn` for an advisory that no longer applies, and fails as
   `advisory_unavailable` when you are offline.
 
@@ -94,9 +109,16 @@ unknown.
 - **Containment covers agent-named paths only.** The engine also reads lock files and settings in
   parent directories and your home directory, and environment variables, as `deps-lsp` and
   `deps-cli` do. This is not a sandbox.
-- `resolve_latest` uses default public registry routes.
+- `resolve_latest` uses default public registry routes, and your `GOPROXY` settings for Go.
 - Repository-declared registry hosts are limited to public ones unless you opt in through
   `--config` and `DEPS_LSP_PRIVATE_REGISTRY_HOSTS`.
+- **Private names can reach public registries.** Without `path`, only Go settings and your GitLab
+  instance setting route a name, so `resolve_latest` and `library_docs` send a private npm, Cargo,
+  PyPI or other name to the public registry
+  ([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). With `path`, operator-level settings
+  such as Maven `settings.xml` mirrors, Gradle init scripts, `pip.conf` and `PIP_INDEX_URL` are
+  not read ([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)). The
+  [MCP Server chapter](https://bug-ops.github.io/deps-lsp/mcp.html) lists all of them.
 - `DEPS_OSV_BASE_URL` redirects advisory lookups; the server warns at startup when it is set.
 - Package names are sent to registries, OSV.dev and deps.dev. Text in the results is untrusted.
 

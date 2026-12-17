@@ -51,6 +51,8 @@ pub(crate) fn isolate(command: &mut Command, home: &Path) {
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("XDG_CACHE_HOME", home.join("cache"))
+        // Windows: the disk cache never creates its root, so it has to exist already.
+        .env("LOCALAPPDATA", home)
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");

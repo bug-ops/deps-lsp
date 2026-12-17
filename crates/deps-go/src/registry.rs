@@ -619,6 +619,8 @@ impl GoRegistry {
             DependencySource::AlternateRegistry { index, .. } => self
                 .alternate_client(index)
                 .map_or(GoRoute::Unregistered, GoRoute::Chain),
+            // Private, or a `GOPROXY` that was rejected: the public proxy must not see the name.
+            DependencySource::CustomRegistry { .. } => GoRoute::Unregistered,
             _ => GoRoute::Public,
         }
     }
@@ -3059,6 +3061,18 @@ mod tests {
     /// An `AlternateRegistry` source whose index has no registered client is
     /// `PackageNotFound`, never resolved by falling through to the plain public-registry
     /// path.
+    #[test]
+    fn a_custom_registry_source_has_no_public_route() {
+        let registry = GoRegistry::new(Arc::new(HttpCache::new()));
+        let source = DependencySource::CustomRegistry {
+            url: "http://proxy.corp.invalid".to_string(),
+        };
+
+        let name = deps_core::PackageName::new("corp.example/x");
+        let endpoint = deps_core::Registry::endpoint_for(&registry, &name, &source);
+        assert_eq!(endpoint, RegistryEndpoint::Unresolved);
+    }
+
     #[tokio::test]
     async fn test_unregistered_alternate_never_falls_back_to_public() {
         use deps_core::{FreshnessSettings, Registry};

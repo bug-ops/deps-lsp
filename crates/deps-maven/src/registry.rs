@@ -205,7 +205,17 @@ enum MavenRoute {
 }
 
 /// Whether `group_id:artifact_id` is a Gradle plugin marker, `{id}:{id}.gradle.plugin`.
-fn is_plugin_marker(group_id: &str, artifact_id: &str) -> bool {
+///
+/// # Examples
+///
+/// ```
+/// use deps_maven::registry::is_plugin_marker;
+///
+/// assert!(is_plugin_marker("a.b", "a.b.gradle.plugin"));
+/// assert!(!is_plugin_marker("a.b", "library"));
+/// ```
+#[must_use]
+pub fn is_plugin_marker(group_id: &str, artifact_id: &str) -> bool {
     artifact_id.strip_suffix(".gradle.plugin") == Some(group_id)
 }
 

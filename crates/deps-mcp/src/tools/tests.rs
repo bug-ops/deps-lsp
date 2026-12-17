@@ -11,7 +11,7 @@ use deps_core::osv::OsvEndpoint;
 use deps_core::policy_config::{CachePersistence, PolicyConfig};
 use serde_json::{Value, json};
 
-use super::{check, resolve, suggest};
+use super::{check, docs, resolve, suggest};
 use crate::failure::FailureKind;
 use crate::server::State;
 use crate::workspace::WorkspaceRoot;
@@ -64,9 +64,11 @@ impl Fixture {
             deps_cli::runtime::build_runtime_handles(&policy, &env, &OsvEndpoint::Public);
         Arc::new(State {
             root: WorkspaceRoot::new(self.dir.path()).unwrap(),
+            docs: deps_engine::library_docs::DocsSources::new(Arc::clone(handles.cache())),
             handles,
             policy,
             update_ignore: Vec::new(),
+            cargo_home: Some(self.dir.path().join("cargo-home")),
         })
     }
 
@@ -949,4 +951,200 @@ async fn resolve_latest_marks_the_count_as_a_floor_after_a_failed_alias_query() 
         }),
         "{output:#}"
     );
+}
+
+/// FR-002: a member's `workspace = true` is documented from the root declaration and lock file.
+#[tokio::test]
+async fn library_docs_follows_a_cargo_workspace_dependency() {
+    let mut fixture = Fixture::new().await;
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"m\"]\n[workspace.dependencies]\nserde = \"1\"\n\
+         local = { path = \"local\" }\n",
+    );
+    std::fs::create_dir(fixture.dir.path().join("m")).unwrap();
+    fixture.write(
+        "m/Cargo.toml",
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\n\
+         serde = { workspace = true }\nlocal = { workspace = true }\n",
+    );
+    fixture.write(
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    let _api = fixture
+        .serve(
+            "/api/v1/crates/serde/1.0.1",
+            &json!({"version": {"crate": "serde", "num": "1.0.1"}}).to_string(),
+        )
+        .await;
+    let _readme = fixture
+        .get(mockito::Matcher::Regex("serde-1.0.1.html$".into()), 404, "")
+        .await;
+    let state = fixture.state(|_| {});
+    let ask = |package: &str| {
+        let input = serde_json::from_value(json!({"package": package, "path": "m/Cargo.toml"}));
+        docs::library_docs(&state, input.unwrap())
+    };
+
+    let public = serde_json::to_value(ask("serde").await.unwrap()).unwrap();
+    let private = serde_json::to_value(ask("local").await.unwrap()).unwrap();
+
+    assert_eq!(public["method"], "lockfile", "{public}");
+    assert_eq!(public["requested"], "1.0.1", "{public}");
+    assert_eq!(private["availability"], "private_source", "{private}");
+}
+
+async fn library_docs(state: &Arc<State>, input: Value) -> Result<Value, crate::failure::Failure> {
+    let output = docs::library_docs(state, serde_json::from_value(input).unwrap()).await?;
+    Ok(serde_json::to_value(output).unwrap())
+}
+
+/// NFR-SEC-007: a repository the project declares itself makes routing unknown.
+#[tokio::test]
+async fn library_docs_keeps_names_off_public_hosts_when_the_project_reroutes() {
+    let fixture = Fixture::new().await;
+    fixture.write(
+        "pom.xml",
+        "<project><repositories><repository><id>c</id><url>https://r.example/</url></repository>\
+         </repositories><dependencies><dependency><groupId>a.b</groupId><artifactId>c</artifactId>\
+         <version>1.0</version></dependency></dependencies></project>",
+    );
+    let state = fixture.state(|_| {});
+
+    let body = library_docs(&state, json!({"package": "a.b:c", "path": "pom.xml"}))
+        .await
+        .unwrap();
+
+    assert_eq!(body["availability"], "private_source", "{body}");
+}
+
+#[tokio::test]
+async fn library_docs_refuses_a_malformed_version_and_links_a_component_project() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state(|_| {});
+
+    for version in ["1.0.0/../2", "1.0.0?q"] {
+        let input = json!({"package": "serde", "ecosystem": "cargo", "version": version});
+        let failed = library_docs(&state, input).await.unwrap_err();
+        assert_eq!(failed.kind, FailureKind::InvalidInput);
+    }
+    let input = json!({"package": "gitlab.com/components/sast/sast", "ecosystem": "gitlab-ci"});
+    let body = library_docs(&state, input).await.unwrap();
+    assert_eq!(
+        body["untrusted"]["links"]["repository"], "https://gitlab.com/components/sast",
+        "{body}"
+    );
+}
+
+/// An extract of an uncacheable packument is confirmed with one conditional request per call.
+#[tokio::test]
+async fn library_docs_revalidates_an_oversized_packument_on_every_call() {
+    let mut fixture = Fixture::new().await;
+    let packument = json!({
+        "readme": "Widget readme",
+        "filler": "x".repeat(deps_core::cache::MAX_CACHEABLE_ENTRY_BYTES),
+        "versions": {"1.0.0": {}},
+    })
+    .to_string();
+    let full = fixture
+        .server
+        .mock("GET", mockito::Matcher::Regex("/widget$".into()))
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .with_header("etag", "\"v1\"")
+        .with_body(packument)
+        .expect(1)
+        .create_async()
+        .await;
+    let unchanged = fixture
+        .server
+        .mock("GET", mockito::Matcher::Regex("/widget$".into()))
+        .match_header("if-none-match", "\"v1\"")
+        .with_status(304)
+        .expect(2)
+        .create_async()
+        .await;
+    let state = fixture.state(|_| {});
+
+    for _ in 0..3 {
+        let input = json!({"package": "widget", "ecosystem": "npm", "version": "1.0.0"});
+        let body = library_docs(&state, input).await.unwrap();
+        assert_eq!(body["untrusted"]["content"], "Widget readme", "{body}");
+    }
+
+    full.assert_async().await;
+    unchanged.assert_async().await;
+
+    // A registry that answers with a failure is not hidden behind the kept extract.
+    unchanged.remove_async().await;
+    let _failing = fixture
+        .get(mockito::Matcher::Regex("/widget$".into()), 500, "")
+        .await;
+    let input = json!({"package": "widget", "ecosystem": "npm", "version": "1.0.0"});
+    assert!(library_docs(&state, input).await.is_err());
+}
+
+/// Any private declaration wins, npm's local protocols are private, and so is an inherited Cargo
+/// dependency whose root cannot be read, even with a version.
+#[tokio::test]
+async fn library_docs_classifies_mixed_local_and_inherited_declarations() {
+    let fixture = Fixture::new().await;
+    fixture.write(
+        "package.json",
+        r#"{"dependencies": {"both": "file:../both", "local": "workspace:*",
+            "patched": "patch:left-pad@1.0.0"}, "devDependencies": {"both": "^1.0.0"}}"#,
+    );
+    fixture.write(
+        "Cargo.toml",
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\n\
+         serde = { workspace = true }\n",
+    );
+    let state = fixture.state(|_| {});
+
+    for package in ["both", "local", "patched"] {
+        let input = json!({"package": package, "path": "package.json", "version": "1.0.0"});
+        let body = library_docs(&state, input).await.unwrap();
+        assert_eq!(body["availability"], "private_source", "{package}: {body}");
+    }
+    let input = json!({"package": "serde", "path": "Cargo.toml", "version": "1.0.1"});
+    let body = library_docs(&state, input).await.unwrap();
+    assert_eq!(body["availability"], "private_source", "{body}");
+}
+
+#[tokio::test]
+async fn library_docs_reads_composer_branches_from_the_dev_document() {
+    let mut fixture = Fixture::new().await;
+    let document = json!({"packages": {"acme/widget": [
+        {"version": "dev-main", "description": "a branch"},
+    ]}});
+    let dev = fixture
+        .serve("/p2/acme/widget~dev.json", &document.to_string())
+        .await;
+    let state = fixture.state(|_| {});
+
+    let input = json!({"package": "acme/widget", "ecosystem": "composer", "version": "dev-main"});
+    let body = library_docs(&state, input).await.unwrap();
+
+    assert_eq!(body["untrusted"]["description"], "a branch", "{body}");
+    dev.assert_async().await;
+}
+
+/// A plugin marker absent from Central may still exist on the Plugin Portal, which is not asked.
+#[tokio::test]
+async fn library_docs_does_not_deny_a_plugin_marker_missing_from_central() {
+    let mut fixture = Fixture::new().await;
+    let _missing = fixture
+        .get(mockito::Matcher::Regex(r"\.pom$".into()), 404, "")
+        .await;
+    let state = fixture.state(|_| {});
+
+    let input = json!({
+        "package": "com.example.plug:com.example.plug.gradle.plugin",
+        "ecosystem": "gradle",
+        "version": "1.0.0",
+    });
+    let failure = library_docs(&state, input).await.unwrap_err();
+
+    assert_eq!(failure.kind, crate::failure::FailureKind::DocsUnavailable);
 }
