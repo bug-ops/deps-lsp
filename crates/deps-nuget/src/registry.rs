@@ -676,6 +676,17 @@ fn safe_name(name: &str) -> Result<SafePathSegment<'_>> {
     )
 }
 
+/// Where one package version's `.nuspec` and README live in the flat container.
+#[derive(Debug, Clone)]
+pub struct VersionFiles {
+    /// URL of the `.nuspec` manifest.
+    pub nuspec: String,
+    /// URL of the README, which exists only when the manifest declares one.
+    pub readme: String,
+    /// The prefix both URLs must stay within.
+    pub prefix: TrustedPrefix,
+}
+
 /// Registry client implementing [`deps_core::Registry`] for NuGet, resolving packages
 /// against nuget.org's V3 service index and any workspace-declared alternate feeds.
 #[derive(Clone)]
@@ -1038,6 +1049,55 @@ impl NuGetRegistry {
                 ServiceIndex::resolve(&response, self.tier, &self.policy)
             })
             .await
+    }
+
+    /// Whether the service index is already resolved, so the next lookup costs one request less.
+    #[must_use]
+    pub fn has_service_index(&self) -> bool {
+        self.service_index.get().is_some()
+    }
+
+    /// The versions of `name` from the flat container only, newest first, without the
+    /// registration walk that adds publish times and deprecation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get_versions`].
+    pub async fn flat_versions(&self, name: &str) -> Result<Vec<NuGetVersion>> {
+        self.get_versions_needing(
+            name,
+            deps_core::FreshnessSettings::Disabled,
+            RegistrationNeeds::Skip,
+        )
+        .await
+    }
+
+    /// Where the files of `name` `version` live, resolving the service index if needed.
+    ///
+    /// # Errors
+    ///
+    /// When the service index cannot be resolved, or `name` or `version` cannot be a URL path
+    /// segment.
+    pub async fn version_files(&self, name: &str, version: &str) -> Result<VersionFiles> {
+        let id = safe_name(name)?.as_str().to_lowercase();
+        // The flat container names files by the version without build metadata, lowercased.
+        let version = version
+            .split_once('+')
+            .map_or(version, |(version, _)| version)
+            .to_lowercase();
+        let version = safe_name(&version)?.as_str().to_string();
+        let index = self.service_index().await?;
+        let directory = format!(
+            "{}/{}/{}",
+            index.package_base_address.base().trim_end_matches('/'),
+            urlencoding::encode(&id),
+            urlencoding::encode(&version),
+        );
+        Ok(VersionFiles {
+            nuspec: format!("{directory}/{}.nuspec", urlencoding::encode(&id)),
+            readme: format!("{directory}/readme"),
+            prefix: index.package_base_address.prefix().clone(),
+        })
     }
 
     /// Fetches all available versions for `name` from the flat-container endpoint,

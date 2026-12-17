@@ -33,6 +33,10 @@ crate::macros::closed_str_enum! {
         IndexCratesIo => "index.crates.io",
         /// `crates.io`
         CratesIo => "crates.io",
+        /// `static.crates.io` (rendered READMEs)
+        StaticCratesIo => "static.crates.io",
+        /// `pkg.go.dev` (module records with READMEs)
+        PkgGoDev => "pkg.go.dev",
         /// `registry.npmjs.org`
         RegistryNpmjsOrg => "registry.npmjs.org",
         /// `pypi.org`
@@ -127,6 +131,8 @@ crate::macros::closed_str_enum! {
         PerPage => "per_page",
         OrderBy => "order_by",
         Sort => "sort",
+        Version => "version",
+        Readme => "readme",
     }
     #[expect(dead_code, reason = "only the exhaustive match of to_str and parse is used")]
     all: ;

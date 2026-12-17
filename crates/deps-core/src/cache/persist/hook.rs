@@ -187,6 +187,7 @@ impl HttpCache {
             link,
             fetched_at: Instant::now(),
             origin: EntryOrigin::Restored { validated_at },
+            retrieved_at: validated_at.system_time(),
         };
         match self.entries.entry(cache_key.to_owned()) {
             Entry::Occupied(present) => present.get().clone(),
@@ -288,6 +289,7 @@ mod tests {
             link: None,
             fetched_at: Instant::now(),
             origin: EntryOrigin::Network,
+            retrieved_at: SystemTime::now(),
         };
 
         let entry = persisted_entry(&key, &response).expect("within caps");

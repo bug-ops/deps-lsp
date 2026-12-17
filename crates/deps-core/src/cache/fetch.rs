@@ -23,6 +23,7 @@ use super::guard::{SchemeRule, ensure_https, ensure_scheme};
 use super::persist::PersistKey;
 use super::response::CachedResponse;
 use super::response::CredentialPartition;
+use super::response::Dated;
 use super::response::ResponseValidators;
 use super::response::RevalidationFailure;
 use super::transport::Transport;
@@ -36,6 +37,7 @@ use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 impl HttpCache {
     /// The address a request for `url` is physically sent to: `url` itself outside tests.
@@ -362,6 +364,100 @@ impl HttpCache {
             LivePolicy::of(&auth, limit),
         )
         .await
+    }
+
+    /// [`Self::get_cached_trusted_origin_limited`] for an anonymous request, reporting when the
+    /// returned body was last received or revalidated.
+    ///
+    /// For inputs that may change upstream: a warm entry is revalidated on every call, and a
+    /// stale body is served (with its old time) when revalidation fails.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_cached_trusted_origin_limited`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use deps_core::cache::{BodyLimit, HttpCache};
+    /// use deps_core::net_policy::TrustedPrefix;
+    ///
+    /// # async fn example() -> deps_core::error::Result<()> {
+    /// let cache = HttpCache::new();
+    /// let prefix = TrustedPrefix::parse("https://pypi.org/pypi/").unwrap();
+    /// let dated = cache
+    ///     .get_cached_trusted_origin_dated(
+    ///         "https://pypi.org/pypi/requests/2.32.0/json",
+    ///         &prefix,
+    ///         None,
+    ///         BodyLimit::new(4 * 1024 * 1024),
+    ///     )
+    ///     .await?;
+    /// println!("{:?}", dated.retrieved_at);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_cached_trusted_origin_dated(
+        &self,
+        url: &str,
+        trusted_origin: &TrustedPrefix,
+        accept: Option<&'static str>,
+        limit: BodyLimit,
+    ) -> Result<Dated<Bytes>> {
+        let response = self
+            .get_cached_trusted_origin_limited(
+                url,
+                trusted_origin,
+                RequestAuth::ANONYMOUS,
+                accept,
+                RevalidationFailure::ServeStale,
+                limit,
+            )
+            .await?;
+        Ok(Dated {
+            body: response.body,
+            retrieved_at: response.retrieved_at,
+        })
+    }
+
+    /// Returns the cached body of `url` from memory or disk without any request, for inputs
+    /// that never change once published.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::cache::HttpCache;
+    /// use deps_core::net_policy::TrustedPrefix;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let cache = HttpCache::new();
+    /// let prefix = TrustedPrefix::parse("https://jsr.io/").unwrap();
+    /// let found = cache
+    ///     .peek_trusted_origin_dated("https://jsr.io/@std/fs/1.0.0_meta.json", &prefix)
+    ///     .await;
+    /// assert!(found.is_none());
+    /// # });
+    /// ```
+    pub async fn peek_trusted_origin_dated(
+        &self,
+        url: &str,
+        trusted_origin: &TrustedPrefix,
+    ) -> Option<Dated<Bytes>> {
+        let auth = RequestAuth::ANONYMOUS;
+        auth.ensure_within(url, trusted_origin).ok()?;
+        let tier = self.transport_for_origin(trusted_origin).tier();
+        let cache_key = self.cache_key(url, tier, auth.key_auth());
+        let mut cached = self.entries.get(cache_key.as_ref()).map(|r| r.clone());
+        if cached.is_none() {
+            let headers = wire_headers(&accept_headers(None), &auth);
+            if let Some(key) = self.persist_key(url, tier, auth.key_auth(), &headers, None) {
+                cached = self.read_through(&key, &cache_key).await;
+            }
+        }
+        cached.map(|response| Dated {
+            body: response.body,
+            retrieved_at: response.retrieved_at,
+        })
     }
 
     /// Like [`Self::get_cached_trusted_origin_limited`] without an `Accept` value, for a URL
@@ -693,7 +789,7 @@ impl HttpCache {
         {
             cached = self.read_through(key, &cache_key).await;
         }
-        if let Some(cached) = cached {
+        if let Some(mut cached) = cached {
             if let Some(key) = policy.persist
                 && self.is_fresh_restore(&cached, key)
             {
@@ -723,6 +819,10 @@ impl HttpCache {
                 // 304: a round trip happened but no body was re-transferred — distinct from
                 // `hit` (no request) and `refreshed` (full re-fetch).
                 Ok(None) => {
+                    cached.retrieved_at = SystemTime::now();
+                    if let Some(mut entry) = self.entries.get_mut(cache_key.as_ref()) {
+                        entry.retrieved_at = cached.retrieved_at;
+                    }
                     tracing::Span::current().record("cache", "revalidated");
                     return Ok(cached);
                 }

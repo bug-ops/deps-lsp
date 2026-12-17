@@ -64,6 +64,7 @@ impl Fixture {
             deps_cli::runtime::build_runtime_handles(&policy, &env, &OsvEndpoint::Public);
         Arc::new(State {
             root: WorkspaceRoot::new(self.dir.path()).unwrap(),
+            docs: deps_engine::library_docs::DocsSources::new(Arc::clone(handles.cache())),
             handles,
             policy,
             update_ignore: Vec::new(),

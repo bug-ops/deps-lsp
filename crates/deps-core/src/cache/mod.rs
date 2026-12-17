@@ -11,6 +11,8 @@ use crate::net_policy::{RegistryAccessPolicy, TrustedPrefix, WorkspaceRegistryAc
 use crate::redact::RedactedUrl;
 pub use auth::{CredentialHeader, RateLimitRevocation, RequestAuth, RequestHeader};
 pub use body::BodyLimit;
+/// The body type of a cached response.
+pub use bytes::Bytes;
 use dashmap::DashMap;
 #[cfg(feature = "test-util")]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
@@ -18,7 +20,7 @@ pub use mirror::LoopbackMirror;
 #[doc(hidden)]
 pub use persist::persistable_hosts;
 pub use persist::{CacheDir, FlushOutcome, PageRole, PersistenceTarget};
-pub use response::{CachedResponse, CredentialPartition, RevalidationFailure};
+pub use response::{CachedResponse, CredentialPartition, Dated, RevalidationFailure};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};

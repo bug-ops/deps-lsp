@@ -2,16 +2,24 @@
 
 pub(crate) mod advisory;
 pub(crate) mod check;
+pub(crate) mod docs;
 pub(crate) mod resolve;
 pub(crate) mod suggest;
 #[cfg(all(test, feature = "test-util", feature = "cargo"))]
 mod tests;
 
-use deps_core::EcosystemId;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use deps_core::lsp_helpers::{LookupMiss, PackageVersions};
+use deps_core::parser::DependencySource;
+use deps_core::{Ecosystem, EcosystemId, PackageKey, PublishTimeDemand, SelectionContext};
+use deps_engine::classify::fetch::fetch_latest_versions_parallel;
 use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer};
 
 use crate::failure::{Failure, FailureKind};
+use crate::server::State;
 
 // ASSUMPTION: the Deno identity of a JSR package is `@scope/name`; the manifest's `jsr:`
 // scheme is added on input and removed from dependency names. `npm:` names keep theirs.
@@ -31,6 +39,70 @@ pub(crate) fn identity_name(ecosystem: EcosystemId, name: &str) -> &str {
         EcosystemId::Deno => name.strip_prefix(JSR_SCHEME).unwrap_or(name),
         _ => name,
     }
+}
+
+/// One package's published versions.
+pub(crate) struct Listing {
+    pub(crate) versions: PackageVersions,
+    pub(crate) deprecation: Option<String>,
+}
+
+/// Asks the registry `source` routes to for the versions of `key`.
+pub(crate) async fn list_versions(
+    state: &State,
+    ecosystem: &dyn Ecosystem,
+    key: PackageKey,
+    source: &DependencySource,
+) -> Result<Listing, Failure> {
+    let normalized = key.normalized().clone();
+    let mut fetched = fetch_latest_versions_parallel(
+        ecosystem.ecosystem_id(),
+        Arc::clone(&ecosystem.registry()),
+        vec![(key, source.clone())],
+        &HashMap::new(),
+        None,
+        state.policy.freshness.to_freshness(),
+        PublishTimeDemand::NotRequired,
+        state.policy.cache.fetch_timeout,
+        state.policy.cache.max_concurrent_fetches,
+        &SelectionContext::none(),
+        None,
+    )
+    .await;
+    let Some(versions) = fetched.versions.remove(&normalized) else {
+        return Err(match fetched.lookup_misses.get(&normalized) {
+            Some(LookupMiss::NotFound | LookupMiss::NoComparableVersions) => Failure::new(
+                FailureKind::PackageNotFound,
+                "the registry has no such package",
+            ),
+            _ => registry_unavailable(),
+        });
+    };
+    let deprecation = fetched.deprecations.get(&normalized).map(|deprecation| {
+        deprecation
+            .reason
+            .as_deref()
+            .unwrap_or("deprecated")
+            .to_string()
+    });
+    Ok(Listing {
+        versions,
+        deprecation,
+    })
+}
+
+pub(crate) fn registry_unavailable() -> Failure {
+    Failure::new(
+        FailureKind::RegistryUnavailable,
+        "the registry could not be reached",
+    )
+}
+
+pub(crate) fn invalid_package_name() -> Failure {
+    Failure::new(
+        FailureKind::InvalidPackageName,
+        "not a registry package name for this ecosystem",
+    )
 }
 
 /// Longest package name, requirement or advisory id accepted, in bytes.

@@ -4,7 +4,7 @@ use super::persist::EntryOrigin;
 use bytes::Bytes;
 use reqwest::header;
 use std::hash::Hash;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// What a cached read does when revalidating a stored entry fails.
 ///
@@ -67,6 +67,7 @@ impl ResponseValidators {
             link: self.link,
             fetched_at: Instant::now(),
             origin: EntryOrigin::Network,
+            retrieved_at: SystemTime::now(),
         }
     }
 }
@@ -100,6 +101,25 @@ impl CredentialPartition {
     pub(super) const fn get(self) -> u64 {
         self.0
     }
+}
+
+/// A value read from the cache together with the time it was last received or revalidated.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::cache::Dated;
+/// use std::time::SystemTime;
+///
+/// let dated = Dated { body: "x", retrieved_at: SystemTime::UNIX_EPOCH };
+/// assert_eq!(dated.body, "x");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dated<T> {
+    /// The value.
+    pub body: T,
+    /// When it was last received from, or confirmed by, its origin.
+    pub retrieved_at: SystemTime,
 }
 
 /// Cached HTTP response with validation headers.
@@ -138,6 +158,9 @@ pub struct CachedResponse {
     pub fetched_at: Instant,
     /// Whether the entry was received by this process or restored from disk.
     pub(super) origin: EntryOrigin,
+    /// Wall-clock time the body was last received or revalidated. Stored, not derived from
+    /// [`Self::fetched_at`], so two reads of one entry report the same instant.
+    pub(crate) retrieved_at: SystemTime,
 }
 
 impl CachedResponse {
@@ -166,6 +189,7 @@ impl CachedResponse {
             link: None,
             fetched_at: Instant::now(),
             origin: EntryOrigin::Network,
+            retrieved_at: SystemTime::now(),
         }
     }
 

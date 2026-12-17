@@ -261,6 +261,7 @@ async fn test_get_cached_etag_validation() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
 
@@ -291,6 +292,7 @@ async fn test_get_cached_last_modified_validation() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
 
@@ -321,6 +323,7 @@ async fn test_get_cached_network_error_fallback() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
 
@@ -423,6 +426,7 @@ async fn test_get_cached_non_2xx_on_refresh_preserves_stale_cache() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
 
@@ -468,6 +472,7 @@ async fn test_get_cached_policy_block_on_refresh_serves_warm_entry() {
             link: None,
             fetched_at: Instant::now(),
             origin: crate::cache::persist::EntryOrigin::Network,
+            retrieved_at: std::time::SystemTime::now(),
         },
     );
 

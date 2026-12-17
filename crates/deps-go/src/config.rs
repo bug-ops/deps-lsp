@@ -939,6 +939,25 @@ impl GoEnvConfig {
             && !any_match(&self.private, module_path)
     }
 
+    /// Whether `module_path` may be named to the public Go services (`proxy.golang.org`,
+    /// `pkg.go.dev`): no private pattern matches it and `GOPROXY` is unset or starts with the
+    /// public proxy. A disabled (`off`, `direct`) or private `GOPROXY` answers `false`.
+    #[must_use]
+    pub(crate) fn allows_public_lookup(&self, module_path: &str) -> bool {
+        let patterns = [&self.noproxy, &self.untrusted, &self.private, &self.nosumdb];
+        if patterns.iter().any(|list| any_match(list, module_path)) {
+            return false;
+        }
+        match &self.goproxy {
+            None => true,
+            Some(Ok(chain)) => matches!(
+                chain.hops.first(),
+                Some(GoProxyHop::Url(url)) if url.as_str() == GO_DEFAULT_PROXY_URL
+            ),
+            Some(Err(_)) => false,
+        }
+    }
+
     /// FR-002/FR-007/FR-008/FR-009: resolves one module's [`DependencySource`].
     ///
     /// - A module matching the effective `GONOPROXY` (defaulting to `GOPRIVATE`) bypasses
@@ -3438,5 +3457,31 @@ mod tests {
         let config = GoEnvConfig::from_layers(&GoProcessEnv::default(), None, None, &all_policy());
         assert!(config.goproxy_chain().is_none());
         assert!(!config.registers_bypass_chain());
+    }
+
+    #[test]
+    fn public_lookup_needs_the_public_proxy_and_no_private_pattern() {
+        let module = "corp.example/secret";
+        let allowed = |env: MapEnv| layered(&env, None).allows_public_lookup(module);
+        assert!(allowed(MapEnv::new()));
+        assert!(allowed(
+            MapEnv::new().with_var("GOPROXY", "https://proxy.golang.org")
+        ));
+        for (name, value) in [
+            ("GOPRIVATE", "corp.example/*"),
+            ("GONOPROXY", "corp.example"),
+            ("GONOSUMDB", "corp.example"),
+            ("GOPROXY", "off"),
+            ("GOPROXY", "direct"),
+            (
+                "GOPROXY",
+                "https://goproxy.mycorp.example,https://proxy.golang.org",
+            ),
+        ] {
+            assert!(
+                !allowed(MapEnv::new().with_var(name, value)),
+                "{name}={value}"
+            );
+        }
     }
 }

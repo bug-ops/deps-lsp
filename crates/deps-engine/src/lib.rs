@@ -34,6 +34,7 @@
 //!   through, also moved from `deps-lsp` as part of #1059.
 
 pub mod classify;
+pub mod library_docs;
 pub mod manifest_probe;
 pub mod probe;
 pub mod progress;

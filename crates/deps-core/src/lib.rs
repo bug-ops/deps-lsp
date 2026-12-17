@@ -172,6 +172,7 @@ pub mod interval;
 pub mod json_ast;
 pub mod json_helpers;
 pub mod keychain_credentials;
+pub mod library_docs;
 pub mod licenses;
 pub mod lockfile;
 pub mod lsp_helpers;

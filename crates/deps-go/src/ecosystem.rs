@@ -5,9 +5,10 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
+use deps_core::parser::DependencySource;
 use deps_core::{
-    ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
-    WatchedConfigEffect,
+    ConfigReach, EcosystemBase, PackageName, Registry, RegistryLookup, Result, TypedEcosystem,
+    WatchedConfig, WatchedConfigEffect,
 };
 #[cfg(feature = "lsp-responses")]
 use std::future::Future;
@@ -70,7 +71,7 @@ impl GoEcosystem {
     #[cfg(feature = "lsp-responses")]
     fn complete_features(
         &self,
-        _package_name: &deps_core::PackageName,
+        _package_name: &PackageName,
         _prefix: &str,
     ) -> impl Future<Output = Vec<CompletionItem>> {
         std::future::ready(vec![])
@@ -108,6 +109,30 @@ impl EcosystemBase for GoEcosystem {
 
     fn registry(&self) -> Arc<dyn Registry> {
         self.registry.clone() as Arc<dyn Registry>
+    }
+
+    /// Routes a name-only lookup by the Go environment, so a `GOPRIVATE` module is never named
+    /// to a public host (#2599).
+    fn registry_lookup(&self, name: &PackageName) -> Option<RegistryLookup> {
+        let config = crate::config::resolve_with_context(&self.context);
+        let path = name.as_str();
+        if config.allows_public_lookup(path) {
+            return Some(RegistryLookup::new(
+                name.clone(),
+                DependencySource::Registry,
+            ));
+        }
+        for chain in config.resolved_chains() {
+            GoRegistry::register_alternate(&self.registry, &chain);
+        }
+        let source = match config.resolve_source_for(path) {
+            // The public route is not allowed here; fail closed.
+            DependencySource::Registry => DependencySource::CustomRegistry {
+                url: "private Go module".to_string(),
+            },
+            routed => routed,
+        };
+        Some(RegistryLookup::new(name.clone(), source))
     }
 
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
