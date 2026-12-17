@@ -24,7 +24,7 @@ related:
 - [x] T003 (WP1): registry identity validation
 - [x] T004 (WP2): runtime, walk, config and location seams
 - [x] T005 (WP2): shared update pipeline
-- [ ] T006 (WP3): manifest inspection
+- [x] T006 (WP3): manifest inspection
 - [x] T007 (WP4): deps-mcp crate, containment and server
 - [x] T008 (WP4): check_manifest and explain_advisory
 - [x] T009 (WP5): resolve_latest
@@ -119,10 +119,10 @@ WP1 and WP2 can run in parallel.
 - [x] `report::inspect_manifest` with `InspectDepth`; `check_manifest` delegates with `Findings`
 - [x] Coverage counters filled, including lock walk gaps (sanitized), probe report fields and `truncated_at`
 - [x] Trust cap 50, concurrency 4, `trust_cap_reached`
-- [ ] Mockito hit counts equal under `Findings` and `Full` per covered ecosystem (open: the automated test covers Cargo only; the live run compared two)
+- [x] Mockito hit counts equal under `Findings` and `Full` per covered ecosystem (`depth_parity` test over 15 manifests, #2577)
 - [x] `Unsaved` yields no lock data even with a sibling lockfile in cwd
 **Dependencies**: T002, T004
-**Files**: `crates/deps-cli/src/report.rs`
+**Files**: `crates/deps-cli/src/report.rs`, `crates/deps-cli/src/report/inspect.rs`
 **Complexity**: high
 
 ## WP4: deps-mcp core

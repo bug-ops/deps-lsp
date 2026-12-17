@@ -75,7 +75,9 @@ pub enum LatestSatisfying {
 /// Pre-releases follow the rule of the "Update to X" actions: only a requirement or `in_use`
 /// version already on a pre-release line admits them. The pick is never newer than
 /// `versions.latest` unless the requirement only admits versions ahead of it, or `latest` is
-/// not listed. No freshness cooldown is applied.
+/// not listed. A requirement that
+/// [floats over pre-releases](crate::lsp_helpers::RequirementResolution::requirement_floats_over_prereleases)
+/// takes the newest admitted version, pre-release or not. No freshness cooldown is applied.
 ///
 /// A requirement holding an unexpanded placeholder is [`LatestSatisfying::Unmodellable`].
 ///
@@ -108,29 +110,35 @@ pub fn latest_satisfying(
         Some(RequirementTag::Other) => return LatestSatisfying::Unmodellable,
         None => {}
     }
-    let Some(matcher) = crate::lsp_helpers::BoundedVersionReq::new(requirement)
+    let Some(bounded) = crate::lsp_helpers::BoundedVersionReq::new(requirement)
         .filter(|_| is_judgeable_requirement(formatter, requirement))
-        .and_then(|bounded| formatter.compile_bounded_requirement(bounded))
     else {
         return LatestSatisfying::Unmodellable;
     };
+    let Some(matcher) = formatter.compile_bounded_requirement(bounded) else {
+        return LatestSatisfying::Unmodellable;
+    };
+    let floats = formatter.requirement_floats_over_prereleases(bounded);
     let prereleases: HashSet<&str> = versions
         .prereleases
         .iter()
         .map(ConcreteVersion::as_str)
         .collect();
-    let stable_only = PrereleasePolicy::for_dependency(
-        &prereleases,
-        Some(&versions.latest),
-        in_use,
-        requirement,
-        formatter,
-    ) == PrereleasePolicy::StableOnly;
+    let stable_only = !floats
+        && PrereleasePolicy::for_dependency(
+            &prereleases,
+            Some(&versions.latest),
+            in_use,
+            requirement,
+            formatter,
+        ) == PrereleasePolicy::StableOnly;
     let latest_at = versions
         .available
         .iter()
         .position(|version| *version == versions.latest)
-        .filter(|_| !super::formatter::pinned_ahead_of_latest(formatter, requirement, versions))
+        .filter(|_| {
+            !floats && !super::formatter::pinned_ahead_of_latest(formatter, requirement, versions)
+        })
         .unwrap_or(0);
     versions
         .available

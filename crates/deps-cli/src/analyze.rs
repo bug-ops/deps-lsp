@@ -10,10 +10,12 @@
 use deps_core::licenses::LicensePolicy;
 use deps_core::lsp_helpers::{
     CachedVersionsMap, DependencyOutcomes, FormattedDependency, LatestVerdict,
-    ResolvedCandidatesMap, ResolvedVersionsMap,
+    ResolvedCandidatesMap, ResolvedVersionsMap, resolve_scan_outcome,
 };
 use deps_core::native_cooldown::native_cooldowns_by_name;
-use deps_core::osv::{LatestStatusMap, VulnerabilityMap};
+use deps_core::osv::{
+    LatestStatusMap, LockPresence, ScanOutcome, SkipReason, VulnKey, VulnerabilityMap,
+};
 use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
 use deps_core::{
     Ecosystem, EcosystemId, GossipFindings, LicenseSource, NormalizedName, PublishTime, VersionData,
@@ -29,11 +31,11 @@ use deps_engine::classify::osv::{build_latest_check_targets, build_scan_targets}
 use deps_engine::classify::resolved::{
     LockfileLoad, forget_local_locked_misses, load_resolved_versions_with_gaps,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::report::{CheckContext, CheckError};
+use crate::report::{CheckContext, CheckError, outcome_gap, unlocked_keys};
 
 /// Which of [`analyze_manifest`]'s independent, network-touching phases (beyond the mandatory
 /// registry version fetch) actually run.
@@ -301,6 +303,103 @@ impl ManifestAnalysis {
                     );
             });
         unverified
+    }
+
+    /// Names of the requested dependencies whose OSV.dev query failed, which a later run may
+    /// clear.
+    ///
+    /// `deps-cli update --security-only` aborts when this is non-empty, since such a dependency
+    /// would otherwise read as having nothing to fix. Skips no retry clears are not listed, or
+    /// one of them would block every run: a repository that does not exist or is private (its
+    /// name is never confirmed), a truncated tag or advisory list, a private registry. A failed
+    /// registry fetch is refused earlier, by [`crate::update::run::check_gates`].
+    /// [`Self::advisory_coverage_gaps`] names them all.
+    ///
+    /// `package_filter` is matched as the planners match `--package`; an empty filter requests
+    /// every dependency. Names are sorted, deduplicated and empty when no scan ran at all.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn run(analysis: &deps_cli::analyze::ManifestAnalysis) {
+    /// let unscanned = analysis.incomplete_advisory_scans(&[]);
+    /// assert!(unscanned.is_empty(), "not checked: {unscanned:?}");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn incomplete_advisory_scans(&self, package_filter: &[String]) -> Vec<String> {
+        self.requested_scans(package_filter, |_, outcome| {
+            // Narrower than `UnscannedClass::Transient`: no retry clears its other skips here.
+            matches!(outcome, ScanOutcome::Skipped(SkipReason::QueryFailed))
+        })
+    }
+
+    /// Names of the requested dependencies whose vulnerability data is a coverage gap, as
+    /// `check --fail-on unchecked` counts it: a superset of
+    /// [`Self::incomplete_advisory_scans`] that also holds skips no retry clears, such as a
+    /// private registry, an unconfirmed repository name or an unevaluable advisory range.
+    ///
+    /// `lock` says whether a lock file backed this analysis, and `package_filter` is matched
+    /// as in [`Self::incomplete_advisory_scans`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn run(analysis: &deps_cli::analyze::ManifestAnalysis) {
+    /// use deps_core::osv::LockPresence;
+    ///
+    /// for name in analysis.advisory_coverage_gaps(&[], LockPresence::Found) {
+    ///     eprintln!("not checked: {name}");
+    /// }
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn advisory_coverage_gaps(
+        &self,
+        package_filter: &[String],
+        lock: LockPresence,
+    ) -> Vec<String> {
+        let vuln_keys = self.parse_result.vulnerability_keys(
+            &self.resolved_versions,
+            Some(&self.resolved_version_candidates),
+        );
+        let unlocked = unlocked_keys(self.parse_result.as_ref(), &vuln_keys);
+        self.requested_scans(package_filter, |key, outcome| {
+            outcome_gap(outcome, key, lock, &unlocked).is_some()
+        })
+    }
+
+    /// Sorted, deduplicated names of the requested dependencies whose scan outcome `selected`
+    /// accepts.
+    fn requested_scans(
+        &self,
+        package_filter: &[String],
+        selected: impl Fn(&VulnKey, &ScanOutcome) -> bool,
+    ) -> Vec<String> {
+        let Some(vulnerabilities) = self.vulnerabilities.as_ref() else {
+            return Vec::new();
+        };
+        let formatter = self.parse_result.formatter();
+        let vuln_keys = self.parse_result.vulnerability_keys(
+            &self.resolved_versions,
+            Some(&self.resolved_version_candidates),
+        );
+        let mut names = BTreeSet::new();
+        self.parse_result
+            .for_each_formatted_dependency(&mut |bound| {
+                let dep = bound.dependency();
+                let key = deps_core::PackageKey::new(dep.name(), formatter);
+                if !crate::update::is_requested(package_filter, key.normalized(), formatter) {
+                    return;
+                }
+                let scan_key = deps_core::osv::vuln_key_for(dep, Some(&vuln_keys), formatter);
+                if resolve_scan_outcome(vulnerabilities, dep, Some(&vuln_keys), &key)
+                    .is_some_and(|outcome| selected(&scan_key, outcome))
+                {
+                    names.insert(dep.name().as_str().to_string());
+                }
+            });
+        names.into_iter().collect()
     }
 
     fn is_unverified_in_scope(

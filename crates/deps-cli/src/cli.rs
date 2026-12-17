@@ -29,7 +29,9 @@ const MAX_COOLDOWN_SECS: u64 = deps_core::policy_config::MAX_COOLDOWN.as_secs();
 #[command(
     name = "deps-cli",
     version,
-    about = "Dependency-health checks for CI, pre-commit hooks, and shell workflows"
+    about = "Dependency-health checks for CI, pre-commit hooks, and shell workflows",
+    // Without this clap prints the whole doc comment, examples included (#2571).
+    long_about = None
 )]
 pub struct Cli {
     /// The subcommand to run.
@@ -420,6 +422,16 @@ pub fn parse_cooldown(input: &str) -> Result<u64, String> {
 mod tests {
     use super::*;
     use crate::report::Category;
+
+    #[test]
+    fn long_help_omits_the_rustdoc_examples() {
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+
+        assert!(help.starts_with("Dependency-health checks"), "{help}");
+        assert!(!help.contains("# Examples"), "{help}");
+    }
 
     #[test]
     fn test_walk_paths_defaults_to_current_directory() {

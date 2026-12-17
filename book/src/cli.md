@@ -556,6 +556,27 @@ explicit choice.
     that rejected version instead of staying empty, so the operator can see what was ruled out
     even though nothing was written.
 
+  If the OSV.dev query for a dependency in scope (all of them, or those named with `--package`)
+  fails or times out, the run exits `2`, names the dependencies and writes nothing, because they
+  would otherwise look like they have nothing to fix. Retry the run.
+
+  A dependency in scope that the scan does not fully cover for another reason does not stop the run
+  and does not change the exit code. Examples are a truncated advisory result, an unconfirmed
+  repository name, unknown sibling tags, a private registry or a missing lock-file entry. `deps-cli`
+  names these dependencies in one `notice:` line on stderr, so do not read exit `0` as proof that
+  they were checked. To fail CI on such gaps, run
+  [`deps-cli check --fail-on unchecked`](#failing-on-unchecked-vulnerability-coverage).
+
+  A fix is never written over a version spelled as a property or variable reference, or with XML
+  character references (Maven, Gradle, NuGet). Edit the definition by hand. Such a fix is usually
+  listed as `skipped`, and the run exits `1`, with two exceptions for a NuGet property reference:
+
+  - With a `packages.lock.json`, it can be listed as `requires-lockfile-update` (exit `1`).
+    Regenerating the lock file does not help while the property still holds the vulnerable version.
+  - Without a lock file, the dependency is not checked: the run can report `No eligible updates`
+    and exit `0`. `deps-cli check` notes that vulnerability data was not checked for it, but
+    `--fail-on unchecked` does not fail on this case.
+
   A GitHub Actions fix whose called workflow or action path is known to be missing at the target tag
   is instead listed as `skipped` (`the called file or path does not exist at the target tag`), with
   that version as target, and exits `1`. Only the latest release is
@@ -1174,7 +1195,7 @@ writing; a mismatch (something else modified the file in the meantime) aborts wi
 |---|---|
 | `0` | Every selected update was applied, or nothing was eligible, or every non-applied item was a deliberate exclusion — an `[update].ignore` match, a `--package` exclusion, or a version held back by the default-mode freshness cooldown, including a Go or npm `latest` whose publish time could not be checked ([Go](ecosystems/go.md#when-a-date-cannot-be-checked), [npm](ecosystems/npm.md#when-publish-times-cannot-be-checked)) (reported as a `skipped` outcome, see above). A held version that is not a plain literal, is written with XML character references or sits in an alias specifier is not such an exclusion: it exits `1` |
 | `1` | At least one item the run *wanted* to fix but could not — an unsafe/unrecognized span, one of Poetry's multiple constraints, `requires-lockfile-update`, `unfixable`, or a cooldown-fallback candidate that was itself OSV-flagged/unverified (also under a package manager's release-age window) |
-| `2` | Execution error — a failed `--lockfile regenerate` step (report still printed), not a single recognized manifest, a registry required to classify the manifest was unreachable, a write/read failure, a symlinked manifest path (refused before any read, not just before the write), stale content detected before write, or `--security-only` combined with `network.offline`/vulnerability scanning disabled |
+| `2` | Execution error — a failed `--lockfile regenerate` step (report still printed), not a single recognized manifest, a registry required to classify the manifest was unreachable, a write/read failure, a symlinked manifest path (refused before any read, not just before the write), stale content detected before write, or `--security-only` combined with `network.offline`/vulnerability scanning disabled, or with a failed or timed-out OSV.dev query for a dependency in scope (other coverage gaps only print a `notice:`) |
 
 An ignore rule, a `--package` exclusion, or a freshness-cooldown pause is something the run
 deliberately chose to leave alone, not a failure — none of the three ever turn an otherwise-clean

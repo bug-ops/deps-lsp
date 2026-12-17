@@ -9,7 +9,7 @@
 
 use clap::Parser;
 use deps_cli::MAX_MANIFEST_FILE_SIZE;
-use deps_cli::analyze::analyze_manifest;
+use deps_cli::analyze::{ManifestAnalysis, analyze_manifest_with_gaps};
 use deps_cli::cli::{
     CachePersistenceArg, Cli, Command, OutputFormat, UpdateArgs, UpdateOutputFormat,
 };
@@ -741,6 +741,44 @@ struct UpdateOutput<'a> {
     stale_locks: std::collections::HashSet<deps_core::ExternalLock>,
 }
 
+/// Refuses a `--security-only` run whose OSV query failed for a requested dependency, and names
+/// on stderr those no retry would cover.
+fn report_unscanned(
+    analysis: &ManifestAnalysis,
+    packages: &[String],
+    lock: deps_core::osv::LockPresence,
+    display_path: &Path,
+) -> Result<(), String> {
+    // ASSUMPTION: a failed query aborts the whole run instead of applying a partial set of fixes.
+    let unscanned = analysis.incomplete_advisory_scans(packages);
+    if !unscanned.is_empty() {
+        return Err(format!(
+            "the OSV.dev scan did not complete for {} in {}; nothing was updated, retry the run",
+            escaped_names(&unscanned),
+            display_path.display()
+        ));
+    }
+    let gaps = analysis.advisory_coverage_gaps(packages, lock);
+    if !gaps.is_empty() {
+        eprintln!(
+            "deps-cli: notice: vulnerability data not checked for {} in {}, so no fix was \
+             planned from a complete scan of them",
+            escaped_names(&gaps),
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Manifest-supplied names, escaped for one line of stderr.
+fn escaped_names(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| name.escape_default().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Warns when default mode wrote `latest` versions that were never checked against OSV.dev.
 fn warn_if_latest_unchecked(offline: bool, display_path: &Path) {
     let reason = if offline {
@@ -906,7 +944,7 @@ async fn plan_and_apply_update<'a>(
     // Code review finding 6: `update` reads no license data, and its default mode no
     // vulnerabilities either, so the mode declares the narrower scope.
     let mode = RunMode::from_security_only(args.security_only);
-    let analysis = analyze_manifest(
+    let analyzed = analyze_manifest_with_gaps(
         &manifest.ecosystem,
         &manifest.uri_path,
         &content,
@@ -915,6 +953,9 @@ async fn plan_and_apply_update<'a>(
     )
     .await
     .map_err(|error| error.to_string())?;
+    analyzed.walk_gaps.warn("lock file discovery");
+    let lock_presence = analyzed.lock_presence;
+    let analysis = analyzed.analysis;
     let formatter = manifest.ecosystem.formatter();
     let ignore_rules = match ignore_config {
         Some(rules) => IgnoreRules::new(rules, formatter),
@@ -939,6 +980,14 @@ async fn plan_and_apply_update<'a>(
             manifest.display_path.display()
         ),
     })?;
+    if args.security_only {
+        report_unscanned(
+            &analysis,
+            &args.package,
+            lock_presence,
+            &manifest.display_path,
+        )?;
+    }
     let checked = plan_checked(&manifest.ecosystem, gated, &content, &ctx).await;
     if checked.unanswered_target_probes() > 0 {
         eprintln!(

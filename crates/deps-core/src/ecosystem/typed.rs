@@ -16,7 +16,9 @@ use crate::completion::Completions;
 use crate::diagnostic::Diagnostic;
 #[cfg(feature = "lsp-responses")]
 use crate::hover::Hover;
-use crate::lsp_helpers::{DependencyFormatter, EcosystemFormatter, VersionData};
+use crate::lsp_helpers::{
+    DependencyFormatter, EcosystemFormatter, OsvNameAvailability, VersionData,
+};
 use crate::typed_boundary::{ParsedView, TypedParseResult};
 
 mod sealed {
@@ -610,6 +612,44 @@ impl<T: TypedEcosystem> Ecosystem for T {
     ) -> Option<Box<dyn ParsedManifest>> {
         let parsed = self.parse_sync(content, uri)?;
         Some(Box::new(EcosystemManifest::new(self, parsed)))
+    }
+
+    fn name_only_scan_target(
+        &self,
+        name: crate::PackageName,
+        source: crate::parser::DependencySource,
+        version: crate::ConcreteVersion,
+    ) -> Result<crate::osv::ScanTarget, crate::osv::SkipReason> {
+        use crate::lsp_helpers::ProbeDependency;
+        let dep =
+            <<T::Formatter as DependencyFormatter>::Dep as ProbeDependency>::probe(name, source);
+        let formatter = self.own_formatter();
+        if formatter.public_content(&dep).is_none() {
+            let ecosystem = self.ecosystem_id();
+            return Err(crate::osv::non_public_skip_reason(&dep, formatter, ecosystem).into());
+        }
+        let Some(osv_name) = formatter.osv_package_name(&dep) else {
+            let awaiting = matches!(
+                formatter.osv_name_availability(&dep),
+                OsvNameAvailability::AwaitingRegistryData { .. }
+            );
+            return Err(if awaiting {
+                crate::osv::SkipReason::CanonicalNameUnconfirmed
+            } else {
+                crate::osv::SkipReason::UnmappableName
+            });
+        };
+        let siblings = formatter
+            .candidate_tag_source(&dep)
+            .siblings_of(&version, self.ecosystem_id())
+            .map_err(|_| crate::osv::SkipReason::SiblingTagsUnknown)?;
+        Ok(crate::osv::ScanTarget::from_native(
+            crate::osv::vuln_key_for(&dep, None, self.formatter()),
+            crate::osv::OsvQueryName::Confirmed(osv_name),
+            version,
+            formatter,
+        )
+        .with_siblings(&siblings, formatter))
     }
 
     #[cfg(any(test, feature = "test-util"))]

@@ -49,7 +49,7 @@ home directory are rejected.
 | Tool | Arguments | Returns |
 | ---- | --------- | ------- |
 | `check_manifest` | `source`: `{path}`, or `{text, virtual_path, ecosystem}` | Versions, licenses, trust signals, findings and what could not be checked |
-| `resolve_latest` | `ecosystem`, `package`, `requirement?` | Latest and latest-satisfying version from the default public registry, yanked, deprecated, cooldown |
+| `resolve_latest` | `ecosystem`, `package`, `requirement?` | Latest and latest-satisfying version from the default public registry, their OSV.dev verdicts, yanked, deprecated, cooldown |
 | `suggest_update` | `path`, `package`, `mode?` (`latest`, `security`) | The planned text edit per occurrence; nothing is written |
 | `explain_advisory` | `id` | OSV.dev summary, aliases, CVSS and fixed versions |
 
@@ -63,7 +63,12 @@ unknown.
 
 - In `check_manifest`, `latest_satisfying` is `{status: listed, version}`, `{status: none}` or
   `{status: unmodellable}`. In `resolve_latest` it is a string. Prereleases are offered only on a
-  prerelease line.
+  prerelease line, or to a NuGet floating prerelease requirement such as `*-*`.
+- `resolve_latest` reports `latest_advisories` and `latest_satisfying_advisories` as
+  `{status: clean}`, `{status: vulnerable, advisory_ids, total_advisories}` or
+  `{status: unchecked, reason}`. Only `clean` states that no advisory is known. `advisory_ids` can
+  be shorter than `total_advisories`, or empty: at most 50 advisory records are fetched, and a
+  record that cannot be fetched is left out.
 - `resolve_latest` rejects text that is not a version requirement as `invalid_input`.
 - `suggest_update` returns `up_to_date: true` only when it judged every declaration of the package.
   Otherwise, with no edit to report, it returns `up_to_date: false` with an `unchecked` reason,
@@ -87,8 +92,7 @@ unknown.
 - **Containment covers agent-named paths only.** The engine also reads lock files and settings in
   parent directories and your home directory, and environment variables, as `deps-lsp` and
   `deps-cli` do. This is not a sandbox.
-- `resolve_latest` uses default public registry routes and does not check the version against
-  OSV.dev.
+- `resolve_latest` uses default public registry routes.
 - Repository-declared registry hosts are limited to public ones unless you opt in through
   `--config` and `DEPS_LSP_PRIVATE_REGISTRY_HOSTS`.
 - `DEPS_OSV_BASE_URL` redirects advisory lookups; the server warns at startup when it is set.

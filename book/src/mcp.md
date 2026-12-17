@@ -115,7 +115,7 @@ reports for the version in use. An empty list means "unknown", not "unlicensed".
 | ----- | ------- |
 | `{"status": "listed", "version": "..."}` | This version satisfies the requirement |
 | `{"status": "none"}` | No listed version satisfies it |
-| `{"status": "unmodellable"}` | The requirement cannot be answered from a version list, for example because it holds an unresolved placeholder or variable |
+| `{"status": "unmodellable"}` | The requirement cannot be answered from a version list, for example because it holds an unresolved placeholder or variable, or is a `go.mod` query such as a branch name, a commit or `latest` |
 
 The field is absent when there is nothing to evaluate, such as a dependency without a requirement,
 without version data, or from a path or git source.
@@ -124,6 +124,9 @@ The pick is not newer than `latest`, unless the requirement only admits versions
 `latest` is not in the version list. A prerelease other than `latest` itself is offered only to a
 dependency already on a prerelease line: its in-use version or requirement names a prerelease,
 `latest` is one, or the ecosystem's syntax opts in (such as a Composer stability flag).
+
+A NuGet floating prerelease requirement (`*-*`, `13.0.*-*`, `13.0.5-beta.*`) is the exception: the
+pick is the newest version it admits, prerelease or not, even above `latest`.
 
 One call returns at most 5000 dependencies (`coverage.truncated_at` says when it stops there).
 OpenSSF Scorecard and provenance signals from deps.dev are fetched for at most 50 public packages
@@ -160,7 +163,9 @@ Answers "which version should I declare?" for one package.
   "latest_published_at": "2026-12-08T22:29:31Z",
   "latest_satisfying": "1.0.230",
   "yanked_latest": false,
-  "cooldown": "cleared"
+  "cooldown": "cleared",
+  "latest_advisories": { "status": "clean" },
+  "latest_satisfying_advisories": { "status": "clean" }
 }
 ```
 
@@ -177,8 +182,26 @@ version list cannot answer the requirement, the server asks the registry. `coold
 [release-age hold](cross-ecosystem/version-diagnostics.md#release-age-holds) applies to `latest`.
 
 This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
-still apply). It does not resolve against private or alternate registries, and it does **not**
-check the returned version against OSV.dev. Use `check_manifest` for vulnerabilities.
+still apply). It does not resolve against private or alternate registries.
+
+The server checks the versions it picks against OSV.dev. `latest_advisories` is the verdict on
+`latest`, and `latest_satisfying_advisories` the verdict on `latest_satisfying`, present only
+when that field is.
+
+| Verdict | Meaning |
+| ------- | ------- |
+| `{"status": "clean"}` | OSV.dev reports no advisory for this version |
+| `{"status": "vulnerable", "advisory_ids": [...], "total_advisories": N}` | `N` advisories affect it; look up the listed ids with `explain_advisory` |
+| `{"status": "unchecked", "reason": "..."}` | No verdict: you are offline, scanning is off, the ecosystem or name is not covered, or the query did not complete |
+
+`total_advisories` counts every advisory that affects the version. `advisory_ids` can be shorter, or
+even empty: at most 50 advisory records are fetched, and a record that cannot be fetched is left out.
+A `vulnerable` verdict with fewer ids than `total_advisories` means the list is incomplete.
+
+Only `clean` states that no advisory is known. `reason` takes the values that
+[`suggest_update`](#suggest_update) lists for `unchecked`, or `advisory_unavailable`. A missing
+verdict does not fail the call, and a vulnerable pick is reported as is: no unaffected version is
+suggested in its place.
 
 ### suggest_update
 
@@ -223,7 +246,7 @@ When other declarations of the package do have updates, `unchecked` appears next
 
 | `unchecked` | Why |
 | ----------- | --- |
-| `unresolved_requirement` | The requirement holds a placeholder or property that nothing resolves |
+| `unresolved_requirement` | The requirement holds a placeholder or property that nothing resolves, or is a query no version list answers (a `go.mod` branch, commit, `latest` or `>=` comparison) |
 | `templated_name` | The package name is a template |
 | `non_registry_source` | A path, git or similar source that no registry versions |
 | `private_source` | `security` mode: a private or unverified registry or repository source |

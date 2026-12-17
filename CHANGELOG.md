@@ -11,9 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: new stdio MCP server binary exposing `check_manifest`, `resolve_latest`, `suggest_update`, and `explain_advisory` to AI agents (#2578)
 - **deps-core**: `OsvClient::advisory_record`, `PublishTime::to_rfc3339`, and lookup, trust, and capped-read helpers used by deps-mcp (#2578)
 - **deps-cli**: library modules `runtime` and `update::run`, and `report::inspect_manifest` (#2578)
+- **deps-mcp**: `resolve_latest` checks its pick against OSV and reports `latest_advisories` / `latest_satisfying_advisories` (#2574, #2591)
+- **deps-core, deps-cli**: `RequirementResolution::requirement_floats_over_prereleases`, `Ecosystem::name_only_scan_target`, and `ManifestAnalysis::{incomplete_advisory_scans, advisory_coverage_gaps}` (#2569, #2574, #2564, #2591)
 
 ### Changed
 - **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
+- **deps-cli**: `update --security-only` exits 2 and writes nothing when an OSV query fails, and names other unchecked dependencies on stderr (#2564, #2591)
+
+### Fixed
+- **deps-cli**: `update --security-only` no longer replaces a property or variable reference with a literal version (#2566, #2591)
+- **deps-cli**: `--help` no longer prints the rustdoc examples (#2571, #2591)
+- **deps-composer**: `.x` wildcard requirements are matched like `.*` (#2565, #2591)
+- **deps-github-actions**: an exact tag requirement such as `v4.0.0` no longer matches newer releases (#2567, #2591)
+- **deps-nuget**: a floating prerelease requirement is no longer capped at `latest` (#2569, #2591)
+- **deps-go**: `go.mod` queries that are not versions are unmodellable and no longer reported as unsatisfiable or outdated (#2568, #2591)
+- **deps-core**: the offline notice no longer names `deps-lsp` (#2572, #2591)
 
 ## [8.0.0] - 2026-12-11
 

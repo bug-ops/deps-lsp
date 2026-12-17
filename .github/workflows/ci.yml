@@ -424,42 +424,33 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
       - name: Guard against test-util leaking into the release dependency tree
-        # deps-core's `test-util` feature (see crates/deps-core/Cargo.toml) relaxes
-        # ensure_https's HTTPS enforcement for loopback hosts and must never reach
-        # deps-lsp's shipped binary. `-e features,no-dev` mirrors a release build:
-        # it excludes dev-dependencies, so this fails if test-util is ever pulled
-        # in through deps-lsp's normal (non-dev) dependency graph.
+        # `test-util` features (see crates/deps-core/Cargo.toml) relax HTTPS enforcement for
+        # loopback hosts; no package's `test-util` (tokio's included) may ship. `-e no-dev`
+        # mirrors a release build, and `-f '{p} {f}'` lists every enabled feature: `-e features`
+        # omits one enabled through `[features]` forwarding (#2570).
         #
-        # The `ctl` self-check (test-util IS expected with dev-deps included) guards
-        # against a `cargo tree` failure or output-format drift silently no-op'ing
-        # this step: without it, an empty `tree` on either branch would pass.
-        #
-        # deps-engine (issue #1058) sits between the driving adapters and the ecosystem
-        # crates and is a new potential leak path for the same carve-out, so it gets the
-        # identical pair of checks. deps-cli (spec 062) is a second driving adapter reaching
-        # deps-engine/deps-core the same way deps-lsp does, so it gets the same pair too.
+        # Each adapter carries a self-check that forwards test-util on the command line and
+        # requires it to show up on deps-core, so a silently blind detection cannot pass.
         run: |
-          tree=$(cargo tree -p deps-lsp -e features,no-dev)
-          ctl=$(cargo tree -p deps-lsp -e features)
-          grep -q 'feature "test-util"' <<<"$ctl" || { echo "::error::guard self-check failed"; exit 1; }
-          grep -q 'feature "test-util"' <<<"$tree" && { echo "::error::deps-core's test-util feature is reachable from deps-lsp's non-dev dependency tree"; exit 1; }
+          has_test_util() {
+            grep -qE "^$1 v[0-9].* ([^ ]*,)?test-util(,[^ ]*)?( \(\*\))?$" <<<"$2"
+          }
 
-          engine_tree=$(cargo tree -p deps-engine -e features,no-dev)
-          engine_ctl=$(cargo tree -p deps-engine -e features)
-          grep -q 'feature "test-util"' <<<"$engine_ctl" || { echo "::error::guard self-check failed for deps-engine"; exit 1; }
-          grep -q 'feature "test-util"' <<<"$engine_tree" && { echo "::error::deps-core's test-util feature is reachable from deps-engine's non-dev dependency tree"; exit 1; }
-
-          cli_tree=$(cargo tree -p deps-cli -e features,no-dev)
-          cli_ctl=$(cargo tree -p deps-cli -e features)
-          grep -q 'feature "test-util"' <<<"$cli_ctl" || { echo "::error::guard self-check failed for deps-cli"; exit 1; }
-          grep -q 'feature "test-util"' <<<"$cli_tree" && { echo "::error::deps-core's test-util feature is reachable from deps-cli's non-dev dependency tree"; exit 1; }
-
-          mcp_tree=$(cargo tree -p deps-mcp -e features,no-dev)
-          mcp_ctl=$(cargo tree -p deps-mcp -e features)
-          grep -q 'feature "test-util"' <<<"$mcp_ctl" || { echo "::error::guard self-check failed for deps-mcp"; exit 1; }
-          grep -q 'feature "test-util"' <<<"$mcp_tree" && { echo "::error::deps-core's test-util feature is reachable from deps-mcp's non-dev dependency tree"; exit 1; }
-
-          exit 0
+          # adapter:feature that forwards test-util in the self-check
+          for entry in deps-lsp:deps-engine/test-util deps-engine:test-util deps-cli:test-util deps-mcp:test-util; do
+            adapter=${entry%%:*}
+            forwarded=${entry#*:}
+            tree=$(cargo tree -p "$adapter" -e no-dev --prefix none -f '{p} {f}')
+            ctl=$(cargo tree -p "$adapter" -e no-dev --prefix none -f '{p} {f}' --features "$forwarded")
+            if ! has_test_util deps-core "$ctl"; then
+              echo "::error::guard self-check failed for $adapter: forwarded test-util not detected on deps-core"
+              exit 1
+            fi
+            if has_test_util '[^ ]+' "$tree"; then
+              echo "::error::a test-util feature is reachable from $adapter's non-dev dependency tree"
+              exit 1
+            fi
+          done
 
       - name: Guard against tower-lsp-server leaking into deps-cli (issue #1083, spec 064)
         # FR-001/SC-001: deps-cli is a plain CLI/CI tool with no LSP client on the other
