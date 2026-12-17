@@ -555,6 +555,20 @@ pub struct ScanTarget {
     /// [`Self::with_lock_alternatives`].
     #[raw]
     alternative_coverage: AlternativeCoverage,
+    /// Second spelling of [`Self::osv_name`] to query as well. Set only by
+    /// [`Self::from_native`].
+    #[raw]
+    case_alias: Option<CaseAlias>,
+}
+
+/// A [`ScanTarget`]'s case alias, redacted in `Debug` like the name it respells.
+#[derive(Clone, PartialEq, Eq)]
+struct CaseAlias(OsvPackageName);
+
+impl fmt::Debug for CaseAlias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&crate::redact::redact_declaration_key(self.0.as_str()), f)
+    }
 }
 
 /// Whether a [`ScanTarget`]'s primary version is the dependency's own version or a release
@@ -691,6 +705,17 @@ impl ScanTarget {
             primary_role: PrimaryRole::Own,
             lock_alternatives: Vec::new(),
             alternative_coverage: AlternativeCoverage::Complete,
+            case_alias: None,
+        }
+    }
+
+    /// The second spelling of the package name to query, from
+    /// [`crate::lsp_helpers::OsvNaming::osv_case_alias`].
+    #[must_use]
+    pub const fn case_alias(&self) -> Option<&OsvPackageName> {
+        match &self.case_alias {
+            Some(CaseAlias(name)) => Some(name),
+            None => None,
         }
     }
 
@@ -819,18 +844,22 @@ impl ScanTarget {
         naming: &dyn crate::lsp_helpers::OsvNaming,
     ) -> Self {
         let version = naming.osv_version(&native);
-        Self::new(key, osv_name, version, native)
+        let case_alias = naming.osv_case_alias(osv_name.name()).map(CaseAlias);
+        Self {
+            case_alias,
+            ..Self::new(key, osv_name, version, native)
+        }
     }
 }
 
 #[cfg(test)]
 mod scan_target_debug_redaction_tests {
-    use super::{OsvPackageName, OsvQueryName, OsvVersion, ScanTarget, VulnKey};
+    use super::{CaseAlias, OsvPackageName, OsvQueryName, OsvVersion, ScanTarget, VulnKey};
     use crate::ConcreteVersion;
 
     crate::debug_redaction_conformance!(
         test_scan_target_debug_redacts_credentials,
-        2,
+        3,
         ScanTarget {
             key: VulnKey(crate::conformance::CREDENTIAL_PROBE_KEY.into()),
             osv_name: OsvQueryName::Confirmed(
@@ -843,6 +872,9 @@ mod scan_target_debug_redaction_tests {
             primary_role: crate::osv::PrimaryRole::Own,
             lock_alternatives: Vec::new(),
             alternative_coverage: crate::osv::AlternativeCoverage::Complete,
+            case_alias: Some(CaseAlias(
+                OsvPackageName::new(crate::conformance::CREDENTIAL_PROBE_KEY).unwrap()
+            )),
         },
     );
 }

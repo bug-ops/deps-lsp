@@ -17,3 +17,5 @@ mod resolve_latest;
 
 #[cfg(feature = "test-util")]
 mod github;
+#[cfg(all(feature = "go", feature = "test-util"))]
+mod go_resolve;

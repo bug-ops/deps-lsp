@@ -2916,6 +2916,31 @@ pub trait OsvNaming: SourcePolicy + Send + Sync {
     fn osv_version(&self, version: &ConcreteVersion) -> crate::osv::OsvVersion {
         crate::osv::OsvVersion::new(crate::github::normalize_tag(version.as_str()))
     }
+
+    /// A second spelling of `name` that OSV.dev must also be asked about, for ecosystems whose
+    /// package hosts ignore case while OSV.dev matches names case-sensitively.
+    ///
+    /// Default: `None`, meaning `name` is the only spelling.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::{OsvNaming, SourcePolicy};
+    /// use deps_core::osv::OsvPackageName;
+    ///
+    /// struct DefaultFormatter;
+    /// impl SourcePolicy for DefaultFormatter {}
+    /// impl OsvNaming for DefaultFormatter {}
+    ///
+    /// let name = OsvPackageName::new("Serde").unwrap();
+    /// assert_eq!(DefaultFormatter.osv_case_alias(&name), None);
+    /// ```
+    fn osv_case_alias(
+        &self,
+        _name: &crate::osv::OsvPackageName,
+    ) -> Option<crate::osv::OsvPackageName> {
+        None
+    }
 }
 
 /// A dependency type that can be built from nothing but a name and a source.
