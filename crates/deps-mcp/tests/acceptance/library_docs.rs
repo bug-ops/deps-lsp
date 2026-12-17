@@ -570,6 +570,8 @@ fn library_docs_offline_serves_cache_and_nothing_else() {
     let root = Tree::new();
     let home = Tree::new();
     let shared = home.path.to_string_lossy().into_owned();
+    // macOS: the disk cache creates its root only directly under an existing parent.
+    std::fs::create_dir_all(home.path.join("Library/Caches")).expect("mkdir");
     let start = |config: Option<&'static str>| {
         let mut setup = mirror
             .setup(&root)
