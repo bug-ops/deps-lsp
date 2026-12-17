@@ -41,6 +41,20 @@ pre-release: `v3.0.0-rc.1+incompatible` is a pre-release and stays hidden from s
 (`v3.0.0-rc.1` < `v3.0.0-rc.2` < `v3.0.0`, with or without `+incompatible`), so the newest stable version
 and the update target are chosen correctly.
 
+## Vulnerability Matching
+
+**Queries are not versions.** A `require` line that holds a branch name, a commit hash or `latest`
+is not scanned: it is reported as not checked until `go mod tidy` rewrites it to a version.
+
+**Letter case.** OSV.dev matches module paths case-sensitively, while GitHub ignores case in the
+owner and repository. For a `github.com` path with uppercase letters there, such as
+`github.com/Dgrijalva/jwt-go`, the path with a lowercase owner and repository is queried too, and
+advisories found under either spelling are reported. The rest of the path keeps its case.
+
+> **Note:** other casing mistakes are not detected and can read as clean, for example a lowercase
+> spelling of a path that is published with uppercase letters. Write module paths as the module
+> declares them.
+
 ## `replace` and `exclude`: Which Version Is Checked
 
 `go.mod` findings describe the version your build selects, which is not always the one a

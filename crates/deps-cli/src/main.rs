@@ -742,7 +742,7 @@ struct UpdateOutput<'a> {
 }
 
 /// Refuses a `--security-only` run whose OSV query failed for a requested dependency, and names
-/// on stderr those no retry would cover.
+/// on stderr those no retry would cover, including those with no version to query.
 fn report_unscanned(
     analysis: &ManifestAnalysis,
     packages: &[String],
@@ -764,6 +764,16 @@ fn report_unscanned(
             "deps-cli: notice: vulnerability data not checked for {} in {}, so no fix was \
              planned from a complete scan of them",
             escaped_names(&gaps),
+            display_path.display()
+        );
+    }
+    let mut unversioned = analysis.unversioned_advisory_scans(packages);
+    unversioned.retain(|name| gaps.binary_search(name).is_err());
+    if !unversioned.is_empty() {
+        eprintln!(
+            "deps-cli: notice: no concrete version was available to check {} in {} for \
+             vulnerabilities, so no fix was planned for them",
+            escaped_names(&unversioned),
             display_path.display()
         );
     }

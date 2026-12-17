@@ -558,7 +558,9 @@ explicit choice.
 
   If the OSV.dev query for a dependency in scope (all of them, or those named with `--package`)
   fails or times out, the run exits `2`, names the dependencies and writes nothing, because they
-  would otherwise look like they have nothing to fix. Retry the run.
+  would otherwise look like they have nothing to fix. Retry the run. This applies even when the
+  dependency is already known to be vulnerable through another lock-file entry or module path
+  spelling, since the fixes for the failed query are unknown.
 
   A dependency in scope that the scan does not fully cover for another reason does not stop the run
   and does not change the exit code. Examples are a truncated advisory result, an unconfirmed
@@ -567,6 +569,15 @@ explicit choice.
   they were checked. To fail CI on such gaps, run
   [`deps-cli check --fail-on unchecked`](#failing-on-unchecked-vulnerability-coverage).
 
+  A dependency with no concrete version to check, and not already named above, is listed in a
+  second `notice:` line, also when the project has no lock file:
+
+  ```text
+  deps-cli: notice: no concrete version was available to check <names> in <path> for vulnerabilities, so no fix was planned for them
+  ```
+
+  It does not change the exit code.
+
   A fix is never written over a version spelled as a property or variable reference, or with XML
   character references (Maven, Gradle, NuGet). Edit the definition by hand. Such a fix is usually
   listed as `skipped`, and the run exits `1`, with two exceptions for a NuGet property reference:
@@ -574,7 +585,8 @@ explicit choice.
   - With a `packages.lock.json`, it can be listed as `requires-lockfile-update` (exit `1`).
     Regenerating the lock file does not help while the property still holds the vulnerable version.
   - Without a lock file, the dependency is not checked: the run can report `No eligible updates`
-    and exit `0`. `deps-cli check` notes that vulnerability data was not checked for it, but
+    and exit `0`, with the dependency named in the "no concrete version" notice.
+    `deps-cli check` notes that vulnerability data was not checked for it, but
     `--fail-on unchecked` does not fail on this case.
 
   A GitHub Actions fix whose called workflow or action path is known to be missing at the target tag

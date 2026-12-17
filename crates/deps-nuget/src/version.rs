@@ -303,121 +303,142 @@ pub fn satisfies(version: &str, range: &str) -> bool {
     }
 }
 
-/// A parsed floating-version pattern (spec §2), produced once per dependency by
-/// [`parse_float`] and reused by `crate::formatter::NuGetGrammar` against every candidate
-/// version, instead of being re-parsed per candidate.
-pub(crate) enum FloatPattern {
-    /// `*` (stable only) or `*-*` (including prerelease).
-    Any { include_prerelease: bool },
-    /// `1.1.*` (stable only) or `1.1.*-*` (including prerelease); `prefix` is the
-    /// dot-separated numeric prefix (e.g. `"1.1"`).
-    NumericPrefix {
-        prefix: String,
-        include_prerelease: bool,
-    },
-    /// `1.2.0-rc.*`: matches the stable version `1.2.0` itself, or any prerelease whose
-    /// numeric core is `1.2.0` and whose prerelease label starts with `rc`.
-    PrereleaseLabelPrefix {
-        stable_prefix: String,
-        label_prefix: String,
-    },
+/// A parsed floating version (spec §2), produced once per dependency by [`parse_float`] and
+/// reused by `crate::formatter::NuGetGrammar` against every candidate version.
+///
+/// Mirrors the floating behaviours of NuGet.Versioning: a candidate matches when it is not below
+/// `floor`, shares the first `fixed` numeric components with it, and is stable or, under a
+/// `label`, a prerelease starting with that label.
+pub(crate) struct FloatPattern {
+    /// Number of leading numeric components pinned to `floor` (0 for `*`, 4 for `1.0.0-*`).
+    fixed: usize,
+    /// `None` admits stable versions only; `Some` also admits prereleases with this prefix.
+    label: Option<String>,
+    /// Inclusive lower bound, the `MinVersion` of NuGet's `VersionRange`.
+    floor: ParsedVersion,
 }
 
+impl FloatPattern {
+    /// Whether prerelease versions can match.
+    pub(crate) const fn admits_prereleases(&self) -> bool {
+        self.label.is_some()
+    }
+
+    /// The number of fixed components of a stable numeric float (`3.*` is 1), `None` for `*` and
+    /// every prerelease-admitting form.
+    pub(crate) fn stable_precision(&self) -> Option<usize> {
+        (self.label.is_none() && self.fixed > 0).then_some(self.fixed)
+    }
+}
+
+/// Parses a floating version, following `FloatRange.TryParse` in NuGet.Versioning
+/// (NuGet.Client `7a84dac`, `FloatRange.cs` lines 214-351). Returns `None` for text NuGet
+/// rejects and for text that does not float.
+// ASSUMPTION: `1*` (NuGet: a plain floor of `10`, behaviour `None`) stays unrecognised.
 pub(crate) fn parse_float(pattern: &str) -> Option<FloatPattern> {
     let pattern = pattern.trim();
+    // FloatRange.cs:224-232.
     if pattern == "*" {
-        return Some(FloatPattern::Any {
-            include_prerelease: false,
-        });
+        return float_pattern(0, None, "0.0.0");
     }
     if pattern == "*-*" {
-        return Some(FloatPattern::Any {
-            include_prerelease: true,
-        });
+        return float_pattern(0, Some(""), "0.0.0-0");
+    }
+    let body = pattern.strip_suffix('*')?;
+    if pattern.contains('+') {
+        return None;
     }
 
-    if let Some(prefix) = pattern.strip_suffix(".*-*") {
-        return Some(FloatPattern::NumericPrefix {
-            prefix: prefix.to_string(),
-            include_prerelease: true,
-        });
-    }
-
-    if let Some(prefix) = pattern.strip_suffix(".*") {
-        if let Some((stable, label)) = prefix.split_once('-') {
-            return Some(FloatPattern::PrereleaseLabelPrefix {
-                stable_prefix: stable.to_string(),
-                label_prefix: label.to_string(),
-            });
+    if let Some((numeric, label)) = body.split_once('*') {
+        // FloatRange.cs:233-283: `X.*-label*`, the first star right before the first dash.
+        let label = label.strip_prefix('-')?;
+        if numeric.contains('-') {
+            return None;
         }
-        return Some(FloatPattern::NumericPrefix {
-            prefix: prefix.to_string(),
-            include_prerelease: false,
-        });
+        let stable = format!("{numeric}0");
+        let fixed = stable.split('.').count() - 1;
+        let floor = format!("{stable}-{}", complete_label(label));
+        return float_pattern(fixed, Some(label), &floor);
     }
 
-    None
+    // FloatRange.cs:286-338: a single star at the end.
+    let Some((numeric, label)) = body.split_once('-') else {
+        let floor = format!("{body}0");
+        // Lines 299-310: two to four components float, `1*` does not.
+        let fixed = floor.split('.').count() - 1;
+        return float_pattern(fixed, None, &floor).filter(|_| fixed > 0);
+    };
+    // Lines 312-331 and 54-60: the label prefix, completed to a valid version for the floor.
+    let floor = format!("{numeric}-{}", complete_label(label));
+    // TODO(#2596): NuGet keeps the trailing dot in the prefix, so `1.2.0-rc.*` excludes `rc1`.
+    float_pattern(4, Some(label.strip_suffix('.').unwrap_or(label)), &floor)
 }
 
-/// Returns true if `version`'s numeric core has `prefix` as an exact dot-separated
-/// component prefix (e.g. `"1.1"` matches `"1.1.5"` but not `"1.10"`).
-fn numeric_prefix_matches(version: &str, prefix: &str) -> bool {
-    let core = version.split(['-', '+']).next().unwrap_or(version);
-    let core_parts: Vec<&str> = core.split('.').collect();
-    let prefix_parts: Vec<&str> = prefix.split('.').collect();
-    if prefix_parts.len() > core_parts.len() {
-        return false;
+/// A label ending where a label identifier must start (`""`, `"rc."`) completed with `0`
+/// (`FloatRange.cs` lines 270-274 and 322-326).
+fn complete_label(label: &str) -> Cow<'_, str> {
+    if label.is_empty() || label.ends_with('.') {
+        Cow::Owned(format!("{label}0"))
+    } else {
+        Cow::Borrowed(label)
     }
-    core_parts
-        .iter()
-        .zip(prefix_parts.iter())
-        .all(|(c, p)| c == p)
 }
 
-/// Returns true if `version`'s numeric core exactly equals `stable_prefix`'s numeric core.
-fn stable_core_matches(version: &str, stable_prefix: &str) -> bool {
-    let v = ParsedVersion::parse(version);
-    let s = ParsedVersion::parse(stable_prefix);
-    v.major == s.major && v.minor == s.minor && v.patch == s.patch && v.revision == s.revision
+/// `None` unless `floor` is a well-formed version and `fixed` names at most its four components.
+fn float_pattern(fixed: usize, label: Option<&str>, floor: &str) -> Option<FloatPattern> {
+    (fixed <= 4 && is_strict_version(floor)).then(|| FloatPattern {
+        fixed,
+        label: label.map(str::to_lowercase),
+        floor: ParsedVersion::parse(floor),
+    })
 }
 
-/// Returns true if `version`'s prerelease label starts with `label_prefix`, case-insensitively.
+/// Returns true if `version`'s prerelease label starts with the lowercase `label_prefix`,
+/// case-insensitively.
 fn prerelease_label_starts_with(version: &str, label_prefix: &str) -> bool {
     let Some((_, pre)) = version.split_once('-') else {
         return false;
     };
     let pre = pre.split('+').next().unwrap_or(pre);
-    pre.to_lowercase().starts_with(&label_prefix.to_lowercase())
+    pre.to_lowercase().starts_with(label_prefix)
 }
 
 /// Whether `version` (already parsed as `parsed`) matches an already-parsed floating-version
-/// `pattern`.
+/// `pattern` (`FloatRange.Satisfies`, lines 112-191, plus the range's lower bound).
 pub(crate) fn float_matches(version: &str, parsed: &ParsedVersion, pattern: &FloatPattern) -> bool {
-    match pattern {
-        FloatPattern::Any { include_prerelease } => *include_prerelease || parsed.pre.is_empty(),
-        FloatPattern::NumericPrefix {
-            prefix,
-            include_prerelease,
-        } => {
-            (*include_prerelease || parsed.pre.is_empty())
-                && numeric_prefix_matches(version, prefix)
-        }
-        FloatPattern::PrereleaseLabelPrefix {
-            stable_prefix,
-            label_prefix,
-        } => {
-            stable_core_matches(version, stable_prefix)
-                && (parsed.pre.is_empty() || prerelease_label_starts_with(version, label_prefix))
-        }
-    }
+    let core = |v: &ParsedVersion| [v.major, v.minor, v.patch, v.revision];
+    let label_admits = parsed.pre.is_empty()
+        || pattern
+            .label
+            .as_deref()
+            .is_some_and(|label| prerelease_label_starts_with(version, label));
+    label_admits
+        && core(parsed)
+            .iter()
+            .zip(core(&pattern.floor))
+            .take(pattern.fixed)
+            .all(|(a, b)| *a == b)
+        && compare_parsed(parsed, &pattern.floor) != Ordering::Less
 }
 
 /// Resolves a floating-version pattern (`*`, `1.1.*`, `*-*`, `1.2.0-rc.*`, ...) against a
 /// list of available versions, returning the highest matching version.
 ///
-/// Prerelease versions are excluded unless the pattern is itself prerelease-bearing
-/// (`*-*`, `*.-*`) or the prerelease-label-prefix form is used. Returns `None` if the
-/// pattern cannot be parsed or no version matches.
+/// Prerelease versions are excluded unless the pattern carries a `-` (`*-*`, `1.1.*-*`,
+/// `1.2.0-rc.*`, `14.0.1-beta*`, `13.0.5-*`), and then only those whose label starts with the
+/// text before the last `*`. The stable release of a floated version matches too. Versions below
+/// the pattern's lowest admitted version never match: `1*-*` starts at `10.0.0-0`. Returns
+/// `None` if the pattern cannot be parsed or no version matches.
+///
+/// # Examples
+///
+/// ```
+/// use deps_nuget::version::resolve_float;
+///
+/// let versions = ["13.0.4", "14.0.1-beta1", "14.0.1-beta2"];
+/// assert_eq!(resolve_float(&versions, "14.0.1-beta*"), Some("14.0.1-beta2"));
+/// assert_eq!(resolve_float(&versions, "13.*"), Some("13.0.4"));
+/// ```
 pub fn resolve_float<'a, S: AsRef<str>>(versions: &'a [S], pattern: &str) -> Option<&'a str> {
     let float = parse_float(pattern)?;
     let candidates = versions.iter().map(|v| {
@@ -483,6 +504,16 @@ mod tests {
         assert!(parse_float("*-*").is_some());
         assert!(parse_float("1.1.*").is_some());
         assert!(parse_float("1.1.*-*").is_some());
+        for good in [
+            "1.1*",
+            "13.0.5-*",
+            "14.0.1-beta*",
+            "1*-*",
+            "13.0.*-beta*",
+            "*-rc.*",
+        ] {
+            assert!(parse_float(good).is_some(), "{good}");
+        }
     }
 
     #[test]
@@ -492,9 +523,22 @@ mod tests {
 
     #[test]
     fn test_parse_float_rejects_malformed_float() {
-        // Contains '*' but not in a recognized float shape (not a trailing `.*`/`*-*`).
-        assert!(parse_float("1.*.0").is_none());
-        assert!(parse_float("*.1").is_none());
+        for bad in [
+            "1.*.0",
+            "*.1",
+            "1*",
+            "abc.*",
+            "1.2.3.4.*",
+            "1.0.0-*+m",
+            "1.0.0+m*",
+            "1.0-a*-b*",
+            "1.*-*-*",
+            "1.0-a.*.*",
+            "1.0.0-a..*",
+            "[1.0.*,)",
+        ] {
+            assert!(parse_float(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
@@ -701,6 +745,35 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(resolve_float(&versions, "1.2.0-rc.*"), Some("1.2.0-rc.2"));
+    }
+
+    #[test]
+    fn test_resolve_float_label_prefix_ignores_case() {
+        let versions = ["1.2.0-rc1", "1.2.0-rc.1"];
+        assert_eq!(resolve_float(&versions, "1.2.0-RC*"), Some("1.2.0-rc1"));
+    }
+
+    #[test]
+    fn test_resolve_float_applies_the_lower_bound() {
+        let versions = ["1.0.0", "1.2.0-beta", "9.0.0"];
+        assert_eq!(resolve_float(&versions, "1*-*"), None);
+        assert_eq!(
+            resolve_float(&["9.0.0", "10.2.0-beta"], "1*-*"),
+            Some("10.2.0-beta")
+        );
+        assert_eq!(resolve_float(&["1.0.0", "1.10.0"], "1.1*"), Some("1.10.0"));
+        assert_eq!(resolve_float(&["1.0.0"], "1.1*"), None);
+        assert_eq!(resolve_float(&["14.0.1-alpha"], "14.0.1-beta*"), None);
+    }
+
+    #[test]
+    fn test_resolve_float_floating_part_with_label() {
+        let versions = ["13.0.1-beta1", "13.0.2-rc1", "13.1.0-beta1"];
+        assert_eq!(
+            resolve_float(&versions, "13.0.*-beta*"),
+            Some("13.0.1-beta1")
+        );
+        assert_eq!(resolve_float(&versions, "*-rc*"), Some("13.0.2-rc1"));
     }
 
     #[test]

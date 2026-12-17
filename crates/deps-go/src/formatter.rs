@@ -3,7 +3,7 @@ use deps_core::lsp_helpers::{
     HoverProvenance, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
     RequirementResolution, SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
 };
-use deps_core::osv::NonPublicRoute;
+use deps_core::osv::{NonPublicRoute, OsvPackageName};
 use deps_core::parser::DependencySource;
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName};
 
@@ -240,6 +240,29 @@ impl SourcePolicy for GoFormatter {
 }
 
 impl OsvNaming for GoFormatter {
+    /// GitHub ignores the case of the owner and repository, OSV.dev does not. The path below
+    /// the repository is case-sensitive and stays as written.
+    fn osv_case_alias(&self, name: &OsvPackageName) -> Option<OsvPackageName> {
+        let path = name.as_str().strip_prefix("github.com/")?;
+        let mut segments = path.splitn(3, '/');
+        let repository = [segments.next(), segments.next()];
+        if !repository
+            .iter()
+            .flatten()
+            .any(|segment| segment.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            return None;
+        }
+        let lowered = repository
+            .into_iter()
+            .flatten()
+            .map(str::to_ascii_lowercase)
+            .chain(segments.map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join("/");
+        OsvPackageName::new(format!("github.com/{lowered}")).ok()
+    }
+
     fn osv_version_to_native(&self, version: &deps_core::osv::OsvVersion) -> ConcreteVersion {
         // OSV's `fixed` events for Go are plain semver (`0.3.7`), never
         // carrying the `v` prefix Go module versions require in go.mod.
@@ -469,6 +492,47 @@ mod tests {
 
         let retract_dep = go_dep(GoDirective::Retract, "v1.0.0");
         assert!(!formatter.manifest_requirement_is_resolved_version(&retract_dep));
+    }
+
+    /// #2579: a commit, branch or query requirement is not a version in use.
+    #[test]
+    fn unresolved_require_requirement_has_no_in_use_version() {
+        let in_use = |version: &str| {
+            let dep = go_dep(GoDirective::Require, version);
+            deps_core::lsp_helpers::resolve_in_use_version(
+                &dep,
+                &deps_core::PackageKey::new(deps_core::Dependency::name(&dep), &GoFormatter),
+                &std::collections::HashMap::new(),
+                None,
+                &GoFormatter,
+                EcosystemId::Go,
+            )
+        };
+
+        for query in ["0e97ed3b", "master", "latest"] {
+            assert_eq!(in_use(query), None, "{query}");
+        }
+        assert_eq!(in_use("v1.8.0"), Some(ConcreteVersion::new("v1.8.0")));
+    }
+
+    /// #2588: only the owner and repository are case-insensitive on GitHub.
+    #[test]
+    fn osv_case_alias_lowercases_only_the_owner_and_repository() {
+        let alias = |name: &str| {
+            GoFormatter
+                .osv_case_alias(&OsvPackageName::new(name).unwrap())
+                .map(|alias| alias.as_str().to_owned())
+        };
+
+        assert_eq!(
+            alias("github.com/Azure/go-autorest/Autorest").as_deref(),
+            Some("github.com/azure/go-autorest/Autorest")
+        );
+        assert_eq!(
+            alias("github.com/Sirupsen/logrus").as_deref(),
+            Some("github.com/sirupsen/logrus")
+        );
+        assert_eq!(alias("github.com/x/y/SubPkg"), None);
     }
 
     // #758: exact-value `EcosystemFormatter` conformance, replacing test_package_url,

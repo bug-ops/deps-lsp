@@ -572,7 +572,8 @@ impl OsvClient {
                                     .map(|a| a.id().clone())
                                     .collect(),
                                 dv.advisories.total(),
-                            ),
+                            )
+                            .with_bound(dv.advisories.bound()),
                             worst_severity,
                             via_sibling_tags: dv.sibling_only_tags(),
                         }
@@ -617,8 +618,10 @@ impl OsvClient {
         targets: &[ScanTarget],
         timeout: Duration,
     ) -> VulnerabilityMap {
-        let (expanded, fans) = lock_fan_out::expand(targets);
+        let (mut expanded, fans) = lock_fan_out::expand(targets);
+        let alias_fans = lock_fan_out::expand_case_aliases(&mut expanded);
         let mut outcomes = self.resolve_by_name(ecosystem, &expanded, timeout).await;
+        lock_fan_out::merge_case_aliases(&mut outcomes, alias_fans);
         let mut seen: HashSet<&VulnKey> = HashSet::with_capacity(targets.len());
         for t in targets {
             if !seen.insert(&t.key) {
@@ -3603,6 +3606,32 @@ mod tests {
                 .collect(),
             other => panic!("expected Vulnerable, got {other:?}"),
         }
+    }
+
+    /// A candidate's advisory count stays a floor when part of its scan did not answer.
+    #[tokio::test]
+    async fn check_candidates_keeps_the_lower_bound_of_a_partial_scan() {
+        let (mut server, client) = mock_client().await;
+        let truncated = r#"{"next_page_token":"more"}"#;
+        let _mocks =
+            mock_lock_scan(&mut server, &[&vulns("ADV-NEW"), truncated], &["ADV-NEW"]).await;
+        let _requery = server
+            .mock("POST", "/v1/query")
+            .with_status(500)
+            .create_async()
+            .await;
+        let candidate = lock_target("minimist", "1.2.8", &["1.2.5"]);
+        let key = candidate.key.clone();
+
+        let statuses = client
+            .check_candidates(EcosystemId::Npm, &[candidate], TEST_TIMEOUT)
+            .await;
+
+        let Some(UpgradeStatus::CandidateVulnerable { advisory_ids, .. }) = statuses.get(&key)
+        else {
+            panic!("expected CandidateVulnerable: {statuses:?}");
+        };
+        assert_eq!(advisory_ids.unanswered(), Some(SkipReason::QueryFailed));
     }
 
     #[tokio::test]

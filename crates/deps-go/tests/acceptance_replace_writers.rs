@@ -7,10 +7,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use deps_core::ecosystem::{ParsedManifest, parse_manifest_now};
+#[cfg(feature = "lsp-responses")]
+use deps_core::net_policy::MapEnv;
 use deps_core::{
     ConcreteVersion, Ecosystem, FreshnessSettings, NormalizedName, PackageVersions, VersionData,
 };
-use deps_go::GoEcosystem;
+#[cfg(feature = "lsp-responses")]
+use deps_go::config::GoProcessEnv;
+use deps_go::{GoEcosystem, GoParseContext, GoRegistry};
 
 const GIN: &str = "github.com/gin-gonic/gin";
 #[cfg(feature = "lsp-responses")]
@@ -31,9 +35,9 @@ fn uri() -> url::Url {
     url::Url::parse("file:///project/go.mod").expect("uri")
 }
 
-fn parse(content: &str) -> Box<dyn ParsedManifest> {
-    let ecosystem: Arc<dyn Ecosystem> =
-        Arc::new(GoEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+fn parse(content: &str, context: GoParseContext) -> Box<dyn ParsedManifest> {
+    let registry = Arc::new(GoRegistry::new(Arc::new(deps_core::HttpCache::new())));
+    let ecosystem: Arc<dyn Ecosystem> = Arc::new(GoEcosystem::with_context(registry, context));
     parse_manifest_now(&ecosystem, content, &uri()).expect("parse")
 }
 
@@ -52,7 +56,7 @@ async fn bulk_planner_plans_nothing_for_target_or_overridden_require() {
     let cached = cached();
     let resolved = HashMap::new();
     for content in manifests() {
-        let candidates = parse(&content).collect_update_candidates(
+        let candidates = parse(&content, GoParseContext::default()).collect_update_candidates(
             &content,
             VersionData::new(&cached, &resolved),
             FreshnessSettings::Disabled,
@@ -68,8 +72,18 @@ async fn lens_skips_the_target_and_code_actions_rewrite_only_its_right_hand_vers
     let cached = cached();
     let resolved = HashMap::new();
     let uri = uri();
+    let mut proxy = mockito::Server::new_async().await;
+    let version_list = proxy
+        .mock("GET", format!("/{GIN}/@v/list").as_str())
+        .with_body("v1.6.0\nv1.10.1\nv1.11.0\n")
+        .expect_at_least(1)
+        .create_async()
+        .await;
+    let env = MapEnv::new().with_var("GOPROXY", &proxy.url());
+    let mut context = GoParseContext::default();
+    context.process_env = Arc::new(GoProcessEnv::from_env(&env));
     for content in manifests() {
-        let manifest = parse(&content);
+        let manifest = parse(&content, context.clone());
         let versions = VersionData::new(&cached, &resolved);
         let edits = manifest.collect_update_all_edits(
             &content,
@@ -118,4 +132,5 @@ async fn lens_skips_the_target_and_code_actions_rewrite_only_its_right_hand_vers
             }
         }
     }
+    version_list.assert_async().await;
 }

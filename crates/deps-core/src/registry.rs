@@ -501,6 +501,15 @@ pub trait Registry: Send + Sync + RegistryAny {
     fn reports_yanked(&self) -> bool {
         true
     }
+
+    /// Whether [`get_latest_matching`](Self::get_latest_matching) evaluates its requirement.
+    ///
+    /// An implementor must return `true` only if `get_latest_matching` returns a version
+    /// admitted by `req`, or `None`; a caller may then report that version as satisfying the
+    /// requirement. Default: `true`.
+    fn selects_by_requirement(&self) -> bool {
+        true
+    }
 }
 
 /// The full parameter set of one version fetch, see [`Registry::fetch_versions`].

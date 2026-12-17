@@ -14,7 +14,8 @@ use deps_core::lsp_helpers::{
 };
 use deps_core::native_cooldown::native_cooldowns_by_name;
 use deps_core::osv::{
-    LatestStatusMap, LockPresence, ScanOutcome, SkipReason, VulnKey, VulnerabilityMap,
+    LatestStatusMap, LockPresence, ScanOutcome, SkipReason, UnscannedClass, VulnKey,
+    VulnerabilityMap,
 };
 use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
 use deps_core::{
@@ -328,9 +329,14 @@ impl ManifestAnalysis {
     /// ```
     #[must_use]
     pub fn incomplete_advisory_scans(&self, package_filter: &[String]) -> Vec<String> {
-        self.requested_scans(package_filter, |_, outcome| {
+        self.requested_scans(package_filter, |_, outcome| match outcome {
             // Narrower than `UnscannedClass::Transient`: no retry clears its other skips here.
-            matches!(outcome, ScanOutcome::Skipped(SkipReason::QueryFailed))
+            ScanOutcome::Skipped(reason) => *reason == SkipReason::QueryFailed,
+            // A hit does not excuse the part of the scan that failed: its fixes are unknown.
+            ScanOutcome::Vulnerable(found) => {
+                found.advisories.unanswered() == Some(SkipReason::QueryFailed)
+            }
+            ScanOutcome::Clean => false,
         })
     }
 
@@ -366,6 +372,34 @@ impl ManifestAnalysis {
         let unlocked = unlocked_keys(self.parse_result.as_ref(), &vuln_keys);
         self.requested_scans(package_filter, |key, outcome| {
             outcome_gap(outcome, key, lock, &unlocked).is_some()
+        })
+    }
+
+    /// Names of the requested dependencies that had no concrete version to scan, whether or not
+    /// a lock file exists.
+    ///
+    /// Without a lock file such a skip is not in [`Self::advisory_coverage_gaps`], yet the
+    /// dependency was never checked, so `deps-cli update --security-only` must still name it.
+    /// [`SkipReason::VersionSelector`] entries are left out: they declare no version in use.
+    ///
+    /// `package_filter` is matched as in [`Self::incomplete_advisory_scans`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn run(analysis: &deps_cli::analyze::ManifestAnalysis) {
+    /// for name in analysis.unversioned_advisory_scans(&[]) {
+    ///     eprintln!("no version to check: {name}");
+    /// }
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn unversioned_advisory_scans(&self, package_filter: &[String]) -> Vec<String> {
+        self.requested_scans(package_filter, |_, outcome| {
+            // A version selector (go.mod `exclude`) declares no version in use.
+            matches!(outcome, ScanOutcome::Skipped(reason)
+                if *reason != SkipReason::VersionSelector
+                    && reason.unscanned_class() == UnscannedClass::NoConcreteVersion)
         })
     }
 

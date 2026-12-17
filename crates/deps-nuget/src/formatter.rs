@@ -94,23 +94,18 @@ impl VersionGrammar for NuGetGrammar {
 /// Rewrites a stable numeric floating pattern (`3.*`) to the picked stable `version` at the
 /// declared precision (`5.*`), or `None` for any other requirement shape or a prerelease pick.
 fn rewrite_numeric_float(version: &ConcreteVersion, current: &str) -> Option<String> {
-    let crate::version::FloatPattern::NumericPrefix {
-        prefix,
-        include_prerelease: false,
-    } = crate::version::parse_float(current)?
-    else {
+    let current = current.trim();
+    if !current.ends_with(".*") {
         return None;
-    };
+    }
+    let precision = crate::version::parse_float(current)?.stable_precision()?;
     let core = version.as_str();
     let numeric =
         |segment: &str| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit());
-    if !prefix.split('.').all(numeric) || core.contains(['-', '+']) {
+    if !core.split('.').all(numeric) {
         return None;
     }
-    Some(format!(
-        "{}.*",
-        fit_segments(core, prefix.split('.').count())
-    ))
+    Some(format!("{}.*", fit_segments(core, precision)))
 }
 
 /// [`EcosystemFormatter`](deps_core::lsp_helpers::EcosystemFormatter) implementation for NuGet.
@@ -233,19 +228,11 @@ impl RequirementResolution for NuGetFormatter {
         crate::version::is_prerelease(lower_bound.trim())
     }
 
-    /// `*-*`, `13.0.*-*` and `1.2.0-rc.*` restore to the newest admitted version, stable or not.
+    /// `*-*`, `13.0.*-*`, `1.2.0-rc.*`, `14.0.1-beta*` and `13.0.5-*` restore to the newest
+    /// admitted version, stable or not.
     fn requirement_floats_over_prereleases(&self, requirement: BoundedVersionReq<'_>) -> bool {
-        use crate::version::FloatPattern;
-        match crate::version::parse_float(requirement.as_str()) {
-            Some(
-                FloatPattern::Any { include_prerelease }
-                | FloatPattern::NumericPrefix {
-                    include_prerelease, ..
-                },
-            ) => include_prerelease,
-            Some(FloatPattern::PrereleaseLabelPrefix { .. }) => true,
-            None => false,
-        }
+        crate::version::parse_float(requirement.as_str())
+            .is_some_and(|float| float.admits_prereleases())
     }
 
     /// Overridden because the default npm caret/tilde semantics do not apply to NuGet's
@@ -503,6 +490,8 @@ mod tests {
             ("*-*", "14.0.1-beta2"),
             ("13.0.*-*", "13.0.5-beta1"),
             ("13.0.5-beta.*", "13.0.5-beta1"),
+            ("14.0.1-beta*", "14.0.1-beta2"),
+            ("13.0.5-*", "13.0.5-beta1"),
             ("*", "13.0.4"),
             ("13.*", "13.0.4"),
         ] {
@@ -515,6 +504,22 @@ mod tests {
                 ),
                 LatestSatisfying::Listed(ConcreteVersion::new(expected)),
                 "{requirement}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_prerelease_floats_float_over_prereleases() {
+        use deps_core::VersionReq;
+        use deps_core::lsp_helpers::{BoundedVersionReq, RequirementResolution};
+
+        for (requirement, expected) in [("3.*", false), ("*", false), ("13.0.5-*", true)] {
+            let requirement = VersionReq::new(requirement);
+            let bounded = BoundedVersionReq::new(&requirement).unwrap();
+            assert_eq!(
+                super::NuGetFormatter.requirement_floats_over_prereleases(bounded),
+                expected,
+                "{requirement:?}"
             );
         }
     }

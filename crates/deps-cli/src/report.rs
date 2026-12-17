@@ -1197,7 +1197,13 @@ pub(crate) fn outcome_gap(
         ScanOutcome::Vulnerable(found)
             if matches!(found.advisories.overflow(), Some(AdvisoryCount::AtLeast(_))) =>
         {
-            Some(CoverageGap::LockAlternativesUnchecked)
+            Some(
+                found
+                    .advisories
+                    .unanswered()
+                    .and_then(|reason| reason.coverage_gap(lock))
+                    .unwrap_or(CoverageGap::LockAlternativesUnchecked),
+            )
         }
         ScanOutcome::Vulnerable(_) | ScanOutcome::Clean => None,
     }

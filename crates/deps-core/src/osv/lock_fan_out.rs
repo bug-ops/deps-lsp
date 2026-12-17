@@ -1,16 +1,21 @@
-//! Fan-out of a [`ScanTarget`] over its lock-file alternatives (#1981).
+//! Fan-out of a [`ScanTarget`] into several OSV queries: its lock-file alternatives (#1981) and
+//! the case alias of its package name (#2588).
 //!
 //! A lock file can hold several entries that satisfy one dependency's requirement, and it
 //! cannot say which one the package manager installed. [`expand`] turns each alternative into an
 //! internal sub-target under a synthetic key, and [`merge`] folds the sub-outcomes back into one
 //! outcome per real key, so no synthetic key ever reaches a caller.
+//!
+//! [`expand_case_aliases`] and [`merge_case_aliases`] do the same for a name OSV.dev matches
+//! case-sensitively while its host does not. They run inside the lock fan-out, so every lock
+//! alternative is asked under both spellings.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::types::{
     Advisory, AlternativeCoverage, Capped, DependencyVulnerabilities, MatchOrigin, MatchedTags,
-    OsvId, OsvVersion, ScanOutcome, ScanTarget, SiblingMatches, SkipReason, VulnKey,
+    OsvId, OsvVersion, ScanOutcome, ScanTarget, SiblingMatches, SkipReason, TotalBound, VulnKey,
     VulnerabilityMap,
 };
 use super::{LockPresence, MAX_ADVISORY_RECORDS, MAX_LOCK_ALTERNATIVES};
@@ -43,12 +48,7 @@ pub(super) fn expand(targets: &[ScanTarget]) -> (Vec<ScanTarget>, Vec<Fan>) {
         let mut alternatives = Vec::new();
         for (index, alternative) in scanned {
             let key = target.key.lock_alternative(index);
-            expanded.push(ScanTarget::new(
-                key.clone(),
-                target.osv_name.clone(),
-                alternative.version().clone(),
-                alternative.display_version().clone(),
-            ));
+            expanded.push(target.lock_alternative_target(key.clone(), alternative));
             alternatives.push((key, alternative.display_version().clone()));
         }
         fans.push(Fan {
@@ -85,6 +85,79 @@ pub(super) fn merge(outcomes: &mut VulnerabilityMap, fans: Vec<Fan>) {
     }
 }
 
+/// One key that was also queried under a case alias.
+pub(super) struct AliasFan {
+    key: VulnKey,
+    alias_key: VulnKey,
+    version: OsvVersion,
+}
+
+/// Appends one sub-target per target carrying a case alias, plus the bookkeeping
+/// [`merge_case_aliases`] needs. Only the first target per key fans out.
+pub(super) fn expand_case_aliases(targets: &mut Vec<ScanTarget>) -> Vec<AliasFan> {
+    let mut seen: HashSet<VulnKey> = HashSet::with_capacity(targets.len());
+    let mut aliased = Vec::new();
+    let mut fans = Vec::new();
+    for target in targets.iter() {
+        if !seen.insert(target.key.clone()) {
+            continue;
+        }
+        let alias_key = target.key.case_alias();
+        if let Some(sub_target) = target.case_alias_target(alias_key.clone()) {
+            aliased.push(sub_target);
+            fans.push(AliasFan {
+                key: target.key.clone(),
+                alias_key,
+                version: target.version.clone(),
+            });
+        }
+    }
+    targets.append(&mut aliased);
+    fans
+}
+
+/// Replaces each aliased key's outcome with the merge of both spellings' and drops the
+/// synthetic key.
+pub(super) fn merge_case_aliases(outcomes: &mut VulnerabilityMap, fans: Vec<AliasFan>) {
+    for fan in fans {
+        let mut take = |key: &VulnKey| {
+            outcomes
+                .remove(key)
+                .unwrap_or(ScanOutcome::Skipped(SkipReason::QueryFailed))
+        };
+        let written = take(&fan.key);
+        let alias = take(&fan.alias_key);
+        outcomes.insert(fan.key, merge_spellings(written, alias, &fan.version));
+    }
+}
+
+/// Merges the answers for the name as written and for its case alias.
+///
+/// Any `Vulnerable` answer wins, as the union of advisories, marked incomplete with the reason
+/// the other was skipped. Otherwise a skip wins over `Clean` (a failed query first, then the
+/// written name's reason), so the dependency is clean only if both spellings are.
+fn merge_spellings(written: ScanOutcome, alias: ScanOutcome, version: &OsvVersion) -> ScanOutcome {
+    use ScanOutcome::{Clean, Skipped, Vulnerable};
+    match (written, alias) {
+        (Vulnerable(written), Vulnerable(alias)) => Vulnerable(union_advisories(
+            Some(&written),
+            &[(None, alias)],
+            version,
+            TotalBound::Exact,
+        )),
+        // Kept as is rather than re-unioned, which would drop its sibling-tag attribution.
+        (Vulnerable(mut dv), other) | (other, Vulnerable(mut dv)) => {
+            if let Skipped(reason) = other {
+                dv.advisories = dv.advisories.with_bound(TotalBound::AtLeast(Some(reason)));
+            }
+            Vulnerable(dv)
+        }
+        (Skipped(_), Skipped(SkipReason::QueryFailed)) => Skipped(SkipReason::QueryFailed),
+        (Skipped(reason), _) | (Clean, Skipped(reason)) => Skipped(reason),
+        (Clean, Clean) => Clean,
+    }
+}
+
 /// Merges the primary's outcome with its alternatives' (lowest version first).
 ///
 /// In order:
@@ -114,12 +187,19 @@ fn merge_outcomes(
     }
     let mut vulnerable_alternatives = Vec::new();
     let mut first_alternative_skip = None;
+    let mut unanswered = primary_skip.map_or(TotalBound::Exact, |reason| {
+        TotalBound::AtLeast(Some(reason))
+    });
+    if overflowed {
+        unanswered = unanswered.merge(TotalBound::AtLeast(None));
+    }
     for (version, outcome) in alternatives {
         match outcome {
             ScanOutcome::Clean => {}
-            ScanOutcome::Vulnerable(dv) => vulnerable_alternatives.push((version, dv)),
+            ScanOutcome::Vulnerable(dv) => vulnerable_alternatives.push((Some(version), dv)),
             ScanOutcome::Skipped(reason) => {
                 first_alternative_skip.get_or_insert(reason);
+                unanswered = unanswered.merge(TotalBound::AtLeast(Some(reason)));
             }
         }
     }
@@ -137,20 +217,23 @@ fn merge_outcomes(
         };
     }
 
-    let incomplete = primary_skip.is_some() || first_alternative_skip.is_some() || overflowed;
     ScanOutcome::Vulnerable(union_advisories(
         primary_vulnerable.as_ref(),
         &vulnerable_alternatives,
         primary_version,
-        incomplete,
+        unanswered,
     ))
 }
 
+/// Unions the advisories of `primary` and `others`, tagging those only a lock entry matched. An
+/// entry of `others` without a version (a case alias) is not tagged, and its record of an
+/// advisory already listed is merged into it. The result's bound covers every input's and
+/// `unanswered`.
 fn union_advisories(
     primary: Option<&DependencyVulnerabilities>,
-    alternatives: &[(ConcreteVersion, DependencyVulnerabilities)],
+    others: &[(Option<ConcreteVersion>, DependencyVulnerabilities)],
     primary_version: &OsvVersion,
-    incomplete: bool,
+    unanswered: TotalBound,
 ) -> DependencyVulnerabilities {
     let primary_ids: HashSet<&OsvId> = primary
         .into_iter()
@@ -161,6 +244,10 @@ fn union_advisories(
     let mut seen: HashSet<OsvId> = HashSet::new();
     let mut alternative_only: HashMap<OsvId, Vec<ConcreteVersion>> = HashMap::new();
     let mut unfetched = 0usize;
+    let bound = primary
+        .into_iter()
+        .chain(others.iter().map(|(_, dv)| dv))
+        .fold(unanswered, |bound, dv| bound.merge(dv.advisories.bound()));
 
     if let Some(dv) = primary {
         unfetched += dv.advisories.remaining();
@@ -170,10 +257,12 @@ fn union_advisories(
             }
         }
     }
-    for (version, dv) in alternatives {
+    for (version, dv) in others {
         unfetched += dv.advisories.remaining();
         for advisory in dv.advisories.items() {
-            if !primary_ids.contains(advisory.id()) {
+            if let Some(version) = version
+                && !primary_ids.contains(advisory.id())
+            {
                 alternative_only
                     .entry(advisory.id().clone())
                     .or_default()
@@ -181,6 +270,10 @@ fn union_advisories(
             }
             if seen.insert(advisory.id().clone()) {
                 advisories.push(Arc::clone(advisory));
+            } else if version.is_none()
+                && let Some(listed) = advisories.iter_mut().find(|a| a.id() == advisory.id())
+            {
+                *listed = Arc::new(listed.merged_with_spelling(advisory));
             }
         }
     }
@@ -196,12 +289,7 @@ fn union_advisories(
             matches.insert(advisory.id().clone(), tags);
         }
     }
-    let counted = Capped::new(advisories, total);
-    let counted = if incomplete {
-        counted.with_total_as_lower_bound()
-    } else {
-        counted
-    };
+    let counted = Capped::new(advisories, total).with_bound(bound);
     let merged = DependencyVulnerabilities::new(counted);
     if matches.is_empty() {
         merged
@@ -213,7 +301,8 @@ fn union_advisories(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osv::{OsvPackageName, OsvQueryName, VulnSeverity};
+    use crate::osv::types::OsvVulnRecord;
+    use crate::osv::{AffectsVersion, OsvEcosystem, OsvPackageName, OsvQueryName, VulnSeverity};
     use std::assert_matches;
 
     fn vulnerable(ids: &[&str]) -> ScanOutcome {
@@ -490,5 +579,132 @@ mod tests {
 
         assert_eq!(expanded.len(), 2 + 2);
         assert_eq!(fans.len(), 1);
+    }
+
+    fn spellings(written: ScanOutcome, alias: ScanOutcome) -> ScanOutcome {
+        merge_spellings(written, alias, &OsvVersion::new("1.0.0"))
+    }
+
+    #[test]
+    fn case_alias_skip_wins_over_clean_from_either_spelling() {
+        let failed = || ScanOutcome::Skipped(SkipReason::QueryFailed);
+        let written_failed = spellings(failed(), ScanOutcome::Clean);
+        let alias_failed = spellings(ScanOutcome::Clean, failed());
+
+        assert_eq!(skip(&written_failed), SkipReason::QueryFailed);
+        assert_eq!(skip(&alias_failed), SkipReason::QueryFailed);
+        assert_matches!(
+            spellings(ScanOutcome::Clean, ScanOutcome::Clean),
+            ScanOutcome::Clean
+        );
+    }
+
+    #[test]
+    fn case_alias_advisories_are_unioned_without_lock_entry_tags() {
+        let outcome = spellings(
+            vulnerable(&["GHSA-aaaa-bbbb-cccc"]),
+            vulnerable(&["GHSA-aaaa-bbbb-cccc", "GHSA-dddd-eeee-ffff"]),
+        );
+
+        assert_eq!(
+            ids(&outcome),
+            ["GHSA-aaaa-bbbb-cccc", "GHSA-dddd-eeee-ffff"]
+        );
+        assert!(!dv(&outcome).has_sibling_matches());
+        assert!(dv(&outcome).advisories.is_complete());
+    }
+
+    #[test]
+    fn a_hit_under_one_spelling_keeps_its_sibling_tag_attribution() {
+        let id = crate::test_util::osv_id("GHSA-aaaa-bbbb-cccc");
+        let tagged = || match vulnerable(&["GHSA-aaaa-bbbb-cccc"]) {
+            ScanOutcome::Vulnerable(found) => {
+                ScanOutcome::Vulnerable(found.with_sibling_matches_for_test(
+                    OsvVersion::new("1.0.0"),
+                    [(
+                        id.clone(),
+                        MatchedTags::new(ConcreteVersion::new("v1.0.1"), vec![]),
+                    )],
+                ))
+            }
+            other => other,
+        };
+
+        for outcome in [
+            spellings(tagged(), ScanOutcome::Clean),
+            spellings(ScanOutcome::Clean, tagged()),
+        ] {
+            assert!(dv(&outcome).sibling_match(&id).is_some());
+            assert!(dv(&outcome).advisories.is_complete());
+        }
+    }
+
+    #[test]
+    fn a_failed_query_under_either_spelling_stays_visible() {
+        let failed = || ScanOutcome::Skipped(SkipReason::QueryFailed);
+        let truncated = || ScanOutcome::Skipped(SkipReason::Truncated);
+        assert_eq!(
+            skip(&spellings(truncated(), failed())),
+            SkipReason::QueryFailed
+        );
+
+        let hit = || vulnerable(&["GHSA-aaaa-bbbb-cccc"]);
+        for aliased in [spellings(hit(), failed()), spellings(failed(), hit())] {
+            assert_eq!(
+                dv(&aliased).advisories.unanswered(),
+                Some(SkipReason::QueryFailed)
+            );
+            let locked = merged(aliased, vec![("1.2.5", truncated())], false);
+            assert_eq!(
+                dv(&locked).advisories.unanswered(),
+                Some(SkipReason::QueryFailed)
+            );
+        }
+        let lock_only = merged(ScanOutcome::Clean, vec![("1.2.5", hit())], true);
+        assert_eq!(dv(&lock_only).advisories.unanswered(), None);
+    }
+
+    #[test]
+    fn one_advisory_under_both_spellings_keeps_both_fixes_and_ranges() {
+        let name = OsvPackageName::new("github.com/A/b").unwrap();
+        let record = |fixed: &str| {
+            let record: OsvVulnRecord = serde_json::from_str(&format!(
+                r#"{{"id":"GHSA-aaaa-bbbb-cccc","modified":"2023-01-01T00:00:00Z",
+                "affected":[{{"ranges":[{{"type":"SEMVER",
+                "events":[{{"introduced":"0"}},{{"fixed":"{fixed}"}}]}}]}}]}}"#
+            ))
+            .unwrap();
+            let advisory = record.into_advisory(&name, OsvEcosystem::Go).unwrap();
+            ScanOutcome::Vulnerable(DependencyVulnerabilities::new(Capped::new(
+                vec![Arc::new(advisory)],
+                1,
+            )))
+        };
+
+        let outcome = spellings(record("1.0.0"), record("2.0.0"));
+
+        let advisory = &dv(&outcome).advisories.items()[0];
+        assert_eq!(
+            advisory.fixed_versions,
+            [OsvVersion::new("1.0.0"), OsvVersion::new("2.0.0")]
+        );
+        assert_eq!(
+            advisory
+                .affected_ranges_for(&name, OsvEcosystem::Go)
+                .affects(&OsvVersion::new("1.5.0")),
+            AffectsVersion::Yes
+        );
+    }
+
+    #[test]
+    fn case_alias_failure_keeps_a_hit_but_marks_it_incomplete_through_the_lock_merge() {
+        let aliased = spellings(
+            vulnerable(&["GHSA-aaaa-bbbb-cccc"]),
+            ScanOutcome::Skipped(SkipReason::QueryFailed),
+        );
+        assert!(!dv(&aliased).advisories.is_complete());
+
+        let outcome = merged(aliased, vec![("1.2.5", ScanOutcome::Clean)], false);
+        assert!(!dv(&outcome).advisories.is_complete());
     }
 }
