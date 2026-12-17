@@ -18,6 +18,9 @@ const AZURE: &str = "github.com/Azure/go-autorest";
 const ON_LOWER: &str = "GHSA-2588-lowr-0001";
 const ON_UPPER: &str = "GHSA-2588-uppr-0002";
 
+/// The `(package, version)` queries of one `querybatch` call.
+type Batch = Vec<(String, String)>;
+
 /// The advisories OSV records under exactly `package`.
 #[derive(Clone, Copy)]
 struct Record {
@@ -28,8 +31,9 @@ struct Record {
 struct Run {
     exit: Option<i32>,
     report: Value,
-    /// The package names of every `querybatch` call, one entry per call.
-    batches: Vec<Vec<String>>,
+    /// Every `querybatch` call, sorted: the scan of the in-use versions and the concurrent
+    /// latest-version check each send their own.
+    batches: Vec<Batch>,
 }
 
 impl Run {
@@ -50,7 +54,7 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
     let mut proxy = mockito::Server::new_async().await;
     let _list = proxy
         .mock("GET", mockito::Matcher::Regex(r"/@v/list$".into()))
-        .with_body("v3.2.0+incompatible\nv14.2.0+incompatible")
+        .with_body("v3.2.0+incompatible\nv14.3.0+incompatible")
         .expect_at_least(0)
         .create_async()
         .await;
@@ -61,7 +65,7 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
         .create_async()
         .await;
 
-    let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let batches: Arc<Mutex<Vec<Batch>>> = Arc::default();
     let seen = Arc::clone(&batches);
     let mut osv = mockito::Server::new_async().await;
     let _batch = osv
@@ -69,20 +73,19 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
         .with_body_from_request(move |request| {
             let body: Value =
                 serde_json::from_slice(request.body().expect("body")).expect("batch json");
-            let names: Vec<String> = body["queries"]
+            let mut queries: Vec<(String, String)> = body["queries"]
                 .as_array()
                 .expect("queries")
                 .iter()
                 .map(|query| {
-                    query["package"]["name"]
-                        .as_str()
-                        .expect("package name")
-                        .to_owned()
+                    let name = query["package"]["name"].as_str().expect("package name");
+                    let version = query["version"].as_str().unwrap_or_default();
+                    (name.to_owned(), version.to_owned())
                 })
                 .collect();
-            let results: Vec<Value> = names
+            let results: Vec<Value> = queries
                 .iter()
-                .map(|name| {
+                .map(|(name, _)| {
                     let vulns: Vec<Value> = records
                         .iter()
                         .filter(|record| record.package == name)
@@ -92,7 +95,8 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
                     json!({ "vulns": vulns })
                 })
                 .collect();
-            seen.lock().expect("lock").push(names);
+            queries.sort();
+            seen.lock().expect("lock").push(queries);
             json!({ "results": results }).to_string().into_bytes()
         })
         .expect_at_least(0)
@@ -161,7 +165,8 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
     let report = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!("{error}: {}", String::from_utf8_lossy(&output.stderr));
     });
-    let batches = batches.lock().expect("lock").clone();
+    let mut batches = batches.lock().expect("lock").clone();
+    batches.sort();
     drop(details);
     Run {
         exit: output.status.code(),
@@ -170,7 +175,7 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
     }
 }
 
-/// #2579: the hash is not queried, and is reported exactly as the branch name `master` is.
+/// #2579: the hash is never queried as a version, and is reported exactly as the branch name `master` is.
 #[tokio::test]
 async fn check_go_commit_hash_requirement_is_not_queried_like_a_branch_name() {
     const RECORDS: &[Record] = &[Record {
@@ -181,14 +186,22 @@ async fn check_go_commit_hash_requirement_is_not_queried_like_a_branch_name() {
     let hash = check(&["golang.org/x/net 0e97ed3b"], RECORDS).await;
     let branch = check(&["golang.org/x/net master"], RECORDS).await;
 
-    assert!(hash.batches.iter().all(Vec::is_empty), "{:?}", hash.batches);
+    assert!(
+        hash.batches
+            .iter()
+            .flatten()
+            .all(|(_, version)| !version.contains("0e97ed3b")),
+        "{:?}",
+        hash.batches
+    );
+    assert_eq!(hash.batches, branch.batches);
     assert!(hash.vulnerable().is_empty(), "{}", hash.report);
     assert_eq!(hash.exit, branch.exit, "{}", hash.report);
     assert_eq!(hash.report, branch.report);
 }
 
 /// #2588: an advisory recorded under the lowercase spelling is found, both spellings are asked in
-/// one batch call, and an uppercase module without one stays clean rather than unchecked.
+/// the same batch call without adding one, and an uppercase module without one stays clean rather than unchecked.
 #[tokio::test]
 async fn check_go_wrong_case_module_is_vulnerable_and_canonical_uppercase_stays_clean() {
     const RECORDS: &[Record] = &[Record {
@@ -212,19 +225,29 @@ async fn check_go_wrong_case_module_is_vulnerable_and_canonical_uppercase_stays_
     );
     assert_eq!(run.exit, Some(1));
 
-    let [names] = run.batches.as_slice() else {
-        panic!("one querybatch call: {:?}", run.batches);
-    };
-    let mut names = names.clone();
-    names.sort();
-    let mut expected = vec![
-        UPPER.to_owned(),
-        LOWER.to_owned(),
-        AZURE.to_owned(),
-        AZURE.to_ascii_lowercase(),
-    ];
+    let mut expected = [UPPER, LOWER, AZURE, &AZURE.to_ascii_lowercase()].map(str::to_owned);
     expected.sort();
-    assert_eq!(names, expected);
+    for batch in &run.batches {
+        let names: Vec<&str> = batch.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, expected, "{:?}", run.batches);
+    }
+
+    // The same modules spelled in lowercase have no alias, so their calls are the baseline.
+    let baseline = check(
+        &[
+            &format!("{LOWER} v3.2.0+incompatible"),
+            &format!("{} v14.2.0+incompatible", AZURE.to_ascii_lowercase()),
+        ],
+        RECORDS,
+    )
+    .await;
+    assert_eq!(
+        run.batches.len(),
+        baseline.batches.len(),
+        "{:?} vs {:?}",
+        run.batches,
+        baseline.batches
+    );
 }
 
 /// #2588: a module vulnerable under both spellings reports the union of the advisories.
