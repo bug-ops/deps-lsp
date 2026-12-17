@@ -1,0 +1,34 @@
+---
+aliases:
+  - MCP library docs tasks
+tags:
+  - sdd
+  - tasks
+  - mcp
+created: 2026-12-17
+status: shipped
+related:
+  - "[[110-mcp-library-docs/spec|spec]]"
+  - "[[110-mcp-library-docs/plan|plan]]"
+---
+
+# Implementation Tasks: library documentation in `deps-mcp` (Phase 1)
+
+> [!info] References
+> **Spec**: [[110-mcp-library-docs/spec|spec]] · **Plan**: [[110-mcp-library-docs/plan|plan]]
+
+## Progress
+
+- [x] T001: core documentation model, sanitizer, sectioning and dated cache reads (FR-004, FR-008, NFR-SEC-002, NFR-SEC-003)
+- [x] T002: per-ecosystem sources in `deps-engine`, POM and nuspec parsers (FR-007, FR-010, NFR-PERF-001, NFR-SEC-005) — after T001
+- [x] T003: private routing: Go hook (#2599) and project-configuration detection (NFR-SEC-007, NFR-SEC-008)
+- [x] T004: `library_docs` tool, version selection and failure kinds (FR-001 to FR-006, FR-009) — after T002, T003
+- [x] T005: acceptance and adversarial tests (SC-002, SC-004, SC-005) — after T004
+- [x] T006: live verification of `release` README for a locked version in Cargo, PyPI, Go and NuGet (SC-001) — after T004
+
+Documentation (book, README, CHANGELOG) belongs to the tech-writer and the lead.
+
+## See Also
+
+- [[110-mcp-library-docs/spec|spec]]
+- [[MOC-specs]]

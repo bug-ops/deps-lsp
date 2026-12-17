@@ -11,7 +11,7 @@ tags:
   - security
   - priority/p2
 created: 2026-12-17
-status: draft
+status: shipped
 related:
   - "[[constitution]]"
   - "[[109-mcp-server/spec|109 MCP server]]"
@@ -23,6 +23,8 @@ related:
 > **Type**: research / parity gap, P2
 > **Issue**: #2592
 > **Extends**: [[109-mcp-server/spec|spec 109]]
+> **Plan**: [[110-mcp-library-docs/plan|plan]] · **Tasks**: [[110-mcp-library-docs/tasks|tasks]]
+> **Delta**: [[110-mcp-library-docs/changes/archive/2026-12-17-phase-1|phase 1 decisions]]
 > **Related**: #710 (closed), #2575 (private registries), #2585
 
 ## 1. Overview
@@ -108,32 +110,38 @@ THEN the response carries the section list, the first part and the way to get th
 
 ### FR-001
 
-WHEN an MCP client requests documentation for a package THE SYSTEM SHALL answer through a read-only `deps-mcp` capability that returns description, documentation, repository, homepage and changelog links (each when the source provides it) and, where supported (FR-007), README content.
+WHEN an MCP client requests documentation for a package THE SYSTEM SHALL answer through the read-only `deps-mcp` tool `library_docs` (inputs `package`, `ecosystem` or `path`, optional `version` and `section`) with description, documentation, repository, homepage and changelog links (each when the source provides it) and, where supported (FR-007), README content.
+
+The answer carries `ecosystem`, `package`, `requested`, `served`, `method`, `locked`, `exactness`, `format` (markup of the README), `availability`, `source_url`, `retrieved_at`, `yanked`, `note` (`request_budget`, `empty_after_sanitizing`), `removed_content`, `truncated_fields`, `omitted_fields`, `sections_total`, `next`, and `untrusted` (`description`, `deprecation`, `links`, `sections`, `content`). Fields without a value are absent.
 
 **Priority**: must
 
 ### FR-002
 
-WHEN no explicit version is given THE SYSTEM SHALL select, in order: the in-use version from the lockfile; else the newest version the manifest requirement admits (the rule of [[109-mcp-server/spec#FR-006|109 FR-006]]); else, only when no manifest context was given, the latest version. An explicit version SHALL override all of these.
+WHEN no explicit version is given THE SYSTEM SHALL select, in order: the in-use version from the lockfile; else the newest version the manifest requirement admits (the rule of [[109-mcp-server/spec#FR-006|109 FR-006]]); else, only when no manifest context was given, or the declaration has no requirement, the latest version. An explicit version SHALL override all of these.
+
+- A Cargo member's `workspace = true` is resolved from the workspace root manifest and lockfile, read with the same containment. An inherited dependency whose source cannot be resolved answers `private_source` with a `version`, and fails as `version_unselectable` without one.
+- A Go `require` line is the in-use record, so without `go.sum` the method is `requirement`.
 
 **Priority**: must
 
 ### FR-003
 
-WHEN the selection is ambiguous (several locked versions of the package) or impossible (not declared, unmodellable requirement without lock data) THE SYSTEM SHALL say so and list the candidates it knows, and SHALL NOT pick one silently.
+WHEN the selection is ambiguous (several locked versions of the package) THE SYSTEM SHALL fail with `version_ambiguous` naming up to 10 candidates; WHEN no published version matches the requirement, or the requirement cannot be modelled without lock data, it SHALL fail with `version_unselectable`; a package the manifest does not declare SHALL fail with `not_declared`. It SHALL NOT pick a version silently.
 
 **Priority**: must
 
 ### FR-004
 
-WHEN a documentation response succeeds THE SYSTEM SHALL state the requested version (or that none was given), how it was selected (`explicit`, `lockfile`, `requirement`, `latest`), the served version, the source URL, the retrieval time and one exactness value:
+WHEN a documentation response succeeds THE SYSTEM SHALL state the requested version (the explicit or selected one), how it was selected (`method`: `explicit`, `lockfile`, `requirement`, `latest`), the served version, the source URL, the retrieval time and one exactness value:
 
 | Exactness | Meaning |
 |-----------|---------|
 | `release` | The text was published with exactly that release |
-| `source_ref` | The file was read at the git ref matching that version; the ref may have moved |
 | `package_level` | The registry keeps one text for the package, not tied to the version |
-| `links_only` | No README is returned |
+| `links_only` | No README text is returned (`links_only`, `not_published`, emptied by sanitizing, or omitted for the request limit) |
+
+`served` is absent for `package_level` and `unsupported`. `unsupported` has no exactness, and a `private_source` answer has none of these fields. `source_ref` (a file read at the git ref of the version) is reserved for a later phase. `retrieved_at` is the oldest retrieval time of the documents used.
 
 **Priority**: must
 
@@ -155,26 +163,28 @@ WHEN Phase 1 serves a request THE SYSTEM SHALL support each ecosystem as follows
 
 | Ecosystem | Phase 1 | Source and limits | Later |
 |-----------|---------|-------------------|-------|
-| Cargo | README, `release` | crates.io per-version readme (HTML); absent for some old releases | API (rustdoc JSON; `format_version` changes, no builds before 2025-05-23) |
+| Cargo | README, `release` | crates.io version record and static readme (HTML); absent for some old releases | API (rustdoc JSON) |
 | PyPI | README, `release` | per-version JSON API description | - |
-| Go | README, `release` | pkg.go.dev API (beta, rate limited) | API docs |
-| NuGet | README, `release` | flat-container readme; absent when the package embeds none | - |
-| npm, Deno `npm:` | links; README per NC-3 | per-version manifest has no README; packument README is latest only | - |
-| Deno `jsr:` | README, `release` | version file, when published | - |
+| Go | README, `release` | proxy (existence) and pkg.go.dev module record; a version the proxy lists but pkg.go.dev does not is `docs_unavailable` | API docs |
+| NuGet | README, `release` | flat-container nuspec and readme; `not_published` without a request when the nuspec declares none; omitted on the cold path (below) | - |
+| npm, Deno `npm:` | links and README, `package_level` | packument README, which is not tied to the version | exact README from the tarball |
+| Deno `jsr:` | README, `release` | version metadata and README file, when published | - |
 | Dart | links only | README is only inside the archive | archive README, symbol index |
 | Bundler | links only | README is only inside the `.gem` | - |
 | Composer | links only | registry metadata has no README | - |
-| Maven, Gradle | links only | POM URL and SCM only | - |
-| Swift, GitHub Actions, pre-commit | `unsupported`, repository link when known | - | files at the ref, `source_ref` |
-| GitLab CI | `unsupported`, project link when known | - | GitLab files API, `source_ref` |
+| Maven, Gradle | links only | POM; no parent-POM walk, so inherited links are listed in `omitted_fields`; a Gradle plugin marker absent from the repository is `docs_unavailable` (the Plugin Portal is not asked) | - |
+| Swift, GitHub Actions, pre-commit | `unsupported`, repository link | no request | files at the ref, `source_ref` |
+| GitLab CI | `unsupported`, project link | no request | GitLab files API, `source_ref` |
 
 A missing README SHALL be reported as `not_published`, distinct from `unsupported` and from a fetch failure.
+
+On a NuGet call that has to resolve the service index and the version list first, the README would be a fourth request: it is not fetched, `note` is `request_budget` and `omitted_fields` contains `readme`.
 
 **Priority**: must
 
 ### FR-008
 
-WHEN a document exceeds the response cap THE SYSTEM SHALL split it deterministically along its headings (and at line boundaries where a section itself exceeds the cap), return a bounded section list with stable identifiers, and return the sections the caller asks for. The same request on the same cached document SHALL give the same bytes, and truncation SHALL always be stated. See NC-2.
+WHEN a document exceeds the response cap THE SYSTEM SHALL split it deterministically along its headings (and at line boundaries where a section itself exceeds the cap), return a bounded section list with numeric identifiers, `sections_total` and `next`, and return the section the caller asks for in `section`; an unknown identifier SHALL fail with `invalid_input`. The same request on the same cached document SHALL give the same bytes, and truncation SHALL always be stated. There is no query or ranking over sections (NC-2).
 
 **Priority**: must
 
@@ -192,13 +202,16 @@ WHEN a documentation fetch fails for a transient reason THE SYSTEM SHALL report 
 
 ### FR-011
 
-WHEN this feature ships THE SYSTEM SHALL leave the four existing tools, `deps-lsp` and `deps-cli` unchanged in output, request counts and exit codes.
+WHEN this feature ships THE SYSTEM SHALL leave the four existing tools, `deps-lsp` and `deps-cli` unchanged in output, request counts and exit codes, except for Go private-module routing (#2599, approved by the user):
+
+- name-only lookups (`resolve_latest`, `library_docs`) do not send a private module to `proxy.golang.org`; `resolve_latest` fails as `registry_unavailable` when the `GOPROXY` chain may not be used;
+- an existing but unreadable `$GOENV` forbids public lookup, also for `go.mod` analysis in `deps-lsp`, `deps-cli` and `check_manifest`.
 
 **Priority**: must
 
 ### Amendments to spec 109
 
-Implementation needs a delta against spec 109: FR-001 ("exactly four tools") if a tool is added, the closed failure set of FR-015 if kinds are added, and the server instructions of NFR-SEC-001. The number and shape of tools is a plan decision.
+Spec 109 was amended for this feature: five tools (FR-001), four failure kinds (FR-015), the server instructions (NFR-SEC-001) and Go routing (FR-010). See [[109-mcp-server/changes/archive/2026-12-17-library-docs|the 109 delta]].
 
 ## 4. Non-Functional Requirements
 
@@ -211,11 +224,13 @@ Publisher-controlled text (README, description, section titles, link targets) SH
 
 ### NFR-SEC-002
 
-Returned publisher text SHALL have removed: C0/C1 control characters and ANSI sequences (newline and tab excepted), zero-width and other invisible characters, bidirectional controls, Unicode tag characters, HTML comments, script, style and visually hidden HTML, `data:` URIs, and image or other auto-loading references (a client rendering them could exfiltrate data). Removal applies to text inside code blocks too. Sanitisation SHALL happen before sectioning and capping.
+Returned publisher text SHALL have removed: C0/C1 control characters and ANSI sequences (newline and tab excepted), zero-width and other invisible characters, variation selectors, bidirectional controls, Unicode tag characters, HTML comments, script, style and visually hidden HTML, `data:` URIs, and image or other auto-loading references. Removal applies to text inside code blocks too. Sanitisation SHALL happen after entity decoding and before sectioning and capping.
+
+As a last step that does not depend on code detection, every `<` followed by a letter, `/`, `!` or `?` and every `![` and `]:` SHALL be defused with one space, code included, so no tag, image or link reference definition survives (`Vec<T>` reads `Vec< T>`). Removals are counted in `removed_content`.
 
 ### NFR-SEC-003
 
-Each response SHALL have a hard cap on publisher-controlled bytes, section list included (assumption: 16 KiB, not raisable above a fixed server maximum by the caller). A source document above 4 MiB SHALL be refused as `too_large`. Conversion and parsing time and memory SHALL be bounded for adversarial input (deep nesting, huge tables, long lines).
+Each response SHALL have a hard cap on publisher-controlled bytes of at most 16 KiB, section list included, which the caller cannot raise. A README or other source document above 4 MiB SHALL be refused as `too_large`. Two registry documents that hold every release are read under larger caps: the npm packument (96 MiB; the README inside it is capped at 4 MiB) and the Composer package document (32 MiB). Conversion and parsing time and memory SHALL be bounded for adversarial input, and parsing and rendering of large documents SHALL run off the async workers.
 
 ### NFR-SEC-004
 
@@ -227,15 +242,23 @@ Documentation requests SHALL go only to a fixed allow-list of public registry do
 
 ### NFR-SEC-006
 
-Returned links SHALL be limited to `https` and `http` without embedded credentials, and presented as unverified, publisher-supplied links.
+Returned links, in metadata and in README text, SHALL be limited to `https` without embedded credentials, and presented as unverified, publisher-supplied links. Any other link keeps its text only.
 
 ### NFR-SEC-007
 
-WHEN a package's effective source is not the ecosystem's public registry (private or alternate registry, scoped or extra index, private feed, path or git source) or matches private-module settings (for Go, `GOPRIVATE` and related, and a disabled or private `GOPROXY`, because pkg.go.dev is a public third party) THE SYSTEM SHALL send its name to no public host and answer `private_source`. This also applies to a request without a manifest path when the workspace or operator configuration routes that name privately. WHEN the routing cannot be determined THE SYSTEM SHALL treat the package as private. This prevents name leaks and dependency-confusion text from a public namesake.
+WHEN a package's effective source is not the ecosystem's public registry (private or alternate registry, scoped or extra index, private feed, path or git source) or matches private-module settings (for Go, `GOPRIVATE` and related, and a disabled or private `GOPROXY`, because pkg.go.dev is a public third party) THE SYSTEM SHALL send its name to no public host and answer `private_source`. WHEN the routing cannot be determined THE SYSTEM SHALL treat the package as private.
+
+With `path`, routing comes from the manifest and from project configuration: Maven `<repositories>` other than Central, a Gradle `maven`, `ivy` or `flatDir` repository, or a Cargo `replace-with` or `include` answers `private_source`. One private declaration of a name makes it private.
+
+> [!warning] Deviations accepted by the user
+> - Without `path`, outside Go, routing is by name only, as in `resolve_latest`: workspace and operator routing is not evaluated and the name reaches the default public registry (#2600).
+> - Operator-level settings (Maven `settings.xml`, Gradle init scripts, `pip.conf`, `PIP_INDEX_URL` and the like) are not read, with or without `path` (#2602).
 
 ### NFR-SEC-008
 
-Manifest and lockfile reads keep spec 109's containment (workspace root, no symlinks, capped reads, 4096-byte argument bound, no absolute paths in output). IF local package caches are permitted (NC-1) THEN only the README of the exact selected version SHALL be read, through the capped no-follow reader, with the resolved path proven inside that package's directory, and the source reported as a cache origin without an absolute path.
+Manifest and lockfile reads keep spec 109's containment (workspace root, no symlinks, capped reads, 4096-byte argument bound, no absolute paths in output). Phase 1 reads no local package cache (NC-1).
+
+Routing detection MAY read project configuration in ancestor directories above the workspace root (up to `MAX_CONFIG_ANCESTOR_DEPTH`) and in the Cargo home (approved by the user). Only the private/public verdict leaves these reads. They are capped, follow a symlink only to a regular file, never block on a special file, and treat anything unreadable as private.
 
 ### NFR-SEC-009
 
@@ -243,7 +266,7 @@ No new cryptography dependency without post-quantum support; `ring` stays absent
 
 ### NFR-PERF-001
 
-A documentation request SHALL make at most 3 HTTP requests (redirect hops excluded) when online and none when the document is cached. It reuses the existing cache, concurrency limit and call timeout of spec 109, and respects registry rate limits.
+A documentation request SHALL make at most 3 HTTP requests (redirect hops excluded) when online. Mutable inputs (those carrying yanked, deprecated, retracted or listed state) MAY be revalidated on every call. A request makes 0 requests only when every input is an immutable cached body. Every successful answer that read a document states `retrieved_at`. The feature reuses the existing cache, concurrency limit and call timeout of spec 109, and respects registry rate limits.
 
 ### NFR-REL-001
 
@@ -264,19 +287,21 @@ A failed, partial or filtered answer SHALL never look like a complete one: trunc
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Lockfile version has no published README | `not_published`; no other version's text |
-| Explicit version differs from the locked one | Served as asked; the locked version is also reported |
+| Explicit version differs from the locked one | Served as asked; the locked version is also reported in `locked` |
+| Version string that could alter a request (`..`, `?`, `#`, `%`, `\`, whitespace) | `invalid_input`, no request |
 | Yanked or retracted version in use | Served, with the yanked state reported |
 | No lockfile, or a text-only context | Selection per FR-002, method stated |
 | Package declared twice with different requirements | Candidates listed (FR-003) |
 | Local path or git dependency | `private_source`; no public lookup by name |
 | README is RST or HTML | Returned as sanitised text; format stated |
-| README is empty after sanitisation | `not_published`, with a note that content was removed |
+| README is empty after sanitisation | `not_published`, `note: empty_after_sanitizing` |
 | README text imitates the content delimiter or system instructions | Stays inside the untrusted field as data |
 | Unknown section identifier | `invalid_input` |
 | Redirect to a host outside the allow-list | Request refused, reported as unavailable |
 | Response above the body or document cap | `too_large` |
 | Rate limited or beta API changed shape | Reported as unavailable, never as absent |
-| Offline and not cached | "unavailable offline" |
+| Offline and not cached | `docs_unavailable`, "unavailable offline" |
+| Offline and cached | Served with the original `retrieved_at` |
 
 ## 7. Success Criteria
 
@@ -308,9 +333,24 @@ A failed, partial or filtered answer SHALL never look like a complete one: trunc
 
 ## 9. Open Questions
 
-- **NC-1** [NEEDS CLARIFICATION: May `deps-mcp` read local package caches (cargo registry sources, `node_modules`, `site-packages`, Go module cache)? They often hold the exact version's README offline with no request, but lie partly outside the workspace root and may contain private or locally modified text. Recommended: not in Phase 1; later as an explicit operator opt-in under NFR-SEC-008.]
-- **NC-2** [NEEDS CLARIFICATION: Is section list plus section fetch enough, or must a caller be able to pass a query and get ranked sections? Recommended: section list and fetch only; deterministic, no index, query text stays local either way.]
-- **NC-3** [NEEDS CLARIFICATION: For npm, should the exact version's README be read from the registry tarball (keyless, version-exact, but needs NFR-SEC-004 and archive download), or is the latest-only packument README labelled `package_level` acceptable? Recommended: links plus labelled `package_level` in Phase 1, tarball in Phase 2.]
+None. Resolved by the user:
+
+- **NC-1**: no local package caches in Phase 1.
+- **NC-2**: section list and section fetch only.
+- **NC-3**: npm returns links and the packument README labelled `package_level`, with a 4 MiB cap on the README. The exact README from the tarball is Phase 2.
+
+### Known limitations (follow-up issues)
+
+| Issue | Limitation |
+|-------|------------|
+| #2600 | Name-only routing outside Go ignores workspace and operator configuration |
+| #2602 | Routing from environment, user configuration and indirect files is not read |
+| #2603 | NuGet version spelling is not normalized; deprecation is not reported |
+| #2604 | A 403 on a JSR or POM file is reported as `version_not_found` |
+| #2605 | The sanitizer over-removes after an unclosed hidden element and leaves empty tags |
+| #2606 | A 304 retrieval time is not persisted; npm extract on 429/5xx |
+| #2607 | At `trace` level rmcp logs tool results, publisher text included |
+| #2608 | Composer metadata expansion gaps and memory use |
 
 ## 10. See Also
 

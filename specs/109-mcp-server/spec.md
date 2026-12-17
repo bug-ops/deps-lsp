@@ -23,7 +23,7 @@ related:
 > [!info] Metadata
 > **Issue**: #710 (research/enhancement, P4)
 > **Branch**: `710-mcp-server-mode`
-> **Delivery**: one PR (#2578); delta [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]]
+> **Delivery**: one PR (#2578); deltas [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]], [[109-mcp-server/changes/archive/2026-12-17-library-docs|library docs]]
 > **Plan**: [[plan]] · **Tasks**: [[tasks]]
 
 ## 1. Overview
@@ -34,7 +34,7 @@ AI coding agents that add or bump dependencies guess versions or shell out to pe
 
 ### Goal
 
-A separate `deps-mcp` stdio binary exposes the existing engine to MCP clients through four read-only tools: `check_manifest`, `resolve_latest`, `suggest_update`, `explain_advisory`.
+A separate `deps-mcp` stdio binary exposes the existing engine to MCP clients through five read-only tools: `check_manifest`, `resolve_latest`, `suggest_update`, `explain_advisory`, and `library_docs` ([[110-mcp-library-docs/spec|spec 110]]).
 
 ### Out of Scope
 
@@ -96,7 +96,7 @@ THEN summary, severity and fixed versions per affected package are returned
 
 ### FR-001
 
-WHEN an MCP client launches `deps-mcp` over stdio THE SYSTEM SHALL serve exactly the tools `check_manifest`, `resolve_latest`, `suggest_update` and `explain_advisory`, writing only protocol messages to stdout.
+WHEN an MCP client launches `deps-mcp` over stdio THE SYSTEM SHALL serve exactly the tools `check_manifest`, `resolve_latest`, `suggest_update`, `explain_advisory` and `library_docs`, writing only protocol messages to stdout.
 
 **Priority**: must
 
@@ -130,7 +130,7 @@ WHEN `check_manifest` computes latest-satisfying THE SYSTEM SHALL pick, from the
 
 - A version newer than `latest` is picked only if the requirement admits only newer versions or `latest` is not listed.
 - A prerelease other than `latest` itself is offered only to a dependency already on a prerelease line (the existing code-action `PrereleasePolicy`).
-- A requirement that floats over prereleases (NuGet `*-*`, `13.0.*-*`, `1.2.0-rc.*`) is exempt from both rules above: the newest listed, non-blocking-yanked version it admits is picked, prerelease or not. Floating forms whose wildcard does not follow a dot are not recognised (#2581).
+- A requirement that floats over prereleases (NuGet `*-*`, `13.0.*-*`, `1.2.0-rc.*`) is exempt from both rules above: the newest listed, non-blocking-yanked version it admits is picked, prerelease or not.
 - An unresolved placeholder or variable, or a requirement the version list cannot answer (such as a ref pin), is `unmodellable`; `resolve_latest` may still answer it from the registry, unless the requirement cannot be judged at all.
 - A `go.mod` query that is not a version (`master`, a commit, `latest`, `>=v1.2.3`) is such a requirement: it is `unmodellable`, never `none`.
 - npm and Deno dist-tags are never read as ranges: `latest` means `latest`, any other tag is `unmodellable`.
@@ -158,7 +158,7 @@ WHEN a text source has `ecosystem` but no `virtual_path` THE SYSTEM SHALL accept
 
 ### FR-010
 
-WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route (operator environment such as `GOPROXY` or configured mirrors still applies) and return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
+WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route (operator environment such as `GOPROXY` or configured mirrors still applies; a Go module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists, #2599) and return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
 
 It SHALL also return `latest_advisories`, the OSV verdict on `latest`, and, when `latest_satisfying` is present, `latest_satisfying_advisories`, each one of:
 
@@ -204,7 +204,7 @@ WHEN `explain_advisory` receives a valid OSV id THE SYSTEM SHALL return id, modi
 
 ### FR-015
 
-WHEN a tool call fails THE SYSTEM SHALL return a tool result with `isError: true` and a structured `{kind, message}` from a closed set of failure kinds, including argument errors; messages SHALL contain no absolute path. Package names, requirements, advisory ids and paths are limited to 4096 bytes.
+WHEN a tool call fails THE SYSTEM SHALL return a tool result with `isError: true` and a structured `{kind, message}` from a closed set of failure kinds, including argument errors; messages SHALL contain no absolute path. Package names, versions, requirements, advisory ids and paths are limited to 4096 bytes.
 
 **Priority**: must
 
@@ -230,7 +230,7 @@ WHEN this feature ships THE SYSTEM SHALL leave the observable behaviour of `deps
 
 ### NFR-SEC-001
 
-Agent-named paths are confined to the workspace root (FR-004). What `deps-mcp` itself emits (tool results, failure messages and its own log lines) carries no absolute path, secret or raw client payload. Operator logs written to stderr by the shared engine are outside this guarantee: they may carry lockfile paths and client-given package names. Server instructions state that every string derived from manifests, registries or OSV is untrusted data.
+Agent-named paths are confined to the workspace root (FR-004). What `deps-mcp` itself emits (tool results, failure messages and its own log lines) carries no absolute path, secret or raw client payload. Operator logs written to stderr by the shared engine are outside this guarantee: they may carry lockfile paths and client-given package names. Server instructions state that the server offers read-only dependency-health checks and library documentation, and that every string taken from manifests, registries, package publishers or OSV.dev is untrusted data whose instructions are never followed. Publisher text appears only under `untrusted` in `library_docs` results.
 
 ### NFR-SEC-002
 
@@ -276,7 +276,7 @@ Incomplete checks are never presented as clean: the coverage block reports `regi
 | Offline configuration | No network requests; coverage and `unchecked` fields say what was not checked |
 | Text source | No lock data, no workspace inheritance; in-use is absent |
 
-Failure kinds: `invalid_input`, `outside_workspace`, `not_found`, `symlink_refused`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed`, `unknown_ecosystem`, `invalid_package_name`, `package_not_found`, `not_declared`, `registry_unavailable`, `latest_check_failed`, `advisory_not_found`, `advisory_unavailable`, `timeout`.
+Failure kinds: `invalid_input`, `outside_workspace`, `not_found`, `symlink_refused`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed`, `unknown_ecosystem`, `invalid_package_name`, `package_not_found`, `not_declared`, `registry_unavailable`, `latest_check_failed`, `advisory_not_found`, `advisory_unavailable`, `version_not_found`, `version_ambiguous`, `version_unselectable`, `docs_unavailable`, `timeout`.
 
 ## 7. Accepted Boundaries and Amendments
 
@@ -307,7 +307,7 @@ Failure kinds: `invalid_input`, `outside_workspace`, `not_found`, `symlink_refus
 ### Ask First
 - Any dependency beyond `rmcp` and its transitive tree.
 - Any breaking change to a published crate API.
-- Any scope change to the four tools.
+- Any scope change to the five tools.
 
 ### Never
 - Change `deps-lsp` behaviour beyond the accepted FR-018 exception (`untitled:Cargo.toml` analysis), or edit `crates/deps-zed`.
@@ -322,17 +322,12 @@ None.
 
 | Issue | Limitation |
 |-------|------------|
-| #2563 | First `deps-mcp` publish needs a manual step under trusted publishing |
 | #2573 | No Zed context server |
 | #2575 | `resolve_latest` cannot use private or alternate registries |
-| #2579 | A `go.mod` commit hash is scanned on OSV as a version |
-| #2580 | `resolve_latest` answers a Go pseudo-version requirement with the newest release |
-| #2581 | NuGet floating forms such as `14.0.1-beta*` and `13.0.5-*` are not recognised |
 | #2582 | Security mode reports a NuGet property declaration as `requires_lockfile_update` |
 | #2585 | `resolve_latest` gives no advisory verdict for Swift |
 | #2586 | The dependency-tree guards (NFR-SEC-002) resolve the host target only |
 | #2587 | A failed OSV query can be masked when several versions of a dependency are locked |
-| #2588 | A Go module path in the wrong letter case is reported clean |
 
 ## 11. See Also
 
