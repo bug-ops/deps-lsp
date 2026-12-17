@@ -577,7 +577,8 @@ fn library_docs_offline_serves_cache_and_nothing_else() {
         let mut setup = mirror
             .setup(&root)
             .env("HOME", shared.clone())
-            .env("XDG_CACHE_HOME", format!("{shared}/cache"));
+            .env("XDG_CACHE_HOME", format!("{shared}/cache"))
+            .env("LOCALAPPDATA", shared.clone());
         if let Some(toml) = config {
             setup = setup.config(toml);
         }
