@@ -68,6 +68,7 @@ impl Fixture {
             handles,
             policy,
             update_ignore: Vec::new(),
+            cargo_home: Some(self.dir.path().join("cargo-home")),
         })
     }
 
@@ -1035,4 +1036,51 @@ async fn library_docs_refuses_a_malformed_version_and_links_a_component_project(
         body["untrusted"]["links"]["repository"], "https://gitlab.com/components/sast",
         "{body}"
     );
+}
+
+/// An extract of an uncacheable packument is confirmed with one conditional request per call.
+#[tokio::test]
+async fn library_docs_revalidates_an_oversized_packument_on_every_call() {
+    let mut fixture = Fixture::new().await;
+    let packument = json!({
+        "readme": "Widget readme",
+        "filler": "x".repeat(deps_core::cache::MAX_CACHEABLE_ENTRY_BYTES),
+        "versions": {"1.0.0": {}},
+    })
+    .to_string();
+    let full = fixture
+        .server
+        .mock("GET", mockito::Matcher::Regex("/widget$".into()))
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .with_header("etag", "\"v1\"")
+        .with_body(packument)
+        .expect(1)
+        .create_async()
+        .await;
+    let unchanged = fixture
+        .server
+        .mock("GET", mockito::Matcher::Regex("/widget$".into()))
+        .match_header("if-none-match", "\"v1\"")
+        .with_status(304)
+        .expect(2)
+        .create_async()
+        .await;
+    let state = fixture.state(|_| {});
+
+    for _ in 0..3 {
+        let input = json!({"package": "widget", "ecosystem": "npm", "version": "1.0.0"});
+        let body = library_docs(&state, input).await.unwrap();
+        assert_eq!(body["untrusted"]["content"], "Widget readme", "{body}");
+    }
+
+    full.assert_async().await;
+    unchanged.assert_async().await;
+
+    // A registry that answers with a failure is not hidden behind the kept extract.
+    unchanged.remove_async().await;
+    let _failing = fixture
+        .get(mockito::Matcher::Regex("/widget$".into()), 500, "")
+        .await;
+    let input = json!({"package": "widget", "ecosystem": "npm", "version": "1.0.0"});
+    assert!(library_docs(&state, input).await.is_err());
 }

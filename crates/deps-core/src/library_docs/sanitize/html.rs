@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::RemovedContent;
+use super::markdown::Code;
 use crate::library_docs::PublisherLink;
 
 /// Elements removed together with their content.
@@ -87,6 +88,8 @@ const KNOWN: &[&str] = &[
     "wbr",
 ];
 const MAX_TAG_BYTES: usize = 64 * 1024;
+// A hidden element too long to be parsed as one must also be too long for one answer.
+const _: () = assert!(MAX_TAG_BYTES > crate::library_docs::sections::CONTENT_BUDGET);
 
 /// Whether an element of this name loads or runs something by being there.
 pub(super) fn is_active_element(name: &[u8]) -> bool {
@@ -268,11 +271,18 @@ fn is_hidden(tag: &Tag<'_>) -> bool {
 
 enum Token<'a> {
     Text(&'a str),
-    Tag(Tag<'a>, &'a str),
+    /// A surviving tag, as written, and whether it stands in code.
+    Tag(Tag<'a>, &'a str, bool),
+}
+
+/// Whether `<!` or `<?` at the start of `text`, in code, is no comment to remove.
+fn is_code_operator(text: &str) -> bool {
+    !text.starts_with("<!--") || !text.contains("-->")
 }
 
 /// Calls `emit` for text and for every tag that survives removal. `autolinks` keeps
-/// `<https://…>` and drops other `<scheme:…>` forms.
+/// `<https://…>` and drops other `<scheme:…>` forms. In `code`, only what is hidden, loads or
+/// runs is removed; a bare `<name>` there is more likely a generic than an element.
 #[expect(
     clippy::string_slice,
     reason = "bounds are ASCII positions or come from char-boundary searches"
@@ -280,6 +290,7 @@ enum Token<'a> {
 fn scan(
     text: &str,
     autolinks: bool,
+    code: &Code,
     removed: &mut RemovedContent,
     mut emit: impl FnMut(Token<'_>),
 ) {
@@ -311,6 +322,12 @@ fn scan(
         }
         at += open;
         let rest = &text[at..];
+        let in_code = skipping.is_none() && code.contains(at);
+        if in_code && (rest.starts_with("<!") || rest.starts_with("<?")) && is_code_operator(rest) {
+            emit(Token::Text("<"));
+            at += 1;
+            continue;
+        }
         if let Some(comment) = rest.strip_prefix("<!--") {
             removed.comments += usize::from(skipping.is_none());
             at += comment.find("-->").map_or(rest.len(), |end| end + 7);
@@ -321,7 +338,10 @@ fn scan(
             at += rest.find('>').map_or(rest.len(), |end| end + 1);
             continue;
         }
-        if autolinks && let Some((url, len)) = autolink(rest) {
+        if autolinks
+            && !in_code
+            && let Some((url, len)) = autolink(rest)
+        {
             if skipping.is_none() {
                 if PublisherLink::parse(url).is_some() {
                     emit(Token::Text(&rest[..len]));
@@ -361,6 +381,12 @@ fn scan(
             continue;
         }
         let void = DROPPED_VOID.contains(&tag.name.as_str()) || VOID.contains(&tag.name.as_str());
+        let closed_later = last_close.get(&tag.name).is_some_and(|&close| close >= at);
+        // Nothing to remove: no attributes to load from and no content to hide.
+        if in_code && !tag.attributes.contains('=') && (void || !closed_later) {
+            emit(Token::Tag(tag, raw, in_code));
+            continue;
+        }
         if DROPPED_VOID.contains(&tag.name.as_str()) {
             removed.images += 1;
             continue;
@@ -369,13 +395,12 @@ fn scan(
         let hidden = !tag.closing && is_hidden(&tag);
         if dropped || hidden {
             removed.elements += usize::from(!tag.closing);
-            let closed_later = last_close.get(&tag.name).is_some_and(|&close| close >= at);
             if !tag.closing && !void && !tag.self_closing && (hidden || closed_later) {
                 skipping = Some((tag.name, 1));
             }
             continue;
         }
-        emit(Token::Tag(tag, raw));
+        emit(Token::Tag(tag, raw, in_code));
     }
 }
 
@@ -389,7 +414,10 @@ pub(super) fn autolink(text: &str) -> Option<(&str, usize)> {
     let colon = body
         .bytes()
         .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')))?;
-    if colon < 2 || body.as_bytes().get(colon) != Some(&b':') {
+    if colon < 2
+        || body.as_bytes().get(colon) != Some(&b':')
+        || body.as_bytes().get(colon + 1) == Some(&b':')
+    {
         return None;
     }
     let end = body
@@ -407,11 +435,11 @@ pub(super) fn autolink(text: &str) -> Option<(&str, usize)> {
 )]
 pub(super) fn filter_markdown(text: &str, removed: &mut RemovedContent) -> String {
     let mut out = String::with_capacity(text.len());
-    scan(text, true, removed, |token| match token {
+    scan(text, true, &Code::of(text), removed, |token| match token {
         Token::Text(text) => out.push_str(text),
-        Token::Tag(tag, raw) => {
+        Token::Tag(tag, raw, in_code) => {
             let known = KNOWN.contains(&tag.name.as_str());
-            if !known && !tag.attributes.contains('=') {
+            if in_code || (!known && !tag.attributes.contains('=')) {
                 out.push_str(raw);
                 return;
             }
@@ -429,23 +457,37 @@ pub(super) fn filter_markdown(text: &str, removed: &mut RemovedContent) -> Strin
 /// Rendered HTML as text with Markdown headings, lists and code fences.
 pub(super) fn to_text(html: &str, removed: &mut RemovedContent) -> String {
     let mut out = String::with_capacity(html.len() / 2);
-    scan(html, false, removed, |token| match token {
-        Token::Text(text) => out.push_str(&decode_entities(text)),
-        Token::Tag(tag, _) => match (tag.name.as_str(), tag.closing) {
-            (name @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6"), false) => {
-                let level = name.as_bytes().get(1).map_or(1, |b| usize::from(b - b'0'));
-                out.push_str("\n\n");
-                out.extend(std::iter::repeat_n('#', level));
-                out.push(' ');
-            }
-            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => out.push_str("\n\n"),
-            ("pre", _) => out.push_str("\n```\n"),
-            ("li", false) => out.push_str("\n- "),
-            ("br" | "p" | "div" | "tr" | "table" | "ul" | "ol" | "blockquote", _) => out.push('\n'),
-            ("td" | "th", false) => out.push(' '),
-            _ => {}
+    let mut preformatted = false;
+    scan(
+        html,
+        false,
+        &Code::default(),
+        removed,
+        |token| match token {
+            Token::Text(text) => out.push_str(&decode_entities(text)),
+            Token::Tag(tag, ..) => match (tag.name.as_str(), tag.closing) {
+                (name @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6"), false) => {
+                    let level = name.as_bytes().get(1).map_or(1, |b| usize::from(b - b'0'));
+                    out.push_str("\n\n");
+                    out.extend(std::iter::repeat_n('#', level));
+                    out.push(' ');
+                }
+                ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => out.push_str("\n\n"),
+                ("pre", closing) => {
+                    preformatted = !closing;
+                    out.push_str("\n```\n");
+                }
+                // Marked as code so that generics in it are not taken for markup.
+                ("code", _) if !preformatted => out.push('`'),
+                ("li", false) => out.push_str("\n- "),
+                ("br" | "p" | "div" | "tr" | "table" | "ul" | "ol" | "blockquote", _) => {
+                    out.push('\n');
+                }
+                ("td" | "th", false) => out.push(' '),
+                _ => {}
+            },
         },
-    });
+    );
     collapse_blank_lines(&out)
 }
 

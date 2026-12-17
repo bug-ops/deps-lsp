@@ -805,6 +805,10 @@ pub struct GoEnvConfig {
 /// `PATH`-derived `go.env`; no request is ever made for it.
 const PATH_GOENV_LABEL: &str = "go.env found through PATH (untrusted)";
 
+/// Non-URL label of the `CustomRegistry` source given to every module while `$GOENV` exists but
+/// cannot be read: it may declare any of them private.
+const UNREADABLE_GOENV_LABEL: &str = "unreadable $GOENV";
+
 /// The first non-empty pattern list of `layers` (most specific first), compiled.
 fn first_patterns<'a>(
     layers: impl IntoIterator<Item = Option<&'a PatternList>>,
@@ -966,6 +970,7 @@ impl GoEnvConfig {
     /// - A module matching the effective `GONOPROXY` (defaulting to `GOPRIVATE`) bypasses
     ///   `GOPROXY` entirely, routing to the fixed [`GOPRIVATE_CHAIN_KEY`] chain (FR-008) —
     ///   checked first, regardless of `GOPROXY`.
+    /// - With a `$GOENV` that exists but cannot be read -> [`DependencySource::CustomRegistry`].
     /// - A module matched only by the patterns of a `go.env` found through `PATH` (untrusted) ->
     ///   [`DependencySource::CustomRegistry`] labelled `PATH_GOENV_LABEL`: unverified, never
     ///   fetched, and never able to override a trusted match above.
@@ -987,6 +992,11 @@ impl GoEnvConfig {
         };
         if any_match(&self.noproxy, module_path) {
             return bypass();
+        }
+        if self.env_unreadable {
+            return DependencySource::CustomRegistry {
+                url: UNREADABLE_GOENV_LABEL.to_string(),
+            };
         }
         if any_match(&self.untrusted, module_path)
             && !any_match(&self.private, module_path)
@@ -1656,6 +1666,24 @@ mod tests {
 
         assert!(public("absent"));
         assert!(!public("not-a-file"));
+    }
+
+    #[test]
+    fn an_unreadable_goenv_leaves_no_module_on_the_public_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = OperatorPath::for_test(dir.path().to_str().unwrap());
+        let config = resolve_at(
+            &GoEnvCache::default(),
+            &off_policy(),
+            Some(&path),
+            &GoProcessEnv::default(),
+            None,
+        );
+
+        assert_matches!(
+            config.resolve_source_for("example.com/m"),
+            DependencySource::CustomRegistry { .. }
+        );
     }
 
     // --- GoProxyUrl ---

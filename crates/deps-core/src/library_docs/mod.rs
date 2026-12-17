@@ -130,6 +130,7 @@ pub struct RawLinks {
 
 /// Everything a source says about one release, before sanitisation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReleaseDocs {
     /// Publisher description.
     pub description: Option<String>,

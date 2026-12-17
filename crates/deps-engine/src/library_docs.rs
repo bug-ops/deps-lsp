@@ -8,9 +8,11 @@ mod routing;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use deps_core::cache::{BodyLimit, Bytes, Dated, MAX_CACHEABLE_ENTRY_BYTES};
+use deps_core::cache::{
+    BodyLimit, Bytes, Dated, MAX_CACHEABLE_ENTRY_BYTES, Revalidation, Validators,
+};
 use deps_core::library_docs::sources::{self, SourceError};
 use deps_core::library_docs::{DocFormat, MAX_DOCUMENT_BYTES, Readme, ReadmeScope, ReleaseDocs};
 use deps_core::net_policy::TrustedPrefix;
@@ -25,8 +27,6 @@ const MAX_COMPOSER_BYTES: usize = 32 * 1024 * 1024;
 pub use routing::reroutes_default_registry;
 
 const JSON: Option<&str> = Some("application/json");
-/// How long the extract of an uncacheable packument answers before it is downloaded again.
-const EXTRACT_TTL: Duration = Duration::from_mins(5);
 /// How many such extracts are kept; each holds at most one README.
 const MAX_EXTRACTS: usize = 8;
 
@@ -35,10 +35,11 @@ struct Extract {
     name: String,
     version: String,
     docs: ReleaseDocs,
-    taken: Instant,
+    validators: Validators,
 }
 
 /// The extracts of recent oversized packuments, so paging through a README downloads it once.
+/// Each is confirmed with its origin before it is used.
 #[derive(Default)]
 struct Extracts(Mutex<VecDeque<Extract>>);
 
@@ -47,16 +48,20 @@ impl Extracts {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn get(&self, name: &str, version: &str) -> Option<ReleaseDocs> {
+    fn get(&self, name: &str, version: &str) -> Option<(ReleaseDocs, Validators)> {
         self.entries()
             .iter()
-            .find(|e| e.name == name && e.version == version && e.taken.elapsed() < EXTRACT_TTL)
-            .map(|e| e.docs.clone())
+            .find(|e| e.name == name && e.version == version)
+            .map(|e| (e.docs.clone(), e.validators.clone()))
     }
 
-    fn put(&self, name: &str, version: &str, docs: ReleaseDocs) {
+    /// Keeps `docs` as the most recently used extract, or forgets the release with `None`.
+    fn put(&self, name: &str, version: &str, extract: Option<(ReleaseDocs, Validators)>) {
         let mut entries = self.entries();
         entries.retain(|e| e.name != name || e.version != version);
+        let Some((docs, validators)) = extract else {
+            return;
+        };
         if entries.len() >= MAX_EXTRACTS {
             entries.pop_front();
         }
@@ -64,7 +69,7 @@ impl Extracts {
             name: name.to_string(),
             version: version.to_string(),
             docs,
-            taken: Instant::now(),
+            validators,
         });
     }
 }
@@ -415,15 +420,44 @@ impl DocsSources {
 
     async fn npm(&self, name: &str, version: &str) -> Result<ReleaseDocs, DocsError> {
         const BASE: &str = "https://registry.npmjs.org/";
-        if let Some(docs) = self.extracts.get(name, version) {
-            return Ok(docs);
-        }
         // Packuments are large: they share deps-npm's bound on how many are held at once.
         #[cfg(any(feature = "npm", feature = "deno"))]
         let _slot = deps_npm::full_packument_slot().await;
         // A scoped name is one path segment with an encoded slash.
         let url = join(BASE, &[name])?;
-        let fetched = self.mutable(url, BASE, MAX_PACKUMENT_BYTES).await?;
+        let trusted = prefix(BASE)?;
+        let limit = BodyLimit::new(MAX_PACKUMENT_BYTES);
+        let (body, validators) = match self.extracts.get(name, version) {
+            None => {
+                self.cache
+                    .get_cached_trusted_origin_validated(&url, &trusted, JSON, limit)
+                    .await?
+            }
+            Some((mut docs, validators)) => {
+                let revalidated = self
+                    .cache
+                    .revalidate_trusted_origin(&url, &trusted, JSON, limit, &validators)
+                    .await;
+                match revalidated {
+                    Ok(Revalidation::Modified(body, validators)) => (body, validators),
+                    Ok(Revalidation::NotModified { retrieved_at }) => {
+                        docs.retrieved_at = Some(retrieved_at);
+                        self.extracts
+                            .put(name, version, Some((docs.clone(), validators)));
+                        return Ok(docs);
+                    }
+                    // Unreachable is not an answer: the old text stands, with its old time.
+                    Err(error)
+                        if error.is_offline()
+                            || matches!(error, DepsError::RegistryError { .. }) =>
+                    {
+                        return Ok(docs);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        let fetched = Fetched { url, body };
         let cached = fetched.body.body.len() <= MAX_CACHEABLE_ENTRY_BYTES;
         let wanted = version.to_string();
         let (fetched, docs) = tokio::task::spawn_blocking(move || {
@@ -439,9 +473,8 @@ impl DocsSources {
             return Err(DocsError::TooLarge);
         }
         let docs = fetched.docs(docs);
-        if !cached {
-            self.extracts.put(name, version, docs.clone());
-        }
+        let extract = (!cached).then(|| (docs.clone(), validators));
+        self.extracts.put(name, version, extract);
         Ok(docs)
     }
 
@@ -627,17 +660,21 @@ mod tests {
     #[test]
     fn extracts_are_kept_per_release_and_bounded() {
         let extracts = Extracts::default();
-        for n in 0..=MAX_EXTRACTS {
-            extracts.put(
-                "pkg",
-                &n.to_string(),
+        let extract = || {
+            (
                 ReleaseDocs::new(Readme::NotPublished),
-            );
+                Validators::default(),
+            )
+        };
+        for n in 0..=MAX_EXTRACTS {
+            extracts.put("pkg", &n.to_string(), Some(extract()));
         }
 
-        assert_eq!(extracts.get("pkg", "0"), None);
+        assert!(extracts.get("pkg", "0").is_none());
         assert!(extracts.get("pkg", &MAX_EXTRACTS.to_string()).is_some());
-        assert_eq!(extracts.get("other", "1"), None);
+        assert!(extracts.get("other", "1").is_none());
+        extracts.put("pkg", "1", None);
+        assert!(extracts.get("pkg", "1").is_none());
     }
 
     #[test]

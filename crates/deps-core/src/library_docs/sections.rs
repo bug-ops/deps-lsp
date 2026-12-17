@@ -12,7 +12,7 @@ const METADATA_BUDGET: usize = 1900;
 const MIN_DESCRIPTION: usize = 512;
 const MAX_DEPRECATION: usize = 256;
 const LIST_BUDGET: usize = 4 * 1024;
-const CONTENT_BUDGET: usize = 9 * 1024;
+pub(super) const CONTENT_BUDGET: usize = 9 * 1024;
 const MAX_TITLE: usize = 80;
 
 /// The ordinal of one part of a document, starting at 1.

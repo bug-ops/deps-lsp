@@ -18,7 +18,8 @@ const CENTRAL: [&str; 2] = [
 ///
 /// Looked for in `content`, the manifest at `manifest`, and in the configuration files above it:
 /// Maven `<repositories>` other than Central, a Gradle `maven`, `ivy` or `flatDir` repository, or
-/// a Cargo `replace-with`.
+/// a Cargo `replace-with`. `cargo_home` is the operator's Cargo home, whose configuration counts
+/// as well.
 ///
 /// The check is textual and errs towards `true`. Reads files; call it off the async workers.
 ///
@@ -30,15 +31,17 @@ const CENTRAL: [&str; 2] = [
 /// use deps_engine::library_docs::reroutes_default_registry;
 ///
 /// let pom = "<repositories><repository><url>https://r.example/</url></repository></repositories>";
-/// assert!(reroutes_default_registry(EcosystemId::Maven, Path::new("/nonexistent/pom.xml"), pom));
+/// assert!(reroutes_default_registry(EcosystemId::Maven, Path::new("/nonexistent/pom.xml"), pom, None));
 /// ```
 #[must_use]
-pub fn reroutes_default_registry(ecosystem: EcosystemId, manifest: &Path, content: &str) -> bool {
+pub fn reroutes_default_registry(
+    ecosystem: EcosystemId,
+    manifest: &Path,
+    content: &str,
+    cargo_home: Option<&Path>,
+) -> bool {
     match ecosystem {
         EcosystemId::Cargo => {
-            let home = std::env::var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")));
             let configs = |dir: &Path| {
                 ["config.toml", "config"]
                     .map(|name| dir.join(name))
@@ -47,7 +50,7 @@ pub fn reroutes_default_registry(ecosystem: EcosystemId, manifest: &Path, conten
             any_file(
                 ancestors(manifest)
                     .flat_map(|dir| configs(&dir.join(".cargo")))
-                    .chain(home.iter().flat_map(|home| configs(home))),
+                    .chain(cargo_home.into_iter().flat_map(configs)),
                 replaces_source,
             )
         }
@@ -93,16 +96,27 @@ fn ancestors(manifest: &Path) -> impl Iterator<Item = &Path> {
 }
 
 fn any_file(paths: impl Iterator<Item = PathBuf>, declares: fn(&str) -> bool) -> bool {
-    paths.into_iter().any(
-        |path| match fs_probe::read_to_string_capped(&path, MAX_CONFIG_BYTES) {
-            Ok(Some(content)) => declares(&content),
-            Ok(None) => true,
-            Err(error) => !matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
-        },
-    )
+    paths.into_iter().any(|path| match read_config(&path) {
+        Ok(Some(content)) => declares(&content),
+        Ok(None) => true,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    })
+}
+
+/// Reads the configuration at `path`, through symlinks to a regular file only: anything else
+/// could block the read or be this process's own input, so it is an error and never opened.
+fn read_config(path: &Path) -> std::io::Result<Option<String>> {
+    // Fails with `NotFound` only when nothing is at `path`, not for a dangling link.
+    std::fs::symlink_metadata(path)?;
+    let unreadable = |_| std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let target = std::fs::canonicalize(path).map_err(unreadable)?;
+    if !std::fs::metadata(&target).map_err(unreadable)?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    fs_probe::read_to_string_capped_regular_no_follow(&target, MAX_CONFIG_BYTES)
 }
 
 fn replaces_source(config: &str) -> bool {
@@ -112,6 +126,12 @@ fn replaces_source(config: &str) -> bool {
 }
 
 fn declares_repository(pom: &str) -> bool {
+    // `<repository >` is the same tag.
+    let pom = pom
+        .split('>')
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join(">");
     pom.split("<repositories>").skip(1).any(|rest| {
         let block = rest.split("</repositories>").next().unwrap_or_default();
         let repositories = block.matches("<repository>").count();
@@ -143,14 +163,16 @@ mod tests {
         assert!(!reroutes_default_registry(
             EcosystemId::Gradle,
             manifest,
-            script
+            script,
+            None
         ));
         let pom = "<repositories><repository><url>https://repo1.maven.org/maven2/</url>\
                    </repository></repositories>";
         assert!(!reroutes_default_registry(
             EcosystemId::Maven,
             manifest,
-            pom
+            pom,
+            None
         ));
     }
 
@@ -169,11 +191,65 @@ mod tests {
         )
         .unwrap();
         let manifest = dir.path().join("app/Cargo.toml");
-        assert!(reroutes_default_registry(EcosystemId::Cargo, &manifest, ""));
+        assert!(reroutes_default_registry(
+            EcosystemId::Cargo,
+            &manifest,
+            "",
+            None
+        ));
         assert!(reroutes_default_registry(
             EcosystemId::Gradle,
             &manifest,
-            ""
+            "",
+            None
         ));
+    }
+
+    #[test]
+    fn a_replacement_in_the_cargo_home_reroutes() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[source.crates-io]\nreplace-with = \"mirror\"\n",
+        )
+        .unwrap();
+        let manifest = Path::new("/nonexistent/Cargo.toml");
+        let reroutes =
+            |home| reroutes_default_registry(EcosystemId::Cargo, manifest, "", Some(home));
+
+        assert!(reroutes(home.path()));
+        assert!(!reroutes(Path::new("/nonexistent")));
+    }
+
+    #[test]
+    fn whitespace_inside_a_tag_does_not_hide_a_repository() {
+        let pom = "<repositories ><repository ><url>https://r.example/</url></repository >\
+                   </repositories >";
+        assert!(declares_repository(pom));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_to_regular_files_only() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.xml");
+        std::fs::write(&target, "<project/>").unwrap();
+        let reads = |name: &str, to: &Path| {
+            let link = dir.path().join(name);
+            symlink(to, &link).unwrap();
+            read_config(&link)
+        };
+
+        assert_eq!(reads("ok", &target).unwrap().as_deref(), Some("<project/>"));
+        for (name, to) in [
+            ("device", "/dev/null"),
+            ("stdin", "/dev/stdin"),
+            ("dangling", "/nonexistent/x"),
+        ] {
+            let error = reads(name, Path::new(to)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+        }
     }
 }

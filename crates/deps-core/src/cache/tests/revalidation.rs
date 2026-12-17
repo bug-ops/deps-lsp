@@ -782,3 +782,57 @@ async fn test_unauthenticated_pinned_401_revalidation_still_serves_stale() {
     );
     assert_eq!(cache.len(), 1);
 }
+
+#[tokio::test]
+async fn revalidating_kept_validators_reports_an_unchanged_or_a_new_body() {
+    let mut server = mockito::Server::new_async().await;
+    let url = format!("{}/api/data", server.url());
+    let trusted = prefix(&format!("{}/", server.url()));
+    let cache = HttpCache::new();
+
+    let first = server
+        .mock("GET", "/api/data")
+        .with_header("etag", "\"v1\"")
+        .with_body("one")
+        .create_async()
+        .await;
+    let (_, validators) = cache
+        .get_cached_trusted_origin_validated(&url, &trusted, None, BodyLimit::DEFAULT)
+        .await
+        .unwrap();
+    first.remove_async().await;
+
+    let unchanged = server
+        .mock("GET", "/api/data")
+        .match_header("if-none-match", "\"v1\"")
+        .with_status(304)
+        .create_async()
+        .await;
+    let found = cache
+        .revalidate_trusted_origin(&url, &trusted, None, BodyLimit::DEFAULT, &validators)
+        .await
+        .unwrap();
+    assert_matches!(found, Revalidation::NotModified { .. });
+    unchanged.remove_async().await;
+
+    let _changed = server
+        .mock("GET", "/api/data")
+        .with_header("etag", "\"v2\"")
+        .with_body("two")
+        .create_async()
+        .await;
+    let found = cache
+        .revalidate_trusted_origin(&url, &trusted, None, BodyLimit::DEFAULT, &validators)
+        .await
+        .unwrap();
+    assert_matches!(
+        found,
+        Revalidation::Modified(body, new) if body.body.as_ref() == b"two" && new != validators
+    );
+
+    cache.set_offline(NetworkMode::Offline);
+    let offline = cache
+        .revalidate_trusted_origin(&url, &trusted, None, BodyLimit::DEFAULT, &validators)
+        .await;
+    assert!(offline.is_err());
+}

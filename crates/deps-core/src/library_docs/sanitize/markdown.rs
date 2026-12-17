@@ -1,8 +1,8 @@
 //! Markdown link and image syntax: images become their alt text, links that are not plain
-//! `https` become their text. Code spans and fenced blocks are not rendered as links and are
-//! left alone.
+//! `https` become their text. Links in code are left alone; images are removed there too.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::RemovedContent;
 use crate::library_docs::PublisherLink;
@@ -21,6 +21,55 @@ pub(crate) fn fence(line: &str) -> Option<(char, usize)> {
     let len = trimmed.chars().take_while(|&next| next == c).count();
     let info = &trimmed[len..];
     (len >= 3 && !(c == '`' && info.contains('`'))).then_some((c, len))
+}
+
+/// The lines of `text`, each with whether it belongs to a fenced or indented code block.
+fn code_lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut open: Option<(char, usize)> = None;
+    text.split_inclusive('\n').map(move |line| {
+        let quoted = line.trim_start_matches([' ', '>']);
+        let found = fence(quoted);
+        let code = if let Some((c, len)) = open {
+            if found.is_some_and(|(next, n)| next == c && n >= len) {
+                open = None;
+            }
+            true
+        } else {
+            open = found;
+            found.is_some() || line.starts_with('\t') || line.starts_with("   ")
+        };
+        (line, code)
+    })
+}
+
+/// Where the code of a Markdown text is: fenced and indented blocks and inline spans.
+#[derive(Debug, Default)]
+pub(super) struct Code(Vec<Range<usize>>);
+
+impl Code {
+    pub(super) fn of(text: &str) -> Self {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for (line, code) in code_lines(text) {
+            if code {
+                ranges.push(start..start + line.len());
+            } else {
+                let mut spans: Vec<_> = code_spans(line)
+                    .into_iter()
+                    .map(|(from, to)| start + from..start + to)
+                    .collect();
+                spans.sort_unstable_by_key(|span| span.start);
+                ranges.append(&mut spans);
+            }
+            start += line.len();
+        }
+        Self(ranges)
+    }
+
+    pub(super) fn contains(&self, at: usize) -> bool {
+        let next = self.0.partition_point(|range| range.end <= at);
+        self.0.get(next).is_some_and(|range| range.start <= at)
+    }
 }
 
 /// A link's URL with its brackets encoded, so no image or link syntax can sit inside it.
@@ -66,10 +115,9 @@ pub(super) fn strip_images(text: &str, removed: &mut RemovedContent) -> String {
 
 pub(super) fn filter_links(text: &str, removed: &mut RemovedContent) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut open: Option<(char, usize)> = None;
     let mut prose = String::new();
     let mut after_definition = false;
-    for line in text.split_inclusive('\n') {
+    for (line, code) in code_lines(text) {
         // A title on the line below a definition is shown only on hover.
         let title = std::mem::take(&mut after_definition)
             && line.starts_with([' ', '\t'])
@@ -77,16 +125,9 @@ pub(super) fn filter_links(text: &str, removed: &mut RemovedContent) -> String {
         if title {
             continue;
         }
-        let found = fence(line);
-        if let Some((c, len)) = open {
-            if found.is_some_and(|(next, n)| next == c && n >= len) {
-                open = None;
-            }
-            out.push_str(line);
-        } else if found.is_some() {
+        if code {
             out.push_str(&filter_prose(&prose, removed));
             prose.clear();
-            open = found;
             out.push_str(line);
         } else if let Some(definition) = reference_definition(line) {
             out.push_str(&filter_prose(&prose, removed));
@@ -128,6 +169,12 @@ fn reference_definition(line: &str) -> Option<(&str, &str)> {
 
 /// Positions of the matching closer of every `[` or `(`, and the ranges of code spans.
 fn pairs(text: &str) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+    let code = code_spans(text);
+    (brackets(text, &code), code)
+}
+
+/// The inline code spans of `text`, start to end.
+fn code_spans(text: &str) -> HashMap<usize, usize> {
     let bytes = text.as_bytes();
     let mut code = HashMap::new();
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -171,7 +218,7 @@ fn pairs(text: &str) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
         }
     }
 
-    (brackets(text, &code), code)
+    code
 }
 
 /// The position of the closer of every `[` or `(` outside the `code` ranges.

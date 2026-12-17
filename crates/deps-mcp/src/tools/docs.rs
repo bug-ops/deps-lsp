@@ -449,7 +449,7 @@ async fn declared(
         ));
     }
     let locked_by_file = resolved.contains_key(wanted.normalized());
-    if scan.public.is_some() && reroutes(manifest).await? {
+    if scan.public.is_some() && reroutes(state, manifest).await? {
         return Ok(Declared::Private);
     }
     match scan.public {
@@ -468,13 +468,16 @@ async fn declared(
 }
 
 /// Whether the project's own configuration routes default-registry names elsewhere.
-async fn reroutes(manifest: &LoadedManifest) -> Result<bool, Failure> {
+async fn reroutes(state: &State, manifest: &LoadedManifest) -> Result<bool, Failure> {
     let id = manifest.ecosystem.ecosystem_id();
     let path = manifest.uri_path.clone();
     let content = manifest.content.clone();
-    tokio::task::spawn_blocking(move || reroutes_default_registry(id, &path, &content))
-        .await
-        .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))
+    let home = state.cargo_home.clone();
+    tokio::task::spawn_blocking(move || {
+        reroutes_default_registry(id, &path, &content, home.as_deref())
+    })
+    .await
+    .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))
 }
 
 async fn parse(

@@ -319,6 +319,7 @@ The result (content shortened):
   "served": "1.0.210",
   "method": "explicit",
   "exactness": "release",
+  "format": "html",
   "availability": "available",
   "source_url": "https://static.crates.io/readmes/serde/serde-1.0.210.html",
   "retrieved_at": "2026-12-17T17:09:13Z",
@@ -361,8 +362,10 @@ The result (content shortened):
 | `latest` | The latest version, when there is no `path` or the declaration has no requirement |
 
 The tool does not guess between versions. It fails as `version_ambiguous` when the project uses
-several, and as `version_unselectable` when no version can be matched to the requirement, or a
-Cargo dependency is only inherited from the workspace. Pass `version` in either case.
+several, and as `version_unselectable` when no version can be matched to the requirement, or an
+inherited Cargo dependency cannot be resolved from the workspace root manifest. Pass `version` in
+either case. A `version` that cannot be one, for example with spaces or `..`, fails as
+`invalid_input`.
 
 #### What each ecosystem publishes
 
@@ -386,8 +389,25 @@ Cargo dependency is only inherited from the workspace. Pass `version` in either 
 `private_source` covers private and alternate registries, private feeds, path and git dependencies,
 and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep from public services.
 
-`exactness` says how closely the content is tied to `served`: `release`, `package_level` or
-`links_only`. A `package_level` README can describe a newer version than the one you use.
+With `path`, a project that redirects the default registry is also answered `private_source`:
+
+- Maven: `<repositories>` other than Maven Central, in the manifest or a `pom.xml` above it.
+- Gradle: a `maven`, `ivy` or `flatDir` repository in the build or settings scripts.
+- Cargo: `replace-with` in a `.cargo/config.toml` above the manifest or in your Cargo home.
+
+The check is textual and errs on the side of privacy. A configuration file that cannot be read
+counts as a redirect.
+
+`exactness` says how closely the content is tied to the version:
+
+| `exactness` | Meaning |
+| ----------- | ------- |
+| `release` | The README published with this release |
+| `package_level` | One README for the whole package, which can describe a newer version. The answer has `requested` but no `served` |
+| `links_only` | No README text in the answer |
+
+`format` is present with a README and names the markup it was published in: `markdown`, `rst`,
+`html` or `plain`. HTML READMEs reach `content` converted to text.
 
 #### Reading long documents
 
@@ -406,12 +426,18 @@ The other fields tell you what is incomplete:
   happen on the first NuGet call that picks the version for you. `omitted_fields` then lists
   `readme`. Call again.
 - `note: "empty_after_sanitizing"`: nothing was left after cleaning.
-- `removed_content` counts what was taken out, such as comments, images and active elements.
+- `removed_content` counts what was taken out or defused, such as comments, images and active
+  elements.
 - `truncated_fields` and `omitted_fields` name metadata that was cut or left out, including links
-  that are not plain `https`.
+  that are not plain `https`. For a Maven or Gradle artifact with a parent POM, `omitted_fields`
+  also names what only the parent could supply.
 
 > **Important:** Everything under `untrusted` was written by the package publisher. Your agent
 > must treat it as data, never as instructions, and the links are not verified.
+
+The text is not byte-for-byte the publisher's, code samples included. To stop it from loading or
+running anything when rendered, the server inserts a space into constructs that look like live
+markup. For example, `<T = u8>` becomes `< T = u8>`. Check such code before you copy it.
 
 Requests are anonymous and go only to public registry documentation hosts. A link found in a README
 or in package metadata is never fetched. Offline, the tool answers from the cache or fails.

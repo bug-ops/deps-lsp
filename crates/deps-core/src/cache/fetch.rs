@@ -25,7 +25,9 @@ use super::response::CachedResponse;
 use super::response::CredentialPartition;
 use super::response::Dated;
 use super::response::ResponseValidators;
+use super::response::Revalidation;
 use super::response::RevalidationFailure;
+use super::response::Validators;
 use super::transport::Transport;
 use crate::endpoint_contact::{BodyNote, RequestNote, note_request};
 use crate::error::{DepsError, Result};
@@ -66,6 +68,19 @@ async fn send_noted(
 ) -> Result<(Response, BodyNote)> {
     let response = request.send().await.map_err(|e| send_error(url, e))?;
     Ok((response, note.headers()))
+}
+
+fn dated_with_validators(response: CachedResponse) -> (Dated<Bytes>, Validators) {
+    (
+        Dated {
+            body: response.body,
+            retrieved_at: response.retrieved_at,
+        },
+        Validators {
+            etag: response.etag,
+            last_modified: response.last_modified,
+        },
+    )
 }
 
 /// What a cached read does with the live responses it receives: how a confirmed rate limit
@@ -417,6 +432,107 @@ impl HttpCache {
         Ok(Dated {
             body: response.body,
             retrieved_at: response.retrieved_at,
+        })
+    }
+
+    /// [`Self::get_cached_trusted_origin_dated`], also returning the validators of the body, for
+    /// [`Self::revalidate_trusted_origin`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_cached_trusted_origin_limited`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use deps_core::cache::{BodyLimit, HttpCache};
+    /// use deps_core::net_policy::TrustedPrefix;
+    ///
+    /// # async fn example() -> deps_core::error::Result<()> {
+    /// let cache = HttpCache::new();
+    /// let prefix = TrustedPrefix::parse("https://registry.npmjs.org/").unwrap();
+    /// let url = "https://registry.npmjs.org/express";
+    /// let limit = BodyLimit::new(96 * 1024 * 1024);
+    /// let (_, validators) = cache
+    ///     .get_cached_trusted_origin_validated(url, &prefix, None, limit)
+    ///     .await?;
+    /// let later = cache
+    ///     .revalidate_trusted_origin(url, &prefix, None, limit, &validators)
+    ///     .await?;
+    /// println!("{later:?}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_cached_trusted_origin_validated(
+        &self,
+        url: &str,
+        trusted_origin: &TrustedPrefix,
+        accept: Option<&'static str>,
+        limit: BodyLimit,
+    ) -> Result<(Dated<Bytes>, Validators)> {
+        let response = self
+            .get_cached_trusted_origin_limited(
+                url,
+                trusted_origin,
+                RequestAuth::ANONYMOUS,
+                accept,
+                RevalidationFailure::ServeStale,
+                limit,
+            )
+            .await?;
+        Ok(dated_with_validators(response))
+    }
+
+    /// Asks the origin once whether what `validators` came with is still current, for a caller
+    /// that kept something derived from a body too large to be cached here.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_cached_trusted_origin_limited`]; an offline cache fails without a
+    /// request. Nothing stale is served: the caller holds it.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::get_cached_trusted_origin_validated`].
+    pub async fn revalidate_trusted_origin(
+        &self,
+        url: &str,
+        trusted_origin: &TrustedPrefix,
+        accept: Option<&'static str>,
+        limit: BodyLimit,
+        validators: &Validators,
+    ) -> Result<Revalidation> {
+        let auth = RequestAuth::ANONYMOUS;
+        auth.ensure_within(url, trusted_origin)?;
+        let transport = self.transport_for_origin(trusted_origin);
+        let headers = wire_headers(&accept_headers(accept), &auth);
+        let cache_key = self.cache_key(url, transport.tier(), auth.key_auth());
+        let mut known = CachedResponse::new(Bytes::new());
+        known.etag.clone_from(&validators.etag);
+        known.last_modified.clone_from(&validators.last_modified);
+        let fresh = self
+            .conditional_request_with_headers(
+                url,
+                &known,
+                &headers,
+                &transport,
+                &cache_key,
+                LivePolicy::of(&auth, limit),
+            )
+            .await
+            .inspect_err(|error| {
+                // Not `%error`: its text embeds the URL.
+                let (status, cause) = error.safe_tracing_summary();
+                tracing::debug!(status = ?status, cause, "revalidation failed");
+            })?;
+        Ok(match fresh {
+            None => Revalidation::NotModified {
+                retrieved_at: SystemTime::now(),
+            },
+            Some(response) => {
+                let (body, validators) = dated_with_validators(response);
+                Revalidation::Modified(body, validators)
+            }
         })
     }
 

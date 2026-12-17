@@ -122,6 +122,34 @@ pub struct Dated<T> {
     pub retrieved_at: SystemTime,
 }
 
+/// The validators an origin sent with a body, for a caller that keeps something derived from a
+/// body this cache does not.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::cache::Validators;
+///
+/// assert_eq!(Validators::default(), Validators::default());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub(super) etag: Option<String>,
+    pub(super) last_modified: Option<String>,
+}
+
+/// What a conditional request with [`Validators`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revalidation {
+    /// The origin confirmed that the body the validators came with is current.
+    NotModified {
+        /// When it confirmed that.
+        retrieved_at: SystemTime,
+    },
+    /// The origin sent a body, with its own validators.
+    Modified(Dated<Bytes>, Validators),
+}
+
 /// Cached HTTP response with validation headers.
 ///
 /// Stores response body and cache validation headers (ETag, Last-Modified)

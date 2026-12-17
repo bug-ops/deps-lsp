@@ -12,8 +12,10 @@ pub(super) fn neutralize(text: &str, removed: &mut RemovedContent) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    let mut next_equals = Cursor::new(bytes, b'=');
-    let mut next_close = Cursor::new(bytes, b'>');
+    let lower = bytes.to_ascii_lowercase();
+    let mut next_equals = Cursor::new(bytes, b"=");
+    let mut next_hidden = Cursor::new(&lower, b"hidden");
+    let mut next_close = Cursor::new(bytes, b">");
     for (at, &byte) in bytes.iter().enumerate() {
         let after = bytes.get(at + 1..).unwrap_or_default();
         let count = match byte {
@@ -21,18 +23,30 @@ pub(super) fn neutralize(text: &str, removed: &mut RemovedContent) -> String {
             b'<' => match tag(after) {
                 Some(Tag::Comment) => &mut removed.comments,
                 Some(Tag::Active) => &mut removed.elements,
-                Some(Tag::Inert)
-                    if next_close.after(at).is_some_and(|close| {
-                        next_equals.after(at).is_some_and(|eq| eq < close)
-                    }) =>
-                {
+                // Attributes count whether or not the tag is ever closed: a Markdown HTML
+                // block passes it on, and a later `>` of the page closes it.
+                Some(Tag::Inert) => {
+                    let close = next_close.after(at).unwrap_or(bytes.len());
+                    let attribute = |next: Option<usize>| next.is_some_and(|i| i < close);
+                    if !attribute(next_equals.after(at)) && !attribute(next_hidden.after(at)) {
+                        continue;
+                    }
                     &mut removed.elements
                 }
-                Some(Tag::Inert) | None => continue,
+                None => continue,
             },
             b'!' if after.first() == Some(&b'[') => &mut removed.images,
             b']' => match after.split_first() {
-                Some((b'(' | b':', target)) if !safe_target(target) => &mut removed.links,
+                Some((b'(', target)) if !safe_target(target) => &mut removed.links,
+                // A definition renders as nothing (the Markdown comment idiom), so none stays
+                // one; only an unsafe target counts as removed.
+                Some((b':', target)) if safe_target(target) => {
+                    out.push_str(text.get(copied..=at).unwrap_or_default());
+                    out.push(' ');
+                    copied = at + 1;
+                    continue;
+                }
+                Some((b':', _)) => &mut removed.links,
                 _ => continue,
             },
             _ => continue,
@@ -106,15 +120,15 @@ fn safe_target(after: &[u8]) -> bool {
     !target.starts_with(b"//") && !target.iter().any(|b| matches!(b, b':' | b'&' | b'\\'))
 }
 
-/// The next position of one byte, found once however often it is asked for.
+/// The next occurrence of one needle, found once however often it is asked for.
 struct Cursor<'a> {
     bytes: &'a [u8],
-    needle: u8,
+    needle: &'static [u8],
     found: usize,
 }
 
 impl<'a> Cursor<'a> {
-    const fn new(bytes: &'a [u8], needle: u8) -> Self {
+    const fn new(bytes: &'a [u8], needle: &'static [u8]) -> Self {
         Self {
             bytes,
             needle,
@@ -127,9 +141,10 @@ impl<'a> Cursor<'a> {
         if self.found <= at {
             self.found = self
                 .bytes
-                .iter()
-                .skip(at + 1)
-                .position(|&b| b == self.needle)
+                .get(at + 1..)
+                .unwrap_or_default()
+                .windows(self.needle.len())
+                .position(|window| window == self.needle)
                 .map_or(self.bytes.len(), |offset| at + 1 + offset);
         }
         (self.found < self.bytes.len()).then_some(self.found)

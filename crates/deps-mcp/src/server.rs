@@ -67,6 +67,8 @@ pub(crate) struct State {
     pub(crate) policy: PolicyConfig,
     pub(crate) update_ignore: Vec<deps_cli::config::IgnoreRule>,
     pub(crate) docs: DocsSources,
+    /// The operator's Cargo home, whose source replacements make names private.
+    pub(crate) cargo_home: Option<PathBuf>,
 }
 
 impl State {
@@ -137,6 +139,9 @@ fn start(cli: Cli) -> Result<State, ServeError> {
         handles,
         policy: config.policy,
         update_ignore,
+        cargo_home: std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".cargo"))),
     })
 }
 
@@ -304,6 +309,7 @@ mod tests {
                 handles,
                 policy,
                 update_ignore: Vec::new(),
+                cargo_home: None,
             }),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
         }
