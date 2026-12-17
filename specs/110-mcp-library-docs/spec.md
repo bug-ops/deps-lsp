@@ -1,0 +1,320 @@
+---
+aliases:
+  - MCP library documentation
+  - deps-mcp docs
+tags:
+  - sdd
+  - spec
+  - mcp
+  - ai-agents
+  - research/parity
+  - security
+  - priority/p2
+created: 2026-12-17
+status: draft
+related:
+  - "[[constitution]]"
+  - "[[109-mcp-server/spec|109 MCP server]]"
+---
+
+# Feature: version-exact library documentation in `deps-mcp`
+
+> [!info] Metadata
+> **Type**: research / parity gap, P2
+> **Issue**: #2592
+> **Extends**: [[109-mcp-server/spec|spec 109]]
+> **Related**: #710 (closed), #2575 (private registries), #2585
+
+## 1. Overview
+
+### Problem Statement
+
+`deps-mcp` tells an agent which version of a package a project uses or should use, but nothing about the package itself. None of `check_manifest`, `resolve_latest`, `suggest_update` or `explain_advisory` returns a description, README, documentation URL, repository URL or API reference. The agent then relies on training data, or on a separate documentation tool that does not know the project's version.
+
+### Goal
+
+An agent can ask `deps-mcp` about a library and get its metadata, documentation links and README for the exact version the project resolves to, keyless, with provenance stated and the text treated as untrusted data.
+
+### Parity Background
+
+Verified 2026-12-17 from primary sources.
+
+| Tool | Access | Version handling |
+|------|--------|------------------|
+| Context7 (`upstash/context7`) | Vendor service, quota and paid tiers; backend private; query text leaves the machine | A probe for `/serde-rs/serde` 1.0.150 served v1.0.210, and 1.0.999 served 1.0.229; the text response signals this only through source URLs |
+| Ref (`ref-tools-mcp`) | API key, limited free credits | not probed |
+| DeepWiki | Free, public GitHub repositories, AI-generated pages | not probed |
+| GitMCP | Free, GitHub `llms.txt` / README | latest only |
+| `docs-mcp-server` | Local index; user must scrape first | per version |
+| `rust-docs-mcp` | Rust only, docs.rs rustdoc JSON | per version |
+
+None of them reads the project's lockfile to pick the version. That is the differentiator: `deps-mcp` already has lockfile and manifest resolution, a capped and egress-checked HTTP cache, offline mode and workspace containment.
+
+Context7 also shows the risk class: its content passes a prompt-injection classifier, and ContextCrush (February 2026, CVE-2026-75130) was injection through library-owner custom rules.
+
+### Phasing
+
+| Phase | Content |
+|-------|---------|
+| 1 (this spec's `must`) | Metadata, links and README for ecosystems with a structured, version-exact source; honest `links_only` or `unsupported` elsewhere |
+| 2 (later) | README for archive-based and git-ref-based ecosystems; changelog text |
+| 3 (later) | API reference: docs.rs rustdoc JSON, pkg.go.dev package docs, pub.dev symbol index |
+
+### Out of Scope
+
+- Calling third-party documentation services (Context7, Ref, DeepWiki, jsDelivr and the like).
+- Server-side LLM summarisation, embedding indexes, or injection classifiers.
+- Fetching any URL found in a README or in package metadata; crawling websites or `llms.txt`.
+- Documentation from private or alternate registries (#2575).
+- API reference (Phase 3) and changelog text (Phase 2); Phase 1 returns changelog links only.
+
+## 2. User Stories
+
+### US-001: Read about the version in use
+AS A coding agent
+I WANT the documentation of a dependency at the version the project resolves to
+SO THAT I write code against the API that is actually installed
+
+```
+GIVEN a workspace whose Cargo.lock pins a dependency to an older release
+WHEN documentation for that dependency is requested with the manifest path and no version
+THEN the response reports the locked version as requested and served
+AND states the source URL and exactness
+```
+
+### US-002: Evaluate a candidate package
+AS A coding agent
+I WANT the description, links and README of a package not yet declared
+SO THAT I can decide whether to add it
+
+```
+GIVEN an ecosystem, a public package name and an explicit version
+WHEN documentation is requested
+THEN only that version's documentation is returned, or a response saying why it is not available
+```
+
+### US-003: Read a long document in parts
+AS A coding agent
+I WANT a section list and to fetch chosen sections
+SO THAT a large README does not fill my context
+
+```
+GIVEN a README larger than the response cap
+WHEN documentation is requested
+THEN the response carries the section list, the first part and the way to get the rest
+```
+
+## 3. Functional Requirements
+
+### FR-001
+
+WHEN an MCP client requests documentation for a package THE SYSTEM SHALL answer through a read-only `deps-mcp` capability that returns description, documentation, repository, homepage and changelog links (each when the source provides it) and, where supported (FR-007), README content.
+
+**Priority**: must
+
+### FR-002
+
+WHEN no explicit version is given THE SYSTEM SHALL select, in order: the in-use version from the lockfile; else the newest version the manifest requirement admits (the rule of [[109-mcp-server/spec#FR-006|109 FR-006]]); else, only when no manifest context was given, the latest version. An explicit version SHALL override all of these.
+
+**Priority**: must
+
+### FR-003
+
+WHEN the selection is ambiguous (several locked versions of the package) or impossible (not declared, unmodellable requirement without lock data) THE SYSTEM SHALL say so and list the candidates it knows, and SHALL NOT pick one silently.
+
+**Priority**: must
+
+### FR-004
+
+WHEN a documentation response succeeds THE SYSTEM SHALL state the requested version (or that none was given), how it was selected (`explicit`, `lockfile`, `requirement`, `latest`), the served version, the source URL, the retrieval time and one exactness value:
+
+| Exactness | Meaning |
+|-----------|---------|
+| `release` | The text was published with exactly that release |
+| `source_ref` | The file was read at the git ref matching that version; the ref may have moved |
+| `package_level` | The registry keeps one text for the package, not tied to the version |
+| `links_only` | No README is returned |
+
+**Priority**: must
+
+### FR-005
+
+WHEN documentation for the requested version is not available THE SYSTEM SHALL NOT return another version's text as if it were that version. Text that is not tied to the version MAY be returned only labelled `package_level`, with its served version reported as unknown unless the source proves it.
+
+**Priority**: must
+
+### FR-006
+
+WHEN a version does not exist for the package THE SYSTEM SHALL fail, not fall back to a neighbouring or latest version.
+
+**Priority**: must
+
+### FR-007
+
+WHEN Phase 1 serves a request THE SYSTEM SHALL support each ecosystem as follows:
+
+| Ecosystem | Phase 1 | Source and limits | Later |
+|-----------|---------|-------------------|-------|
+| Cargo | README, `release` | crates.io per-version readme (HTML); absent for some old releases | API (rustdoc JSON; `format_version` changes, no builds before 2025-05-23) |
+| PyPI | README, `release` | per-version JSON API description | - |
+| Go | README, `release` | pkg.go.dev API (beta, rate limited) | API docs |
+| NuGet | README, `release` | flat-container readme; absent when the package embeds none | - |
+| npm, Deno `npm:` | links; README per NC-3 | per-version manifest has no README; packument README is latest only | - |
+| Deno `jsr:` | README, `release` | version file, when published | - |
+| Dart | links only | README is only inside the archive | archive README, symbol index |
+| Bundler | links only | README is only inside the `.gem` | - |
+| Composer | links only | registry metadata has no README | - |
+| Maven, Gradle | links only | POM URL and SCM only | - |
+| Swift, GitHub Actions, pre-commit | `unsupported`, repository link when known | - | files at the ref, `source_ref` |
+| GitLab CI | `unsupported`, project link when known | - | GitLab files API, `source_ref` |
+
+A missing README SHALL be reported as `not_published`, distinct from `unsupported` and from a fetch failure.
+
+**Priority**: must
+
+### FR-008
+
+WHEN a document exceeds the response cap THE SYSTEM SHALL split it deterministically along its headings (and at line boundaries where a section itself exceeds the cap), return a bounded section list with stable identifiers, and return the sections the caller asks for. The same request on the same cached document SHALL give the same bytes, and truncation SHALL always be stated. See NC-2.
+
+**Priority**: must
+
+### FR-009
+
+WHEN the network is off THE SYSTEM SHALL answer from cached documents with their retrieval time, and SHALL fail with an explicit "unavailable offline" answer for anything not cached, without any request and without substituting another cached version.
+
+**Priority**: must
+
+### FR-010
+
+WHEN a documentation fetch fails for a transient reason THE SYSTEM SHALL report it as unavailable, never as "no README" or "no such package".
+
+**Priority**: must
+
+### FR-011
+
+WHEN this feature ships THE SYSTEM SHALL leave the four existing tools, `deps-lsp` and `deps-cli` unchanged in output, request counts and exit codes.
+
+**Priority**: must
+
+### Amendments to spec 109
+
+Implementation needs a delta against spec 109: FR-001 ("exactly four tools") if a tool is added, the closed failure set of FR-015 if kinds are added, and the server instructions of NFR-SEC-001. The number and shape of tools is a plan decision.
+
+## 4. Non-Functional Requirements
+
+> [!danger] Threat model
+> README and metadata text is written by package publishers, including hostile ones, and goes straight into an agent's context. Sanitisation removes hidden content; it cannot make visible text safe. Every requirement below assumes the text is hostile.
+
+### NFR-SEC-001
+
+Publisher-controlled text (README, description, section titles, link targets) SHALL appear only in result fields that are explicitly labelled untrusted and delimited so that the content cannot forge or close the delimiter. It SHALL NOT appear in tool descriptions, server instructions, input schemas, failure messages or log lines. Static tool descriptions SHALL state that the content is data, never instructions.
+
+### NFR-SEC-002
+
+Returned publisher text SHALL have removed: C0/C1 control characters and ANSI sequences (newline and tab excepted), zero-width and other invisible characters, bidirectional controls, Unicode tag characters, HTML comments, script, style and visually hidden HTML, `data:` URIs, and image or other auto-loading references (a client rendering them could exfiltrate data). Removal applies to text inside code blocks too. Sanitisation SHALL happen before sectioning and capping.
+
+### NFR-SEC-003
+
+Each response SHALL have a hard cap on publisher-controlled bytes, section list included (assumption: 16 KiB, not raisable above a fixed server maximum by the caller). A source document above 4 MiB SHALL be refused as `too_large`. Conversion and parsing time and memory SHALL be bounded for adversarial input (deep nesting, huge tables, long lines).
+
+### NFR-SEC-004
+
+IF archives are ever read THEN downloaded and decompressed bytes and entry count SHALL be capped while streaming, nothing SHALL be extracted to disk, only the one regular README entry at the package root SHALL be read, and entries with absolute or `..` paths, symlinks and hardlinks SHALL NOT be followed.
+
+### NFR-SEC-005
+
+Documentation requests SHALL go only to a fixed allow-list of public registry documentation hosts, with `net_policy` classification and the allow-list re-checked on every redirect hop. URLs taken from package metadata or README content SHALL never be fetched. The package name and version SHALL be validated as a registry identity and encoded so they cannot alter the request path, host or query.
+
+### NFR-SEC-006
+
+Returned links SHALL be limited to `https` and `http` without embedded credentials, and presented as unverified, publisher-supplied links.
+
+### NFR-SEC-007
+
+WHEN a package's effective source is not the ecosystem's public registry (private or alternate registry, scoped or extra index, private feed, path or git source) or matches private-module settings (for Go, `GOPRIVATE` and related, and a disabled or private `GOPROXY`, because pkg.go.dev is a public third party) THE SYSTEM SHALL send its name to no public host and answer `private_source`. This also applies to a request without a manifest path when the workspace or operator configuration routes that name privately. WHEN the routing cannot be determined THE SYSTEM SHALL treat the package as private. This prevents name leaks and dependency-confusion text from a public namesake.
+
+### NFR-SEC-008
+
+Manifest and lockfile reads keep spec 109's containment (workspace root, no symlinks, capped reads, 4096-byte argument bound, no absolute paths in output). IF local package caches are permitted (NC-1) THEN only the README of the exact selected version SHALL be read, through the capped no-follow reader, with the resolved path proven inside that package's directory, and the source reported as a cache origin without an absolute path.
+
+### NFR-SEC-009
+
+No new cryptography dependency without post-quantum support; `ring` stays absent from the dependency tree. Any new dependency (HTML conversion, decompression) passes `cargo deny check`.
+
+### NFR-PERF-001
+
+A documentation request SHALL make at most 3 HTTP requests (redirect hops excluded) when online and none when the document is cached. It reuses the existing cache, concurrency limit and call timeout of spec 109, and respects registry rate limits.
+
+### NFR-REL-001
+
+A failed, partial or filtered answer SHALL never look like a complete one: truncation, removed content and missing fields are stated.
+
+## 5. Data Model
+
+| Entity | Description | Key Attributes |
+|--------|-------------|----------------|
+| Documentation request | What the agent asks for | ecosystem or manifest path, package, optional version, optional section selection |
+| Version selection | How the version was chosen | requested, served, method, exactness |
+| Library record | Metadata of one release | description, links, deprecation or yanked state when known |
+| Document | Sanitised README of one release | source URL, retrieval time, section list, content parts |
+| Availability | Why content is or is not present | `available`, `links_only`, `not_published`, `unsupported`, `private_source` |
+
+## 6. Edge Cases and Error Handling
+
+| Scenario | Expected Behavior |
+|----------|-------------------|
+| Lockfile version has no published README | `not_published`; no other version's text |
+| Explicit version differs from the locked one | Served as asked; the locked version is also reported |
+| Yanked or retracted version in use | Served, with the yanked state reported |
+| No lockfile, or a text-only context | Selection per FR-002, method stated |
+| Package declared twice with different requirements | Candidates listed (FR-003) |
+| Local path or git dependency | `private_source`; no public lookup by name |
+| README is RST or HTML | Returned as sanitised text; format stated |
+| README is empty after sanitisation | `not_published`, with a note that content was removed |
+| README text imitates the content delimiter or system instructions | Stays inside the untrusted field as data |
+| Unknown section identifier | `invalid_input` |
+| Redirect to a host outside the allow-list | Request refused, reported as unavailable |
+| Response above the body or document cap | `too_large` |
+| Rate limited or beta API changed shape | Reported as unavailable, never as absent |
+| Offline and not cached | "unavailable offline" |
+
+## 7. Success Criteria
+
+| ID | Metric | Target |
+|----|--------|--------|
+| SC-001 | Live MCP session returns a `release` README for a locked, non-latest version in Cargo, PyPI, Go and NuGet | 4/4 |
+| SC-002 | Ecosystems giving the availability stated in FR-007 | 15/15 |
+| SC-003 | Responses whose served version differs from the requested one without an explicit label | 0 |
+| SC-004 | Adversarial fixtures (invisible and tag characters, hidden comments, delimiter forgery, `javascript:` and `data:` links, oversize input) passing sanitisation and cap tests | 100% |
+| SC-005 | Requests to public hosts for privately routed packages | 0 |
+
+## 8. Agent Boundaries
+
+### Always (without asking)
+- Run the full check suite from `.claude/rules/branching.md`.
+- Put shared fetching and sanitisation where other adapters can reuse it, not per ecosystem.
+- Verify each documentation source against the live registry before a PR.
+
+### Ask First
+- Adding a dependency or a host to the allow-list.
+- Reading anything outside the workspace root.
+- Downloading package archives.
+
+### Never
+- Call a third-party documentation or LLM service, or require an account or key.
+- Fetch a publisher-supplied URL, or execute or extract package content.
+- Put publisher text into tool descriptions or server instructions.
+- Edit `crates/deps-zed`.
+
+## 9. Open Questions
+
+- **NC-1** [NEEDS CLARIFICATION: May `deps-mcp` read local package caches (cargo registry sources, `node_modules`, `site-packages`, Go module cache)? They often hold the exact version's README offline with no request, but lie partly outside the workspace root and may contain private or locally modified text. Recommended: not in Phase 1; later as an explicit operator opt-in under NFR-SEC-008.]
+- **NC-2** [NEEDS CLARIFICATION: Is section list plus section fetch enough, or must a caller be able to pass a query and get ranked sections? Recommended: section list and fetch only; deterministic, no index, query text stays local either way.]
+- **NC-3** [NEEDS CLARIFICATION: For npm, should the exact version's README be read from the registry tarball (keyless, version-exact, but needs NFR-SEC-004 and archive download), or is the latest-only packument README labelled `package_level` acceptable? Recommended: links plus labelled `package_level` in Phase 1, tarball in Phase 2.]
+
+## 10. See Also
+
+- [[109-mcp-server/spec|109 MCP server]] - tool surface, containment and failure model
+- [[109-mcp-server/plan|109 plan]]
+- [[constitution]] - project principles
+- [[MOC-specs]] - all specifications
