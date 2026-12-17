@@ -68,7 +68,9 @@ unknown.
   `{status: clean}`, `{status: vulnerable, advisory_ids, total_advisories}` or
   `{status: unchecked, reason}`. Only `clean` states that no advisory is known. `advisory_ids` can
   be shorter than `total_advisories`, or empty: at most 50 advisory records are fetched, and a
-  record that cannot be fetched is left out.
+  record that cannot be fetched is left out. A `vulnerable` verdict also carries
+  `total_is_lower_bound: true`, present only then, when part of the scan did not answer and more
+  advisories may exist than `total_advisories` counts.
 - `resolve_latest` rejects text that is not a version requirement as `invalid_input`.
 - `suggest_update` returns `up_to_date: true` only when it judged every declaration of the package.
   Otherwise, with no edit to report, it returns `up_to_date: false` with an `unchecked` reason,

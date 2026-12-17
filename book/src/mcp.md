@@ -125,7 +125,7 @@ The pick is not newer than `latest`, unless the requirement only admits versions
 dependency already on a prerelease line: its in-use version or requirement names a prerelease,
 `latest` is one, or the ecosystem's syntax opts in (such as a Composer stability flag).
 
-A NuGet floating prerelease requirement (`*-*`, `13.0.*-*`, `13.0.5-beta.*`) is the exception: the
+A NuGet floating prerelease requirement (`*-*`, `13.0.*-*`, `13.0.5-*`, `13.0.5-beta*`) is the exception: the
 pick is the newest version it admits, prerelease or not, even above `latest`.
 
 One call returns at most 5000 dependencies (`coverage.truncated_at` says when it stops there).
@@ -178,7 +178,9 @@ requirement of the ecosystem, such as a sentence, fails as `invalid_input`.
 
 Here `latest_satisfying` is a plain string, not an object. It follows the same prerelease rule as
 in `check_manifest`, and is absent when you pass no `requirement` or no version is found. Where the
-version list cannot answer the requirement, the server asks the registry. `cooldown` says whether the
+version list cannot answer the requirement, the server asks the registry. The Go module proxy does not
+select by requirement, so for a `go` requirement such as a pseudo-version the field is omitted.
+`cooldown` says whether the
 [release-age hold](cross-ecosystem/version-diagnostics.md#release-age-holds) applies to `latest`.
 
 This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
@@ -197,6 +199,9 @@ when that field is.
 `total_advisories` counts every advisory that affects the version. `advisory_ids` can be shorter, or
 even empty: at most 50 advisory records are fetched, and a record that cannot be fetched is left out.
 A `vulnerable` verdict with fewer ids than `total_advisories` means the list is incomplete.
+
+A `vulnerable` verdict carries `"total_is_lower_bound": true` when part of the scan did not answer,
+so more advisories may exist than `total_advisories` counts. The field is absent otherwise.
 
 Only `clean` states that no advisory is known. `reason` takes the values that
 [`suggest_update`](#suggest_update) lists for `unchecked`, or `advisory_unavailable`. A missing

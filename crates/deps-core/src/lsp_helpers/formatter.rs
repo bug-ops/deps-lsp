@@ -2922,6 +2922,12 @@ pub trait OsvNaming: SourcePolicy + Send + Sync {
     ///
     /// Default: `None`, meaning `name` is the only spelling.
     ///
+    /// When both spellings report advisories, sibling-tag attribution is not carried into the
+    /// union, so an ecosystem matching release tags must not rely on it. An advisory recorded
+    /// only under the alias keeps its affected ranges under that name, so
+    /// [`Advisory::affected_ranges_for`](crate::osv::Advisory::affected_ranges_for) the written
+    /// name proves nothing about it.
+    ///
     /// # Examples
     ///
     /// ```

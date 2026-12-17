@@ -1178,6 +1178,12 @@ fn parse_version_info(module_path: &str, data: &[u8]) -> Result<GoVersion> {
 impl deps_core::Registry for GoRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
 
+    /// Both the public and the chain path ignore the requirement in
+    /// [`get_latest_matching`](deps_core::Registry::get_latest_matching).
+    fn selects_by_requirement(&self) -> bool {
+        false
+    }
+
     fn get_latest_matching<'a>(
         &'a self,
         name: &'a deps_core::PackageName,

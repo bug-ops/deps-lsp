@@ -1320,8 +1320,13 @@ fn resolve_in_use_versions_scoped<F: DependencyFormatter>(
     memo: Option<&mut LockSelectionMemo>,
 ) -> Option<InUseVersions> {
     if formatter.manifest_requirement_is_resolved_version(dep) {
+        // #2579: an unresolved requirement (a Go commit or `latest`) names no version.
         return dep
             .version_requirement()
+            .filter(|req| {
+                BoundedVersionReq::new(req)
+                    .is_some_and(|bounded| !formatter.bounded_requirement_is_unresolved(bounded))
+            })
             .and_then(|req| concrete_pin_version(req.as_str(), ecosystem))
             .map(|v| InUseVersions::untagged(ConcreteVersion::from(v)));
     }

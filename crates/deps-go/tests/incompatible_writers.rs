@@ -12,7 +12,7 @@ use deps_core::osv::{
     Advisory, Capped, DependencyVulnerabilities, OsvVersion, ScanOutcome, UpgradeStatus,
     VulnSeverity, VulnerabilityMap, vuln_key_for,
 };
-use deps_core::{ConcreteVersion, Ecosystem, FreshnessSettings, VersionData};
+use deps_core::{ConcreteVersion, Ecosystem, FreshnessSettings, NetworkMode, VersionData};
 use deps_go::{GoEcosystem, GoFormatter, parse_go_mod};
 use url::Url;
 
@@ -48,8 +48,9 @@ async fn quickfix_writes_and_names_the_incompatible_version() {
         .filter(|dep| dep.module_path.as_str() != "example.com/b")
         .map(|dep| (vuln_key_for(dep, None, &GoFormatter), vulnerable()))
         .collect();
-    let ecosystem: Arc<dyn Ecosystem> =
-        Arc::new(GoEcosystem::new(Arc::new(deps_core::HttpCache::new())));
+    let cache = Arc::new(deps_core::HttpCache::new());
+    cache.set_offline(NetworkMode::Offline);
+    let ecosystem: Arc<dyn Ecosystem> = Arc::new(GoEcosystem::new(cache));
     let manifest = parse_manifest_now(&ecosystem, GO_MOD, &uri).expect("parse");
     let cached = HashMap::new();
     let resolved = HashMap::new();

@@ -895,3 +895,58 @@ async fn resolve_latest_counts_the_advisories_it_cannot_list() {
         "{output:#}"
     );
 }
+
+/// #2588: a hit under one spelling does not make the count exact when the other's query failed.
+#[cfg(feature = "go")]
+#[tokio::test]
+async fn resolve_latest_marks_the_count_as_a_floor_after_a_failed_alias_query() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .get(
+            mockito::Matcher::Regex("/lib/@v/list$".to_string()),
+            200,
+            "v1.0.0\n",
+        )
+        .await;
+    fixture.osv(None).await;
+    fixture
+        .server
+        .mock(
+            "POST",
+            mockito::Matcher::Regex("/v1/querybatch$".to_string()),
+        )
+        .with_body(
+            json!({"results": [
+                {"vulns": [{"id": ADVISORY, "modified": "2024-01-01T00:00:00Z"}]},
+                {"next_page_token": "more"}
+            ]})
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    fixture
+        .server
+        .mock("POST", mockito::Matcher::Regex("/v1/query$".to_string()))
+        .with_status(500)
+        .create_async()
+        .await;
+    let state = fixture.state(|_| {});
+
+    let output = resolve_latest(
+        &state,
+        json!({"ecosystem": "go", "package": "github.com/Owner/lib"}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        output["latest_advisories"],
+        json!({
+            "status": "vulnerable",
+            "advisory_ids": [ADVISORY],
+            "total_advisories": 1,
+            "total_is_lower_bound": true
+        }),
+        "{output:#}"
+    );
+}

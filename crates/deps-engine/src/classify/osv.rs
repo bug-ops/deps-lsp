@@ -747,7 +747,7 @@ fn resolve_fix_target(
     // Deliberately the *unverified* helper, not `resolve_verified_fix`: this function is
     // itself the producer of `dv.fix_target_status`, so it must not gate on a status it
     // has not computed yet.
-    let (fix, version_native) = match resolve_recommended_fix(
+    let (_, version_native) = match resolve_recommended_fix(
         dv,
         FixTargetContext::new(latest).with_registry(registry.get(key)),
         formatter,
@@ -841,11 +841,11 @@ fn resolve_fix_target(
         "OSV fix-target check: candidate sibling tags"
     );
     FixTargetResolution::NeedsLiveCheck(
-        ScanTarget::new(
+        ScanTarget::from_native(
             key.clone(),
             OsvQueryName::Confirmed(osv_name),
-            fix.version,
             display_version,
+            formatter,
         )
         .with_siblings(&siblings, formatter),
     )

@@ -10948,7 +10948,7 @@ mod tests {
             diagnostics
                 .iter()
                 .any(|d| *d.kind() == DiagnosticKind::AdvisoryOverflow
-                    && d.message() == "+0 or more advisories; some lock entries were not checked")
+                    && d.message() == "+0 or more advisories; part of the scan did not complete")
         );
     }
 
@@ -11055,7 +11055,7 @@ mod tests {
         );
         assert_eq!(
             overflow_messages(lower_bound, &suppression_rules("[]")),
-            ["+0 or more advisories; some lock entries were not checked"]
+            ["+0 or more advisories; part of the scan did not complete"]
         );
     }
 

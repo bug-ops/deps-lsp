@@ -359,3 +359,203 @@ async fn a_failed_query_outside_the_package_filter_does_not_block_the_run() {
         "{stdout}\n{stderr}"
     );
 }
+
+/// An `exclude` line declares no version in use, so it is not reported as unchecked while the
+/// `require` line of the same module was scanned (#2583).
+#[cfg(feature = "go")]
+#[tokio::test]
+async fn a_version_selector_is_not_named_as_unchecked() {
+    let manifest = "module example.com/m\n\ngo 1.22\n\nrequire github.com/a/b v1.2.0\n\n\
+                    exclude github.com/a/b v1.1.0\n";
+    let mut mirror = mockito::Server::new_async().await;
+    let _versions = mirror
+        .mock("GET", mockito::Matcher::Regex(r"/a/b/@v/list$".into()))
+        .with_body("v1.1.0\nv1.2.0\n")
+        .create_async()
+        .await;
+    let _osv = advisory_mocks(&mut mirror).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("go.mod"), manifest).expect("manifest");
+
+    let output = run_cli(dir.path(), "go.mod", &mirror.url(), &["--dry-run"]).await;
+
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(!stderr.contains("notice:"), "{stderr}");
+}
+
+/// OSV mocks where `failing` names a query whose answer is truncated and whose requery errors,
+/// while every other query of `package` at `version` reports [`ADVISORY`].
+async fn partial_outage_mocks(
+    mirror: &mut mockito::ServerGuard,
+    failing: fn(&serde_json::Value) -> bool,
+) -> Vec<mockito::Mock> {
+    let batch = mirror
+        .mock("POST", "/api.osv.dev/v1/querybatch")
+        .with_body_from_request(move |request| {
+            let body = request.utf8_lossy_body().expect("batch body").into_owned();
+            let batch: serde_json::Value = serde_json::from_str(&body).expect("batch json");
+            let results: Vec<_> = batch
+                .get("queries")
+                .and_then(serde_json::Value::as_array)
+                .expect("queries")
+                .iter()
+                .map(|query| {
+                    if failing(query) {
+                        serde_json::json!({"next_page_token": "more"})
+                    } else {
+                        serde_json::json!({"vulns": [{"id": ADVISORY, "modified": "2026-01-01T00:00:00Z"}]})
+                    }
+                })
+                .collect();
+            serde_json::json!({ "results": results }).to_string().into_bytes()
+        })
+        .create_async()
+        .await;
+    let requery = mirror
+        .mock("POST", "/api.osv.dev/v1/query")
+        .with_status(500)
+        .create_async()
+        .await;
+    let mut mocks = advisory_record(mirror).await;
+    mocks.extend([batch, requery]);
+    mocks
+}
+
+/// Runs `update --security-only` on `name`, whose registry answers `versions` with `listing`,
+/// and asserts it refused over `dependency`.
+async fn assert_partial_outage_aborts(
+    (versions, listing): (mockito::Matcher, &str),
+    (name, manifest): (&str, &str),
+    other: &[(&str, &str)],
+    failing: fn(&serde_json::Value) -> bool,
+    dependency: &str,
+) {
+    let mut mirror = mockito::Server::new_async().await;
+    let _versions = mirror
+        .mock("GET", versions)
+        .with_body(listing)
+        .create_async()
+        .await;
+    let _osv = partial_outage_mocks(&mut mirror, failing).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join(name);
+    std::fs::write(&path, manifest).expect("manifest");
+    for (file, content) in other {
+        std::fs::write(dir.path().join(file), content).expect("project file");
+    }
+
+    let output = run_cli(dir.path(), name, &mirror.url(), &[]).await;
+
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains(&format!("OSV.dev scan did not complete for {dependency}")),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("manifest"), manifest);
+}
+
+/// A hit under one spelling must not hide the failed query for the other (#2588).
+#[cfg(feature = "go")]
+#[tokio::test]
+async fn a_failed_case_alias_query_aborts_although_the_written_name_is_vulnerable() {
+    let manifest = "module example.com/m\n\ngo 1.22\n\nrequire github.com/Owner/lib v1.0.0\n";
+
+    assert_partial_outage_aborts(
+        (
+            mockito::Matcher::Regex(r"/lib/@v/list$".into()),
+            "v1.0.0\nv2.0.0\n",
+        ),
+        ("go.mod", manifest),
+        &[],
+        |query| {
+            query
+                .pointer("/package/name")
+                .and_then(|name| name.as_str())
+                == Some("github.com/owner/lib")
+        },
+        "github.com/Owner/lib",
+    )
+    .await;
+}
+
+/// The same for one of several lock entries the requirement allows (#1981, #2564).
+#[cfg(feature = "cargo")]
+#[tokio::test]
+async fn a_failed_lock_alternative_query_aborts_although_the_primary_is_vulnerable() {
+    let manifest =
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\nwidget = \"1\"\n";
+    let entry = |version: &str| {
+        format!(
+            "[[package]]\nname = \"widget\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n"
+        )
+    };
+    let lock = format!("version = 3\n\n{}{}", entry("1.0.0"), entry("1.0.1"));
+
+    let index = ["1.0.0", "1.0.1", "2.0.0"]
+        .map(|version| {
+            format!(
+                r#"{{"name":"widget","vers":"{version}","yanked":false,"features":{{}},"deps":[]}}"#
+            )
+        })
+        .join("\n");
+
+    assert_partial_outage_aborts(
+        (
+            mockito::Matcher::Exact("/index.crates.io/wi/dg/widget".into()),
+            &index,
+        ),
+        ("Cargo.toml", manifest),
+        &[("Cargo.lock", &lock)],
+        |query| query.get("version").and_then(|v| v.as_str()) == Some("1.0.0"),
+        "widget",
+    )
+    .await;
+}
+
+/// `check` names a failed query as such, not as unchecked lock entries, when a hit under the
+/// other spelling keeps the dependency vulnerable.
+#[cfg(feature = "go")]
+#[tokio::test]
+async fn check_reports_a_failed_case_alias_query_as_a_failed_query() {
+    let mut mirror = mockito::Server::new_async().await;
+    let _versions = mirror
+        .mock("GET", mockito::Matcher::Regex(r"/lib/@v/list$".into()))
+        .with_body("v1.0.0\n")
+        .create_async()
+        .await;
+    let _osv = partial_outage_mocks(&mut mirror, |query| {
+        query
+            .pointer("/package/name")
+            .and_then(|name| name.as_str())
+            == Some("github.com/owner/lib")
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/m\n\ngo 1.22\n\nrequire github.com/Owner/lib v1.0.0\n",
+    )
+    .expect("manifest");
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+        .args([
+            "check",
+            "--cache-persistence",
+            "memory",
+            "--fail-on",
+            "unchecked",
+            "go.mod",
+        ])
+        .current_dir(dir.path())
+        .env("DEPS_CLI_TEST_HTTP_MIRROR", mirror.url())
+        .env_remove("DEPS_OSV_BASE_URL")
+        .output()
+        .await
+        .expect("run deps-cli");
+
+    let all = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(all.contains("OSV query failed"), "{all}");
+}

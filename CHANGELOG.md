@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
 - **deps-cli**: `update --security-only` exits 2 and writes nothing when an OSV query fails, and names other unchecked dependencies on stderr (#2564, #2591)
+- **deps-core**: a truncated advisory list now reads "+N or more advisories; part of the scan did not complete" in every ecosystem (#2588)
+- **deps-cli**: `update --security-only` also exits 2 when the OSV query for one lock-file entry or module spelling fails while another is vulnerable (#2588)
+- **deps-core**: new `Capped::unanswered()` reports why part of a scan did not complete (#2588)
+- **deps-mcp**: advisory results set `total_is_lower_bound` when part of the scan did not complete (#2588)
 
 ### Fixed
 - **deps-cli**: `update --security-only` no longer replaces a property or variable reference with a literal version (#2566, #2591)
@@ -26,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-nuget**: a floating prerelease requirement is no longer capped at `latest` (#2569, #2591)
 - **deps-go**: `go.mod` queries that are not versions are unmodellable and no longer reported as unsatisfiable or outdated (#2568, #2591)
 - **deps-core**: the offline notice no longer names `deps-lsp` (#2572, #2591)
+- **deps-go**: a commit hash or other query in `go.mod` is no longer scanned on OSV as a version (#2579)
+- **deps-go**: a `github.com` module written with uppercase letters is also checked on OSV under its lowercase spelling (#2588)
+- **deps-mcp**: `resolve_latest` no longer reports a version that does not satisfy a Go requirement (#2580)
+- **deps-nuget**: floating versions such as `14.0.1-beta*`, `13.0.5-*` and `1*-*` are recognised (#2581)
+- **deps-cli**: `update --security-only` names dependencies that had no concrete version to check, also without a lock file (#2583)
 
 ## [8.0.0] - 2026-12-11
 

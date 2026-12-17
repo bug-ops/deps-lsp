@@ -709,14 +709,30 @@ impl ScanTarget {
         }
     }
 
-    /// The second spelling of the package name to query, from
-    /// [`crate::lsp_helpers::OsvNaming::osv_case_alias`].
-    #[must_use]
-    pub const fn case_alias(&self) -> Option<&OsvPackageName> {
-        match &self.case_alias {
-            Some(CaseAlias(name)) => Some(name),
-            None => None,
+    /// The sub-target scanning one lock alternative of this dependency under `key`.
+    pub(super) fn lock_alternative_target(&self, key: VulnKey, alternative: &ScanVersion) -> Self {
+        Self {
+            case_alias: self.case_alias.clone(),
+            ..Self::new(
+                key,
+                self.osv_name.clone(),
+                alternative.version.clone(),
+                alternative.display_version.clone(),
+            )
         }
+    }
+
+    /// The sub-target asking OSV about [`Self::case_alias`] under `key`, if there is one.
+    pub(super) fn case_alias_target(&self, key: VulnKey) -> Option<Self> {
+        let CaseAlias(alias) = self.case_alias.as_ref()?;
+        Some(Self {
+            key,
+            osv_name: OsvQueryName::Confirmed(alias.clone()),
+            case_alias: None,
+            lock_alternatives: Vec::new(),
+            alternative_coverage: AlternativeCoverage::Complete,
+            ..self.clone()
+        })
     }
 
     /// Marks the primary as a stand-in release for a floating pin that cannot be queried
@@ -1169,6 +1185,45 @@ impl Advisory {
         })
     }
 
+    /// One advisory as recorded under two spellings of a package name, keeping this one's name:
+    /// every fix and affected entry of both, the higher severity, and no provable range unless
+    /// both records kept theirs.
+    pub(super) fn merged_with_spelling(&self, other: &Self) -> Self {
+        let mut fixed_versions = self.fixed_versions.clone();
+        fixed_versions.extend_from_slice(&other.fixed_versions);
+        fixed_versions.sort_by(|a, b| super::compare_version_strings(a.as_str(), b.as_str()));
+        fixed_versions.dedup();
+        let affected = self
+            .affected
+            .as_ref()
+            .zip(other.affected.as_ref())
+            .map(|(own, theirs)| AffectedRanges {
+                entries: own
+                    .entries
+                    .iter()
+                    .chain(&*theirs.entries)
+                    .cloned()
+                    .collect(),
+                ..own.clone()
+            });
+        let severity = if severity_rank(other.severity) > severity_rank(self.severity) {
+            other.severity
+        } else {
+            self.severity
+        };
+        // Exhaustive literal so a future new field fails to compile here.
+        Self {
+            id: self.id.clone(),
+            modified: self.modified.clone(),
+            summary: self.summary.clone(),
+            aliases: self.aliases.clone(),
+            severity,
+            cvss_vector: self.cvss_vector.clone(),
+            fixed_versions,
+            affected,
+        }
+    }
+
     /// Returns the validated advisory identifier.
     ///
     /// # Examples
@@ -1277,9 +1332,27 @@ pub struct Capped<T> {
 
 /// Whether a [`Capped::total`] is the source's real count or only a floor of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TotalBound {
+pub(super) enum TotalBound {
     Exact,
-    AtLeast,
+    /// Holds why, when a part of the scan did not answer.
+    AtLeast(Option<SkipReason>),
+}
+
+impl TotalBound {
+    /// The bound of a union: a lower bound wins, and a failed query outranks any other cause.
+    pub(super) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Exact, bound) | (bound, Self::Exact) => bound,
+            (Self::AtLeast(a), Self::AtLeast(b)) => {
+                let failed = Some(SkipReason::QueryFailed);
+                Self::AtLeast(if a == failed || b == failed {
+                    failed
+                } else {
+                    a.or(b)
+                })
+            }
+        }
+    }
 }
 
 /// The "+N more" count of items a render layer hides, which is only a lower bound when part of
@@ -1296,14 +1369,14 @@ enum TotalBound {
 /// assert_eq!(AdvisoryCount::Exact(3).to_string(), "+3 more advisories");
 /// assert_eq!(
 ///     AdvisoryCount::AtLeast(0).to_string(),
-///     "+0 or more advisories; some lock entries were not checked"
+///     "+0 or more advisories; part of the scan did not complete"
 /// );
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvisoryCount {
     /// Exactly this many advisories are hidden.
     Exact(usize),
-    /// At least this many are hidden; a lock entry's advisories could not be counted.
+    /// At least this many are hidden; some query of the scan did not answer in full.
     AtLeast(usize),
 }
 
@@ -1313,7 +1386,7 @@ impl std::fmt::Display for AdvisoryCount {
             Self::Exact(n) => write!(f, "+{n} more advisories"),
             Self::AtLeast(n) => write!(
                 f,
-                "+{n} or more advisories; some lock entries were not checked"
+                "+{n} or more advisories; part of the scan did not complete"
             ),
         }
     }
@@ -1336,9 +1409,36 @@ impl<T> Capped<T> {
     /// Marks [`Self::total`] as a floor: part of the source could not be counted, so the real
     /// count may be higher. A lower-bound list is never [`Self::is_complete`].
     #[must_use]
-    pub fn with_total_as_lower_bound(mut self) -> Self {
-        self.bound = TotalBound::AtLeast;
+    pub fn with_total_as_lower_bound(self) -> Self {
+        self.with_bound(TotalBound::AtLeast(None))
+    }
+
+    /// Combines `bound` into this list's own.
+    pub(super) fn with_bound(mut self, bound: TotalBound) -> Self {
+        self.bound = self.bound.merge(bound);
         self
+    }
+
+    pub(super) const fn bound(&self) -> TotalBound {
+        self.bound
+    }
+
+    /// Why a part of the scan behind this list did not answer; `None` when every part did or
+    /// no cause is known. [`SkipReason::QueryFailed`] outranks any other cause.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::osv::Capped;
+    ///
+    /// assert_eq!(Capped::new(vec![1], 1).unanswered(), None);
+    /// ```
+    #[must_use]
+    pub const fn unanswered(&self) -> Option<SkipReason> {
+        match self.bound {
+            TotalBound::Exact => None,
+            TotalBound::AtLeast(reason) => reason,
+        }
     }
 
     /// The summary a renderer shows for the dropped items, `None` when nothing is hidden and
@@ -1361,7 +1461,7 @@ impl<T> Capped<T> {
         let remaining = self.remaining();
         match self.bound {
             TotalBound::Exact => (remaining > 0).then_some(AdvisoryCount::Exact(remaining)),
-            TotalBound::AtLeast => Some(AdvisoryCount::AtLeast(remaining)),
+            TotalBound::AtLeast(_) => Some(AdvisoryCount::AtLeast(remaining)),
         }
     }
 
@@ -2909,6 +3009,12 @@ impl VulnKey {
             "{}{VERSION_QUALIFIER_SEPARATOR}lock:{index}",
             self.0
         ))
+    }
+
+    /// The internal key of this key's case-alias sub-scan; never escapes
+    /// [`crate::osv::OsvClient`] and cannot collide with a [`vulnerability_keys`] signature.
+    pub(crate) fn case_alias(&self) -> Self {
+        Self(format!("{}{VERSION_QUALIFIER_SEPARATOR}case-alias", self.0))
     }
 
     /// A key spelled as given, for fixtures that stand in for a derived key.

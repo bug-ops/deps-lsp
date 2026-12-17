@@ -6,7 +6,7 @@ use deps_core::lsp_helpers::{
     CooldownBlocker, CooldownDisposition, LatestSatisfying, NewestEligible, PackageVersions,
     cooldown_disposition, is_judgeable_requirement, latest_satisfying,
 };
-use deps_core::osv::ScanOutcome;
+use deps_core::osv::{AdvisoryCount, ScanOutcome};
 use deps_core::parser::DependencySource;
 use deps_core::{
     ConcreteVersion, DepsError, Ecosystem, EcosystemId, PackageKey, PackageName, PublishTime,
@@ -64,6 +64,10 @@ enum AdvisoryCheck {
         /// How many advisories affect the version. `advisory_ids` omits those beyond the fetch
         /// cap and those whose record could not be fetched.
         total_advisories: usize,
+        /// Set when part of the scan did not answer, so more advisories may exist than
+        /// `total_advisories` counts.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        total_is_lower_bound: bool,
     },
     Unchecked {
         reason: Unchecked,
@@ -191,7 +195,8 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
         (Some(requirement), Some(unlisted))
             if *lookup.source() == DependencySource::Registry
                 && is_judgeable_requirement(formatter, requirement)
-                && formatter.requirement_tag(requirement).is_none() =>
+                && formatter.requirement_tag(requirement).is_none()
+                && registry.selects_by_requirement() =>
         {
             let matched = tokio::time::timeout(
                 timeout.as_duration(),
@@ -324,6 +329,10 @@ async fn advisories(
                 .map(|advisory| clean(advisory.id().as_str()))
                 .collect(),
             total_advisories: found.advisories.total(),
+            total_is_lower_bound: matches!(
+                found.advisories.overflow(),
+                Some(AdvisoryCount::AtLeast(_))
+            ),
         },
         outcome => scanned(outcome, id).map_or(AdvisoryCheck::Clean, unchecked),
     }
