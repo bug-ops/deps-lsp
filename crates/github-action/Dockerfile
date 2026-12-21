@@ -2,7 +2,7 @@
 
 # Fetches the pre-built deps-cli release binary for the target architecture and verifies it
 # against its published SHA256 checksum, mirroring scripts/install-deps-cli.sh's approach.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS fetch
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS fetch
 
 # apk upgrade first: the alpine:3.22 layer can be stale relative to its own repo snapshot,
 # shipping an already-patched CVE otherwise (e.g. CVE-2026-14456 in libssl3/libcrypto3).
@@ -37,7 +37,7 @@ RUN set -eu; \
 	tar -xzf "${archive}" deps-cli; \
 	chmod +x deps-cli
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 RUN apk upgrade --no-cache && apk add --no-cache bash ca-certificates
 
