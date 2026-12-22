@@ -588,7 +588,8 @@ mod tests {
 
     #[test]
     fn requirement_options_name_other_sources() {
-        let path = Path::new("/nonexistent/requirements.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("requirements.txt");
         for content in [
             "--index-url https://r.example/simple\nx",
             "--index-url=https://r.example/simple",

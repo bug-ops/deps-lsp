@@ -5927,13 +5927,12 @@ mod tests {
     // --- resolve_for_routing (#2600, #2602) ---
 
     fn routed(dir: &Path, home: Option<&Path>) -> NuGetConfig {
+        let mut env = deps_core::net_policy::MapEnv::new();
+        if let Some(home) = home {
+            env = env.with_var("APPDATA", home.join(".nuget").to_str().unwrap());
+        }
         let home = home.map(|home| OperatorPath::for_test(home.to_path_buf()));
-        resolve_for_routing(
-            dir,
-            &NuGetConfigCache::new(),
-            home.as_ref(),
-            &deps_core::net_policy::MapEnv::new(),
-        )
+        resolve_for_routing(dir, &NuGetConfigCache::new(), home.as_ref(), &env)
     }
 
     #[test]

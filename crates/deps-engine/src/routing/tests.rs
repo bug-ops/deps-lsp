@@ -54,6 +54,16 @@ impl Fixture {
         self
     }
 
+    /// Writes the user-level `NuGet.Config` where this platform looks for it.
+    fn user_nuget_config(self, content: &str) -> Self {
+        if cfg!(windows) {
+            self.var_in_home("APPDATA", "AppData")
+                .home_file("AppData/NuGet/NuGet.Config", content)
+        } else {
+            self.home_file(".nuget/NuGet/NuGet.Config", content)
+        }
+    }
+
     fn system_file(self, relative: &str, content: &str) -> Self {
         write(&self.system.path().join(relative), content);
         self
@@ -1243,7 +1253,7 @@ fn any_enabled_nuget_source_besides_the_public_one_keeps_names_private() {
                 .private(EcosystemId::NuGet, "A"),
             "{value}"
         );
-        let fixture = Fixture::new().home_file(".nuget/NuGet/NuGet.Config", &config);
+        let fixture = Fixture::new().user_nuget_config(&config);
         assert!(fixture.private(EcosystemId::NuGet, "A"), "user {value}");
     }
     let mapped = sources(
@@ -1266,7 +1276,7 @@ fn any_enabled_nuget_source_besides_the_public_one_keeps_names_private() {
         let fixture = Fixture::new().file(CONFIG, config);
         assert!(!fixture.private(EcosystemId::NuGet, "A"), "{config}");
     }
-    let fixture = Fixture::new().home_file(".nuget/NuGet/NuGet.Config", &v2);
+    let fixture = Fixture::new().user_nuget_config(&v2);
     assert!(!fixture.private(EcosystemId::NuGet, "A"));
 }
 
