@@ -18,7 +18,7 @@ use crate::harness::{OFFLINE, Reply, Server, Setup, Tree};
 
 const MARK: &str = "PUBLISHERTEXT";
 const INDEX: &str = "/index.crates.io/wi/dg/widget";
-const NUGET_INDEX: &str = r#"{"version":"3.0.0","resources":[{"@id":"https://api.nuget.org/v3-flatcontainer/","@type":"PackageBaseAddress/3.0.0"},{"@id":"https://api.nuget.org/v3/registration/","@type":"RegistrationsBaseUrl/3.6.0"}]}"#;
+pub(crate) const NUGET_INDEX: &str = r#"{"version":"3.0.0","resources":[{"@id":"https://api.nuget.org/v3-flatcontainer/","@type":"PackageBaseAddress/3.0.0"},{"@id":"https://api.nuget.org/v3/registration/","@type":"RegistrationsBaseUrl/3.6.0"}]}"#;
 
 #[derive(Default)]
 struct Answer {
@@ -30,8 +30,8 @@ struct Answer {
 type Routes = HashMap<String, Answer>;
 
 /// Records every request and answers from a route table; an unknown path is a 404.
-struct Mirror {
-    server: mockito::ServerGuard,
+pub(crate) struct Mirror {
+    pub(crate) server: mockito::ServerGuard,
     routes: Arc<Mutex<Routes>>,
     log: Arc<Mutex<Vec<String>>>,
     _mock: mockito::Mock,
@@ -47,7 +47,7 @@ fn route<'a>(routes: &'a Routes, path: &str) -> Option<&'a Answer> {
 }
 
 impl Mirror {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut server = mockito::Server::new();
         let routes: Arc<Mutex<Routes>> = Arc::default();
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -83,11 +83,11 @@ impl Mirror {
         }
     }
 
-    fn ok(&self, path: &str, body: impl Into<String>) -> &Self {
+    pub(crate) fn ok(&self, path: &str, body: impl Into<String>) -> &Self {
         self.status(path, 200, body)
     }
 
-    fn status(&self, path: &str, status: usize, body: impl Into<String>) -> &Self {
+    pub(crate) fn status(&self, path: &str, status: usize, body: impl Into<String>) -> &Self {
         let answer = Answer {
             status,
             location: None,
@@ -107,22 +107,22 @@ impl Mirror {
         self
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub(crate) fn requests(&self) -> Vec<String> {
         lock(&self.log).clone()
     }
 
-    fn hits(&self, needle: &str) -> usize {
+    pub(crate) fn hits(&self, needle: &str) -> usize {
         self.requests()
             .iter()
             .filter(|p| p.contains(needle))
             .count()
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         lock(&self.log).clear();
     }
 
-    fn setup<'a>(&self, root: &'a Tree) -> Setup<'a> {
+    pub(crate) fn setup<'a>(&self, root: &'a Tree) -> Setup<'a> {
         Setup::new(&root.path)
             .env("DEPS_CLI_TEST_HTTP_MIRROR", self.server.url())
             .env("CARGO_HOME", root.path.join("cargo-home").to_string_lossy())
@@ -133,20 +133,20 @@ impl Mirror {
             .env("GONOSUMDB", "")
     }
 
-    fn start(&self, root: &Tree) -> Server {
+    pub(crate) fn start(&self, root: &Tree) -> Server {
         self.setup(root).start()
     }
 }
 
-fn docs(server: &mut Server, arguments: Value) -> Reply {
+pub(crate) fn docs(server: &mut Server, arguments: Value) -> Reply {
     server.call("library_docs", arguments)
 }
 
-fn named(ecosystem: &str, package: &str, version: &str) -> Value {
+pub(crate) fn named(ecosystem: &str, package: &str, version: &str) -> Value {
     json!({"ecosystem": ecosystem, "package": package, "version": version})
 }
 
-fn find<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
+pub(crate) fn find<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
     let mut pending = vec![value];
     while let Some(next) = pending.pop() {
         match next {
@@ -172,7 +172,7 @@ fn assert_field(body: &Value, key: &str, expected: &str) {
     );
 }
 
-fn untrusted(body: &Value) -> String {
+pub(crate) fn untrusted(body: &Value) -> String {
     find(body, "untrusted").map_or_else(String::new, Value::to_string)
 }
 
@@ -203,7 +203,7 @@ fn assert_retrieved_at(body: &Value) {
 
 /// An answer that carries no document, as a failure kind or an `availability`.
 #[track_caller]
-fn assert_refused(reply: Reply, expected: &str) {
+pub(crate) fn assert_refused(reply: Reply, expected: &str) {
     match reply {
         Reply::Tool {
             is_error: false,
@@ -1014,7 +1014,7 @@ fn library_docs_go_missing_module_record_is_unavailable() {
     assert_eq!(kind, "docs_unavailable");
 }
 
-fn publish_nuget(mirror: &Mirror, declares_readme: bool) {
+pub(crate) fn publish_nuget(mirror: &Mirror, declares_readme: bool) {
     let readme = if declares_readme {
         "<readme>README.md</readme>"
     } else {
@@ -1138,30 +1138,6 @@ fn library_docs_a_refused_document_is_unavailable() {
 }
 
 #[test]
-fn library_docs_nuget_cold_list_path_omits_the_readme_once() {
-    let mirror = Mirror::new();
-    publish_nuget(&mirror, true);
-    let root = Tree::new();
-    let mut server = mirror.start(&root);
-    let request = json!({"ecosystem": "nuget", "package": "Widget"});
-
-    let cold = docs(&mut server, request.clone()).ok();
-    let requests = mirror.requests();
-    let warm = docs(&mut server, request).ok();
-
-    assert!(requests.len() <= 3, "{requests:?}");
-    assert!(cold.to_string().contains("request_budget"), "{cold:#}");
-    assert!(
-        find(&cold, "omitted_fields")
-            .and_then(Value::as_array)
-            .is_some_and(|fields| fields.contains(&json!("readme"))),
-        "{cold:#}"
-    );
-    assert!(!untrusted(&cold).contains("nuget readme"), "{cold:#}");
-    assert!(untrusted(&warm).contains("nuget readme"), "{warm:#}");
-}
-
-#[test]
 fn library_docs_nuget_without_a_readme_is_not_published() {
     let mirror = Mirror::new();
     publish_nuget(&mirror, false);
@@ -1258,7 +1234,12 @@ fn library_docs_links_only_ecosystems_make_one_request() {
 
 /// Both tools refuse `package` without naming it to any host.
 #[track_caller]
-fn assert_never_looked_up(mirror: &Mirror, server: &mut Server, ecosystem: &str, package: &str) {
+pub(crate) fn assert_never_looked_up(
+    mirror: &Mirror,
+    server: &mut Server,
+    ecosystem: &str,
+    package: &str,
+) {
     let arguments = json!({"ecosystem": ecosystem, "package": package});
     assert_refused(docs(server, arguments.clone()), "private_source");
     assert_eq!(

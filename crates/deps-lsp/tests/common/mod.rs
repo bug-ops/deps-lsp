@@ -172,6 +172,11 @@ pub(crate) struct LspClient {
 impl LspClient {
     /// Spawn the deps-lsp binary.
     pub(crate) fn spawn() -> Self {
+        Self::spawn_with_env(&[])
+    }
+
+    /// Spawn the deps-lsp binary with extra environment variables.
+    pub(crate) fn spawn_with_env(envs: &[(&str, &str)]) -> Self {
         let cache = tempfile::tempdir().expect("temporary cache root");
         // macOS resolves its cache from `HOME` alone. The home is shared between spawns because
         // a fresh one makes certificate verification slow enough to break timing assertions.
@@ -181,6 +186,7 @@ impl LspClient {
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", cache.path())
             .env("LOCALAPPDATA", cache.path())
+            .envs(envs.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
