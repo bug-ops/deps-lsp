@@ -8,6 +8,9 @@
 #![cfg(all(feature = "maven", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 const METADATA: &str = "<metadata><versioning><latest>2.0.0</latest><release>2.0.0</release>\
@@ -116,7 +119,7 @@ async fn update_project(
 
 /// Runs `update --security-only` on `manifest` under `dir`, everything mirrored to `mirror`.
 async fn run_cli(dir: &std::path::Path, manifest: &str, mirror: &str, extra: &[&str]) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<tokio::process::Command>()
         .args(["update", "--security-only", "--cache-persistence", "memory"])
         .args(extra)
         .arg(manifest)
@@ -540,7 +543,7 @@ async fn check_reports_a_failed_case_alias_query_as_a_failed_query() {
     )
     .expect("manifest");
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<tokio::process::Command>()
         .args([
             "check",
             "--cache-persistence",

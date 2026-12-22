@@ -5,6 +5,9 @@
 #![expect(clippy::expect_used, reason = "test code")]
 #![expect(clippy::indexing_slicing, reason = "test code indexes JSON values")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 const PROPERTY_ITEM: &str =
@@ -72,7 +75,7 @@ async fn run(subcommand: &[&str], name: &str, manifest: &str) -> Output {
     )
     .expect("config");
 
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<tokio::process::Command>()
         .args(subcommand)
         .args(["--cache-persistence", "memory", "--config", "explicit.toml"])
         .arg(name)
@@ -161,4 +164,30 @@ async fn update_security_only_notice_lists_only_requested_unversioned_dependenci
         "{:?}",
         notices(&other)
     );
+}
+
+/// #2597: a declaration that could not be read is counted, and its name is not echoed, whatever
+/// `--package` requests.
+#[tokio::test]
+async fn update_security_only_counts_a_declaration_that_could_not_be_read() {
+    let manifest = project("<PackageReference Include=\"Bad&#27;[31mName\" Version=\"$(A)\" />");
+
+    for extra in [&[][..], &["--package", "Serilog"]] {
+        let output = run(&[UPDATE, extra].concat(), "App.csproj", &manifest).await;
+
+        let notices = notices(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let [notice] = notices.as_slice() else {
+            panic!("{extra:?}: one notice: {stderr}");
+        };
+        assert!(
+            notice.contains(
+                "vulnerability data not checked for 1 declaration that could not be read"
+            ),
+            "{notice}"
+        );
+        assert!(notice.contains("App.csproj"), "{notice}");
+        assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    }
 }

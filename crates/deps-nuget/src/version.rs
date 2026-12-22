@@ -176,6 +176,38 @@ fn is_strict_version(version: &str) -> bool {
         && metadata.is_none_or(identifiers_ok)
 }
 
+/// The spelling NuGet names a release's files by: three numeric components, a fourth only when
+/// it is not zero, no leading zeros, no build metadata, lowercased.
+///
+/// Text that is not a well-formed version only loses its build metadata and case.
+pub(crate) fn normalize_version(version: &str) -> String {
+    let without_build = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
+    if !is_strict_version(version) {
+        return without_build.to_lowercase();
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
+    let ParsedVersion {
+        major,
+        minor,
+        patch,
+        revision,
+        ..
+    } = ParsedVersion::parse(core);
+    let mut normalized = format!("{major}.{minor}.{patch}");
+    if revision != 0 {
+        normalized = format!("{normalized}.{revision}");
+    }
+    if let Some(pre) = pre {
+        normalized = format!("{normalized}-{}", pre.to_lowercase());
+    }
+    normalized
+}
+
 /// Detects whether a NuGet version string is a prerelease version.
 ///
 /// NuGet's rule is **structural**, not keyword-based: any version with a `-` suffix after
@@ -370,8 +402,7 @@ pub(crate) fn parse_float(pattern: &str) -> Option<FloatPattern> {
     };
     // Lines 312-331 and 54-60: the label prefix, completed to a valid version for the floor.
     let floor = format!("{numeric}-{}", complete_label(label));
-    // TODO(#2596): NuGet keeps the trailing dot in the prefix, so `1.2.0-rc.*` excludes `rc1`.
-    float_pattern(4, Some(label.strip_suffix('.').unwrap_or(label)), &floor)
+    float_pattern(4, Some(label), &floor)
 }
 
 /// A label ending where a label identifier must start (`""`, `"rc."`) completed with `0`
@@ -538,6 +569,23 @@ mod tests {
             "[1.0.*,)",
         ] {
             assert!(parse_float(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_version_matches_the_flat_container_spelling() {
+        for (given, expected) in [
+            ("13.0.3", "13.0.3"),
+            ("13.0.3.0", "13.0.3"),
+            ("13.0.3.4", "13.0.3.4"),
+            ("1", "1.0.0"),
+            ("1.2", "1.2.0"),
+            ("01.02.003", "1.2.3"),
+            ("2.0.0.0-Beta.1+build.5", "2.0.0-beta.1"),
+            ("2.0.0+build", "2.0.0"),
+            ("Not.A-Version", "not.a-version"),
+        ] {
+            assert_eq!(normalize_version(given), expected, "{given}");
         }
     }
 
@@ -745,6 +793,14 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(resolve_float(&versions, "1.2.0-rc.*"), Some("1.2.0-rc.2"));
+    }
+
+    /// #2596: the dot belongs to the label prefix, as in NuGet's `FloatRange`.
+    #[test]
+    fn test_resolve_float_dotted_label_prefix_keeps_its_dot() {
+        let versions = ["1.2.0-rc1", "1.2.0-rc.1"];
+        assert_eq!(resolve_float(&versions, "1.2.0-rc.*"), Some("1.2.0-rc.1"));
+        assert_eq!(resolve_float(&versions[..1], "1.2.0-rc.*"), None);
     }
 
     #[test]

@@ -158,7 +158,7 @@ WHEN a text source has `ecosystem` but no `virtual_path` THE SYSTEM SHALL accept
 
 ### FR-010
 
-WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route (operator environment such as `GOPROXY` or configured mirrors still applies; a Go module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists, #2599) and return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
+WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route, and only when the routing check of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]] finds the name public; otherwise it SHALL fail with `private_source` and name it to no public host (also behind a corporate mirror). Go keeps its own rules: operator `GOPROXY` still applies, and a module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists (#2599). It SHALL return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
 
 It SHALL also return `latest_advisories`, the OSV verdict on `latest`, and, when `latest_satisfying` is present, `latest_satisfying_advisories`, each one of:
 
@@ -276,12 +276,12 @@ Incomplete checks are never presented as clean: the coverage block reports `regi
 | Offline configuration | No network requests; coverage and `unchecked` fields say what was not checked |
 | Text source | No lock data, no workspace inheritance; in-use is absent |
 
-Failure kinds: `invalid_input`, `outside_workspace`, `not_found`, `symlink_refused`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed`, `unknown_ecosystem`, `invalid_package_name`, `package_not_found`, `not_declared`, `registry_unavailable`, `latest_check_failed`, `advisory_not_found`, `advisory_unavailable`, `version_not_found`, `version_ambiguous`, `version_unselectable`, `docs_unavailable`, `timeout`.
+Failure kinds: `invalid_input`, `outside_workspace`, `not_found`, `symlink_refused`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed`, `unknown_ecosystem`, `invalid_package_name`, `package_not_found`, `not_declared`, `registry_unavailable`, `latest_check_failed`, `advisory_not_found`, `advisory_unavailable`, `version_not_found`, `version_ambiguous`, `version_unselectable`, `docs_unavailable`, `private_source`, `timeout`.
 
 ## 7. Accepted Boundaries and Amendments
 
 > [!warning] Containment covers agent-named paths only
-> Engine reads of fixed file names are unchanged from `deps-cli` and `deps-lsp`: ancestor lockfiles, `.npmrc`, `gradle.properties` and `.cargo/config` up to `MAX_CONFIG_ANCESTOR_DEPTH`, plus files under `$HOME` and environment variables. These may lie outside the workspace root and may influence registry routing. User decision, 2026-12-16.
+> Engine reads of fixed file names are unchanged from `deps-cli` and `deps-lsp`: ancestor lockfiles, `.npmrc`, `gradle.properties` and `.cargo/config` up to `MAX_CONFIG_ANCESTOR_DEPTH`, plus files under `$HOME` and environment variables. These may lie outside the workspace root and may influence registry routing. User decision, 2026-12-16. The routing check of `resolve_latest` and `library_docs` also reads operator and system configuration there, for its verdict only ([[110-mcp-library-docs/spec#NFR-SEC-008|110 NFR-SEC-008]]).
 
 > [!important] Explicit configuration only for non-severity keys
 > An auto-discovered `deps.toml` keeps severities only. `[update].ignore`, `network.offline` and every other non-severity key take effect only through an explicit `--config` (a relative path resolves against the launch directory).
@@ -328,6 +328,10 @@ None.
 | #2585 | `resolve_latest` gives no advisory verdict for Swift |
 | #2586 | The dependency-tree guards (NFR-SEC-002) resolve the host target only |
 | #2587 | A failed OSV query can be masked when several versions of a dependency are locked |
+| #2614 | `check_manifest` does not apply operator-level registry routing |
+| #2615 | Some project-file registry routing is lost by the parsers |
+| #2617 | Name-only calls do not see routing configuration below the workspace root |
+| #2620 | Clients are not told that Go published spellings were not looked up |
 
 ## 11. See Also
 

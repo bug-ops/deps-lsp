@@ -23,8 +23,8 @@ use crate::osv::{
 };
 use crate::position::Range;
 use crate::{
-    ConcreteVersion, Dependency, EcosystemId, NormalizedName, PackageKey, RewriteRestriction,
-    VersionReq,
+    ConcreteVersion, Dependency, EcosystemId, NormalizedName, PackageKey, PackageName,
+    RewriteRestriction, VersionReq,
     lsp_helpers::RequirementStatus,
     lsp_helpers::{CandidateTagSource, CommitRewrite},
 };
@@ -169,6 +169,9 @@ pub trait FormattedDependency<'a>: Send + Sync + crate::sealed::FormattedDepende
 
     /// The dependency-free view of the bound formatter.
     fn formatter(&self) -> &'a dyn EcosystemFormatter;
+
+    /// See [`DependencyFormatter::declared_path_at`].
+    fn declared_path_at(&self, version: &ConcreteVersion) -> Option<PackageName>;
 
     /// See [`DependencyFormatter::public_content`].
     fn public_content(&self) -> Option<PublicContent<'a>>;
@@ -350,6 +353,10 @@ impl<'a, F: DependencyFormatter> FormattedDependency<'a> for BoundDependency<'a,
 
     fn formatter(&self) -> &'a dyn EcosystemFormatter {
         self.formatter
+    }
+
+    fn declared_path_at(&self, version: &ConcreteVersion) -> Option<PackageName> {
+        self.formatter.declared_path_at(self.dep, version)
     }
 
     fn public_content(&self) -> Option<PublicContent<'a>> {

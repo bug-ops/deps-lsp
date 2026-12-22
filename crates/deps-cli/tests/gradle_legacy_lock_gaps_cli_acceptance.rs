@@ -4,6 +4,9 @@
 #![cfg(all(unix, feature = "gradle", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 use deps_core::fs_probe::deny_read;
@@ -51,7 +54,7 @@ async fn run_check_with_mocks(dir: &std::path::Path, extra_args: &[&str]) -> Out
         .create_async()
         .await;
 
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .args(["check", "--cache-persistence", "memory"])
         .args(extra_args)
         .arg("build.gradle")

@@ -7,6 +7,9 @@
 
 #![cfg(all(feature = "npm", feature = "test-util"))]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::time::Duration;
 
 #[tokio::test]
@@ -51,7 +54,7 @@ async fn slow_publish_times_do_not_abort_the_update() {
     .expect("manifest");
     std::fs::write(root.join("slow.toml"), "[cache]\nfetch_timeout_secs = 1\n").expect("config");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args([
             "update",
             "--dry-run",

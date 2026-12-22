@@ -325,24 +325,43 @@ pub fn parse_go_mod_with_context(
     }
 }
 
+/// The path on a `module` directive line, as written.
+fn module_directive(line: &str) -> Option<&str> {
+    // Compile-time-constant pattern; a malformed literal is a build-visible programmer error,
+    // not attacker-influenceable input.
+    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
+    static MODULE_PATTERN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\s*module\s+(\S+)").unwrap());
+    MODULE_PATTERN
+        .captures(line)
+        .and_then(|caps| caps.get(1))
+        .map(|path| path.as_str())
+}
+
+/// The module path a published `go.mod` declares; `None` when it has no single-line `module`
+/// directive.
+pub(crate) fn declared_module_path(go_mod: &str) -> Option<PackageName> {
+    go_mod
+        .lines()
+        .find_map(module_directive)
+        .map(|path| path.trim_matches(['"', '`']))
+        .filter(|path| *path != "(")
+        .map(PackageName::new)
+}
+
 /// Records the `module` and `go` directives.
 fn read_header_directive(
     line: &str,
     module_path: &mut Option<String>,
     go_version: &mut Option<String>,
 ) {
-    // Compile-time-constant patterns; a malformed literal is a build-visible programmer
-    // error, not attacker-influenceable input.
-    #[expect(clippy::unwrap_used, reason = "constant regex literal")]
-    static MODULE_PATTERN: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^\s*module\s+(\S+)").unwrap());
-    // Same guarantee as MODULE_PATTERN above.
+    // Compile-time-constant pattern; a malformed literal is a build-visible programmer error.
     #[expect(clippy::unwrap_used, reason = "constant regex literal")]
     static GO_PATTERN: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^\s*go\s+(\S+)").unwrap());
 
-    if let Some(caps) = MODULE_PATTERN.captures(line) {
-        *module_path = Some(caps[1].to_string());
+    if let Some(path) = module_directive(line) {
+        *module_path = Some(path.to_string());
     }
     if let Some(caps) = GO_PATTERN.captures(line) {
         *go_version = Some(caps[1].to_string());
@@ -422,6 +441,7 @@ fn route_sources(
                     directive: GoDirective::WorkspaceTarget,
                     indirect: dep.indirect,
                     source: DependencySource::Registry,
+                    module_paths: None,
                 });
             }
             None => match replacements.in_effect(dep) {
@@ -472,6 +492,7 @@ impl ModuleTarget {
             directive: GoDirective::ReplaceTarget,
             indirect: false,
             source: DependencySource::Registry,
+            module_paths: None,
         }
     }
 }
@@ -809,6 +830,7 @@ fn parse_require_line(
         directive: GoDirective::Require,
         indirect,
         source: deps_core::parser::DependencySource::Registry,
+        module_paths: None,
     })
 }
 
@@ -863,6 +885,7 @@ fn parse_replace_line(
         directive: GoDirective::Replace,
         indirect: false,
         source,
+        module_paths: None,
     })
 }
 
@@ -1011,6 +1034,7 @@ fn parse_exclude_line(
         directive: GoDirective::Exclude,
         indirect: false,
         source: deps_core::parser::DependencySource::Registry,
+        module_paths: None,
     })
 }
 
@@ -2356,5 +2380,28 @@ require (
 
         assert_eq!((range.start.line, range.start.character), (4, 30));
         assert_eq!((range.end.line, range.end.character), (4, 36));
+    }
+
+    #[test]
+    fn reads_the_module_directive_of_a_published_go_mod() {
+        let cases = [
+            (
+                "module github.com/sirupsen/logrus\n\ngo 1.13\n",
+                Some("github.com/sirupsen/logrus"),
+            ),
+            (
+                "// Deprecated: moved.\nmodule \"example.com/q\" // why\n",
+                Some("example.com/q"),
+            ),
+            ("module (\n\texample.com/q\n)\n", None),
+            ("go 1.13\n", None),
+        ];
+        for (go_mod, expected) in cases {
+            assert_eq!(
+                super::declared_module_path(go_mod),
+                expected.map(PackageName::new),
+                "{go_mod}"
+            );
+        }
     }
 }

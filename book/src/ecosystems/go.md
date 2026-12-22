@@ -43,17 +43,28 @@ and the update target are chosen correctly.
 
 ## Vulnerability Matching
 
-**Queries are not versions.** A `require` line that holds a branch name, a commit hash or `latest`
-is not scanned: it is reported as not checked until `go mod tidy` rewrites it to a version.
+**Queries are not versions.** A `require` line that holds a branch name, a commit hash, `latest`
+or a partial version such as `v0.33` is not scanned: it is reported as not checked until
+`go mod tidy` rewrites it to a version.
 
-**Letter case.** OSV.dev matches module paths case-sensitively, while GitHub ignores case in the
-owner and repository. For a `github.com` path with uppercase letters there, such as
-`github.com/Dgrijalva/jwt-go`, the path with a lowercase owner and repository is queried too, and
-advisories found under either spelling are reported. The rest of the path keeps its case.
+**Letter case.** OSV.dev matches module paths case-sensitively, while `go.mod` can require a module
+in the wrong case and still build. To find the published spelling, a Go scan downloads the module
+list of the Go vulnerability database (`https://vuln.go.dev/index/modules.json`). The request names
+none of your modules. Every published spelling of a required path is queried along with the one you
+wrote. For a `github.com` path with uppercase letters in the owner or repository, the lowercase
+spelling is queried too.
 
-> **Note:** other casing mistakes are not detected and can read as clean, for example a lowercase
-> spelling of a path that is published with uppercase letters. Write module paths as the module
-> declares them.
+If the list cannot be downloaded from the public host, a `+incompatible` version that looks clean is
+reported as not checked. Other versions are unaffected, because `go` rejects their wrong spellings
+itself.
+
+With [`DEPS_OSV_BASE_URL`](../cli.md#deps_osv_base_url) set, the list is read from
+`<base>/index/modules.json` instead. A mirror should serve that file. If it does not, results are
+not downgraded: `deps-cli` and `deps-mcp` print a warning when they exit, and an advisory filed under another
+letter case can be missed for a `+incompatible` module.
+
+> **Note:** a module that the Go vulnerability database does not list is queried only as written
+> (plus the lowercase `github.com` spelling). Write module paths as the module declares them.
 
 ## `replace` and `exclude`: Which Version Is Checked
 
@@ -167,6 +178,21 @@ Those versions are also not checked:
 - the update lens, code actions and `deps-cli update` leave them as they are.
 
 A `require` that no directive overrides is checked as usual.
+
+## Versions That Declare Another Module Path
+
+A published version can declare a different `module` path in its own `go.mod` than the one you
+require, and `go` refuses such a requirement. `deps-cli update` (and the `suggest_update` tool of
+[`deps-mcp`](../mcp.md)) reads the target version's `go.mod` before it changes a `require` line. On a
+mismatch it writes nothing for that dependency, reports it as `skipped` and names the path to
+require instead:
+
+```text
+the target version declares its module path as <declared>, not <required>: require <declared> instead
+```
+
+If the target's `go.mod` cannot be read, the check is inconclusive and `deps-cli` warns that a
+target may be written unchecked.
 
 ## Release Dates and the Freshness Cooldown
 

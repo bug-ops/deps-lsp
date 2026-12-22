@@ -1239,6 +1239,7 @@ mod tests {
             release_age_note: None,
             dependency_kind: None,
             lockfile_fix: crate::update::LockfileFix::default(),
+            declared_path: None,
         }
     }
 

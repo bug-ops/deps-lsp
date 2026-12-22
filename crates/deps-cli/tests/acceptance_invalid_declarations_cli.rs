@@ -4,12 +4,15 @@
 #![cfg(all(feature = "cargo", feature = "npm", feature = "composer"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 fn assert_reported(file: &str, content: &str, name: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical tempdir");
     std::fs::write(root.join(file), content).expect("manifest");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--format", "json", file])
         .current_dir(&root)
         .output()

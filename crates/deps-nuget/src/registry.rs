@@ -500,8 +500,13 @@ struct RegistrationIndex {
 
 #[derive(Debug, Deserialize)]
 struct RegistrationPage {
-    #[serde(rename = "@id")]
+    #[serde(rename = "@id", default)]
     id: String,
+    /// The first and last version the page holds, both inclusive.
+    #[serde(default)]
+    lower: String,
+    #[serde(default)]
+    upper: String,
     /// Present for an inline page; `None` for an externalized page, which must be fetched
     /// separately at `id` to obtain the same shape as [`RegistrationPageBody`].
     #[serde(default)]
@@ -538,6 +543,21 @@ struct CatalogEntry {
     /// A malformed object reads as absent, so one bad entry never aborts the walk.
     #[serde(default, deserialize_with = "deps_core::serde_lenient::or_default")]
     deprecation: Option<CatalogDeprecation>,
+}
+
+impl CatalogEntry {
+    fn published_at(&self) -> Option<PublishTime> {
+        self.published
+            .as_deref()
+            .and_then(PublishTime::parse_rfc3339)
+    }
+
+    /// An explicit `"listed": false`, or, for a registration that predates that field, the
+    /// unlisted sentinel epoch as the publish time.
+    fn is_unlisted(&self) -> bool {
+        self.listed == Some(false)
+            || (self.listed.is_none() && self.published_at().is_some_and(|t| t.as_unix_secs() <= 0))
+    }
 }
 
 /// The `catalogEntry.deprecation` object of a registration entry.
@@ -685,6 +705,38 @@ pub struct VersionFiles {
     pub readme: String,
     /// The prefix both URLs must stay within.
     pub prefix: TrustedPrefix,
+    /// The registration document that records whether the release is listed and deprecated;
+    /// `None` when the feed exposes no registration hive.
+    pub registration: Option<RegistrationFiles>,
+}
+
+/// The registration hive documents of one package.
+#[derive(Debug, Clone)]
+pub struct RegistrationFiles {
+    /// URL of the registration index.
+    pub index: String,
+    /// The prefix the index and its pages must stay within.
+    pub prefix: TrustedPrefix,
+}
+
+/// Listing state and deprecation of one release, as the registration hive records them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseStatus {
+    /// Hidden from version lists and search, but still restorable by a pinned version.
+    pub unlisted: bool,
+    /// The deprecation the publisher set.
+    pub deprecation: Option<deps_core::Deprecation>,
+}
+
+/// Where a registration index says one release is described.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedRelease {
+    /// In the index itself.
+    Inline(ReleaseStatus),
+    /// In the page document at this URL, which lies within the registration prefix.
+    Page(String),
+    /// Nowhere the index allows reading.
+    Absent,
 }
 
 /// Registry client implementing [`deps_core::Registry`] for NuGet, resolving packages
@@ -1080,13 +1132,17 @@ impl NuGetRegistry {
     /// segment.
     pub async fn version_files(&self, name: &str, version: &str) -> Result<VersionFiles> {
         let id = safe_name(name)?.as_str().to_lowercase();
-        // The flat container names files by the version without build metadata, lowercased.
-        let version = version
-            .split_once('+')
-            .map_or(version, |(version, _)| version)
-            .to_lowercase();
+        let version = crate::version::normalize_version(version);
         let version = safe_name(&version)?.as_str().to_string();
         let index = self.service_index().await?;
+        let name_segment = safe_name(name)?;
+        let registration = index
+            .registrations_base_url
+            .as_ref()
+            .map(|base| RegistrationFiles {
+                index: registration_index_url(base.base(), name_segment),
+                prefix: base.prefix().clone(),
+            });
         let directory = format!(
             "{}/{}/{}",
             index.package_base_address.base().trim_end_matches('/'),
@@ -1097,6 +1153,112 @@ impl NuGetRegistry {
             nuspec: format!("{directory}/{}.nuspec", urlencoding::encode(&id)),
             readme: format!("{directory}/readme"),
             prefix: index.package_base_address.prefix().clone(),
+            registration,
+        })
+    }
+
+    /// What the registration index `body` of `files` says about `version`. Any spelling of the
+    /// version matches. An unreadable index reads as [`IndexedRelease::Absent`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::assert_matches;
+    /// use std::sync::Arc;
+    /// use deps_core::{HttpCache, net_policy::TrustedPrefix};
+    /// use deps_nuget::{IndexedRelease, NuGetRegistry, RegistrationFiles};
+    ///
+    /// let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+    /// let files = RegistrationFiles {
+    ///     index: "https://api.nuget.org/v3/registration/a/index.json".into(),
+    ///     prefix: TrustedPrefix::parse("https://api.nuget.org/v3/registration").unwrap(),
+    /// };
+    /// let body = br#"{"items":[{"@id":"p","lower":"1.0.0","upper":"1.0.0",
+    ///     "items":[{"catalogEntry":{"version":"1.0.0","listed":false}}]}]}"#;
+    ///
+    /// let found = registry.release_in_index(&files, body, "1.0");
+    /// assert_matches!(found, IndexedRelease::Inline(status) if status.unlisted);
+    /// ```
+    #[must_use]
+    pub fn release_in_index(
+        &self,
+        files: &RegistrationFiles,
+        body: &[u8],
+        version: &str,
+    ) -> IndexedRelease {
+        use std::cmp::Ordering;
+
+        let Ok(index) = deps_core::parse_json_checked::<RegistrationIndex>(body) else {
+            return IndexedRelease::Absent;
+        };
+        for page in &index.items {
+            match &page.items {
+                Some(entries) => {
+                    if let Some(status) = self.release_status(entries, version) {
+                        return IndexedRelease::Inline(status);
+                    }
+                }
+                None => {
+                    let holds = crate::version::compare_versions(&page.lower, version)
+                        != Ordering::Greater
+                        && crate::version::compare_versions(version, &page.upper)
+                            != Ordering::Greater;
+                    let trusted =
+                        url::Url::parse(&page.id).is_ok_and(|id| files.prefix.permits(&id));
+                    if holds && trusted {
+                        return IndexedRelease::Page(page.id.clone());
+                    }
+                }
+            }
+        }
+        IndexedRelease::Absent
+    }
+
+    /// What the registration page `body` says about `version`, or `None` when it is unreadable
+    /// or does not hold it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_core::HttpCache;
+    /// use deps_nuget::NuGetRegistry;
+    ///
+    /// let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+    /// let body = br#"{"items":[{"catalogEntry":{"version":"2.0.0"}}]}"#;
+    ///
+    /// let status = registry.release_in_page(body, "2.0.0").unwrap();
+    /// assert!(!status.unlisted);
+    /// assert!(registry.release_in_page(body, "3.0.0").is_none());
+    /// ```
+    #[must_use]
+    pub fn release_in_page(&self, body: &[u8], version: &str) -> Option<ReleaseStatus> {
+        let page = deps_core::parse_json_checked::<RegistrationPageBody>(body).ok()?;
+        self.release_status(&page.items, version)
+    }
+
+    fn release_status(
+        &self,
+        entries: &[CatalogEntryWrapper],
+        version: &str,
+    ) -> Option<ReleaseStatus> {
+        let entry = entries
+            .iter()
+            .map(|wrapper| &wrapper.catalog_entry)
+            .find(|entry| {
+                crate::version::compare_versions(&entry.version, version)
+                    == std::cmp::Ordering::Equal
+            })?;
+        let deprecation = entry.deprecation.as_ref().map(|found| {
+            let mut deprecation = found.to_deprecation();
+            if self.replacement_trust() == ReplacementTrust::PrivateFeed {
+                deprecation.replacement = None;
+            }
+            deprecation
+        });
+        Some(ReleaseStatus {
+            unlisted: entry.is_unlisted(),
+            deprecation,
         })
     }
 
@@ -1514,15 +1676,11 @@ fn accumulate_catalog_entries(
 ) {
     for entry in entries {
         let ce = &entry.catalog_entry;
-        let parsed_published = ce.published.as_deref().and_then(PublishTime::parse_rfc3339);
-        let is_sentinel = parsed_published.is_some_and(|t| t.as_unix_secs() <= 0);
-
-        if let Some(published) = parsed_published.filter(|t| t.as_unix_secs() > 0) {
+        if let Some(published) = ce.published_at().filter(|t| t.as_unix_secs() > 0) {
             enrichment.published.insert(ce.version.clone(), published);
         }
 
-        let unlisted = ce.listed == Some(false) || (ce.listed.is_none() && is_sentinel);
-        if unlisted {
+        if ce.is_unlisted() {
             enrichment.unlisted.insert(ce.version.clone());
         }
 

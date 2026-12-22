@@ -1,0 +1,659 @@
+//! `PyPI`: the index settings of pip, uv, pipenv, PDM and Poetry.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use deps_core::fs_probe::{config_ancestors, lexically_normalize};
+use toml_span::value::{Table, Value};
+
+use super::{
+    ConfigFile, Evidence, Project, RoutingOracle, check_files, is_public_url, read_config,
+};
+
+const PUBLIC: [&str; 2] = ["https://pypi.org/simple", "https://pypi.python.org/simple"];
+
+/// Variables holding one or more index URLs, space separated.
+const INDEX_VARS: [&str; 9] = [
+    "PIP_INDEX_URL",
+    "PIP_PYPI_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "PIPENV_PYPI_MIRROR",
+    "PDM_PYPI_URL",
+];
+
+/// Variables naming requirements files read on every run, options included.
+const INCLUDE_VARS: [&str; 3] = ["PIP_CONSTRAINT", "PIP_REQUIREMENT", "UV_CONSTRAINT"];
+
+/// Requirements file options that do not say where packages come from.
+const OTHER_OPTIONS: [&str; 14] = [
+    "-C",
+    "-e",
+    "--config-settings",
+    "--editable",
+    "--global-option",
+    "--hash",
+    "--install-option",
+    "--no-binary",
+    "--only-binary",
+    "--pre",
+    "--prefer-binary",
+    "--require-hashes",
+    "--trusted-host",
+    "--use-feature",
+];
+
+/// Most `-r` and `-c` files followed one from another.
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+pub(super) fn evidence(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
+    Evidence::first(
+        std::iter::once_with(|| environment(oracle))
+            .chain(std::iter::once_with(|| configuration(oracle, &project.dir)))
+            .chain(std::iter::once_with(|| manifests(project))),
+    )
+}
+
+fn environment(oracle: &RoutingOracle) -> Evidence {
+    let indexes = INDEX_VARS.iter().map(|&name| match oracle.var(name) {
+        Ok(value) => Evidence::rerouted_if(
+            value.is_some_and(|value| value.split_whitespace().any(|url| !is_public_index(url))),
+        ),
+        Err(unknown) => unknown,
+    });
+    let switches = ["PIP_NO_INDEX", "UV_NO_INDEX"]
+        .iter()
+        .map(|&name| match oracle.var(name) {
+            Ok(value) => Evidence::rerouted_if(value.is_some_and(|value| is_truthy(&value))),
+            Err(unknown) => unknown,
+        });
+    let links = ["PIP_FIND_LINKS", "UV_FIND_LINKS"]
+        .iter()
+        .map(|&name| match oracle.var(name) {
+            Ok(value) => Evidence::rerouted_if(value.is_some()),
+            Err(unknown) => unknown,
+        });
+    let included = INCLUDE_VARS.iter().map(|&name| match oracle.var(name) {
+        Ok(files) => Evidence::first(
+            files
+                .iter()
+                .flat_map(|files| files.split_whitespace())
+                .map(|file| included_by_variable(Path::new(file))),
+        ),
+        Err(unknown) => unknown,
+    });
+    Evidence::first(indexes.chain(switches).chain(links).chain(included))
+}
+
+/// A relative file depends on where the tool is started, so it cannot be judged.
+fn included_by_variable(path: &Path) -> Evidence {
+    if !path.is_absolute() {
+        return Evidence::Unknown;
+    }
+    check_files([path.to_path_buf()], |content| requirements(path, content))
+}
+
+/// The user's and the machine's pip, uv and PDM configuration, and `uv.toml` and `pdm.toml`
+/// above the project.
+fn configuration(oracle: &RoutingOracle, dir: &Path) -> Evidence {
+    let files = (
+        pip_files(oracle, dir),
+        uv_files(oracle, dir),
+        pdm_files(oracle, dir),
+    );
+    let (pip, uv, pdm) = match files {
+        (Ok(pip), Ok(uv), Ok(pdm)) => (pip, uv, pdm),
+        (Err(unknown), ..) | (_, Err(unknown), _) | (.., Err(unknown)) => return unknown,
+    };
+    Evidence::first(
+        std::iter::once_with(|| check_files(pip, pip_config))
+            .chain(std::iter::once_with(|| check_files(uv, uv_config)))
+            .chain(std::iter::once_with(|| check_files(pdm, pdm_config))),
+    )
+}
+
+fn pdm_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+    let config = |dir: PathBuf| dir.join("pdm").join("config.toml");
+    let mut files: Vec<PathBuf> = config_ancestors(dir)
+        .flat_map(|dir| ["pdm.toml", ".pdm.toml"].map(|name| dir.join(name)))
+        .collect();
+    files.push(oracle.system("etc/xdg/pdm/config.toml"));
+    files.push(oracle.system("Library/Application Support/pdm/config.toml"));
+    files.extend(config_dirs(oracle)?.map(config));
+    files.extend(oracle.config_home()?.map(config));
+    files.extend(
+        [
+            "Library/Application Support/pdm/config.toml",
+            ".pdm/config.toml",
+        ]
+        .into_iter()
+        .filter_map(|file| oracle.in_home(file)),
+    );
+    files.extend(
+        oracle
+            .var_path("LOCALAPPDATA")?
+            .map(|dir| config(dir.join("pdm"))),
+    );
+    files.extend(oracle.var_path("PDM_CONFIG_FILE")?);
+    Ok(files)
+}
+
+/// Whether any `url` in `table` or below is not the public index.
+fn names_other_url(table: &Table<'_>) -> bool {
+    table.iter().any(|(key, value)| {
+        if key.name == "url" {
+            !value.as_str().is_some_and(is_public_index)
+        } else {
+            value.as_table().is_some_and(names_other_url)
+        }
+    })
+}
+
+/// The `[pypi]` table of a PDM configuration, which holds the index and any extra sources.
+fn pdm_config(content: &str) -> Evidence {
+    let Ok(document) = deps_core::parse_toml_checked(content) else {
+        return Evidence::Unknown;
+    };
+    let pypi = document.as_table().and_then(|root| root.get("pypi"));
+    Evidence::rerouted_if(pypi.is_some_and(|pypi| pypi.as_table().is_none_or(names_other_url)))
+}
+
+fn pip_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+    let mut files: Vec<PathBuf> = [
+        "etc/pip.conf",
+        "etc/xdg/pip/pip.conf",
+        "Library/Application Support/pip/pip.conf",
+        "ProgramData/pip/pip.ini",
+    ]
+    .map(|file| oracle.system(file))
+    .to_vec();
+    files.extend(config_dirs(oracle)?.map(|dir| dir.join("pip").join("pip.conf")));
+    if let Some(config) = oracle.config_home()? {
+        files.push(config.join("pip").join("pip.conf"));
+    }
+    files.extend(
+        [
+            ".pip/pip.conf",
+            "Library/Application Support/pip/pip.conf",
+            "pip/pip.ini",
+        ]
+        .into_iter()
+        .filter_map(|file| oracle.in_home(file)),
+    );
+    if let Some(app_data) = oracle.var_path("APPDATA")? {
+        files.push(app_data.join("pip").join("pip.ini"));
+    }
+    let environments = oracle
+        .var_path("VIRTUAL_ENV")?
+        .into_iter()
+        .chain(config_ancestors(dir).map(|dir| dir.join(".venv")));
+    files.extend(environments.flat_map(|venv| ["pip.conf", "pip.ini"].map(|name| venv.join(name))));
+    // The null device turns pip's configuration files off; reading the others only adds caution.
+    if let Some(named) = oracle.var("PIP_CONFIG_FILE")?
+        && !named.eq_ignore_ascii_case("nul")
+        && named != "/dev/null"
+    {
+        files.extend(oracle.var_path("PIP_CONFIG_FILE")?);
+    }
+    Ok(files)
+}
+
+fn uv_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+    let uv_toml = |dir: PathBuf| dir.join("uv").join("uv.toml");
+    let mut files: Vec<PathBuf> = config_ancestors(dir)
+        .map(|dir| dir.join("uv.toml"))
+        .collect();
+    files.push(oracle.system("etc/uv/uv.toml"));
+    files.extend(config_dirs(oracle)?.map(uv_toml));
+    files.extend(oracle.config_home()?.map(uv_toml));
+    files.extend(oracle.var_path("APPDATA")?.map(uv_toml));
+    files.extend(oracle.var_path("UV_CONFIG_FILE")?);
+    Ok(files)
+}
+
+fn config_dirs(oracle: &RoutingOracle) -> Result<impl Iterator<Item = PathBuf>, Evidence> {
+    let dirs = oracle.var("XDG_CONFIG_DIRS")?.unwrap_or_default();
+    Ok(dirs
+        .split(':')
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .collect::<Vec<_>>()
+        .into_iter())
+}
+
+/// The manifests named, and every `pyproject.toml` above the project: a uv workspace member
+/// inherits its root's indexes.
+fn manifests(project: &Project<'_>) -> Evidence {
+    let named = project
+        .manifests
+        .iter()
+        .map(|manifest| match manifest.file_name() {
+            "pyproject.toml" => pyproject(&manifest.content, project.name),
+            "Pipfile" => pipfile(&manifest.content),
+            _ => requirements(&manifest.path, &manifest.content),
+        });
+    let above = config_ancestors(&project.dir).map(|dir| dir.join("pyproject.toml"));
+    let hatch = config_ancestors(&project.dir).map(|dir| dir.join("hatch.toml"));
+    Evidence::first(
+        named
+            .chain(std::iter::once_with(|| {
+                check_files(above, |content| pyproject(content, project.name))
+            }))
+            .chain(std::iter::once_with(|| check_files(hatch, hatch_file))),
+    )
+}
+
+/// A `hatch.toml`, which holds what `[tool.hatch]` would.
+fn hatch_file(content: &str) -> Evidence {
+    let Ok(document) = deps_core::parse_toml_checked(content) else {
+        return Evidence::Unknown;
+    };
+    Evidence::rerouted_if(document.as_table().is_some_and(hatch_table))
+}
+
+fn is_truthy(value: &str) -> bool {
+    !["0", "false", "no", "off"]
+        .iter()
+        .any(|falsy| value.trim().eq_ignore_ascii_case(falsy))
+}
+
+/// Whether `value`, optionally written `name=url` as uv allows, is the public index.
+fn is_public_index(value: &str) -> bool {
+    let url = match value.split_once('=') {
+        Some((name, url)) if !name.contains(':') => url,
+        _ => value,
+    };
+    is_public_url(url, &PUBLIC)
+}
+
+/// Reads a `pip.conf`: INI keys of any section, with indented continuation lines.
+fn pip_config(content: &str) -> Evidence {
+    const KEYS: [&str; 7] = [
+        "constraint",
+        "requirement",
+        "index-url",
+        "pypi-url",
+        "extra-index-url",
+        "find-links",
+        "no-index",
+    ];
+    let mut current: Option<&str> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            current = None;
+            continue;
+        }
+        let assignment = trimmed.split_once(['=', ':']).and_then(|(key, value)| {
+            let key = key.trim().trim_start_matches('-').replace('_', "-");
+            let known = KEYS.into_iter().find(|k| k.eq_ignore_ascii_case(&key));
+            // An indented line is a continuation, unless it assigns a key read here.
+            (known.is_some() || !line.starts_with(char::is_whitespace))
+                .then(|| (known, value.trim()))
+        });
+        let value = match assignment {
+            Some((key, value)) => {
+                current = key;
+                value
+            }
+            None => trimmed,
+        };
+        let rerouted = match current {
+            Some("index-url" | "pypi-url" | "extra-index-url") => {
+                value.split_whitespace().any(|url| !is_public_index(url))
+            }
+            // A file named here is not followed.
+            Some("find-links" | "constraint" | "requirement") => !value.is_empty(),
+            Some("no-index") => !value.is_empty() && is_truthy(value),
+            _ => false,
+        };
+        if rerouted {
+            return Evidence::Rerouted;
+        }
+    }
+    Evidence::Default
+}
+
+/// Whether an index value, or every one of a list, is the public index.
+fn all_public(value: &Value<'_>) -> bool {
+    let public = |value: &Value<'_>| value.as_str().is_some_and(is_public_index);
+    match value.as_array() {
+        Some(values) => values.iter().all(public),
+        None => public(value),
+    }
+}
+
+/// Whether the `keys` naming indexes, `no-index` or `find-links` of `table` leave `PyPI`.
+fn moves_index(table: &Table<'_>, keys: [&str; 2]) -> bool {
+    keys.into_iter()
+        .any(|key| table.get(key).is_some_and(|value| !all_public(value)))
+        || table.get("no-index").and_then(Value::as_bool) == Some(true)
+        || table.get("find-links").is_some()
+}
+
+/// Whether the list `value` holds anything but tables that `harmless` accepts.
+fn lists_other(value: &Value<'_>, harmless: impl Fn(&Table<'_>) -> bool) -> bool {
+    value.as_array().is_none_or(|entries| {
+        entries
+            .iter()
+            .any(|entry| !entry.as_table().is_some_and(&harmless))
+    })
+}
+
+/// A source entry without a URL, or with the public one.
+fn has_public_url(source: &Table<'_>) -> bool {
+    source
+        .get("url")
+        .is_none_or(|url| url.as_str().is_some_and(is_public_index))
+}
+
+/// Whether the variables a Hatch environment sets name another index.
+fn hatch_table(hatch: &Table<'_>) -> bool {
+    let moved = |variables: &Table<'_>| {
+        variables.iter().any(|(name, value)| {
+            INDEX_VARS.contains(&name.name.as_ref())
+                && value
+                    .as_str()
+                    .is_none_or(|urls| urls.split_whitespace().any(|url| !is_public_index(url)))
+        })
+    };
+    let sets = |environment: &Table<'_>| {
+        environment
+            .get("env-vars")
+            .is_some_and(|variables| variables.as_table().is_none_or(moved))
+    };
+    hatch.get("envs").is_some_and(|environments| {
+        environments.as_table().is_none_or(|environments| {
+            environments
+                .iter()
+                .any(|(_, environment)| environment.as_table().is_none_or(sets))
+        })
+    })
+}
+
+/// The index keys of a `uv.toml`, or of `[tool.uv]`.
+fn uv_table(uv: &Table<'_>) -> bool {
+    const KEYS: [&str; 2] = ["index-url", "extra-index-url"];
+    // An explicit index serves only the packages bound to it by name.
+    let harmless = |index: &Table<'_>| {
+        index.get("explicit").and_then(Value::as_bool) == Some(true)
+            || index.get("url").is_some_and(all_public)
+    };
+    moves_index(uv, KEYS)
+        || uv
+            .get("index")
+            .is_some_and(|indexes| lists_other(indexes, harmless))
+        || uv
+            .get("pip")
+            .is_some_and(|pip| pip.as_table().is_none_or(|pip| moves_index(pip, KEYS)))
+}
+
+/// The `pypi-options` of the project or of any of its pixi features.
+fn pixi_table(pixi: &Table<'_>) -> bool {
+    pixi.iter().any(|(key, value)| {
+        if key.name == "pypi-options" {
+            value
+                .as_table()
+                .is_none_or(|options| moves_index(options, ["index-url", "extra-index-urls"]))
+        } else {
+            value.as_table().is_some_and(pixi_table)
+        }
+    })
+}
+
+fn uv_config(content: &str) -> Evidence {
+    let Ok(document) = deps_core::parse_toml_checked(content) else {
+        return Evidence::Unknown;
+    };
+    Evidence::rerouted_if(document.as_table().is_some_and(uv_table))
+}
+
+/// A name as PEP 503 compares it.
+fn normalized(name: &str) -> String {
+    name.split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase()
+}
+
+fn pyproject(content: &str, name: &str) -> Evidence {
+    let Ok(document) = deps_core::parse_toml_checked(content) else {
+        return Evidence::Unknown;
+    };
+    let Some(tool) = document.as_table().and_then(|root| root.get("tool")) else {
+        return Evidence::Default;
+    };
+    let Some(tool) = tool.as_table() else {
+        return Evidence::Unknown;
+    };
+    // A section that is not a table is a shape this does not know.
+    let section = |key: &str, moves: &dyn Fn(&Table<'_>) -> bool| {
+        tool.get(key)
+            .is_some_and(|section| section.as_table().is_none_or(moves))
+    };
+    let listed = |key: &str, list: &str, harmless: fn(&Table<'_>) -> bool| {
+        section(key, &|section| {
+            section
+                .get(list)
+                .is_some_and(|sources| lists_other(sources, harmless))
+        })
+    };
+
+    let wanted = normalized(name);
+    let bound = section("uv", &|uv| {
+        uv.get("sources").is_some_and(|sources| {
+            sources.as_table().is_none_or(|sources| {
+                sources
+                    .iter()
+                    .any(|(key, _)| normalized(&key.name) == wanted)
+            })
+        })
+    });
+    let poetry = |source: &Table<'_>| {
+        source.get("priority").and_then(Value::as_str) == Some("explicit") || has_public_url(source)
+    };
+    Evidence::rerouted_if(
+        section("uv", &uv_table)
+            || bound
+            || listed("poetry", "source", poetry)
+            || listed("pdm", "source", has_public_url)
+            || listed("rye", "sources", has_public_url)
+            || section("hatch", &hatch_table)
+            || section("pixi", &pixi_table),
+    )
+}
+
+fn pipfile(content: &str) -> Evidence {
+    let Ok(document) = deps_core::parse_toml_checked(content) else {
+        return Evidence::Unknown;
+    };
+    let public = |source: &Table<'_>| source.get("url").is_some_and(all_public);
+    Evidence::rerouted_if(
+        document
+            .as_table()
+            .and_then(|root| root.get("source"))
+            .is_some_and(|sources| lists_other(sources, public)),
+    )
+}
+
+/// The options a requirements file sets, and those of the files it includes.
+fn requirements(path: &Path, content: &str) -> Evidence {
+    let mut seen = HashSet::from([path.to_path_buf()]);
+    requirement_options(path, content, &mut seen, 0)
+}
+
+fn requirement_options(
+    path: &Path,
+    content: &str,
+    seen: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Evidence {
+    let joined = content.replace("\\\r\n", " ").replace("\\\n", " ");
+    for line in joined.lines() {
+        let line = line.trim();
+        if !line.starts_with('-') {
+            continue;
+        }
+        let mut tokens = line.split_whitespace().take_while(|t| !t.starts_with('#'));
+        while let Some(token) = tokens.next() {
+            let (option, inline) = split_option(token);
+            let mut value = || inline.or_else(|| tokens.next()).unwrap_or_default();
+            let found = match option {
+                "-i" | "--index-url" | "--extra-index-url" => {
+                    Evidence::rerouted_if(!is_public_index(value()))
+                }
+                "-f" | "--find-links" | "--no-index" => Evidence::Rerouted,
+                "-r" | "--requirement" | "-c" | "--constraint" => {
+                    include(path, value(), seen, depth)
+                }
+                // pip also takes abbreviations such as `--index`, so an unknown option is not
+                // assumed to be harmless.
+                other if other.starts_with('-') && !OTHER_OPTIONS.contains(&other) => {
+                    Evidence::Unknown
+                }
+                _ => Evidence::Default,
+            };
+            if found != Evidence::Default {
+                return found;
+            }
+        }
+    }
+    Evidence::Default
+}
+
+/// An option and the value written against it, as in `--index-url=x` or `-ix`.
+fn split_option(token: &str) -> (&str, Option<&str>) {
+    if token.starts_with("--") {
+        return token
+            .split_once('=')
+            .map_or((token, None), |(option, value)| (option, Some(value)));
+    }
+    match token.split_at_checked(2) {
+        Some((option, value)) if !value.is_empty() => (option, Some(value)),
+        _ => (token, None),
+    }
+}
+
+fn include(from: &Path, target: &str, seen: &mut HashSet<PathBuf>, depth: usize) -> Evidence {
+    // A remote or variable-named file is not read, and it can set an index.
+    if target.contains("://") || target.contains('$') || depth >= MAX_INCLUDE_DEPTH {
+        return Evidence::Unknown;
+    }
+    let Some(path) = from
+        .parent()
+        .and_then(|dir| lexically_normalize(&dir.join(target)))
+    else {
+        return Evidence::Unknown;
+    };
+    if !seen.insert(path.clone()) {
+        return Evidence::Default;
+    }
+    match read_config(&path) {
+        ConfigFile::Missing => Evidence::Default,
+        ConfigFile::Unreadable => Evidence::Unknown,
+        ConfigFile::Text(content) => requirement_options(&path, &content, seen, depth + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pip_configuration_keys_are_read_with_continuations() {
+        for config in [
+            "[global]\nindex-url = https://r.example/simple",
+            "[install]\nextra_index_url =\n    https://pypi.org/simple\n    https://r.example/simple",
+            "[global]\ntimeout = 5\n  index-url = https://r.example/simple",
+            "[global]\nno-index = true",
+            "[global]\nfind-links = /srv/wheels",
+        ] {
+            assert_eq!(pip_config(config), Evidence::Rerouted, "{config}");
+        }
+        for config in [
+            "[global]\nindex-url = https://pypi.org/simple/\ntimeout = 5",
+            "[global]\nno-index = false",
+            "# index-url = https://r.example/simple",
+        ] {
+            assert_eq!(pip_config(config), Evidence::Default, "{config}");
+        }
+    }
+
+    #[test]
+    fn requirement_options_name_other_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("requirements.txt");
+        for content in [
+            "--index-url https://r.example/simple\nx",
+            "--index-url=https://r.example/simple",
+            "-ihttps://r.example/simple",
+            "--extra-index-url \\\n  https://r.example/simple",
+            "--find-links ./wheels",
+            "--no-index",
+            "--pre --index-url https://r.example/simple",
+        ] {
+            assert_eq!(requirements(path, content), Evidence::Rerouted, "{content}");
+        }
+        for content in [
+            "--index-url https://pypi.org/simple\nrequests==2.0",
+            "requests # --index-url https://r.example",
+            "-r missing.txt",
+        ] {
+            assert_eq!(requirements(path, content), Evidence::Default, "{content}");
+        }
+        assert_eq!(
+            requirements(path, "-r https://r.example/x"),
+            Evidence::Unknown
+        );
+    }
+
+    #[test]
+    fn included_requirement_files_are_followed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "-r b.txt").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "-r a.txt\n--no-index").unwrap();
+        let path = dir.path().join("requirements.txt");
+
+        assert_eq!(requirements(&path, "-r a.txt"), Evidence::Rerouted);
+    }
+
+    #[test]
+    fn project_index_tables_are_read() {
+        for manifest in [
+            "[tool.uv]\nindex-url = \"https://r.example/simple\"",
+            "[[tool.uv.index]]\nurl = \"https://r.example/simple\"",
+            "[tool.uv.sources]\nMy_Pkg = { path = \"x\" }",
+            "[[tool.pdm.source]]\nname = \"c\"\nurl = \"https://r.example/simple\"",
+            "[[tool.poetry.source]]\nname = \"c\"\nurl = \"https://r.example/simple\"",
+        ] {
+            assert_eq!(
+                pyproject(manifest, "my-pkg"),
+                Evidence::Rerouted,
+                "{manifest}"
+            );
+        }
+        for manifest in [
+            "[project]\nname = \"p\"",
+            "[[tool.uv.index]]\nurl = \"https://r.example/simple\"\nexplicit = true",
+            "[tool.uv.sources]\nother = { path = \"x\" }",
+            "[[tool.poetry.source]]\nname = \"PyPI\"",
+        ] {
+            assert_eq!(
+                pyproject(manifest, "my-pkg"),
+                Evidence::Default,
+                "{manifest}"
+            );
+        }
+        assert_eq!(
+            pipfile("[[source]]\nurl = \"https://r.example/simple\""),
+            Evidence::Rerouted
+        );
+    }
+}

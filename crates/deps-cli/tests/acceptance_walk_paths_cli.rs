@@ -4,6 +4,9 @@
 #![cfg(all(feature = "npm", feature = "gradle"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::Path;
 use std::process::Output;
 
@@ -14,7 +17,7 @@ fn write(root: &Path, rel: &str, content: &str) {
 }
 
 fn check(root: &Path, paths: &[&str]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--format", "json"])
         .args(paths)
         .current_dir(root)

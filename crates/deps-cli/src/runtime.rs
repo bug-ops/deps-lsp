@@ -153,32 +153,45 @@ impl RuntimeHandles {
         tracing::debug!(?outcome, "flushed the disk cache");
     }
 
-    /// A guard that prints the "system proxy bypassed" notice on drop, once, if a request went
-    /// over a guarded (workspace-declared) transport.
+    /// A guard that prints the run's one-time notices on drop: "system proxy bypassed", if a
+    /// request went over a guarded (workspace-declared) transport, and
+    /// [`deps_core::osv::GoIndexNotice`].
     #[must_use]
     pub fn egress_notice_guard(&self, binary: &'static str) -> EgressNoticeOnExit {
         EgressNoticeOnExit {
             binary,
             policy: Arc::clone(self.cache.registry_policy()),
+            osv: Arc::clone(&self.osv),
         }
     }
 }
 
 /// See [`RuntimeHandles::egress_notice_guard`].
-#[derive(Debug)]
 pub struct EgressNoticeOnExit {
     binary: &'static str,
     policy: Arc<RegistryAccessPolicy>,
+    osv: Arc<OsvClient>,
+}
+
+impl std::fmt::Debug for EgressNoticeOnExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressNoticeOnExit")
+            .field("binary", &self.binary)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for EgressNoticeOnExit {
     #[expect(
         clippy::print_stderr,
-        reason = "the one notice both adapters print at exit; stderr is protocol-safe"
+        reason = "the notices both adapters print at exit; stderr is protocol-safe"
     )]
     fn drop(&mut self) {
         if let Some(notice) = self.policy.take_egress_notice() {
             eprintln!("{}: {notice}", self.binary);
+        }
+        if let Some(notice) = self.osv.take_go_index_notice() {
+            eprintln!("{}: warning: {notice}", self.binary);
         }
     }
 }

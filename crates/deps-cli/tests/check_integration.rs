@@ -23,6 +23,9 @@
 // (`offline_context`/`run_pipeline`) every test here calls.
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use deps_cli::exit::{EXIT_CLEAN, ExecutionOutcome, exit_code};
 use deps_cli::report::{CheckContext, CheckReport, FailOnPolicy, OsvCoverage, check_manifest};
 use deps_cli::{format, walk};
@@ -419,8 +422,7 @@ fn test_respect_gitignore_flag_reaches_the_real_exit_code_wiring() {
     )
     .expect("write fixture manifest");
 
-    let exe = env!("CARGO_BIN_EXE_deps-cli");
-    let output = std::process::Command::new(exe)
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--respect-gitignore"])
         .arg(dir.path())
         .args(["--cache-persistence", "memory"])
@@ -453,8 +455,7 @@ fn test_default_mode_ignores_gitignore_through_the_real_binary_and_exits_clean()
     )
     .expect("write fixture manifest");
 
-    let exe = env!("CARGO_BIN_EXE_deps-cli");
-    let output = std::process::Command::new(exe)
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline"])
         .arg(dir.path())
         .args(["--cache-persistence", "memory"])
@@ -481,7 +482,7 @@ fn test_fail_on_other_exits_one_on_other_finding_and_default_policy_exits_zero()
     .expect("write fixture manifest");
 
     let run = |extra: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+        isolate::deps_cli::<std::process::Command>()
             .args(["check", "--offline"])
             .args(extra)
             .arg(dir.path())
@@ -566,7 +567,7 @@ fn test_fail_on_other_gates_a_duplicate_default_catalog_through_the_real_binary(
     .expect("write workspace file");
 
     let run = |format: &str, extra: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+        isolate::deps_cli::<std::process::Command>()
             .args(["check", "--offline", "--format", format])
             .args(extra)
             .arg(dir.path())
@@ -598,7 +599,7 @@ fn test_offline_unknown_ref_run_prints_no_probe_note() {
     )
     .expect("write workflow");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--fail-on", "unknown-ref"])
         .arg(dir.path())
         .args(["--cache-persistence", "memory"])
@@ -1019,8 +1020,7 @@ fn test_broken_symlink_manifest_reaches_the_real_exit_code_wiring() {
     )
     .expect("create broken symlink replacing Cargo.toml");
 
-    let exe = env!("CARGO_BIN_EXE_deps-cli");
-    let output = std::process::Command::new(exe)
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--fail-on", "vulnerable"])
         .arg(dir.path())
         .args(["--cache-persistence", "memory"])
@@ -1059,8 +1059,7 @@ fn test_broken_symlink_manifest_still_reported_under_follow_symlinks() {
     )
     .expect("create broken symlink replacing Cargo.toml");
 
-    let exe = env!("CARGO_BIN_EXE_deps-cli");
-    let output = std::process::Command::new(exe)
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--follow-symlinks"])
         .arg(dir.path())
         .args(["--cache-persistence", "memory"])
@@ -1950,7 +1949,7 @@ mod go_env_subprocess {
         let dir = tempfile::tempdir().expect("create temp dir");
         let home = tempfile::tempdir().expect("create temp home");
         std::fs::write(dir.path().join("go.mod"), GO_MOD).expect("write go.mod");
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"));
+        let mut command = crate::isolate::deps_cli::<std::process::Command>();
         command
             .args(["check", "--fail-on", "vulnerable"])
             .arg(dir.path())
@@ -2006,7 +2005,7 @@ mod fail_on_unchecked_subprocess {
         let dir = tempfile::tempdir().expect("create temp dir");
         let home = tempfile::tempdir().expect("create temp home");
         std::fs::write(dir.path().join("go.mod"), GO_MOD).expect("write go.mod");
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"));
+        let mut command = crate::isolate::deps_cli::<std::process::Command>();
         command
             .arg("check")
             .args(args)

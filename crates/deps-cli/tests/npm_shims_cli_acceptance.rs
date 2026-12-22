@@ -5,6 +5,9 @@
 #![cfg(all(unix, feature = "npm", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::Path;
 use std::process::Output;
 
@@ -44,7 +47,7 @@ async fn run_check_against_mocks(project: &Path, home: &Path, path_env: &str) ->
         .create_async()
         .await;
 
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"));
+    let mut cmd = isolate::deps_cli::<std::process::Command>();
     cmd.args([
         "check",
         "--cache-persistence",

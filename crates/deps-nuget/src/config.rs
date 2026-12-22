@@ -58,7 +58,7 @@ use deps_core::net_policy::{
     BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, IndexUrlError, OperatorRegistries,
     ProcessEnv, RedactedUrl, RegistryAccessPolicy, RegistryRejectionClassifier,
     RegistryRejectionReason, RegistryTrust, RegistryUrlKind, RejectionOutcome,
-    ValidatedRegistryUrl,
+    ValidatedRegistryUrl, WorkspaceRegistryAccess,
 };
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, UserProfileSources};
@@ -699,9 +699,95 @@ pub struct NuGetConfig {
     /// declared hop, exactly as it does after `<clear/>`.
     nuget_org_removed: bool,
     mapping: PackageSourceMapping,
+    /// A config file was there but could not be read, so a source may be missing.
+    undetermined: bool,
 }
 
 impl NuGetConfig {
+    /// Whether a config file was there but could not be read, so
+    /// [`Self::resolve_source_for`] answering the public registry proves nothing. Only
+    /// [`resolve_for_routing`] looks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_nuget::config::NuGetConfig;
+    ///
+    /// assert!(!NuGetConfig::default().is_undetermined());
+    /// ```
+    #[must_use]
+    pub const fn is_undetermined(&self) -> bool {
+        self.undetermined
+    }
+
+    /// Whether `NuGet` would ask nuget.org, and nothing else, for `package`.
+    ///
+    /// [`Self::resolve_source_for`] answers which sources can be queried from here, so a local,
+    /// UNC, V2 or otherwise rejected feed is missing from it although `NuGet` restores from it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::PackageName;
+    /// use deps_nuget::config::NuGetConfig;
+    ///
+    /// assert!(NuGetConfig::default().asks_only_public(&PackageName::new("Serilog")));
+    /// ```
+    #[must_use]
+    pub fn asks_only_public(&self, package: &PackageName) -> bool {
+        // TODO(#2627): `fallbackPackageFolders` are not read, though restore takes packages
+        // from them before asking any source.
+        // The V3 index, and the V2 addresses older configurations name.
+        let nuget_org = |url: &str| {
+            let url = url.trim_end_matches('/');
+            [
+                crate::registry::NUGET_ORG_INDEX_URL,
+                "https://www.nuget.org/api/v2",
+                "https://nuget.org/api/v2",
+            ]
+            .iter()
+            .any(|known| url.eq_ignore_ascii_case(known))
+        };
+        let enabled = |entry: &PackageSourceEntry| {
+            !matches!(
+                &entry.value,
+                Err(invalid) if matches!(invalid.reason, NuGetFeedUrlError::Disabled)
+            )
+        };
+        let public = |entry: &PackageSourceEntry| {
+            !enabled(entry)
+                || match &entry.value {
+                    Ok(url) => nuget_org(url.as_str()),
+                    Err(invalid) => nuget_org(invalid.raw.as_ref()),
+                }
+        };
+        if self.mapping.is_empty() {
+            return self.sources.iter().all(public)
+                && (self.implicit_public_fallback() || self.sources.iter().any(enabled));
+        }
+        let Some(keys) = self
+            .mapping
+            .resolve_keys_for(&package.as_str().to_lowercase())
+        else {
+            return false;
+        };
+        let mut asked = false;
+        let all_public = keys.iter().all(|key| {
+            if let Some(entry) = resolve_mapping_source_key(key, &self.sources) {
+                asked |= enabled(entry);
+                return public(entry);
+            }
+            // nuget.org is declared by the machine-wide file, which is not read.
+            asked = true;
+            key.eq_ignore_ascii_case("nuget.org")
+                && !self
+                    .sources
+                    .iter()
+                    .any(|source| key_candidates_overlap(&source.key, key))
+        });
+        all_public && asked
+    }
+
     /// FR-002–FR-009: resolves one dependency's [`DependencySource`].
     #[must_use]
     pub fn resolve_source_for(&self, package: &PackageName) -> DependencySource {
@@ -1173,6 +1259,8 @@ struct TieredCredential {
 /// address, silently colliding two distinct config states onto one fingerprint.
 #[derive(Debug, Default, Clone, Hash)]
 struct RawNuGetConfigFile {
+    /// The document could not be parsed, so every declaration in it is lost.
+    malformed: bool,
     sources_cleared: bool,
     sources: Vec<RawSourceAdd>,
     /// Raw keys named by `<packageSources><remove key="..."/></packageSources>` (S4,
@@ -1242,7 +1330,10 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                     %error,
                     "malformed NuGet.Config XML; ignoring this file's declarations entirely"
                 );
-                return RawNuGetConfigFile::default();
+                return RawNuGetConfigFile {
+                    malformed: true,
+                    ..RawNuGetConfigFile::default()
+                };
             }
         };
         match event {
@@ -1742,6 +1833,55 @@ pub fn resolve_with_context(
     bind_credentials_and_finalize(accumulated, config_cache, config_fingerprint)
 }
 
+/// The sources of `manifest_dir`'s projects, with the user-profile `NuGet.Config` found through
+/// `home` and `env`, for deciding whether a name may go to nuget.org.
+///
+/// The user-profile sources always apply, and no feed is held against a host policy, because any
+/// source that is not nuget.org matters. [`NuGetConfig::is_undetermined`] reports what could not
+/// be read. Machine-wide configuration is not read.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::net_policy::ProcessEnv;
+/// use deps_nuget::config::{NuGetConfigCache, resolve_for_routing};
+/// use std::path::Path;
+///
+/// let cache = NuGetConfigCache::new();
+/// let config = resolve_for_routing(Path::new("/nonexistent/workspace"), &cache, None, &ProcessEnv);
+/// assert!(!config.is_undetermined());
+/// ```
+#[must_use]
+pub fn resolve_for_routing(
+    manifest_dir: &Path,
+    config_cache: &NuGetConfigCache,
+    home: Option<&OperatorPath>,
+    env: &impl EnvSource,
+) -> NuGetConfig {
+    let candidates = user_profile_config_candidates(home, env);
+    let lost = |path: &Path| {
+        config_trust::may_exist(path)
+            && config_cache
+                .get_or_parse(path)
+                .is_none_or(|file| file.malformed)
+    };
+    let undetermined = candidates.iter().any(|path| lost(path.as_path()))
+        || deps_core::fs_probe::config_ancestors(manifest_dir)
+            .any(|dir| CONFIG_FILENAMES.iter().any(|name| lost(&dir.join(name))));
+
+    let policy = RegistryAccessPolicy::new(WorkspaceRegistryAccess::All);
+    let user_profile = discover_user_profile_config_with(home, env);
+    let mut config = resolve_with_context(
+        manifest_dir,
+        config_cache,
+        &policy,
+        user_profile.as_ref(),
+        &AtomicToggle::new(UserProfileSources::Enabled),
+    );
+    config.undetermined = undetermined;
+    config
+}
+
 /// The feed URLs the user-profile `NuGet.Config` at `path` declares: its `<add>` sources minus
 /// those it `<remove>`s or disables, V3 only. A removed or disabled source is one the operator
 /// turned off, so a repository naming it does not inherit the operator's trust.
@@ -2069,6 +2209,7 @@ fn bind_credentials_and_finalize(
         cleared: accumulated.cleared,
         nuget_org_removed: accumulated.nuget_org_removed,
         mapping: accumulated.mapping,
+        undetermined: false,
     }
 }
 
@@ -5781,5 +5922,49 @@ mod tests {
         ));
         assert_matches!(source, DependencySource::AlternateRegistry { .. });
         assert_eq!(route, Some(NuGetFeedRoute::Mapped));
+    }
+
+    // --- resolve_for_routing (#2600, #2602) ---
+
+    fn routed(dir: &Path, home: Option<&Path>) -> NuGetConfig {
+        let mut env = deps_core::net_policy::MapEnv::new();
+        if let Some(home) = home {
+            env = env.with_var("APPDATA", home.join(".nuget").to_str().unwrap());
+        }
+        let home = home.map(|home| OperatorPath::for_test(home.to_path_buf()));
+        resolve_for_routing(dir, &NuGetConfigCache::new(), home.as_ref(), &env)
+    }
+
+    #[test]
+    fn routing_reads_the_user_profile_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join(".nuget").join("NuGet");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(
+            user.join("NuGet.Config"),
+            r#"<configuration><packageSources>
+                 <add key="corp" value="https://nuget.corp.invalid/v3/index.json"/>
+               </packageSources></configuration>"#,
+        )
+        .unwrap();
+        let name = PackageName::new("Contoso.Core");
+
+        let config = routed(dir.path(), Some(home.path()));
+
+        assert_ne!(config.resolve_source_for(&name), DependencySource::Registry);
+        assert_eq!(
+            routed(dir.path(), None).resolve_source_for(&name),
+            DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn a_malformed_config_leaves_routing_undetermined() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!routed(dir.path(), None).is_undetermined());
+        std::fs::write(dir.path().join("NuGet.Config"), "<configuration></wrong>").unwrap();
+
+        assert!(routed(dir.path(), None).is_undetermined());
     }
 }

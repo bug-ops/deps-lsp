@@ -35,18 +35,6 @@ fn go_version_matches(version: &str, requirement: &str) -> bool {
     false
 }
 
-/// Whether `requirement` names versions rather than a query such as a branch name, a commit,
-/// `latest` or a `>=` comparison, none of which a version list can answer.
-fn is_version_requirement(requirement: &str) -> bool {
-    let Some(rest) = requirement.strip_prefix('v') else {
-        return false;
-    };
-    crate::version::strict_semver(requirement).is_some()
-        || rest
-            .split('.')
-            .all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// Go's version grammar: exact/pseudo-version comparison. Every candidate is decidable — Go
 /// module version strings need no external parser, just [`go_version_matches`]'s string
 /// comparison — so this never skips a candidate the way ecosystems with a real version parser
@@ -169,11 +157,12 @@ impl RequirementResolution for GoFormatter {
         available.len() <= 1
     }
 
-    /// A query (`master`, a commit, `latest`, `>=v1.2.3`) is resolved by `go` itself, so no
-    /// version list can judge it (#2568).
+    /// A query (`master`, a commit, `latest`, `>=v1.2.3`, a partial version such as `v0.33`) is
+    /// resolved by `go` itself, so no version list can judge it (#2568, #2598). Only a full
+    /// semantic version names one version.
     fn bounded_requirement_is_unresolved(&self, requirement: BoundedVersionReq<'_>) -> bool {
         self.bounded_requirement_is_placeholder(requirement)
-            || !is_version_requirement(requirement.as_str())
+            || crate::version::strict_semver(requirement.as_str()).is_none()
     }
 
     // `go.mod` has no placeholder syntax of its own, so the shared template detector behind
@@ -285,6 +274,27 @@ impl OsvNaming for GoFormatter {
 
 impl DependencyFormatter for GoFormatter {
     type Dep = GoDependency;
+
+    /// Only a `require` is judged: `go` also accepts a replacement module that declares the path
+    /// it replaces.
+    fn declared_path_at(
+        &self,
+        dep: &GoDependency,
+        version: &ConcreteVersion,
+    ) -> Option<PackageName> {
+        match dep.directive {
+            GoDirective::Require => dep
+                .module_paths
+                .as_ref()?
+                .other_path(&dep.module_path, version),
+            GoDirective::OverriddenRequire(_)
+            | GoDirective::ReplaceTarget
+            | GoDirective::WorkspaceTarget
+            | GoDirective::Replace
+            | GoDirective::Exclude
+            | GoDirective::Retract => None,
+        }
+    }
 
     fn format_version_replacing_for(
         &self,
@@ -430,7 +440,28 @@ mod tests {
             directive,
             indirect: false,
             source: deps_core::parser::DependencySource::Registry,
+            module_paths: None,
         }
+    }
+
+    /// #2595: only a `require` is judged against the path the target version declares.
+    #[test]
+    fn only_a_require_is_refused_for_a_target_declaring_another_path() {
+        let evidence = crate::module_path::ModulePathEvidence::default();
+        let version = ConcreteVersion::new("v1.1.0");
+        let other = PackageName::new("example.com/canonical");
+        let judged = |directive| {
+            let mut dep = go_dep(directive, "v1.0.0");
+            dep.module_paths = Some(evidence.clone());
+            evidence.record(dep.module_path.clone(), version.clone(), other.clone());
+            (
+                GoFormatter.declared_path_at(&dep, &version),
+                GoFormatter.target_lacks_called_path(&dep, &version),
+            )
+        };
+
+        assert_eq!(judged(GoDirective::Require), (Some(other.clone()), true));
+        assert_eq!(judged(GoDirective::ReplaceTarget), (None, false));
     }
 
     fn dep_with_source(source: DependencySource) -> GoDependency {
@@ -509,10 +540,16 @@ mod tests {
             )
         };
 
-        for query in ["0e97ed3b", "master", "latest"] {
+        for query in ["0e97ed3b", "master", "latest", "v1", "v0.33"] {
             assert_eq!(in_use(query), None, "{query}");
         }
-        assert_eq!(in_use("v1.8.0"), Some(ConcreteVersion::new("v1.8.0")));
+        for version in ["v1.8.0", "v0.33.0-rc.1", "v3.2.0+incompatible"] {
+            assert_eq!(
+                in_use(version),
+                Some(ConcreteVersion::new(version)),
+                "{version}"
+            );
+        }
     }
 
     /// #2588: only the owner and repository are case-insensitive on GitHub.
@@ -669,8 +706,8 @@ mod tests {
         );
     }
 
-    /// #2568: a query cannot be judged from a version list, so it is neither "no listed
-    /// version", outdated nor unsatisfiable.
+    /// #2568, #2598: a query, a partial version included, cannot be judged from a version list,
+    /// so it is neither "no listed version", outdated nor unsatisfiable.
     #[test]
     fn a_query_requirement_is_unresolved() {
         use deps_core::lsp_helpers::{
@@ -685,7 +722,15 @@ mod tests {
         ];
         let versions =
             PackageVersions::new(ConcreteVersion::new("v0.30.0"), available.clone().into());
-        for query in ["master", "v2-dev", "daa7c04131f5", "latest", ">=v0.29.0"] {
+        for query in [
+            "master",
+            "v2-dev",
+            "daa7c04131f5",
+            "latest",
+            ">=v0.29.0",
+            "v0",
+            "v0.29",
+        ] {
             let requirement = VersionReq::new(query);
             assert_eq!(
                 latest_satisfying(&GoFormatter, &requirement, &versions, None),
@@ -707,13 +752,7 @@ mod tests {
                 "{query}"
             );
         }
-        for version in [
-            "v0.29.0",
-            "v0",
-            "v0.29",
-            "v2.0.0+incompatible",
-            "v1.2.3-rc.1",
-        ] {
+        for version in ["v0.29.0", "v2.0.0+incompatible", "v1.2.3-rc.1"] {
             assert!(
                 is_judgeable_requirement(&GoFormatter, &VersionReq::new(version)),
                 "{version}"

@@ -6,9 +6,11 @@ use std::assert_matches;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use deps_core::config_trust::OperatorPath;
 use deps_core::net_policy::MapEnv;
 use deps_core::osv::OsvEndpoint;
 use deps_core::policy_config::{CachePersistence, PolicyConfig};
+use deps_engine::routing::RoutingOracle;
 use serde_json::{Value, json};
 
 use super::{check, docs, resolve, suggest};
@@ -68,8 +70,17 @@ impl Fixture {
             handles,
             policy,
             update_ignore: Vec::new(),
-            cargo_home: Some(self.dir.path().join("cargo-home")),
+            routing: self.oracle(),
         })
+    }
+
+    /// Reads operator settings from inside the fixture only.
+    fn oracle(&self) -> Arc<RoutingOracle> {
+        let dir = self.dir.path();
+        let env = MapEnv::new().with_var("CARGO_HOME", &dir.join("cargo-home").to_string_lossy());
+        let home = OperatorPath::for_test(dir.join("home"));
+        let oracle = RoutingOracle::new(dir.to_path_buf(), Some(home), Arc::new(env));
+        Arc::new(oracle.with_system_root(dir.join("system")))
     }
 
     async fn get(&mut self, path: mockito::Matcher, status: usize, body: &str) -> mockito::Mock {
@@ -155,7 +166,7 @@ impl Fixture {
     }
 }
 
-async fn resolve_latest(state: &State, input: Value) -> Result<Value, FailureKind> {
+async fn resolve_latest(state: &Arc<State>, input: Value) -> Result<Value, FailureKind> {
     let input = serde_json::from_value(input).unwrap();
     resolve::resolve(state, input)
         .await

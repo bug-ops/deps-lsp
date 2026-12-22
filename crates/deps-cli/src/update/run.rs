@@ -309,6 +309,7 @@ async fn plan_once(
     // M2: must run before the plan is reported, so a reported `applied` outcome matches what
     // actually gets written.
     update::dedup_applied_items(&mut plan.items);
+    attach_declared_paths(&mut plan.items, analysis.parse_result.as_ref());
     // Spec 104 FR-017: demote after dedup and before anything is written or branched on.
     if let Some(group) = request.group {
         update::group::demote_outside_group(&mut plan.items, group, ecosystem.formatter());
@@ -317,6 +318,31 @@ async fn plan_once(
         demote_outside_scope(&mut plan.items, scope);
     }
     plan
+}
+
+/// Names the package path each refused target declares instead of the required one (#2595).
+fn attach_declared_paths(
+    items: &mut [PlannedUpdateItem],
+    manifest: &dyn deps_core::ParsedManifest,
+) {
+    manifest.for_each_formatted_dependency(&mut |bound| {
+        let name = bound.dependency().name().as_str();
+        for item in items.iter_mut().filter(|item| item.name == name) {
+            let Outcome::Skipped {
+                reason:
+                    update::SkipReason::NotSafelyEditable(update::NotEditable::CalledPathMissing),
+                target: Some(target),
+            } = &item.outcome
+            else {
+                continue;
+            };
+            // An `exclude` or `replace` entry of the same name answers `None`.
+            item.declared_path = item
+                .declared_path
+                .take()
+                .or_else(|| bound.declared_path_at(target));
+        }
+    });
 }
 
 /// The versions the `Applied` items of `items` would write.

@@ -184,6 +184,7 @@ pub mod net_policy;
 pub mod netrc;
 pub mod osv;
 pub mod package;
+pub mod packagist;
 pub mod pagination;
 /// Shared manifest-parsing helpers: bounded JSON/TOML/YAML nesting checks and
 /// depth-limited parsing used by every ecosystem's manifest parser.

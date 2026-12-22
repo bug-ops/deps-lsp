@@ -40,6 +40,7 @@ pub mod ecosystem;
 pub mod formatter;
 mod gowork;
 pub mod lockfile;
+mod module_path;
 pub mod parser;
 pub mod registry;
 pub mod types;

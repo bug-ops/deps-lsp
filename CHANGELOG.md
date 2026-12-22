@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-cli**: library modules `runtime` and `update::run`, and `report::inspect_manifest` (#2578)
 - **deps-mcp**: `resolve_latest` checks its pick against OSV and reports `latest_advisories` / `latest_satisfying_advisories` (#2574, #2591)
 - **deps-core, deps-cli**: `RequirementResolution::requirement_floats_over_prereleases`, `Ecosystem::name_only_scan_target`, and `ManifestAnalysis::{incomplete_advisory_scans, advisory_coverage_gaps}` (#2569, #2574, #2564, #2591)
+- **deps-core**: `packagist` module expanding Packagist minified metadata, shared by the Composer client and `library_docs` (#2608, #2628)
+- **deps-mcp**: `library_docs` marks NuGet releases as unlisted or deprecated (#2603, #2628)
 
 ### Changed
 - **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-cli**: `update --security-only` also exits 2 when the OSV query for one lock-file entry or module spelling fails while another is vulnerable (#2588, #2601)
 - **deps-core**: new `Capped::unanswered()` reports why part of a scan did not complete (#2588, #2601)
 - **deps-mcp**: advisory results set `total_is_lower_bound` when part of the scan did not complete (#2588, #2601)
+- **deps-mcp**: `resolve_latest` answers `private_source` for names that project or operator configuration routes elsewhere, including behind corporate mirrors (#2600, #2628)
+- **deps-core, deps-cli**: Go vulnerability scans fetch the module index from `vuln.go.dev`, or from the `DEPS_OSV_BASE_URL` endpoint, to find published module path casing (#2594, #2628)
 
 ### Fixed
 - **deps-go, deps-mcp**: Go modules that are private, or whose routing cannot be determined, are no longer sent to the public proxy (#2599, #2609)
@@ -38,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` no longer reports a version that does not satisfy a Go requirement (#2580, #2601)
 - **deps-nuget**: floating versions such as `14.0.1-beta*`, `13.0.5-*` and `1*-*` are recognised (#2581, #2601)
 - **deps-cli**: `update --security-only` names dependencies that had no concrete version to check, also without a lock file (#2583, #2601)
+- **deps-mcp**: `resolve_latest` and `library_docs` no longer name privately routed packages to public registries (#2600, #2602, #2628)
+- **deps-go**: a partial version query such as `v0.33` is no longer scanned as `v0.33.0` (#2598, #2628)
+- **deps-go, deps-core**: wrong-case Go module paths are checked on OSV under their published casing (#2594, #2628)
+- **deps-go, deps-cli**: `update` refuses a Go version that declares a different module path (#2595, #2628)
+- **deps-cli**: `update --security-only` reports declarations that could not be read (#2597, #2628)
+- **deps-mcp**: `library_docs` reports a 403 on a Maven POM or JSR metadata as unavailable, not as a missing version (#2604, #2628)
+- **deps-mcp**: `library_docs` finds NuGet releases under any spelling of the version (#2603, #2628)
+- **deps-nuget**: the `1.2.0-rc.*` float no longer matches `1.2.0-rc1` (#2596, #2628)
+- **deps-core**: README sanitizer keeps text after a single unclosed hidden element where its end is certain, removes more browser-hidden content and splits URL credentials (#2605, #2628)
+- **deps-mcp**: publisher text is no longer logged at `RUST_LOG=trace` (#2607, #2628)
 
 ## [8.0.0] - 2026-12-11
 

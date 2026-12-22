@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::{DocFormat, RawLinks, Readme, ReadmeScope, ReleaseDocs};
+use crate::packagist::{Abandonment, ExpandedRelease, MinifiedEntry};
 
 /// Why a registry document could not be used.
 #[derive(Debug, thiserror::Error)]
@@ -181,14 +182,6 @@ pub fn go_module(body: &[u8]) -> Result<ReleaseDocs> {
         yanked: Some(module.retracted),
         ..ReleaseDocs::new(readme)
     })
-}
-
-/// A `repository` value: a string or `{"url": …}`.
-fn string(value: Option<Value>) -> Option<String> {
-    match value? {
-        Value::String(text) => Some(text),
-        _ => None,
-    }
 }
 
 /// Parses an npm packument, taking the metadata of `version` and the package README.
@@ -508,31 +501,13 @@ pub fn rubygems(body: &[u8]) -> Result<ReleaseDocs> {
 
 /// Parses Packagist's minified `p2/{vendor}/{package}.json` for one version.
 ///
-/// Each entry carries only what differs from the one before it; `"__unset"` removes a key.
-///
 /// # Errors
 ///
 /// As [`npm`].
 pub fn composer(body: &[u8], name: &str, version: &str) -> Result<ReleaseDocs> {
-    // Keys that are not read (`require`, `autoload`, ...) are never built.
     #[derive(Deserialize)]
     struct Document {
-        packages: HashMap<String, Vec<Entry>>,
-    }
-    #[derive(Deserialize)]
-    struct Entry {
-        #[serde(default, deserialize_with = "present")]
-        version: Option<Value>,
-        #[serde(default, deserialize_with = "present")]
-        description: Option<Value>,
-        #[serde(default, deserialize_with = "present")]
-        homepage: Option<Value>,
-        #[serde(default, deserialize_with = "present")]
-        source: Option<Value>,
-        #[serde(default, deserialize_with = "present")]
-        support: Option<Value>,
-        #[serde(default, deserialize_with = "present")]
-        abandoned: Option<Value>,
+        packages: HashMap<String, Vec<MinifiedEntry>>,
     }
     let mut document: Document = serde_json::from_slice(body)?;
     let entries = document
@@ -540,67 +515,33 @@ pub fn composer(body: &[u8], name: &str, version: &str) -> Result<ReleaseDocs> {
         .remove(&name.to_ascii_lowercase())
         .ok_or(SourceError::VersionNotListed)?;
     let wanted = version.trim_start_matches('v');
-    let mut current = serde_json::Map::new();
+    let mut release = ExpandedRelease::default();
     for entry in entries {
-        for (key, value) in [
-            ("version", entry.version),
-            ("description", entry.description),
-            ("homepage", entry.homepage),
-            ("source", entry.source),
-            ("support", entry.support),
-            ("abandoned", entry.abandoned),
-        ] {
-            match value {
-                Some(value) if value.as_str() == Some("__unset") => {
-                    current.remove(key);
-                }
-                Some(value) => {
-                    current.insert(key.to_string(), value);
-                }
-                None => {}
-            }
+        release.apply(entry);
+        let found = release.version.as_deref();
+        if found.is_none_or(|found| found.trim_start_matches('v') != wanted) {
+            continue;
         }
-        let found = current.get("version").and_then(Value::as_str);
-        if found.is_some_and(|found| found.trim_start_matches('v') == wanted) {
-            let support = current.get("support");
-            let support = |key: &str| {
-                support
-                    .and_then(|support| support.get(key))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            };
-            let source = current
-                .get("source")
-                .and_then(|source| source.get("url"))
-                .and_then(Value::as_str)
-                .map(|url| url.strip_suffix(".git").unwrap_or(url).to_string());
-            return Ok(ReleaseDocs {
-                description: text(string(current.get("description").cloned())),
-                links: RawLinks {
-                    documentation: support("docs"),
-                    repository: source.or_else(|| support("source")),
-                    homepage: string(current.get("homepage").cloned()),
-                    changelog: None,
-                },
-                deprecation: match current.get("abandoned") {
-                    Some(Value::String(replacement)) => {
-                        Some(format!("abandoned; use {replacement}"))
-                    }
-                    Some(Value::Bool(true)) => Some("abandoned".into()),
-                    _ => None,
-                },
-                ..ReleaseDocs::new(Readme::LinksOnly)
-            });
-        }
+        let source = release
+            .source_url
+            .as_deref()
+            .map(|url| url.strip_suffix(".git").unwrap_or(url).to_string());
+        return Ok(ReleaseDocs {
+            description: text(release.description),
+            links: RawLinks {
+                documentation: release.support_docs,
+                repository: source.or(release.support_source),
+                homepage: release.homepage,
+                changelog: None,
+            },
+            deprecation: release.abandoned.map(|abandoned| match abandoned {
+                Abandonment::Replaced(replacement) => format!("abandoned; use {replacement}"),
+                Abandonment::WithoutSuccessor => "abandoned".into(),
+            }),
+            ..ReleaseDocs::new(Readme::LinksOnly)
+        });
     }
     Err(SourceError::VersionNotListed)
-}
-
-/// A key that is there, even as `null`.
-fn present<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]

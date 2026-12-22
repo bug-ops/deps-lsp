@@ -218,6 +218,9 @@ pub struct PlannedUpdateItem {
     /// by the planners (`affected` by the security planner, `cooldown_held` by both) and the
     /// regeneration settlement (`lockfile`), and meaningful only for that outcome.
     pub(crate) lockfile_fix: LockfileFix,
+    /// The package path the refused target declares in place of this dependency's name, on a
+    /// [`NotEditable::CalledPathMissing`] item.
+    pub(crate) declared_path: Option<deps_core::PackageName>,
 }
 
 /// What a regeneration may do to a [`Outcome::RequiresLockfileUpdate`] item.
@@ -551,7 +554,8 @@ pub enum NotEditable {
     Unplannable(UnplannableReason),
     /// One of several constraints of one package, so no single rewrite is safe.
     MultipleConstraints,
-    /// The file or directory the dependency calls does not exist at the target tag.
+    /// The file or directory the dependency calls does not exist at the target tag, or the
+    /// target version declares another package path than the one required.
     CalledPathMissing,
     /// A hash-pinned requirement.
     HashPinned,
@@ -817,6 +821,7 @@ impl PlannedUpdateItem {
             release_age_note: None,
             dependency_kind: None,
             lockfile_fix: LockfileFix::default(),
+            declared_path: None,
         }
     }
 
@@ -909,6 +914,19 @@ impl PlannedUpdateItem {
                     "the version in use ({replaced}) is pinned by a `replace` directive in go.work: change that directive. A lock file update or an edit of go.mod does not move it"
                 )
             }
+            Outcome::Skipped {
+                reason: SkipReason::NotSafelyEditable(NotEditable::CalledPathMissing),
+                ..
+            } => self.declared_path.as_ref().map_or_else(
+                || base.to_owned(),
+                |declared| {
+                    let declared = declared.as_str();
+                    format!(
+                        "the target version declares its module path as {declared}, not {name}: require {declared} instead",
+                        name = self.name
+                    )
+                },
+            ),
             _ => base.to_owned(),
         }
     }
@@ -3731,6 +3749,7 @@ mod tests {
                 release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
+                declared_path: None,
             }],
         };
 
@@ -3772,6 +3791,7 @@ mod tests {
                 release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
+                declared_path: None,
             }],
         };
 
@@ -3813,6 +3833,7 @@ mod tests {
                 release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
+                declared_path: None,
             }],
         };
 
@@ -3851,6 +3872,7 @@ mod tests {
                 release_age_note: None,
                 dependency_kind: None,
                 lockfile_fix: LockfileFix::default(),
+                declared_path: None,
             }],
         };
 
@@ -3889,6 +3911,7 @@ mod tests {
             release_age_note: None,
             dependency_kind: None,
             lockfile_fix: LockfileFix::default(),
+            declared_path: None,
         }
     }
 

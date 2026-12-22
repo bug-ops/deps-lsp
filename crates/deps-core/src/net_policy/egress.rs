@@ -182,6 +182,23 @@ mod private {
     pub trait Sealed {}
 }
 
+impl<T: private::Sealed + ?Sized> private::Sealed for std::sync::Arc<T> {}
+
+/// A shared source, so one environment can be handed to owners that outlive the caller.
+impl<T: EnvSource + ?Sized> EnvSource for std::sync::Arc<T> {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        (**self).var_os(name)
+    }
+
+    fn var_names_with_prefix(&self, prefix: &str) -> Vec<String> {
+        (**self).var_names_with_prefix(prefix)
+    }
+
+    fn system_proxy(&self) -> SystemProxy {
+        (**self).system_proxy()
+    }
+}
+
 /// The real process environment and system proxy configuration.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessEnv;

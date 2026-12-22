@@ -272,7 +272,9 @@ github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
   `requires-lockfile-update`, or `unfixable`. It overrides every `[update].ignore` rule. If an OSV.dev
   query fails or times out for a dependency in scope, the run exits `2` and writes nothing. Other
   coverage gaps (for example a truncated result, an unconfirmed repository name or unknown sibling
-  tags) print a `notice:` on stderr and do not change the exit code. When the
+  tags, or a declaration that could not be read) print a `notice:` on stderr and do not change the
+  exit code. A Go version that declares another module path than the required one is never written,
+  in either mode. When the
   declared requirement already admits the fix, `--lockfile regenerate` moves only the lock file
   (Cargo, npm, pnpm, Yarn Berry, Bun, Go, PyPI, Pipenv, Bundler, Deno, Composer, Dart, Gradle, SwiftPM; NuGet for edited pins and for lock-file-only pins of floating `*` declarations): the item becomes `applied` (exit `0`) once the lock file holds the fix
   or, for npm and pnpm, a newer in-range version that every advisory affecting the locked
@@ -309,6 +311,10 @@ github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
 
 Setting `DEPS_OSV_BASE_URL` points OSV lookups at an operator-chosen endpoint (`https`, or `http` to
 a loopback IP literal); an invalid value exits `2`.
+
+A Go scan also downloads the module list from `https://vuln.go.dev/index/modules.json` (or
+`<DEPS_OSV_BASE_URL>/index/modules.json`) to find the published letter case of module paths. The
+request names no module. A mirror without that file gets a warning.
 
 See the [`update` usage](https://bug-ops.github.io/deps-lsp/cli.html#update-usage) mdBook
 section for the full reference.

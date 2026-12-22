@@ -26,6 +26,8 @@ pub(crate) enum FailureKind {
     UnknownEcosystem,
     InvalidPackageName,
     PackageNotFound,
+    /// The name is routed to a private or undeterminable source.
+    PrivateSource,
     NotDeclared,
     RegistryUnavailable,
     LatestCheckFailed,

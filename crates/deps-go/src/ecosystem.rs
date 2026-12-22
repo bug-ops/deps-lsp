@@ -5,11 +5,13 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
+use deps_core::lsp_helpers::{NormalizeName, ProbeEffect, ProbeReport, ProbeTargets, run_bounded};
 use deps_core::parser::DependencySource;
 use deps_core::{
-    ConfigReach, EcosystemBase, PackageName, Registry, RegistryLookup, Result, TypedEcosystem,
-    WatchedConfig, WatchedConfigEffect,
+    ConfigReach, EcosystemBase, PackageName, ParsedView, Registry, RegistryLookup, Result,
+    TypedEcosystem, TypedParseResult, WatchedConfig, WatchedConfigEffect,
 };
+use std::collections::HashSet;
 #[cfg(feature = "lsp-responses")]
 use std::future::Future;
 use std::sync::Arc;
@@ -19,7 +21,9 @@ use url::Url;
 
 use crate::config::GoParseContext;
 use crate::formatter::GoFormatter;
+use crate::module_path::ModulePathEvidence;
 use crate::registry::GoRegistry;
+use crate::types::GoDirective;
 
 /// Go modules ecosystem implementation.
 ///
@@ -40,6 +44,9 @@ pub struct GoEcosystem {
     /// `ServerState` (mirrors `deps_npm::ecosystem::NpmEcosystem`'s identical `context`
     /// field).
     context: GoParseContext,
+    /// What the target probes read from published `go.mod` files, shared with every parsed
+    /// dependency.
+    module_paths: ModulePathEvidence,
 }
 
 impl GoEcosystem {
@@ -61,6 +68,7 @@ impl GoEcosystem {
             registry,
             formatter: GoFormatter,
             context: ctx,
+            module_paths: ModulePathEvidence::default(),
         }
     }
 
@@ -174,7 +182,10 @@ impl TypedEcosystem for GoEcosystem {
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<crate::parser::GoParseResult>> {
         Box::pin(async move {
-            let result = crate::parser::parse_go_mod_with_context(content, uri, &self.context);
+            let mut result = crate::parser::parse_go_mod_with_context(content, uri, &self.context);
+            for dep in &mut result.dependencies {
+                dep.module_paths = Some(self.module_paths.clone());
+            }
             // Registers every `GOPROXY`/`GOPRIVATE`-bypass chain this parse resolved from the
             // process environment and `$GOENV` (spec 034) into the shared router — the only
             // point where a per-document resolution and the long-lived `GoRegistry` this
@@ -184,6 +195,63 @@ impl TypedEcosystem for GoEcosystem {
                 GoRegistry::register_alternate(&self.registry, chain);
             }
             Ok(result)
+        })
+    }
+
+    /// Reads the `go.mod` of each version an update is about to write for a `require`, so a
+    /// version declaring another module path is never written (#2595).
+    fn target_probes<'a>(
+        &'a self,
+        parsed: ParsedView<'a, crate::parser::GoParseResult>,
+        targets: &'a ProbeTargets,
+    ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
+        Box::pin(async move {
+            let mut questions = HashSet::new();
+            for dep in parsed.own_dependencies() {
+                if dep.directive != GoDirective::Require {
+                    continue;
+                }
+                let package = self.formatter.normalize_package_name(&dep.module_path);
+                questions.extend(
+                    targets
+                        .for_dependency(&package, &dep.module_path_range)
+                        .filter(|version| !self.module_paths.is_known(&dep.module_path, version))
+                        .map(|version| (&dep.module_path, &dep.source, version)),
+                );
+            }
+            let answers = run_bounded(
+                questions
+                    .into_iter()
+                    .map(|(module, source, version)| async move {
+                        let declared = self
+                            .registry
+                            .declared_module_path(module.as_str(), source, version.as_str())
+                            .await;
+                        (module, version, declared)
+                    })
+                    .collect(),
+            )
+            .await;
+
+            let mut report = ProbeReport::default();
+            for (module, version, declared) in answers {
+                report.issued += 1;
+                match declared {
+                    Ok(Some(declared)) => {
+                        self.module_paths
+                            .record(module.clone(), version.clone(), declared);
+                        if self.module_paths.other_path(module, version).is_some() {
+                            report.effect = ProbeEffect::Republish;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "module path probe inconclusive");
+                        report.inconclusive += 1;
+                    }
+                }
+            }
+            report
         })
     }
 
@@ -343,6 +411,7 @@ mod tests {
             directive: GoDirective::Require,
             indirect: false,
             source: deps_core::parser::DependencySource::Registry,
+            module_paths: None,
         }
     }
 
@@ -590,6 +659,7 @@ require github.com/gin-gonic/gin v1.9.1
                 directive: GoDirective::Require,
                 indirect: false,
                 source,
+                module_paths: None,
             }
         }
 

@@ -4,6 +4,9 @@
 
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 const CARGO_MANIFEST: &str =
@@ -12,7 +15,7 @@ const CARGO_MANIFEST: &str =
 fn run(subcommand: &str, value: Option<&str>) -> Output {
     let dir = tempfile::tempdir().expect("dir");
     std::fs::write(dir.path().join("Cargo.toml"), CARGO_MANIFEST).expect("manifest");
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"));
+    let mut command = isolate::deps_cli::<std::process::Command>();
     command
         .args([subcommand, "--offline", "Cargo.toml"])
         .current_dir(dir.path())

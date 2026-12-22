@@ -3243,7 +3243,8 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
     /// Whether rewriting `dep` to `version` would call a file or directory that is proven
     /// absent there, so the planner reports the row instead of writing it (#2410).
     ///
-    /// Default: `false` — only ecosystems that call a path inside a repository override this.
+    /// Default: `true` when [`Self::declared_path_at`] names another path. Otherwise only
+    /// ecosystems that call a path inside a repository override this.
     ///
     /// # Examples
     ///
@@ -3256,8 +3257,31 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
     /// }
     /// ```
     fn target_lacks_called_path(&self, dep: &Self::Dep, version: &ConcreteVersion) -> bool {
+        self.declared_path_at(dep, version).is_some()
+    }
+
+    /// The package path `version` declares in place of the one `dep` requires it under, which
+    /// the package manager rejects; `None` when it declares the required path or none is known
+    /// to differ (#2595).
+    ///
+    /// Default: `None` — only ecosystems whose published packages declare their own path
+    /// override this.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::ConcreteVersion;
+    /// use deps_core::lsp_helpers::DependencyFormatter;
+    ///
+    /// fn advice<F: DependencyFormatter>(formatter: &F, dep: &F::Dep) -> Option<String> {
+    ///     formatter
+    ///         .declared_path_at(dep, &ConcreteVersion::new("v2.0.0"))
+    ///         .map(|path| format!("require {} instead", path.as_str()))
+    /// }
+    /// ```
+    fn declared_path_at(&self, dep: &Self::Dep, version: &ConcreteVersion) -> Option<PackageName> {
         let _ = (dep, version);
-        false
+        None
     }
 
     /// Where the sibling release tags of `dep`'s *candidate* versions (registry latest, upgrade

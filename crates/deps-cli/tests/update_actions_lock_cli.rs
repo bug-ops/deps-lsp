@@ -5,6 +5,9 @@
 #![cfg(all(feature = "test-util", feature = "github-actions"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 const WARNING: &str = "stale; run `gh actions-lock`";
 
 fn lock_of(workflow: &str) -> String {
@@ -49,7 +52,7 @@ async fn update(lock: &str, extra: &[&str]) -> (String, String) {
     )
     .expect("config");
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<tokio::process::Command>()
         .args(["update", "--cache-persistence", "memory"])
         .args(["--config", "deps.toml"])
         .args(extra)

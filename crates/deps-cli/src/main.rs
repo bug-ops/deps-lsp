@@ -15,14 +15,16 @@ use deps_cli::cli::{
 };
 use deps_cli::config::{self, CliConfig};
 use deps_cli::exit::{ExecutionOutcome, exit_code};
-use deps_cli::report::{CheckReport, CoverageGate, FailOnPolicy, check_manifest};
+use deps_cli::report::{CheckReport, CoverageGate, FailOnPolicy, OsvCoverage, check_manifest};
 use deps_cli::runtime::{RuntimeHandles, build_runtime_handles};
 use deps_cli::update;
 use deps_cli::update::group::UpdateGroup;
 use deps_cli::update::ignore::IgnoreRules;
 use deps_cli::update::pr;
 use deps_cli::update::regen::{LockfileMode, LockfileOutcome};
-use deps_cli::update::run::{PlanGate, PlanRequest, RunMode, check_gates, plan_checked};
+use deps_cli::update::run::{
+    CheckedPlan, PlanGate, PlanRequest, RunMode, check_gates, plan_checked,
+};
 use deps_cli::{format, walk};
 use deps_core::NetworkMode;
 use deps_core::ecosystem::ClaimBound;
@@ -742,7 +744,9 @@ struct UpdateOutput<'a> {
 }
 
 /// Refuses a `--security-only` run whose OSV query failed for a requested dependency, and names
-/// on stderr those no retry would cover, including those with no version to query.
+/// on stderr those no retry would cover, including those with no version to query. Declarations
+/// no parser turned into a dependency are counted there too, whatever `--package` requests, since
+/// their names cannot be relied on.
 fn report_unscanned(
     analysis: &ManifestAnalysis,
     packages: &[String],
@@ -774,6 +778,14 @@ fn report_unscanned(
             "deps-cli: notice: no concrete version was available to check {} in {} for \
              vulnerabilities, so no fix was planned for them",
             escaped_names(&unversioned),
+            display_path.display()
+        );
+    }
+    let unread = OsvCoverage::default()
+        .with_invalid_declarations(&analysis.parse_result.invalid_declarations());
+    if let Some(note) = unread.note() {
+        eprintln!(
+            "deps-cli: notice: {note} in {}, so no fix was planned for them",
             display_path.display()
         );
     }
@@ -882,6 +894,34 @@ async fn run_update<'a>(
         plan_and_apply_update(args, policy, ignore_config, group_rule, &handles, repo).await;
     handles.flush_disk_cache().await;
     outcome
+}
+
+/// Warns that a target may be written unchecked because a target probe went unanswered.
+fn warn_unanswered_probes(
+    checked: &CheckedPlan,
+    ecosystem: deps_core::EcosystemId,
+    manifest: &Path,
+) {
+    if checked.unanswered_target_probes() == 0 {
+        return;
+    }
+    // Go asks its module proxy, where no token applies.
+    let (check, cause, remedy) = if ecosystem == deps_core::EcosystemId::Go {
+        ("module path", "proxy error", "")
+    } else {
+        (
+            "called-path",
+            "rate budget or API error",
+            "; set GITHUB_TOKEN",
+        )
+    };
+    eprintln!(
+        "deps-cli: warning: {} {check} check(s) in {} went unanswered ({cause}), so a target may \
+         be written unchecked among: {}{remedy}",
+        checked.unanswered_target_probes(),
+        manifest.display(),
+        Vec::from_iter(checked.applied_names().iter().map(String::as_str)).join(", ")
+    );
 }
 
 /// The body of [`run_update`], whose early returns leave the flush to the caller.
@@ -999,15 +1039,7 @@ async fn plan_and_apply_update<'a>(
         )?;
     }
     let checked = plan_checked(&manifest.ecosystem, gated, &content, &ctx).await;
-    if checked.unanswered_target_probes() > 0 {
-        eprintln!(
-            "deps-cli: warning: {} called-path check(s) in {} went unanswered (rate budget or API \
-             error), so a target may be written unchecked among: {}; set GITHUB_TOKEN",
-            checked.unanswered_target_probes(),
-            manifest.display_path.display(),
-            Vec::from_iter(checked.applied_names().iter().map(String::as_str)).join(", ")
-        );
-    }
+    warn_unanswered_probes(&checked, ecosystem_id, &manifest.display_path);
     let latest_osv_unchecked = checked.latest_osv_unchecked();
     let plan = checked.into_plan();
     let publish = decide_publish(

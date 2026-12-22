@@ -150,3 +150,24 @@ fn relative_config_resolves_against_the_launch_directory() {
     let body = server.check_path("package.json").ok();
     assert_eq!(body["ecosystem"], "npm");
 }
+
+/// #2607: tool results carry publisher text, so even a trace log holds no response payload.
+#[test]
+fn a_trace_log_holds_no_response_payload() {
+    let root = Tree::new();
+    root.write("package.json", PACKAGE_JSON);
+    let log = root.path.join("server.log");
+    let file = std::fs::File::create(&log).expect("log file");
+    let mut server = Setup::new(&root.path)
+        .config(OFFLINE)
+        .env("RUST_LOG", "trace")
+        .stderr(file)
+        .start();
+
+    server.check_path("package.json").ok();
+    server.close();
+
+    let log = std::fs::read_to_string(&log).expect("read log");
+    assert!(!log.is_empty(), "nothing was logged");
+    assert!(!log.contains("response message payload"), "{log}");
+}

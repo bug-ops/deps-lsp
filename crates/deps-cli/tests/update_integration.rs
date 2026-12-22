@@ -24,6 +24,9 @@
 
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use deps_cli::format::DryRun;
 #[cfg(unix)]
 use deps_cli::update::ApplyError;
@@ -42,10 +45,6 @@ fn nothing_applied_run(plan: UpdatePlan) -> deps_cli::update::UpdateRun {
     }
 }
 
-fn exe() -> &'static str {
-    env!("CARGO_BIN_EXE_deps-cli")
-}
-
 // --- Subprocess: wiring, dispatch, and exit codes (network-free via --offline) ---
 
 /// US-001/US-005 wiring: an offline run with nothing cached produces an empty plan, "No
@@ -60,7 +59,7 @@ fn test_update_offline_empty_plan_is_clean_and_reports_no_eligible_updates() {
     )
     .expect("write fixture manifest");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline"])
         .arg(dir.path().join("Cargo.toml"))
         .args(["--cache-persistence", "memory"])
@@ -87,7 +86,7 @@ fn test_update_recognizes_pnpm_workspace_yaml_as_an_npm_manifest() {
     let workspace = dir.path().join("pnpm-workspace.yaml");
     std::fs::write(&workspace, "catalog:\n  react: ^16.0.0\n").expect("write fixture manifest");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline"])
         .arg(&workspace)
         .args(["--cache-persistence", "memory"])
@@ -107,7 +106,7 @@ fn test_update_recognizes_pnpm_workspace_yaml_as_an_npm_manifest() {
     // proves the workspace file itself was routed.
     let other = dir.path().join("workspace.yaml");
     std::fs::write(&other, "catalog:\n  react: ^16.0.0\n").expect("write control file");
-    let control = std::process::Command::new(exe())
+    let control = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline"])
         .arg(&other)
         .args(["--cache-persistence", "memory"])
@@ -127,7 +126,7 @@ fn test_update_offline_json_format_empty_plan_schema() {
     )
     .expect("write fixture manifest");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline", "--dry-run", "--format", "json"])
         .arg(dir.path().join("Cargo.toml"))
         .args(["--cache-persistence", "memory"])
@@ -159,7 +158,7 @@ fn test_update_security_only_offline_is_a_hard_error() {
     )
     .expect("write fixture manifest");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline", "--security-only"])
         .arg(dir.path().join("Cargo.toml"))
         .args(["--cache-persistence", "memory"])
@@ -187,7 +186,7 @@ fn test_update_unrecognized_manifest_path_is_execution_error() {
     std::fs::write(dir.path().join("not-a-manifest.txt"), "hello\n")
         .expect("write non-manifest file");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline"])
         .arg(dir.path().join("not-a-manifest.txt"))
         .args(["--cache-persistence", "memory"])
@@ -217,7 +216,7 @@ fn test_update_malformed_config_is_execution_error() {
     std::fs::write(&config_path, "this is not valid deps.toml content [[[\n")
         .expect("write malformed config");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline", "--config"])
         .arg(&config_path)
         .arg(dir.path().join("Cargo.toml"))
@@ -252,7 +251,7 @@ fn test_update_symlinked_manifest_argument_is_refused_before_any_read() {
     let link = dir.path().join("Cargo.toml");
     std::os::unix::fs::symlink(&real, &link).expect("create symlinked manifest argument");
 
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline"])
         .arg(&link)
         .args(["--cache-persistence", "memory"])
@@ -678,7 +677,7 @@ async fn test_update_current_column_matches_between_catalog_entry_and_package_js
     .expect("write lockfile");
 
     let run = |manifest: &str| {
-        let output = std::process::Command::new(exe())
+        let output = isolate::deps_cli::<std::process::Command>()
             .args(["update", "--dry-run", "--config"])
             .arg(dir.path().join("deps.toml"))
             .arg(dir.path().join(manifest))
@@ -717,7 +716,7 @@ fn update_json(extra: &[&str]) -> (Option<i32>, serde_json::Value) {
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n",
     )
     .expect("write fixture manifest");
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline", "--format", "json"])
         .args(extra)
         .arg(dir.path().join("Cargo.toml"))
@@ -758,7 +757,7 @@ fn test_update_lockfile_skip_is_accepted_explicitly() {
 
 #[test]
 fn test_update_lockfile_unknown_mode_is_a_usage_error() {
-    let output = std::process::Command::new(exe())
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline", "--lockfile", "bogus", "Cargo.toml"])
         .args(["--cache-persistence", "memory"])
         .output()

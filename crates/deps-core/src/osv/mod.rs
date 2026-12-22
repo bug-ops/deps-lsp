@@ -16,6 +16,7 @@
 
 mod advisory;
 mod endpoint;
+mod go_module_index;
 mod local_match;
 mod lock_fan_out;
 mod severity;
@@ -29,6 +30,8 @@ use dashmap::DashMap;
 
 pub use advisory::{AdvisoryLookup, AdvisoryRecord, AffectedPackage};
 pub use endpoint::{OSV_BASE_URL_ENV, OperatorOrigin, OsvEndpoint, OsvEndpointError};
+pub use go_module_index::GoIndexNotice;
+use go_module_index::{GoModuleIndexCache, NameCasing, PendingNotice};
 use local_match::{LocalVersion, Verdict, match_affected};
 pub use severity::to_diagnostic_severity as diagnostic_severity_for;
 use types::worst_severity;
@@ -394,6 +397,12 @@ pub struct OsvClient {
     /// API base without a trailing slash: [`OSV_API_BASE`] unless the endpoint is an operator
     /// one (or a `mockito` stand-in in test builds).
     base_url: String,
+    /// The Go vulnerability database's modules list: the public one, or
+    /// `{base_url}/index/modules.json` so that an operator endpoint keeps every request on its
+    /// own host.
+    go_modules_url: String,
+    go_modules: GoModuleIndexCache,
+    go_index_notice: PendingNotice,
 }
 
 impl OsvClient {
@@ -409,11 +418,17 @@ impl OsvClient {
     /// endpoint replaces the API base and confines redirects to its origin.
     #[must_use]
     pub fn with_endpoint(cache: Arc<HttpCache>, endpoint: &OsvEndpoint) -> Self {
-        let base_url = match endpoint {
-            OsvEndpoint::Public => OSV_API_BASE.to_string(),
-            OsvEndpoint::Operator(origin) => origin.base().to_string(),
+        let (base_url, go_modules_url) = match endpoint {
+            OsvEndpoint::Public => (
+                OSV_API_BASE.to_string(),
+                go_module_index::PUBLIC_URL.to_string(),
+            ),
+            OsvEndpoint::Operator(origin) => (
+                origin.base().to_string(),
+                go_module_index::url_under(origin.base()),
+            ),
         };
-        Self::assemble(cache, endpoint.clone(), base_url)
+        Self::assemble(cache, endpoint.clone(), base_url, go_modules_url)
     }
 
     /// Creates a client pointed at `base_url` instead of the real OSV.dev API, for
@@ -429,10 +444,16 @@ impl OsvClient {
 
     #[cfg(any(test, feature = "test-util"))]
     fn with_base_url(cache: Arc<HttpCache>, base_url: String) -> Self {
-        Self::assemble(cache, OsvEndpoint::Public, base_url)
+        let go_modules_url = go_module_index::url_under(&base_url);
+        Self::assemble(cache, OsvEndpoint::Public, base_url, go_modules_url)
     }
 
-    fn assemble(cache: Arc<HttpCache>, endpoint: OsvEndpoint, base_url: String) -> Self {
+    fn assemble(
+        cache: Arc<HttpCache>,
+        endpoint: OsvEndpoint,
+        base_url: String,
+        go_modules_url: String,
+    ) -> Self {
         Self {
             cache,
             query_cache: DashMap::new(),
@@ -442,7 +463,28 @@ impl OsvClient {
             record_in_flight: DashMap::new(),
             endpoint,
             base_url,
+            go_modules_url,
+            go_modules: GoModuleIndexCache::default(),
+            go_index_notice: PendingNotice::default(),
         }
+    }
+
+    /// The notice that a scan needed the Go modules index and it could not be loaded from the
+    /// operator endpoint (#2594); given once per client, so a caller prints it once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use deps_core::HttpCache;
+    /// use deps_core::osv::OsvClient;
+    ///
+    /// let client = OsvClient::new(Arc::new(HttpCache::new()));
+    /// assert!(client.take_go_index_notice().is_none());
+    /// ```
+    pub fn take_go_index_notice(&self) -> Option<GoIndexNotice> {
+        self.go_index_notice.take()
     }
 
     fn api_base(&self) -> &str {
@@ -484,7 +526,7 @@ impl OsvClient {
     /// Phase A: scans `deps` and returns the map consumed by the rendering
     /// helpers.
     ///
-    /// `timeout` bounds the *entire* scan (all chunks and any truncation
+    /// `timeout` bounds the scan (all chunks and any truncation
     /// recovery), not any single request — the underlying `reqwest` client
     /// already caps each individual request at 30s. The deadline is checked
     /// between chunks/recovery items, not mid-request, so already-completed
@@ -492,6 +534,10 @@ impl OsvClient {
     /// degrades to [`SkipReason::QueryFailed`] (critique S5); an exhausted
     /// deadline is never [`SkipReason::Truncated`], which is reserved for
     /// genuine pagination truncation.
+    ///
+    /// The call as a whole can outlast `timeout` for Go: it first waits up to
+    /// half of it for the Go modules index, and a load that fails is not taken
+    /// out of the time left for the queries.
     ///
     /// Never returns an error: every failure degrades to a
     /// [`ScanOutcome::Skipped`] entry, never an absent one. Logs a
@@ -605,7 +651,13 @@ impl OsvClient {
     /// already-accumulated `outcomes` along with whatever was still running
     /// (critique S5).
     ///
-    /// A clean answer for an [`OsvQueryName::Provisional`] target is downgraded to
+    /// Go names are also queried under every published spelling the Go vulnerability database
+    /// lists for them (#2594). When that list cannot be loaded from an operator endpoint, no
+    /// result changes and [`GoIndexNotice`] is raised. A failed load never takes time from the
+    /// queries' budget.
+    ///
+    /// A clean answer for an [`OsvQueryName::Provisional`] target, or for a Go `+incompatible`
+    /// version whose published spelling could not be looked up, is downgraded to
     /// [`SkipReason::CanonicalNameUnconfirmed`]: only a hit under an unconfirmed name is
     /// authoritative. Likewise a clean answer for a target whose sibling tags came from a
     /// incomplete list ([`SiblingCoverage::Truncated`] or a cold/failed
@@ -618,22 +670,50 @@ impl OsvClient {
         targets: &[ScanTarget],
         timeout: Duration,
     ) -> VulnerabilityMap {
+        let started = Instant::now();
+        let casing = match ecosystem {
+            crate::EcosystemId::Go if !targets.is_empty() => {
+                // Boxed: inline, the fetch would grow every future that awaits a scan.
+                Box::pin(
+                    self.go_modules
+                        .get(timeout / 2, self.get_bytes(&self.go_modules_url)),
+                )
+                .await
+            }
+            _ => NameCasing::AsGiven,
+        };
+        let remaining = match casing {
+            NameCasing::Indexed(_) => timeout.saturating_sub(started.elapsed()),
+            NameCasing::AsGiven | NameCasing::Unavailable => timeout,
+        };
+        let casing = match (casing, &self.endpoint) {
+            (NameCasing::Unavailable, OsvEndpoint::Operator(_)) => {
+                if targets
+                    .iter()
+                    .any(|t| NameCasing::Unavailable.leaves_unconfirmed(t))
+                {
+                    self.go_index_notice.raise();
+                }
+                NameCasing::AsGiven
+            }
+            (casing, _) => casing,
+        };
         let (mut expanded, fans) = lock_fan_out::expand(targets);
-        let alias_fans = lock_fan_out::expand_case_aliases(&mut expanded);
-        let mut outcomes = self.resolve_by_name(ecosystem, &expanded, timeout).await;
+        let alias_fans =
+            lock_fan_out::expand_case_aliases(&mut expanded, |name| casing.spellings_of(name));
+        let mut outcomes = self.resolve_by_name(ecosystem, &expanded, remaining).await;
         lock_fan_out::merge_case_aliases(&mut outcomes, alias_fans);
         let mut seen: HashSet<&VulnKey> = HashSet::with_capacity(targets.len());
         for t in targets {
             if !seen.insert(&t.key) {
                 continue;
             }
-            match &t.osv_name {
-                OsvQueryName::Confirmed(_) => {}
-                OsvQueryName::Provisional(_) => {
-                    if let Some(outcome @ ScanOutcome::Clean) = outcomes.get_mut(&t.key) {
-                        *outcome = ScanOutcome::Skipped(SkipReason::CanonicalNameUnconfirmed);
-                    }
-                }
+            let unconfirmed = match &t.osv_name {
+                OsvQueryName::Confirmed(_) => casing.leaves_unconfirmed(t),
+                OsvQueryName::Provisional(_) => true,
+            };
+            if unconfirmed && let Some(outcome @ ScanOutcome::Clean) = outcomes.get_mut(&t.key) {
+                *outcome = ScanOutcome::Skipped(SkipReason::CanonicalNameUnconfirmed);
             }
             match t.sibling_coverage() {
                 SiblingCoverage::Complete => {}
@@ -1670,6 +1750,165 @@ mod tests {
             OsvVersion::new(version),
             ConcreteVersion::new(version),
         )
+    }
+
+    async fn serve_go_index(
+        server: &mut mockito::ServerGuard,
+        status: usize,
+        body: &str,
+        hits: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", "/index/modules.json")
+            .with_status(status)
+            .with_body(body)
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_go_module_is_also_queried_under_every_published_spelling() {
+        const ID: &str = "GHSA-xg2h-wx96-xgxr";
+        let (mut server, client) = mock_client().await;
+        let index = serve_go_index(
+            &mut server,
+            200,
+            r#"[{"path":"github.com/Masterminds/goutils","vulns":[]},
+                {"path":"github.com/masterminds/GoUtils","vulns":[]}]"#,
+            1,
+        )
+        .await;
+        let query = |name: &str| {
+            format!(r#"{{"package":{{"name":"{name}","ecosystem":"Go"}},"version":"1.1.0"}}"#)
+        };
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(mockito::Matcher::JsonString(format!(
+                r#"{{"queries":[{},{},{}]}}"#,
+                query("github.com/masterminds/goutils"),
+                query("github.com/Masterminds/goutils"),
+                query("github.com/masterminds/GoUtils"),
+            )))
+            .with_body(format!(
+                r#"{{"results":[{{}},{{"vulns":[{{"id":"{ID}","modified":"2024-01-01T00:00:00Z"}}]}},{{}}]}}"#
+            ))
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/v1/vulns/{ID}").as_str())
+            .with_body(format!(
+                r#"{{"id":"{ID}","modified":"2024-01-01T00:00:00Z"}}"#
+            ))
+            .create_async()
+            .await;
+        let written = "github.com/masterminds/goutils";
+
+        let outcomes = client
+            .scan(EcosystemId::Go, &[target(written, "1.1.0")], TEST_TIMEOUT)
+            .await;
+
+        index.assert_async().await;
+        batch.assert_async().await;
+        assert_eq!(outcomes.len(), 1);
+        assert_matches!(
+            outcomes.get(&crate::test_util::vuln_key(written)),
+            Some(ScanOutcome::Vulnerable(_))
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_go_index_only_an_incompatible_version_stays_unconfirmed() {
+        let (mut server, client) = mock_client().await;
+        serve_go_index(&mut server, 500, "", 1).await;
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{},{}]}"#)
+            .create_async()
+            .await;
+        let incompatible = "github.com/azure/go-autorest";
+        let tagged = "golang.org/x/net";
+
+        let outcomes = client
+            .scan(
+                EcosystemId::Go,
+                &[
+                    target(incompatible, "14.2.0+incompatible"),
+                    target(tagged, "0.33.0"),
+                ],
+                TEST_TIMEOUT,
+            )
+            .await;
+
+        assert_matches!(
+            outcomes.get(&crate::test_util::vuln_key(incompatible)),
+            Some(ScanOutcome::Skipped(SkipReason::CanonicalNameUnconfirmed))
+        );
+        assert_matches!(
+            outcomes.get(&crate::test_util::vuln_key(tagged)),
+            Some(ScanOutcome::Clean)
+        );
+    }
+
+    /// An operator endpoint that does not serve the index changes no result.
+    #[tokio::test]
+    async fn an_operator_endpoint_without_the_go_index_keeps_incompatible_versions_clean() {
+        let mut server = mockito::Server::new_async().await;
+        let endpoint = operator_endpoint(&server.url());
+        let client = OsvClient::with_endpoint(Arc::new(HttpCache::new()), &endpoint);
+        serve_go_index(&mut server, 404, "", 1).await;
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{}]}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let tagged = "golang.org/x/net";
+        let incompatible = "github.com/docker/docker";
+
+        client
+            .scan(EcosystemId::Go, &[target(tagged, "0.33.0")], TEST_TIMEOUT)
+            .await;
+        assert!(
+            client.take_go_index_notice().is_none(),
+            "nothing relies on it"
+        );
+
+        let outcomes = client
+            .scan(
+                EcosystemId::Go,
+                &[target(incompatible, "24.0.7+incompatible")],
+                TEST_TIMEOUT,
+            )
+            .await;
+
+        assert_matches!(
+            outcomes.get(&crate::test_util::vuln_key(incompatible)),
+            Some(ScanOutcome::Clean)
+        );
+        assert!(client.take_go_index_notice().is_some());
+        assert!(client.take_go_index_notice().is_none(), "given once");
+    }
+
+    #[tokio::test]
+    async fn only_a_go_scan_loads_the_module_index() {
+        let (mut server, client) = mock_client().await;
+        let index = serve_go_index(&mut server, 200, "[]", 0).await;
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{}]}"#)
+            .create_async()
+            .await;
+
+        client
+            .scan(
+                EcosystemId::Npm,
+                &[target("left-pad", "1.0.0")],
+                TEST_TIMEOUT,
+            )
+            .await;
+
+        index.assert_async().await;
     }
 
     #[test]

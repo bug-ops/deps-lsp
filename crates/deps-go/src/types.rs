@@ -3,6 +3,8 @@
 use deps_core::parser::DependencySource;
 use deps_core::position::Range;
 
+use crate::module_path::ModulePathEvidence;
+
 /// A dependency from a go.mod file.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,9 @@ pub struct GoDependency {
     /// Resolved source (spec 034): `Registry` unless `$GOENV` declares a `GOPROXY`/`GOPRIVATE`
     /// override applicable to this module path.
     pub source: DependencySource,
+    /// What published versions declare as their module path; `None` until the ecosystem that
+    /// parsed the manifest attaches its store.
+    pub(crate) module_paths: Option<ModulePathEvidence>,
 }
 
 /// Go module directive types.
@@ -239,6 +244,7 @@ impl deps_core::lsp_helpers::ProbeDependency for GoDependency {
             directive: GoDirective::Require,
             indirect: false,
             source,
+            module_paths: None,
         }
     }
 
@@ -265,6 +271,7 @@ mod tests {
             directive: GoDirective::Require,
             indirect: false,
             source: DependencySource::Registry,
+            module_paths: None,
         };
 
         assert_eq!(dep.name(), "github.com/gin-gonic/gin");

@@ -62,6 +62,7 @@
 
 mod global;
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -76,6 +77,7 @@ use deps_core::net_policy::{
     BlockedHost, BlockedHostReason, DeclaredRegistry, EnvSource, IndexUrlError, OperatorRegistries,
     ProcessEnv, RedactedUrl, RegistryAccessPolicy, RegistryRejectionClassifier,
     RegistryRejectionReason, RegistryUrlKind, RejectionOutcome, ValidatedRegistryUrl,
+    WorkspaceRegistryAccess,
 };
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
@@ -216,6 +218,8 @@ pub struct NpmConfig {
     /// time but never case-folds `.npmrc` keys, so folding here would resolve a registry npm
     /// itself would not.
     scoped_registries: HashMap<String, Result<DeclaredNpmRegistry, InvalidEntry>>,
+    /// A file or variable that could declare a route was there but could not be read.
+    undetermined: bool,
 }
 
 impl NpmConfig {
@@ -248,6 +252,21 @@ impl NpmConfig {
             Some(result) => route_from_result(result, NpmRegistryEntry::TopLevel),
             None => (DependencySource::Registry, None),
         }
+    }
+
+    /// Whether a file or variable that could declare a route was there but could not be read, so
+    /// [`Self::resolve_source_for`] answering the public registry proves nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_npm::config::NpmConfig;
+    ///
+    /// assert!(!NpmConfig::default().is_undetermined());
+    /// ```
+    #[must_use]
+    pub const fn is_undetermined(&self) -> bool {
+        self.undetermined
     }
 
     /// Mirrors [`Self::resolve_source_for`]'s exact branching (scoped entry wins over the
@@ -394,6 +413,8 @@ struct RawNpmrc {
     /// The release-age window of this file, interpreted once per parse so a malformed value
     /// warns once per file change rather than once per `package.json` parse (spec 099).
     native: Option<crate::native::Settings>,
+    /// The file could not be parsed, so a route it declares may be missing.
+    malformed: bool,
 }
 
 /// The release-age entries of one `.npmrc` file (spec 099): `min-release-age`, `before` and
@@ -633,6 +654,7 @@ impl NpmConfigCache {
                     RawNpmrc {
                         registry: routes.registry,
                         scoped: routes.scoped,
+                        malformed: routes.malformed,
                         ..RawNpmrc::default()
                     }
                 }
@@ -795,6 +817,66 @@ pub fn resolve_with_home(
     )
 }
 
+/// The routes of `manifest_dir`'s package managers, with the environment read from `env`, for
+/// deciding whether a name may go to the public registry.
+///
+/// Unlike [`resolve`] it holds no route against a host policy, because any route that is not the
+/// public registry matters. [`NpmConfig::is_undetermined`] reports what could not be read.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::net_policy::{EnvSource, ProcessEnv};
+/// use deps_npm::config::{NpmConfigCache, resolve_for_routing};
+/// use std::path::Path;
+/// use std::sync::Arc;
+///
+/// let env: Arc<dyn EnvSource + Send + Sync> = Arc::new(ProcessEnv);
+/// let cache = NpmConfigCache::new();
+/// let config = resolve_for_routing(Path::new("/nonexistent/workspace"), &cache, None, &env);
+/// assert!(!config.is_undetermined());
+/// ```
+#[must_use]
+pub fn resolve_for_routing(
+    manifest_dir: &Path,
+    config_cache: &NpmConfigCache,
+    home: Option<OperatorPath>,
+    env: &Arc<dyn EnvSource + Send + Sync>,
+) -> NpmConfig {
+    let mut declarations = EnvDeclarations::from_env(env);
+    if env.var_os("PATH").is_some() {
+        let os = global::HostOs::current();
+        let path = global::PathResolution::locate(env, os, global::HostPrefixFallback::Enabled);
+        declarations = declarations.with_path(path);
+    }
+    let policy = RegistryAccessPolicy::new(WorkspaceRegistryAccess::All);
+    let mut config = resolve_in(manifest_dir, config_cache, &policy, home, declarations);
+    config.undetermined |= has_unreadable_declaration(env);
+    config
+}
+
+/// Whether a variable that routes names, or names a config file, holds something that cannot be
+/// followed: non-Unicode text, or a path relative to wherever the manager is started.
+fn has_unreadable_declaration(env: &impl EnvSource) -> bool {
+    let routes = OperatorEnvName::matching_ignore_ascii_case(env, NPM_REGISTRY_ENV)
+        .into_iter()
+        .chain(DEFAULT_REGISTRY_ENV.into_iter().map(OperatorEnvName::fixed))
+        .chain(scoped_env_names(env).into_iter().map(|(_, name)| name))
+        .any(|name| {
+            env.var_os(name.as_str())
+                .is_some_and(|value| value.into_string().is_err())
+        });
+    let relative = [
+        OperatorEnvVar::NpmConfigUserconfig,
+        OperatorEnvVar::NpmConfigGlobalconfig,
+        OperatorEnvVar::NpmConfigPrefix,
+    ]
+    .into_iter()
+    .flat_map(|var| OperatorPath::from_env_ignore_ascii_case(env, var))
+    .any(|path| path == EnvPath::Ignored);
+    routes || relative
+}
+
 /// What the process environment declares: registry routes set directly, and the operator-owned
 /// config files it names (#2536).
 #[derive(Default)]
@@ -914,17 +996,24 @@ fn resolve_in(
         })
         .collect();
     home_paths.extend(env.files().cloned());
+    let unread = Cell::new(false);
+    let read = |path: &Path| {
+        let parsed = config_cache.get_or_parse(path);
+        let lost = parsed
+            .as_ref()
+            .map_or_else(|| config_trust::may_exist(path), |file| file.malformed);
+        unread.set(unread.get() || lost);
+        parsed
+    };
     let home_rc = home.as_ref().map(|home| home.join(".npmrc"));
-    let home_rc_parsed = home_rc
-        .as_ref()
-        .and_then(|path| config_cache.get_or_parse(path.as_path()));
+    let home_rc_parsed = home_rc.as_ref().and_then(|path| read(path.as_path()));
     let user_rcs: Vec<(&OperatorPath, Arc<RawNpmrc>)> = home_rc
         .iter()
         .zip(home_rc_parsed.clone())
         .chain(
             env.user_files
                 .iter()
-                .filter_map(|file| Some((file, config_cache.get_or_parse(file.as_path())?))),
+                .filter_map(|file| Some((file, read(file.as_path())?))),
         )
         .collect();
     let declared_globals = user_declared_global_files(&user_rcs, home.as_ref(), &env.expansion);
@@ -943,7 +1032,7 @@ fn resolve_in(
             .chain(&[".npmrc"])
             .filter_map(|name| {
                 let path = dir.join(name);
-                let parsed = config_cache.get_or_parse(&path)?;
+                let parsed = read(&path)?;
                 (!operator_files.claims(&path)).then_some(parsed)
             })
             .map(|file| (file, ConfigTier::Project));
@@ -958,7 +1047,7 @@ fn resolve_in(
             let parsed = if name == ".npmrc" {
                 home_rc_parsed.clone()
             } else {
-                config_cache.get_or_parse(path.as_path())
+                read(path.as_path())
             };
             if let Some(parsed) = parsed {
                 operator.extend(user_tier_registries(&path, &parsed, &env.expansion));
@@ -967,7 +1056,7 @@ fn resolve_in(
         }
         // Not user files to Bun or pnpm: their routes still count, with project-tier trust.
         for name in HOME_PROJECT_FILES {
-            if let Some(parsed) = config_cache.get_or_parse(home.join(name).as_path()) {
+            if let Some(parsed) = read(home.join(name).as_path()) {
                 declared.push((parsed, ConfigTier::Project));
             }
         }
@@ -976,7 +1065,7 @@ fn resolve_in(
     // The files the environment and the operator's user files name are operator-owned like
     // `~/.npmrc` (#2536, #2545).
     for path in env.files().chain(&declared_globals) {
-        if let Some(parsed) = config_cache.get_or_parse(path.as_path()) {
+        if let Some(parsed) = read(path.as_path()) {
             operator.extend(user_tier_registries(path, &parsed, &env.expansion));
             declared.push((parsed, ConfigTier::User));
         }
@@ -988,7 +1077,7 @@ fn resolve_in(
         if operator_files.claims(file) {
             continue;
         }
-        if let Some(parsed) = config_cache.get_or_parse(file) {
+        if let Some(parsed) = read(file) {
             declared.push((parsed, ConfigTier::Project));
         }
     }
@@ -1000,7 +1089,7 @@ fn resolve_in(
         if operator_files.claims(&file) {
             continue;
         }
-        if let Some(parsed) = config_cache.get_or_parse(&file) {
+        if let Some(parsed) = read(&file) {
             declared.push((parsed, ConfigTier::Project));
         }
     }
@@ -1034,6 +1123,7 @@ fn resolve_in(
         registry: preferred(default_routes(&declared))
             .map(|v| resolve_entry(&v.raw, v.tier, &operator, policy, &env.expansion)),
         scoped_registries,
+        undetermined: unread.get(),
     }
 }
 
@@ -1818,6 +1908,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         };
         assert_eq!(
             config.resolve_source_for(&pkg("express")),
@@ -1844,6 +1935,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         assert_eq!(
             config.resolve_source_for(&pkg("@myorg/internal-lib")),
@@ -1880,6 +1972,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         assert_eq!(
             config.resolve_for(&pkg("@myorg/lib")).1,
@@ -1920,6 +2013,7 @@ mod tests {
         let config = NpmConfig {
             registry: None,
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         assert_eq!(
             config.resolve_source_for(&pkg("@myorg/internal-lib")),
@@ -1944,6 +2038,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         };
         assert_eq!(
             config.resolve_source_for(&pkg("express")),
@@ -1982,6 +2077,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         let occurrence = config
             .blocked_class_for(&pkg("@myorg/internal-lib"))
@@ -2015,6 +2111,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         let top_level = config
             .blocked_class_for(&pkg("express"))
@@ -2040,6 +2137,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         };
         assert_eq!(config.blocked_class_for(&pkg("express")), None);
         assert_eq!(NpmConfig::default().blocked_class_for(&pkg("lodash")), None);
@@ -2059,6 +2157,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         };
         let occurrence = config
             .rejected_reason_for(&pkg("express"))
@@ -2110,6 +2209,7 @@ mod tests {
             let config = NpmConfig {
                 registry: Some(resolve_workspace_entry(raw, tier, &policy)),
                 scoped_registries: HashMap::new(),
+                ..NpmConfig::default()
             };
             let occurrence = config
                 .rejected_reason_for(&pkg("express"))
@@ -2130,6 +2230,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         };
         assert_eq!(config.rejected_reason_for(&pkg("express")), None);
     }
@@ -2147,6 +2248,7 @@ mod tests {
         let config = NpmConfig {
             registry: None,
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         let occurrence = config
             .rejected_reason_for(&pkg("@myorg/internal-lib"))
@@ -2166,6 +2268,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         };
         assert_eq!(config.rejected_reason_for(&pkg("express")), None);
         assert_eq!(
@@ -2197,6 +2300,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         let resolved = config.resolved_registries();
         assert_eq!(resolved.len(), 1);
@@ -2585,6 +2689,7 @@ mod tests {
         NpmConfig {
             registry: Some(resolve_workspace_entry(raw, tier, policy)),
             scoped_registries: HashMap::new(),
+            ..NpmConfig::default()
         }
     }
 
@@ -2622,6 +2727,7 @@ mod tests {
                 &policy,
             )),
             scoped_registries: scoped,
+            ..NpmConfig::default()
         };
         assert_eq!(
             config.resolve_for(&pkg("@myorg/lib")),
@@ -3757,5 +3863,55 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    // --- resolve_for_routing (#2600, #2602) ---
+
+    use deps_core::net_policy::MapEnv;
+
+    fn routed(dir: &Path, env: MapEnv) -> NpmConfig {
+        let env: Arc<dyn EnvSource + Send + Sync> = Arc::new(env);
+        resolve_for_routing(dir, &NpmConfigCache::new(), None, &env)
+    }
+
+    #[test]
+    fn routing_reads_the_given_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new().with_var("npm_config_registry", "http://10.0.0.1/npm/");
+
+        let config = routed(dir.path(), env);
+
+        assert_ne!(
+            config.resolve_source_for(&pkg("lodash")),
+            DependencySource::Registry
+        );
+        assert!(!routed(dir.path(), MapEnv::new()).is_undetermined());
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_leaves_routing_undetermined() {
+        for (name, content) in [
+            (".yarnrc.yml", "npmRegistryServer: ["),
+            ("bunfig.toml", "[install"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), content).unwrap();
+            assert!(
+                routed(dir.path(), MapEnv::new()).is_undetermined(),
+                "{name}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".npmrc")).unwrap();
+        assert!(routed(dir.path(), MapEnv::new()).is_undetermined());
+    }
+
+    #[test]
+    fn a_relative_config_path_variable_leaves_routing_undetermined() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new().with_var("NPM_CONFIG_USERCONFIG", "conf/npmrc");
+
+        assert!(routed(dir.path(), env).is_undetermined());
     }
 }

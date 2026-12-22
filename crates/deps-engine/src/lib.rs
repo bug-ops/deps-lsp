@@ -18,7 +18,7 @@
 //! reimplementing ecosystem registration itself — see `specs/062-cli-check-mode/
 //! architecture-decision.md` for the full design rationale (issue #1058).
 //!
-//! Five modules:
+//! Six modules:
 //!
 //! - [`setup`] — the composition root itself: `EcosystemRuntime`, `register_ecosystems`, and
 //!   the ~110 concrete ecosystem types re-exported for convenience, moved verbatim from
@@ -32,12 +32,15 @@
 //! - [`probe`] — the PreFetch/PostFetch background-probe sequence the CLI and the server share.
 //! - [`progress`] — a driving-adapter-agnostic progress-reporting port fetch tasks report
 //!   through, also moved from `deps-lsp` as part of #1059.
+//! - [`routing`] — whether a package name may be sent to a public registry, given what the
+//!   project and the operator configure.
 
 pub mod classify;
 pub mod library_docs;
 pub mod manifest_probe;
 pub mod probe;
 pub mod progress;
+pub mod routing;
 pub mod setup;
 
 #[cfg(test)]

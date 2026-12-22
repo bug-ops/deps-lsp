@@ -5,6 +5,9 @@
 #![cfg(feature = "gradle")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -30,7 +33,7 @@ fn tree() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn check(cwd: &Path, target: &str) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--format", "json", target])
         .current_dir(cwd)
         .output()

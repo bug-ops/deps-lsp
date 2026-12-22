@@ -845,8 +845,11 @@ dependencies = [
  "deps-swift",
  "futures",
  "mockito",
+ "quick-xml",
+ "serde_json",
  "tempfile",
  "tokio",
+ "toml-span",
  "tracing",
  "url",
 ]

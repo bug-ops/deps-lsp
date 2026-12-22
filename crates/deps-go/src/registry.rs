@@ -37,7 +37,7 @@ use deps_core::parser::DependencySource;
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
     ChainNotFound, CooldownWindow, DepsError, EcosystemId, EgressTier, ErrorOrigin, FetchDeadline,
-    FreshnessSettings, HttpCache, InvalidPackageName, MissingPublishTime, PublishTime,
+    FreshnessSettings, HttpCache, InvalidPackageName, MissingPublishTime, PackageName, PublishTime,
     RegistryEndpoint, Result, is_dot_segment,
     lsp_helpers::warn_rejected_value,
     not_found_or as core_not_found_or,
@@ -1087,6 +1087,47 @@ impl GoRegistry {
         std::str::from_utf8(&data)
             .map(std::string::ToString::to_string)
             .map_err(|e| DepsError::parse_error("go.mod", &e))
+    }
+}
+
+impl GoRegistry {
+    /// The module path the `go.mod` of `version` declares, asked through the route `source`
+    /// resolves to; `None` when no proxy may see the module or the file has no `module` line.
+    pub(crate) async fn declared_module_path(
+        &self,
+        module_path: &str,
+        source: &DependencySource,
+        version: &str,
+    ) -> Result<Option<PackageName>> {
+        let go_mod = match self.route(source) {
+            GoRoute::Public => self.get_go_mod(module_path, version).await?,
+            GoRoute::Chain(client) => client.get_go_mod_chained(module_path, version).await?,
+            GoRoute::Unregistered => return Ok(None),
+        };
+        Ok(crate::parser::declared_module_path(&go_mod)
+            .filter(|declared| validate_module_path(declared.as_str()).is_ok()))
+    }
+
+    /// [`Self::get_go_mod`] over the hop chain, falling through as
+    /// [`Self::get_versions_chained`] does.
+    async fn get_go_mod_chained(&self, module_path: &str, version: &str) -> Result<String> {
+        let mut hop = self;
+        let mut rest = self.fallback_chain.iter();
+        loop {
+            let error = match hop.get_go_mod(module_path, version).await {
+                Ok(go_mod) => return Ok(go_mod),
+                Err(error) => error,
+            };
+            let Some((separator, next)) = rest.next() else {
+                return Err(error);
+            };
+            if !matches!(error, DepsError::PackageNotFound { .. })
+                && *separator != ChainSeparator::AnyError
+            {
+                return Err(error);
+            }
+            hop = next;
+        }
     }
 }
 
