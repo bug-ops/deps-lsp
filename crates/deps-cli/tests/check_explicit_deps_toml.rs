@@ -3,6 +3,9 @@
 #![cfg(feature = "gradle")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::Path;
 use std::process::Output;
 
@@ -13,7 +16,7 @@ const INVALID_CONFIG: &str = "unknown_key = 1\n";
 const CONFIG_ERROR: &str = "invalid configuration";
 
 fn check(dir: &Path, args: &[&str]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline"])
         .args(args)
         .current_dir(dir)

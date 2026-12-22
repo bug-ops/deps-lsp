@@ -23,8 +23,8 @@ related:
 |-------|----------------|
 | `deps-core::library_docs` | Types, per-source parsers, sanitizer, sectioning and caps; reusable by other adapters |
 | `deps-core::cache` | Dated reads: revalidating for mutable inputs, peek for immutable ones; conditional revalidation |
-| `deps-engine::library_docs` | `DocsSources`: per-ecosystem fetch (anonymous, origin-pinned, bounded); routing detection from project configuration |
-| `deps-mcp` `tools/docs.rs` | Declaration lookup, version selection, privacy verdict, answer shape |
+| `deps-engine::library_docs` | `DocsSources`: per-ecosystem fetch (anonymous, origin-pinned, bounded); `routing::RoutingOracle`: routing verdict from project and operator configuration |
+| `deps-mcp` `tools/docs.rs`, `tools/private.rs` | Declaration lookup, version selection, privacy verdict (also for `resolve_latest`), answer shape |
 | `deps-go`, `deps-maven`, `deps-nuget`, `deps-npm` | Go routing hook (`registry_lookup`), POM parser, nuspec parser and file URLs, shared packument slot |
 
 Decisions: no third-party documentation service and no new dependency; no local package caches or archives in Phase 1; publisher URLs are never fetched.
@@ -47,9 +47,9 @@ Immutable bodies (the only zero-request reuse): crates.io static readme, NuGet n
 | Item | Preconditions | Postconditions | Undefined behaviour |
 |------|---------------|----------------|---------------------|
 | tool `library_docs` | `ecosystem` or `path` | private or undeterminable routing: `private_source`, no public request; missing release: `version_not_found`; ambiguity: `version_ambiguous`; source failure or offline miss: `docs_unavailable`; never another version's text | none |
-| `DocsSources::release(ecosystem, name, version, confirmation)` | the caller has decided the name is public | Ok: docs of that release with source URL and time; a release without README is not an error; `DocsError`: `VersionNotFound`, `TooLarge`, `Offline`, `Unavailable` | a private name (no routing check here) |
-| `DocsSources::listing(ecosystem, name)` | name public | `Some` for NuGet only (flat list and confirmation); `None`: use the registry listing | none |
-| `reroutes_default_registry(id, path, content, cargo_home)` | none | `true` when project configuration redirects the default registry or cannot be read | routing set only by environment or user settings (#2602) |
+| `DocsSources::release(&PublicName, version, confirmation)` | the name carries a public routing verdict | Ok: docs of that release with source URL and time; a release without README is not an error; unread fields in `not_read`; `DocsError`: `VersionNotFound`, `TooLarge`, `Offline`, `Unavailable` | none |
+| `DocsSources::listing(&PublicName)` | the same | `Some` for NuGet only (flat list and confirmation); `None`: use the registry listing | none |
+| `RoutingOracle::route(ecosystem, name, scope)` | called off the async workers | `Public(PublicName)` only when nothing reroutes the name; rerouted or undeterminable: `Private` | the residuals of spec NFR-SEC-007 |
 | `library_docs::render(docs, section)` | none | sanitized, defused, at most 16 KiB of publisher bytes; same input, same bytes; unknown section: error | none |
 | `HttpCache::get_cached_trusted_origin_dated` / `peek_trusted_origin_dated` | trusted prefix | dated body; the peek makes no request | a mutable resource read through the peek |
 | `HttpCache::get_cached_trusted_origin_validated` / `revalidate_trusted_origin` | trusted prefix | body with validators, then `NotModified` or `Modified` | none |

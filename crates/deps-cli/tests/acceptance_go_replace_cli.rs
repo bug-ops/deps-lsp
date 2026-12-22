@@ -7,6 +7,9 @@
 #![cfg(all(feature = "go", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 use native_advisory::{ADVISORY, AdvisoryFixture, osv_with_advisory};
@@ -72,7 +75,7 @@ async fn run(args: &[&str]) -> Run {
     )
     .expect("config");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(args)
         .args(["--cache-persistence", "memory", "--format", "json"])
         .args(["--config", "explicit.toml", "go.mod"])

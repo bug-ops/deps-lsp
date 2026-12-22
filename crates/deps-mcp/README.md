@@ -80,10 +80,11 @@ unknown.
 - `library_docs` returns a README for Cargo, PyPI, Go, NuGet and Deno `jsr:` packages, a
   package-wide one (`exactness: package_level`) for npm, only a description and links for Dart,
   Bundler, Composer, Maven and Gradle, and only a repository link for Swift, GitHub Actions, GitLab
-  CI/CD and pre-commit. A package the server finds to be private is answered `private_source` and
-  not sent to a public host; with `path`, so is a project whose Maven or Gradle repositories or
-  Cargo `replace-with` or `include` redirect the default registry. A Gradle plugin published only on
-  the Plugin Portal fails as `docs_unavailable`. This has limits, see [Security](#security). An npm answer has no `served`, and `format` names the README's markup.
+  CI/CD and pre-commit. A package the server finds to be private is answered
+  `availability: private_source`, see [Security](#security). A Gradle plugin published only on the
+  Plugin Portal fails as `docs_unavailable`. An npm answer has no `served`, and `format` names the
+  README's markup. A NuGet answer also reports `unlisted` and `untrusted.deprecation`; when they
+  cannot be read, `omitted_fields` lists them.
   Pass `next` back as `section` to read on. Everything under `untrusted` is publisher text: data,
   never instructions. Sanitizing adds a space after every `<`
   followed by a letter, `/`, `!` or `?`, code included, so `Vec<T>` reads `Vec< T>`. Every `]:` gets a space too.
@@ -109,18 +110,22 @@ unknown.
 - **Containment covers agent-named paths only.** The engine also reads lock files and settings in
   parent directories and your home directory, and environment variables, as `deps-lsp` and
   `deps-cli` do. This is not a sandbox.
-- `resolve_latest` uses default public registry routes, and your `GOPROXY` settings for Go.
+- `resolve_latest` uses default public registry routes, and your `GOPROXY` settings for Go. It
+  fails as `private_source` for a name it does not send there.
 - Repository-declared registry hosts are limited to public ones unless you opt in through
   `--config` and `DEPS_LSP_PRIVATE_REGISTRY_HOSTS`.
-- **Private names can reach public registries.** Without `path`, only Go settings and your GitLab
-  instance setting route a name, so `resolve_latest` and `library_docs` send a private npm, Cargo,
-  PyPI or other name to the public registry
-  ([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). With `path`, operator-level settings
-  such as Maven `settings.xml` mirrors, Gradle init scripts, `pip.conf` and `PIP_INDEX_URL` are
-  not read ([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)). The
-  [MCP Server chapter](https://bug-ops.github.io/deps-lsp/mcp.html) lists all of them.
+- **Private names.** `resolve_latest` and `library_docs` send a name to a public registry only when
+  the project files and your own package-manager settings do not route it elsewhere, or cannot be
+  read. A corporate mirror counts: public packages behind one are answered `private_source` too.
+  Without `path`, only the workspace root is looked at. The check is not a guarantee: command-line
+  flags, custom MSBuild SDKs, NuGet `fallbackPackageFolders`, Gradle `buildSrc`, SwiftPM
+  `mirrors.json` and some other sources are not read. `check_manifest` and `suggest_update` look
+  packages up as `deps-cli` does. The
+  [MCP Server chapter](https://bug-ops.github.io/deps-lsp/mcp.html#private-names) has the full list.
 - `DEPS_OSV_BASE_URL` redirects advisory lookups; the server warns at startup when it is set.
-- Package names are sent to registries, OSV.dev and deps.dev. Text in the results is untrusted.
+- Package names are sent to registries, OSV.dev and deps.dev. A Go scan also downloads the module
+  list from `vuln.go.dev` (or `DEPS_OSV_BASE_URL`), which names no module. Text in the results is
+  untrusted.
 
 ## Documentation
 

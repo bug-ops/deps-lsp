@@ -21,6 +21,8 @@ pub(crate) struct Routes {
     pub(crate) registry: Option<String>,
     /// Keyed by scope including its leading `@`.
     pub(crate) scoped: HashMap<String, String>,
+    /// The file could not be parsed, so a route it declares may be missing.
+    pub(crate) malformed: bool,
 }
 
 impl Routes {
@@ -48,6 +50,7 @@ pub(crate) fn parse(file_name: &str, content: &str) -> Routes {
 fn parse_yaml(content: &str, file_name: &'static str, read: fn(&Yaml, &mut Routes)) -> Routes {
     let mut routes = Routes::default();
     if deps_core::check_yaml_bounds(content, file_name).is_err() {
+        routes.malformed = true;
         return routes;
     }
     match YamlLoader::load_from_str(content) {
@@ -56,7 +59,10 @@ fn parse_yaml(content: &str, file_name: &'static str, read: fn(&Yaml, &mut Route
                 read(root, &mut routes);
             }
         }
-        Err(error) => tracing::warn!(file_name, %error, "cannot read registry routes"),
+        Err(error) => {
+            routes.malformed = true;
+            tracing::warn!(file_name, %error, "cannot read registry routes");
+        }
     }
     routes
 }
@@ -129,6 +135,7 @@ fn bun_routes(content: &str) -> Routes {
     let mut routes = Routes::default();
     let Ok(document) = deps_core::parse_toml_checked(content) else {
         tracing::warn!("cannot read registry routes from bunfig.toml");
+        routes.malformed = true;
         return routes;
     };
     let Some(install) = document
@@ -221,7 +228,11 @@ mod tests {
             routes.registry.as_deref(),
             Some("https://registry.yarnpkg.com/")
         );
-        assert_eq!(parse("bunfig.toml", "[install"), Routes::default());
-        assert_eq!(parse(".yarnrc.yml", "a: [\n"), Routes::default());
+        let broken = Routes {
+            malformed: true,
+            ..Routes::default()
+        };
+        assert_eq!(parse("bunfig.toml", "[install"), broken);
+        assert_eq!(parse(".yarnrc.yml", "a: [\n"), broken);
     }
 }

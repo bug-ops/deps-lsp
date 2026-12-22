@@ -46,7 +46,65 @@ pub(super) fn neutralize(text: &str, removed: &mut RemovedContent) -> String {
         copied = at + 1;
     }
     out.push_str(text.get(copied..).unwrap_or_default());
+    // Over the result, so a URL that a space above has set free is split too.
+    split_credentials(out, removed)
+}
+
+/// Splits every bare URL before the `@` or entity of its authority, so that a renderer which
+/// links plain text makes no link with embedded credentials (NFR-SEC-006).
+fn split_credentials(text: String, removed: &mut RemovedContent) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    // Where the authority of the URL being read starts.
+    let mut authority = None;
+    for (at, &byte) in bytes.iter().enumerate() {
+        if authority.is_some_and(|start| at >= start) {
+            if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'<') {
+                authority = None;
+            } else if matches!(byte, b'@' | b'&') {
+                out.push_str(text.get(copied..at).unwrap_or_default());
+                out.push(' ');
+                copied = at;
+                removed.links += 1;
+                authority = None;
+            }
+        }
+        let (before, after) = bytes.split_at(at);
+        if let Some(length) = url_prefix(before, after) {
+            authority = Some(at + length);
+        }
+    }
+    if copied == 0 {
+        return text;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
     out
+}
+
+/// The length of what stands between `after`'s start and the authority, when a URL that plain
+/// text is linked by (`http://`, `https://`, `ftp://`, `www.`) passes here.
+fn url_prefix(before: &[u8], after: &[u8]) -> Option<usize> {
+    let ends_with = |scheme: &[u8]| {
+        before
+            .len()
+            .checked_sub(scheme.len())
+            .and_then(|start| before.get(start..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(scheme))
+    };
+    if after.starts_with(b"://") {
+        return [&b"http"[..], b"https", b"ftp"]
+            .into_iter()
+            .any(ends_with)
+            .then_some(3);
+    }
+    let www = after
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case(b"www."));
+    let standalone = before
+        .last()
+        .is_none_or(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/')));
+    (www && standalone).then_some(4)
 }
 
 /// The counter of the element or end tag starting `after` a `<`, when it is worth reporting.

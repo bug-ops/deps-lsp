@@ -6,6 +6,9 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::Path;
 
 struct Run {
@@ -22,7 +25,7 @@ fn config_text(diagnostics: &str) -> String {
 }
 
 fn run_check(project: &Path, config: Option<&Path>, host: &str) -> Run {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"));
+    let mut command = isolate::deps_cli::<std::process::Command>();
     command.args(["check", "--format", "json"]);
     if let Some(config) = config {
         command.arg("--config").arg(config);

@@ -10,6 +10,9 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 mod native_advisory;
@@ -64,7 +67,7 @@ async fn run_check(extra_args: &[&str], contact: RegistryContact) -> Output {
     std::fs::write(root.join("deps.toml"), CONFIG).expect("config");
 
     let host = registry.host_with_port();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--config", "deps.toml", "--format", "json"])
         .args(extra_args)
         .args(["--cache-persistence", "memory"])

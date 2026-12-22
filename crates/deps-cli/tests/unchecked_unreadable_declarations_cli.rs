@@ -3,6 +3,9 @@
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 fn run(args: &[&str]) -> std::process::Output {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical tempdir");
@@ -12,7 +15,7 @@ fn run(args: &[&str]) -> std::process::Output {
     )
     .expect("manifest");
 
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .arg("check")
         .args(args)
         .arg("Cargo.toml")

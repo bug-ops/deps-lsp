@@ -15,6 +15,9 @@
 #![cfg(all(unix, feature = "npm", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Output;
@@ -111,7 +114,7 @@ async fn run_update() -> Run {
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args([
             "update",
             "--security-only",
@@ -160,7 +163,7 @@ fn an_unusable_npm_public_base_is_reported_and_ignored() {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(dir.path().join("package.json"), MANIFEST).expect("manifest");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--offline", "--dry-run", "package.json"])
         .current_dir(dir.path())
         .env("DEPS_CLI_TEST_NPM_PUBLIC_BASE", "not a url")

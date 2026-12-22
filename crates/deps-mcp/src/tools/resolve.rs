@@ -1,5 +1,7 @@
 //! `resolve_latest`.
 
+use std::sync::Arc;
+
 use deps_core::lsp_helpers::{
     CooldownBlocker, CooldownDisposition, LatestSatisfying, NewestEligible, PackageVersions,
     cooldown_disposition, is_judgeable_requirement, latest_satisfying,
@@ -10,15 +12,17 @@ use deps_core::{
     ConcreteVersion, DepsError, Ecosystem, EcosystemId, PackageKey, PackageName, PublishTime,
     SelectionContext, VersionReq,
 };
+use deps_engine::routing::Routing;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::private::route;
 use super::suggest::{Unchecked, scanned};
 use super::{
     EcosystemParam, Listing, bounded, invalid_package_name, list_versions, manifest_name,
     registry_unavailable, unknown_ecosystem,
 };
-use crate::failure::Failure;
+use crate::failure::{Failure, FailureKind};
 use crate::server::State;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -112,7 +116,7 @@ fn clean(text: &str) -> String {
     deps_core::redact::sanitize_invisible(text).into_owned()
 }
 
-pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failure> {
+pub(crate) async fn resolve(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
     let id = input.ecosystem.id()?;
     let ecosystem = state
         .handles
@@ -140,6 +144,14 @@ pub(crate) async fn resolve(state: &State, input: Input) -> Result<Output, Failu
         .registry_lookup(&name)
         .ok_or_else(invalid_package_name)?;
     let name = lookup.name().clone();
+    if *lookup.source() == DependencySource::Registry
+        && route(state, &ecosystem, &name, None).await? == Routing::Private
+    {
+        return Err(Failure::new(
+            FailureKind::PrivateSource,
+            "the package may come from a private source, so no public registry is asked",
+        ));
+    }
 
     let key = PackageKey::new(&name, formatter);
     let normalized = key.normalized().clone();

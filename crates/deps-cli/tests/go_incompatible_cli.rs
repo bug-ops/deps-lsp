@@ -4,6 +4,9 @@
 #![cfg(all(feature = "go", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use native_advisory::{AdvisoryFixture, osv_with_advisory};
 use serde_json::Value;
 
@@ -57,7 +60,7 @@ async fn security_update(manifest: &str) -> (Value, String) {
     )
     .expect("config");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--security-only", "--cache-persistence", "memory"])
         .args(["--format", "json", "--config", "explicit.toml", "go.mod"])
         .current_dir(&root)

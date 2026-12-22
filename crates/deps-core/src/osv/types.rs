@@ -722,17 +722,21 @@ impl ScanTarget {
         }
     }
 
-    /// The sub-target asking OSV about [`Self::case_alias`] under `key`, if there is one.
-    pub(super) fn case_alias_target(&self, key: VulnKey) -> Option<Self> {
-        let CaseAlias(alias) = self.case_alias.as_ref()?;
-        Some(Self {
+    /// The spelling [`crate::lsp_helpers::OsvNaming::osv_case_alias`] gave for this target.
+    pub(super) fn case_alias(&self) -> Option<&OsvPackageName> {
+        self.case_alias.as_ref().map(|CaseAlias(alias)| alias)
+    }
+
+    /// The sub-target asking OSV about the spelling `alias` under `key`.
+    pub(super) fn case_alias_target(&self, key: VulnKey, alias: OsvPackageName) -> Self {
+        Self {
             key,
-            osv_name: OsvQueryName::Confirmed(alias.clone()),
+            osv_name: OsvQueryName::Confirmed(alias),
             case_alias: None,
             lock_alternatives: Vec::new(),
             alternative_coverage: AlternativeCoverage::Complete,
             ..self.clone()
-        })
+        }
     }
 
     /// Marks the primary as a stand-in release for a floating pin that cannot be queried
@@ -2243,9 +2247,8 @@ pub enum SkipReason {
     /// The package name is an unexpanded template placeholder (`${pkg}`, `$(PkgName)`), which
     /// names no real package (#1902).
     TemplatedName,
-    /// The OSV package name depends on registry data (a repository's canonical casing) that
-    /// has not been fetched yet, or could not be; retried once the ecosystem's `TagIndex`
-    /// is populated.
+    /// The OSV package name depends on data (a repository's or Go module's published casing)
+    /// that has not been fetched yet, or could not be; a later scan retries it.
     CanonicalNameUnconfirmed,
     /// `EcosystemId::osv_ecosystem` returned `None`.
     UnmappableEcosystem,
@@ -2563,7 +2566,7 @@ impl SkipReason {
                 "the package name is an unexpanded template placeholder, so it was not queried",
             ),
             Self::CanonicalNameUnconfirmed => {
-                Some("the repository's canonical name has not been confirmed by GitHub")
+                Some("the repository's canonical name has not been confirmed")
             }
             Self::UnmappableEcosystem => Some("this ecosystem is not supported by OSV.dev"),
             Self::QueryFailed => Some("the OSV.dev query failed"),
@@ -2776,7 +2779,7 @@ mod skip_reason_unchecked_reason_tests {
             ),
             (
                 SkipReason::CanonicalNameUnconfirmed,
-                Some("the repository's canonical name has not been confirmed by GitHub"),
+                Some("the repository's canonical name has not been confirmed"),
             ),
             (SkipReason::QueryFailed, Some("the OSV.dev query failed")),
             (
@@ -3011,10 +3014,13 @@ impl VulnKey {
         ))
     }
 
-    /// The internal key of this key's case-alias sub-scan; never escapes
+    /// The internal key of this key's `index`th case-alias sub-scan; never escapes
     /// [`crate::osv::OsvClient`] and cannot collide with a [`vulnerability_keys`] signature.
-    pub(crate) fn case_alias(&self) -> Self {
-        Self(format!("{}{VERSION_QUALIFIER_SEPARATOR}case-alias", self.0))
+    pub(crate) fn case_alias(&self, index: usize) -> Self {
+        Self(format!(
+            "{}{VERSION_QUALIFIER_SEPARATOR}case-alias:{index}",
+            self.0
+        ))
     }
 
     /// A key spelled as given, for fixtures that stand in for a derived key.

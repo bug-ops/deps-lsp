@@ -26,6 +26,12 @@ related:
 - [x] T005: acceptance and adversarial tests (SC-002, SC-004, SC-005) — after T004
 - [x] T006: live verification of `release` README for a locked version in Cargo, PyPI, Go and NuGet (SC-001) — after T004
 
+### Delta 2026-12-22 ([[110-mcp-library-docs/changes/archive/2026-12-22-routing-and-sanitizer|delta]])
+
+- [x] T007: routing oracle over project and operator configuration; `private_source` from `resolve_latest` (FR-011, NFR-SEC-007, NFR-SEC-008; #2600, #2602)
+- [x] T008: NuGet `unlisted` and deprecation, 403 handling, shared Packagist expansion (FR-001, FR-007, FR-010; #2603, #2604, #2608)
+- [x] T009: sanitizer hardening and no `rmcp` payload log (NFR-SEC-001, NFR-SEC-002, NFR-SEC-006; #2605 narrowed, #2607)
+
 Documentation (book, README, CHANGELOG) belongs to the tech-writer and the lead.
 
 ## See Also

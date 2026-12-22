@@ -1056,7 +1056,85 @@ fn library_docs_nuget_explicit_is_three_requests_then_cached() {
 
     assert_release_readme(&body, "nuget readme");
     assert_eq!(cold.len(), 3, "{cold:?}");
-    assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
+    // Listing state can change after publication, so it alone is asked again.
+    assert_eq!(
+        mirror.requests(),
+        ["/api.nuget.org/v3/registration/widget/index.json"]
+    );
+}
+
+/// #2603: a version spelled with a zero revision is the same release.
+#[test]
+fn library_docs_nuget_accepts_a_four_part_version() {
+    let mirror = Mirror::new();
+    publish_nuget(&mirror, true);
+    let root = Tree::new();
+    let mut server = mirror.start(&root);
+
+    let body = docs(&mut server, named("nuget", "Widget", "1.0.0.0")).ok();
+
+    assert_release_readme(&body, "nuget readme");
+}
+
+/// #2603: a withdrawn and deprecated release says so, and says when it was not checked.
+#[test]
+fn library_docs_nuget_reports_unlisted_and_deprecated_releases() {
+    let withdrawn = r#"{"items":[{"lower":"1.0.0","upper":"1.0.0","items":[{"catalogEntry":{"version":"1.0.0","listed":false,"deprecation":{"reasons":["Legacy"]}}}]}]}"#;
+    let mirror = Mirror::new();
+    publish_nuget(&mirror, false);
+    mirror.ok(
+        "/api.nuget.org/v3/registration/widget/index.json",
+        withdrawn,
+    );
+    let root = Tree::new();
+    let mut server = mirror.start(&root);
+
+    let body = docs(&mut server, named("nuget", "Widget", "1.0.0")).ok();
+
+    assert_eq!(find(&body, "unlisted"), Some(&json!(true)), "{body:#}");
+    assert!(untrusted(&body).contains("legacy package"), "{body:#}");
+
+    let cold = Mirror::new();
+    publish_nuget(&cold, true);
+    let mut server = cold.start(&root);
+    let body = docs(&mut server, named("nuget", "Widget", "1.0.0")).ok();
+
+    let omitted = find(&body, "omitted_fields").and_then(Value::as_array);
+    for field in ["deprecation", "unlisted"] {
+        assert!(
+            omitted.is_some_and(|fields| fields.contains(&json!(field))),
+            "{field}: {body:#}"
+        );
+    }
+    assert!(find(&body, "unlisted").is_none(), "{body:#}");
+}
+
+/// #2604: a source that refuses to answer is unavailable, not missing the version.
+#[test]
+fn library_docs_a_refused_document_is_unavailable() {
+    for (ecosystem, package, path) in [
+        (
+            "maven",
+            "com.example:widget",
+            "/repo1.maven.org/maven2/com/example/widget/1.0.0/widget-1.0.0.pom",
+        ),
+        (
+            "deno",
+            "@scope/widget",
+            "/jsr.io/@scope/widget/1.0.0_meta.json",
+        ),
+    ] {
+        for (status, expected) in [(403, "docs_unavailable"), (404, "version_not_found")] {
+            let mirror = Mirror::new();
+            mirror.status(path, status, "");
+            let root = Tree::new();
+            let mut server = mirror.start(&root);
+
+            let reply = docs(&mut server, named(ecosystem, package, "1.0.0"));
+
+            assert_eq!(reply.kind(), expected, "{ecosystem} {status}");
+        }
+    }
 }
 
 #[test]
@@ -1176,4 +1254,232 @@ fn library_docs_links_only_ecosystems_make_one_request() {
             mirror.requests()
         );
     }
+}
+
+/// Both tools refuse `package` without naming it to any host.
+#[track_caller]
+fn assert_never_looked_up(mirror: &Mirror, server: &mut Server, ecosystem: &str, package: &str) {
+    let arguments = json!({"ecosystem": ecosystem, "package": package});
+    assert_refused(docs(server, arguments.clone()), "private_source");
+    assert_eq!(
+        server.call("resolve_latest", arguments).kind(),
+        "private_source",
+        "{ecosystem} {package}"
+    );
+    assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
+}
+
+/// #2600: a name-only lookup follows what the project routes.
+#[test]
+fn name_only_lookups_follow_project_routing() {
+    let cases = [
+        (
+            "npm",
+            "@acme/internal",
+            ".npmrc",
+            "@acme:registry=https://npm.corp.invalid/\n",
+        ),
+        (
+            "deno",
+            "npm:@acme/internal",
+            ".npmrc",
+            "@acme:registry=https://npm.corp.invalid/\n",
+        ),
+        (
+            "cargo",
+            "widget",
+            ".cargo/config.toml",
+            "[source.crates-io]\nreplace-with = \"corp\"\n",
+        ),
+        (
+            "cargo",
+            "widget",
+            "Cargo.toml",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\nwidget = { path = \"w\" }\n",
+        ),
+        (
+            "pypi",
+            "widget",
+            "requirements.txt",
+            "--index-url https://pypi.corp.invalid/simple\n",
+        ),
+        (
+            "nuget",
+            "Contoso.Core",
+            "NuGet.Config",
+            "<configuration><packageSources><clear/><add key=\"c\" value=\"https://nuget.corp.invalid/v3/index.json\"/></packageSources></configuration>",
+        ),
+        (
+            "npm",
+            "widget",
+            "package.json",
+            r#"{"name":"p","dependencies":{"widget":"workspace:*"}}"#,
+        ),
+        (
+            "go",
+            "example.com/internal",
+            "go.mod",
+            "module m\n\nrequire example.com/internal v1.0.0\n\nreplace example.com/internal => ../internal\n",
+        ),
+    ];
+    for (ecosystem, package, file, content) in cases {
+        let mirror = Mirror::new();
+        let root = Tree::new();
+        root.write(file, content);
+        let mut server = mirror.start(&root);
+
+        assert_never_looked_up(&mirror, &mut server, ecosystem, package);
+    }
+}
+
+/// Ecosystem, package, variables (a value without a scheme is a path in the root), and one file.
+type OperatorCase<'a> = (
+    &'a str,
+    &'a str,
+    &'a [(&'static str, &'a str)],
+    &'a str,
+    &'a str,
+);
+
+/// #2602: a lookup follows what the operator's environment and settings route.
+#[test]
+fn lookups_follow_operator_routing() {
+    let mirrors = "<settings><mirrors><mirror><mirrorOf>*</mirrorOf>\
+                   <url>https://maven.corp.invalid</url></mirror></mirrors></settings>";
+    let cases: [OperatorCase; 6] = [
+        (
+            "pypi",
+            "widget",
+            &[("PIP_INDEX_URL", "https://pypi.corp.invalid/simple")],
+            "unused",
+            "",
+        ),
+        (
+            "dart",
+            "widget",
+            &[("PUB_HOSTED_URL", "https://pub.corp.invalid")],
+            "unused",
+            "",
+        ),
+        (
+            "npm",
+            "widget",
+            &[("npm_config_registry", "https://npm.corp.invalid/")],
+            "unused",
+            "",
+        ),
+        (
+            "bundler",
+            "widget",
+            &[("BUNDLE_MIRROR__ALL", "https://gems.corp.invalid")],
+            "unused",
+            "",
+        ),
+        (
+            "composer",
+            "vendor/widget",
+            &[("COMPOSER_HOME", "composer")],
+            "composer/config.json",
+            r#"{"repositories":[{"type":"composer","url":"https://c.corp.invalid"}]}"#,
+        ),
+        (
+            "maven",
+            "com.example:widget",
+            &[("MAVEN_HOME", "mvn")],
+            "mvn/conf/settings.xml",
+            mirrors,
+        ),
+    ];
+    for (ecosystem, package, variables, file, content) in cases {
+        let mirror = Mirror::new();
+        let root = Tree::new();
+        root.write(file, content);
+        let setup = variables
+            .iter()
+            .fold(mirror.setup(&root), |setup, (name, value)| {
+                let value = if value.contains("://") {
+                    (*value).to_owned()
+                } else {
+                    root.path.join(value).to_string_lossy().into_owned()
+                };
+                setup.env(name, value)
+            });
+        let mut server = setup.start();
+
+        assert_never_looked_up(&mirror, &mut server, ecosystem, package);
+    }
+}
+
+/// #2602: a parent POM beside the project declares where its dependencies come from.
+#[test]
+fn library_docs_follows_a_parent_pom() {
+    let mirror = Mirror::new();
+    let root = Tree::new();
+    root.write(
+        "app/pom.xml",
+        "<project><parent><groupId>c</groupId><artifactId>parent</artifactId><version>1</version>\
+         <relativePath>../parent</relativePath></parent><artifactId>app</artifactId>\
+         <dependencies><dependency><groupId>com.example</groupId><artifactId>widget</artifactId>\
+         <version>1.0.0</version></dependency></dependencies></project>",
+    );
+    root.write(
+        "parent/pom.xml",
+        "<project><repositories><repository><id>c</id><url>https://maven.corp.invalid</url>\
+         </repository></repositories></project>",
+    );
+    let mut server = mirror.start(&root);
+
+    let reply = docs(
+        &mut server,
+        json!({"path": "app/pom.xml", "package": "com.example:widget"}),
+    );
+
+    assert_refused(reply, "private_source");
+    assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
+}
+
+/// #2602: an operator's Gradle init script applies to every project.
+#[test]
+fn library_docs_follows_a_gradle_init_script() {
+    let mirror = Mirror::new();
+    let root = Tree::new();
+    root.write(
+        "project/build.gradle",
+        "repositories { mavenCentral() }\ndependencies { implementation 'com.example:widget:1.0.0' }\n",
+    );
+    root.write(
+        "gradle-home/init.d/corp.gradle",
+        "allprojects { repositories { maven { url 'https://maven.corp.invalid' } } }\n",
+    );
+    let home = root.path.join("gradle-home").to_string_lossy().into_owned();
+    let mut server = mirror.setup(&root).env("GRADLE_USER_HOME", home).start();
+
+    let reply = docs(
+        &mut server,
+        json!({"path": "project/build.gradle", "package": "com.example:widget"}),
+    );
+
+    assert_refused(reply, "private_source");
+    assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
+}
+
+/// #2602: a `[patch]` of crates.io replaces the crate everywhere in the workspace.
+#[test]
+fn library_docs_follows_a_cargo_patch() {
+    let mirror = Mirror::new();
+    let root = Tree::new();
+    cargo_project(
+        &root,
+        "[dependencies]\nwidget = \"1\"\n\n[patch.crates-io]\nwidget = { git = \"https://git.corp.invalid/widget\" }",
+        &[],
+    );
+    let mut server = mirror.start(&root);
+
+    let reply = docs(
+        &mut server,
+        json!({"path": "Cargo.toml", "package": "widget"}),
+    );
+
+    assert_refused(reply, "private_source");
+    assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
 }

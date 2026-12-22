@@ -1,34 +1,71 @@
 //! Fetches what one release publishes about itself, per ecosystem (spec 110).
 //!
-//! Every request is anonymous, pinned to the source's own origin and bounded. The caller
-//! decides whether a package may be named to a public host before calling in: nothing here
-//! looks at routing.
-
-mod routing;
+//! Every request is anonymous, pinned to the source's own origin and bounded. Which package
+//! may be named to a public host is decided by [`crate::routing`]: both entry points take the
+//! [`PublicName`] only it creates.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+#[cfg(feature = "nuget")]
+use deps_core::PackageName;
 use deps_core::cache::{
     BodyLimit, Bytes, Dated, MAX_CACHEABLE_ENTRY_BYTES, Revalidation, Validators,
 };
 use deps_core::library_docs::sources::{self, SourceError};
 use deps_core::library_docs::{DocFormat, MAX_DOCUMENT_BYTES, Readme, ReadmeScope, ReleaseDocs};
 use deps_core::net_policy::TrustedPrefix;
-use deps_core::{DepsError, EcosystemId, HttpCache, PackageName, Version, is_dot_segment};
+use deps_core::{DepsError, EcosystemId, HttpCache, Version, is_dot_segment};
 use url::Url;
+
+use crate::routing::PublicName;
 
 /// npm packuments carry every version, so they are far larger than the README inside.
 const MAX_PACKUMENT_BYTES: usize = 96 * 1024 * 1024;
 const MAX_VERSION_BYTES: usize = 128;
 /// The limit Composer's registry client reads the same document with.
 const MAX_COMPOSER_BYTES: usize = 32 * 1024 * 1024;
-pub use routing::reroutes_default_registry;
 
 const JSON: Option<&str> = Some("application/json");
 /// How many such extracts are kept; each holds at most one README.
 const MAX_EXTRACTS: usize = 8;
+
+/// What is left of the request limit of one documentation call (spec 110, NFR-PERF-001).
+///
+/// Counts the documents a call reads, cached or not. What is left depends on the request limit
+/// already spent finding the version and the service index, so a cold and a warm call can differ:
+/// what was not read is listed in [`ReleaseDocs::not_read`] or marked as omitted.
+#[cfg(feature = "nuget")]
+struct RequestBudget(u8);
+
+#[cfg(feature = "nuget")]
+impl RequestBudget {
+    const PER_CALL: u8 = 3;
+
+    const fn after(spent: u8) -> Self {
+        Self(Self::PER_CALL.saturating_sub(spent))
+    }
+
+    /// Claims one request; `false` when none is left.
+    const fn take(&mut self) -> bool {
+        let Some(left) = self.0.checked_sub(1) else {
+            return false;
+        };
+        self.0 = left;
+        true
+    }
+}
+
+/// The text of the `deprecation` field.
+#[cfg(feature = "nuget")]
+fn deprecation_text(deprecation: deps_core::Deprecation) -> String {
+    let reason = deprecation.reason.unwrap_or_else(|| "deprecated".into());
+    match deprecation.replacement {
+        Some(replacement) => format!("{reason}; use {}", replacement.as_str()),
+        None => reason,
+    }
+}
 
 /// One release read from a packument too large for the HTTP cache.
 struct Extract {
@@ -151,9 +188,23 @@ impl Fetched {
     }
 }
 
-/// Whether a missing or forbidden file means "nothing published" rather than a failure.
-fn absent(error: &DepsError) -> bool {
-    matches!(error.http_status(), Some(403 | 404 | 410))
+/// How a host answers for a file it does not hold.
+#[derive(Clone, Copy)]
+enum Missing {
+    /// 404 or 410. A 403 is a refusal and says nothing about the file (spec 110, FR-010).
+    NotFound,
+    /// Also 403: `static.crates.io` is an object store, which answers it for a missing object.
+    NotFoundOrForbidden,
+}
+
+impl Missing {
+    fn covers(self, error: &DepsError) -> bool {
+        match error.http_status() {
+            Some(404 | 410) => true,
+            Some(403) => matches!(self, Self::NotFoundOrForbidden),
+            _ => false,
+        }
+    }
 }
 
 /// `base` followed by `segments`, each percent-encoded as one path segment.
@@ -256,17 +307,13 @@ impl DocsSources {
     )]
     pub async fn listing(
         &self,
-        ecosystem: EcosystemId,
-        name: &PackageName,
+        name: &PublicName,
     ) -> Option<Result<(Vec<Box<dyn Version>>, Confirmation), DocsError>> {
-        match ecosystem {
+        match name.ecosystem() {
             #[cfg(feature = "nuget")]
-            EcosystemId::NuGet => Some(self.nuget_listing(name).await),
+            EcosystemId::NuGet => Some(self.nuget_listing(name.name()).await),
             #[cfg(not(feature = "nuget"))]
-            EcosystemId::NuGet => {
-                let _ = name;
-                None
-            }
+            EcosystemId::NuGet => None,
             EcosystemId::Cargo
             | EcosystemId::Npm
             | EcosystemId::Deno
@@ -304,14 +351,25 @@ impl DocsSources {
 
     /// What `version` of the publicly registered package `name` publishes.
     ///
+    /// A plain name does not compile here, so a routing check cannot be skipped:
+    ///
+    /// ```compile_fail
+    /// use deps_core::PackageName;
+    /// use deps_engine::library_docs::{Confirmation, DocsSources};
+    ///
+    /// async fn skipped(sources: &DocsSources) {
+    ///     let name = PackageName::new("serde");
+    ///     let _ = sources.release(&name, "1.0.0", Confirmation::Listed).await;
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`DocsError`] when the release does not exist or its source cannot be read. A release
     /// without a README is not an error.
     pub async fn release(
         &self,
-        ecosystem: EcosystemId,
-        name: &PackageName,
+        name: &PublicName,
         version: &str,
         confirmation: Confirmation,
     ) -> Result<ReleaseDocs, DocsError> {
@@ -323,7 +381,8 @@ impl DocsSources {
         {
             return Err(DocsError::VersionNotFound);
         }
-        let name = name.as_str();
+        let ecosystem = name.ecosystem();
+        let name = name.name().as_str();
         match ecosystem {
             EcosystemId::Cargo => self.cargo(name, version).await,
             EcosystemId::Pypi => self.pypi(name, version).await,
@@ -363,19 +422,30 @@ impl DocsSources {
 
     /// A document that may change upstream: revalidated on every call.
     async fn mutable(&self, url: String, base: &str, limit: usize) -> Result<Fetched, DocsError> {
+        self.mutable_within(url, &prefix(base)?, limit).await
+    }
+
+    /// [`Self::mutable`] under an already parsed prefix.
+    async fn mutable_within(
+        &self,
+        url: String,
+        trusted: &TrustedPrefix,
+        limit: usize,
+    ) -> Result<Fetched, DocsError> {
         let body = self
             .cache
-            .get_cached_trusted_origin_dated(&url, &prefix(base)?, JSON, BodyLimit::new(limit))
+            .get_cached_trusted_origin_dated(&url, trusted, JSON, BodyLimit::new(limit))
             .await?;
         within(url, body, limit)
     }
 
     /// A document that never changes once published: a cached copy is used without asking.
-    /// `Ok(None)` is a file the source does not hold.
+    /// `Ok(None)` is a file the source does not hold, as `missing` recognises it.
     async fn immutable(
         &self,
         url: String,
         trusted: &TrustedPrefix,
+        missing: Missing,
     ) -> Result<Option<Fetched>, DocsError> {
         let body = match self.cache.peek_trusted_origin_dated(&url, trusted).await {
             Some(body) => body,
@@ -387,7 +457,7 @@ impl DocsSources {
                     .await;
                 match fetched {
                     Ok(body) => body,
-                    Err(error) if absent(&error) => return Ok(None),
+                    Err(error) if missing.covers(&error) => return Ok(None),
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -405,7 +475,11 @@ impl DocsSources {
         let docs = fetched.docs(record.into_docs());
 
         let url = join(STATIC, &[&name, &format!("{name}-{version}.html")])?;
-        Ok(match self.immutable(url, &prefix(STATIC)?).await? {
+        let trusted = prefix(STATIC)?;
+        let readme = self
+            .immutable(url, &trusted, Missing::NotFoundOrForbidden)
+            .await?;
+        Ok(match readme {
             Some(readme) => with_readme(docs, readme.url, &readme.body, DocFormat::Html),
             None => docs,
         })
@@ -484,7 +558,7 @@ impl DocsSources {
         let trusted = prefix(BASE)?;
         let url = join(BASE, &[scope, package, &format!("{version}_meta.json")])?;
         let meta = self
-            .immutable(url, &trusted)
+            .immutable(url, &trusted, Missing::NotFound)
             .await?
             .ok_or(DocsError::VersionNotFound)?;
         let path = sources::jsr_readme_path(&meta.body.body)?;
@@ -494,10 +568,12 @@ impl DocsSources {
         };
         let url = join(BASE, &[scope, package, version, &path])?;
         let format = DocFormat::from_file_name(&path);
-        Ok(match self.immutable(url, &trusted).await? {
-            Some(readme) => with_readme(docs, readme.url, &readme.body, format),
-            None => docs,
-        })
+        Ok(
+            match self.immutable(url, &trusted, Missing::NotFound).await? {
+                Some(readme) => with_readme(docs, readme.url, &readme.body, format),
+                None => docs,
+            },
+        )
     }
 
     async fn dart(&self, name: &str, version: &str) -> Result<ReleaseDocs, DocsError> {
@@ -591,7 +667,10 @@ impl DocsSources {
         } else {
             DocsError::VersionNotFound
         };
-        let fetched = self.immutable(url, &prefix(&base)?).await?.ok_or(absent)?;
+        let fetched = self
+            .immutable(url, &prefix(&base)?, Missing::NotFound)
+            .await?
+            .ok_or(absent)?;
         let pom = deps_maven::pom::parse_pom(&fetched.body.body);
         let mut docs = ReleaseDocs::new(Readme::LinksOnly);
         docs.description = pom.description;
@@ -599,7 +678,7 @@ impl DocsSources {
         docs.links.repository = pom.scm_url;
         if pom.parent.is_some() {
             // Only this POM is read: what it leaves to its parent is reported as left out.
-            docs.inherited = [
+            docs.not_read = [
                 (
                     deps_core::library_docs::MetadataField::Description,
                     docs.description.is_none(),
@@ -627,9 +706,16 @@ impl DocsSources {
         version: &str,
         confirmation: Confirmation,
     ) -> Result<ReleaseDocs, DocsError> {
+        let mut budget = RequestBudget::after(match confirmation {
+            Confirmation::Unconfirmed => u8::from(!self.nuget.has_service_index()),
+            Confirmation::Listed => 1,
+            Confirmation::ListedOnColdStart => 2,
+        });
         let files = self.nuget.version_files(name, version).await?;
+        // The manifest is the answer itself, and every path above leaves room for it.
+        budget.take();
         let fetched = self
-            .immutable(files.nuspec, &files.prefix)
+            .immutable(files.nuspec, &files.prefix, Missing::NotFound)
             .await?
             .ok_or(DocsError::VersionNotFound)?;
         let nuspec = deps_nuget::nuspec::parse_nuspec(&fetched.body.body);
@@ -638,17 +724,74 @@ impl DocsSources {
         docs.links.homepage = nuspec.project_url;
         docs.links.repository = nuspec.repository_url;
         let mut docs = fetched.docs(docs);
-        if !nuspec.has_readme {
-            return Ok(docs);
+        if nuspec.has_readme {
+            if budget.take() {
+                let readme = self
+                    .immutable(files.readme, &files.prefix, Missing::NotFound)
+                    .await?;
+                if let Some(readme) = readme {
+                    docs = with_readme(docs, readme.url, &readme.body, DocFormat::Markdown);
+                }
+            } else {
+                docs.readme = Readme::OmittedForBudget;
+            }
         }
-        if confirmation == Confirmation::ListedOnColdStart {
-            docs.readme = Readme::OmittedForBudget;
-            return Ok(docs);
+
+        let status = match &files.registration {
+            Some(registration) => self.nuget_status(registration, version, &mut budget).await,
+            None => None,
+        };
+        match status {
+            Some((status, retrieved_at)) => {
+                docs.unlisted = Some(status.unlisted);
+                docs.deprecation = status.deprecation.map(deprecation_text);
+                docs.retrieved_at = oldest(docs.retrieved_at, retrieved_at);
+            }
+            None => docs.not_read.extend([
+                deps_core::library_docs::MetadataField::Deprecation,
+                deps_core::library_docs::MetadataField::Unlisted,
+            ]),
         }
-        Ok(match self.immutable(files.readme, &files.prefix).await? {
-            Some(readme) => with_readme(docs, readme.url, &readme.body, DocFormat::Markdown),
-            None => docs,
-        })
+        Ok(docs)
+    }
+
+    /// The listing state and deprecation of `version`, with the time they were read.
+    ///
+    /// `None` when the request limit or a failure leaves them unread: they accompany the release
+    /// and never fail it.
+    #[cfg(feature = "nuget")]
+    async fn nuget_status(
+        &self,
+        files: &deps_nuget::RegistrationFiles,
+        version: &str,
+        budget: &mut RequestBudget,
+    ) -> Option<(deps_nuget::ReleaseStatus, SystemTime)> {
+        if !budget.take() {
+            return None;
+        }
+        let index = self
+            .mutable_within(files.index.clone(), &files.prefix, MAX_DOCUMENT_BYTES)
+            .await
+            .ok()?;
+        let retrieved_at = index.body.retrieved_at;
+        match self
+            .nuget
+            .release_in_index(files, &index.body.body, version)
+        {
+            deps_nuget::IndexedRelease::Inline(status) => Some((status, retrieved_at)),
+            deps_nuget::IndexedRelease::Page(url) => {
+                if !budget.take() {
+                    return None;
+                }
+                let page = self
+                    .mutable_within(url, &files.prefix, MAX_DOCUMENT_BYTES)
+                    .await
+                    .ok()?;
+                let status = self.nuget.release_in_page(&page.body.body, version)?;
+                Some((status, retrieved_at.min(page.body.retrieved_at)))
+            }
+            deps_nuget::IndexedRelease::Absent => None,
+        }
     }
 }
 
@@ -662,7 +805,167 @@ fn within(url: String, body: Dated<Bytes>, limit: usize) -> Result<Fetched, Docs
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use deps_core::cache::LoopbackMirror;
+
     use super::*;
+
+    /// Sources whose every request goes to `server`, as `/<real host>/<real path>`.
+    fn mirrored(server: &mockito::ServerGuard) -> DocsSources {
+        let cache = Arc::new(HttpCache::new());
+        let base = server.url().parse().unwrap();
+        cache.mirror_requests_for_test(LoopbackMirror::new(base).unwrap());
+        DocsSources::new(cache)
+    }
+
+    async fn answering(server: &mut mockito::ServerGuard, path: &str, status: usize) {
+        server
+            .mock("GET", path)
+            .with_status(status)
+            .create_async()
+            .await;
+    }
+
+    /// #2604: a refused request says nothing about whether the release exists.
+    #[cfg(feature = "maven")]
+    #[tokio::test]
+    async fn a_forbidden_pom_is_unavailable_and_a_missing_one_is_not_found() {
+        let mut server = mockito::Server::new_async().await;
+        let path = "/repo1.maven.org/maven2/com/example/lib";
+        answering(&mut server, &format!("{path}/1.0/lib-1.0.pom"), 403).await;
+        answering(&mut server, &format!("{path}/2.0/lib-2.0.pom"), 404).await;
+        let sources = mirrored(&server);
+
+        let forbidden = sources.pom("com.example:lib", "1.0").await;
+        let missing = sources.pom("com.example:lib", "2.0").await;
+
+        assert_matches!(forbidden, Err(DocsError::Unavailable));
+        assert_matches!(missing, Err(DocsError::VersionNotFound));
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_jsr_metadata_file_is_unavailable() {
+        let mut server = mockito::Server::new_async().await;
+        answering(&mut server, "/jsr.io/@std/fs/1.0.0_meta.json", 403).await;
+        answering(&mut server, "/jsr.io/@std/fs/2.0.0_meta.json", 404).await;
+        let sources = mirrored(&server);
+
+        let forbidden = sources.jsr("@std/fs", "1.0.0").await;
+        let missing = sources.jsr("@std/fs", "2.0.0").await;
+
+        assert_matches!(forbidden, Err(DocsError::Unavailable));
+        assert_matches!(missing, Err(DocsError::VersionNotFound));
+    }
+
+    /// `static.crates.io` is an object store, which answers 403 for a README it does not hold.
+    #[tokio::test]
+    async fn a_forbidden_crates_readme_is_a_release_without_one() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/crates.io/api/v1/crates/widget/1.0.0")
+            .with_body(r#"{"version":{"crate":"widget"}}"#)
+            .create_async()
+            .await;
+        answering(
+            &mut server,
+            "/static.crates.io/readmes/widget/widget-1.0.0.html",
+            403,
+        )
+        .await;
+
+        let docs = mirrored(&server).cargo("widget", "1.0.0").await.unwrap();
+
+        assert_eq!(docs.readme, Readme::NotPublished);
+    }
+
+    /// A nuget.org mirror with one release, `widget` 13.0.3, without a README.
+    #[cfg(feature = "nuget")]
+    async fn nuget_mirror(registration: &str) -> mockito::ServerGuard {
+        let mut server = mockito::Server::new_async().await;
+        let index = r#"{"version":"3.0.0","resources":[
+            {"@id":"https://api.nuget.org/v3-flatcontainer/","@type":"PackageBaseAddress/3.0.0"},
+            {"@id":"https://api.nuget.org/v3/registration/","@type":"RegistrationsBaseUrl/3.6.0"}]}"#;
+        for (path, body) in [
+            ("/api.nuget.org/v3/index.json", index),
+            (
+                "/api.nuget.org/v3-flatcontainer/widget/13.0.3/widget.nuspec",
+                "<package><metadata><id>Widget</id></metadata></package>",
+            ),
+            (
+                "/api.nuget.org/v3/registration/widget/index.json",
+                registration,
+            ),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .create_async()
+                .await;
+        }
+        server
+    }
+
+    /// #2603: an equivalent spelling names the same release, and its status is reported.
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn a_nuget_release_is_found_by_any_spelling_and_reports_its_status() {
+        let server = nuget_mirror(
+            r#"{"items":[{"lower":"13.0.3","upper":"13.0.3","items":[{"catalogEntry":{
+                "version":"13.0.3","listed":false,"deprecation":{"reasons":["Legacy"],
+                "alternatePackage":{"id":"Widget.Next"}}}}]}]}"#,
+        )
+        .await;
+        let sources = mirrored(&server);
+
+        let docs = sources
+            .nuget_release("Widget", "13.0.3.0", Confirmation::Unconfirmed)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            docs.deprecation.as_deref(),
+            Some("legacy package; use Widget.Next")
+        );
+        assert_eq!(docs.unlisted, Some(true));
+        assert_eq!(docs.not_read, []);
+    }
+
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn a_nuget_status_on_an_external_page_takes_one_more_request() {
+        let mut server = nuget_mirror(
+            r#"{"items":[{"lower":"1.0.0","upper":"20.0.0",
+                "@id":"https://api.nuget.org/v3/registration/widget/page/1.json"}]}"#,
+        )
+        .await;
+        server
+            .mock("GET", "/api.nuget.org/v3/registration/widget/page/1.json")
+            .with_body(r#"{"items":[{"catalogEntry":{"version":"13.0.3","listed":true}}]}"#)
+            .create_async()
+            .await;
+        let sources = mirrored(&server);
+
+        // Cold, the service index, the manifest and the registration index are the three.
+        let cold = sources
+            .nuget_release("Widget", "13.0.3", Confirmation::Unconfirmed)
+            .await
+            .unwrap();
+        let warm = sources
+            .nuget_release("Widget", "13.0.3", Confirmation::Unconfirmed)
+            .await
+            .unwrap();
+
+        let unread = [
+            deps_core::library_docs::MetadataField::Deprecation,
+            deps_core::library_docs::MetadataField::Unlisted,
+        ];
+        assert_eq!(cold.not_read, unread);
+        assert_eq!(cold.unlisted, None);
+        assert_eq!(warm.not_read, []);
+        assert_eq!(warm.unlisted, Some(false));
+        assert_eq!(warm.deprecation, None);
+    }
 
     #[test]
     fn extracts_are_kept_per_release_and_bounded() {

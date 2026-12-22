@@ -185,7 +185,9 @@ select by requirement, so for a `go` requirement such as a pseudo-version the fi
 
 This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
 still apply). It does not resolve against private or alternate registries, except as your own Go
-settings direct:
+settings direct. A name that your project or settings send elsewhere fails as `private_source`
+and is not sent to the public registry; see [private names](#private-names). Go modules follow
+your Go settings:
 
 - A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` is never sent to
   `proxy.golang.org`.
@@ -386,48 +388,54 @@ either case. A `version` that cannot be one, for example with spaces or `..`, fa
 | `links_only` | The source publishes metadata and links, not a README |
 | `not_published` | This release has no README |
 | `unsupported` | There is no documentation source for the ecosystem |
-| `private_source` | The server found the package to be private and did not send its name to a public host. See [the limits](#what-private_source-does-not-cover) |
+| `private_source` | The server did not send the name to a public host, because the package is private or its source cannot be determined. See [private names](#private-names) |
 
-`private_source` covers private and alternate registries, private feeds, path and git dependencies,
-and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep from public services.
+##### Private names
 
-With `path`, a project that redirects the default registry is also answered `private_source`:
+`resolve_latest` and `library_docs` send a name to a public registry only when nothing the server
+reads routes it elsewhere. Otherwise `resolve_latest` fails as `private_source` and `library_docs`
+answers `availability: private_source`. This covers private and alternate registries, private
+feeds, path and git dependencies, and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep
+from public services.
 
-- Maven: `<repositories>` other than Maven Central, in the manifest or a `pom.xml` above it.
-- Gradle: a `maven`, `ivy` or `flatDir` repository in the build or settings scripts.
-- Cargo: `replace-with` or `include` in a `.cargo/config.toml` above the manifest or in your Cargo home.
+> **Important:** A corporate mirror counts as a redirect. If `pip.conf`, `.npmrc`,
+> `settings.xml` or a similar file points the default registry at a mirror, public packages of
+> that ecosystem are answered `private_source` too.
 
-The check is textual and errs on the side of privacy. A configuration file that cannot be read
-counts as a redirect.
+The server reads both project files and your own settings:
 
-##### What `private_source` does not cover
-
-`private_source` is not a guarantee that a private name stays private. It depends on what the server
-reads.
-
-**Without `path`**, only Go settings and your GitLab instance setting route a name. For every other
-ecosystem with a documentation source, the name goes to the public registry, even if your project
-maps it to a private one. For example, an `.npmrc` that maps `@acme` to a private registry does not
-stop `{"ecosystem": "npm", "package": "@acme/internal"}` from asking `registry.npmjs.org`
-([#2600](https://github.com/bug-ops/deps-lsp/issues/2600)). `resolve_latest` has the same limit.
-Pass `path` for private packages.
-
-**With `path`**, some settings outside the manifest and the files above it are still not read
-([#2602](https://github.com/bug-ops/deps-lsp/issues/2602)):
-
-| Ecosystem | Not read |
-| --------- | -------- |
-| PyPI | `PIP_INDEX_URL`, `pip.conf` |
-| npm | The `npm_config_registry` environment variable |
+| Ecosystem | What can route a name elsewhere |
+| --------- | ------------------------------- |
+| Cargo | `.cargo/config.toml` above the project and in your Cargo home, `CARGO_SOURCE_*`, `CARGO_REGISTRIES_CRATES_IO_INDEX`, `[patch]` and `[replace]` |
+| npm, Deno | The npm, Yarn, pnpm and Bun registry settings, in files and environment variables; `JSR_URL` for `jsr:` packages |
+| PyPI | pip, uv, PDM and Poetry index settings in manifests, configuration files and environment variables |
+| Bundler | `source` in the Gemfile, mirrors in `.bundle/config` and `BUNDLE_MIRROR__*` |
 | Dart | `PUB_HOSTED_URL` |
-| Bundler | Mirrors set with `bundle config` |
-| Composer | Repositories in `$COMPOSER_HOME/config.json` |
-| Maven | Mirrors and profile repositories in `~/.m2/settings.xml`; a parent POM outside the directories above the manifest |
-| Gradle | Init scripts; `mavenLocal()` |
-| Cargo | `[patch]` of a crates.io dependency |
+| Composer | `repositories` in `composer.json` and in the `config.json` of your Composer home |
+| NuGet | `NuGet.Config` sources and source mapping, restore properties in MSBuild files and environment variables |
+| Maven | Repositories in the project and its parent POMs; mirrors and repositories in `settings.xml` |
+| Gradle | Repositories in the build and settings scripts, `mavenLocal()` included; your init scripts |
 
-With any of these, do not call `library_docs` for a private package: its name reaches the public
-registry, and a public package of the same name can be returned as yours.
+The check errs on the side of privacy. A file that cannot be read, a value that is computed at run
+time or a construct the server does not understand also gives `private_source`.
+
+**Without `path`**, the server judges the name by the manifests and configuration of the workspace
+root, plus your settings. It does not look at manifests in subdirectories. Pass `path` for a package
+declared in one of them.
+
+**`private_source` is not a guarantee.** Nothing the server reads shows these:
+
+- command-line flags you pass to your package manager;
+- a parent POM that exists only in a repository, Maven extensions;
+- Gradle `buildSrc` and convention plugins;
+- custom MSBuild SDKs, and imports hooked in through a property such as
+  `DirectoryPackagesPropsPath` or `CustomBeforeMicrosoftCommonProps`;
+- NuGet `fallbackPackageFolders` and machine-wide NuGet configuration;
+- SwiftPM `mirrors.json`.
+
+If one of these is the only thing that makes a package private, do not pass its name to these two
+tools. `check_manifest` and `suggest_update` do not apply this check: they look packages up as
+`deps-cli` does.
 
 `exactness` says how closely the content is tied to the version:
 
@@ -450,6 +458,11 @@ The README is split along its headings. `sections` lists them, `content` holds a
 ```
 
 One answer carries less than 16 KiB of publisher text. A README over 4 MiB fails as `too_large`.
+
+For NuGet, `unlisted` says whether the release is unlisted, and `untrusted.deprecation` carries its
+deprecation message. When the server cannot read them, `omitted_fields` lists `unlisted` and
+`deprecation`, so an absent value does not mean "listed and supported". The server finds a release
+under any spelling of the version, such as `13.0.3` and `13.0.3.0`.
 
 The other fields tell you what is incomplete:
 
@@ -486,6 +499,7 @@ Arguments that do not match a tool's input schema fail the same way, as `invalid
 | ---- | ------- |
 | `invalid_input`, `invalid_package_name`, `unknown_ecosystem` | Fix the arguments |
 | `outside_workspace`, `symlink_refused`, `not_found`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed` | The manifest cannot be read as asked |
+| `private_source` | `resolve_latest` did not send the name to a public registry. See [private names](#private-names) |
 | `package_not_found`, `version_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
 | `version_ambiguous`, `version_unselectable` | `library_docs` cannot choose a version; pass `version` |
 | `docs_unavailable` | The documentation source failed, you are offline and it is not cached, or a Gradle plugin is not found outside the Plugin Portal, which `library_docs` does not ask |
@@ -513,7 +527,8 @@ Relative paths resolve against the directory the server starts in. The environme
 does the shared [disk cache](configuration.md#disk-cache).
 
 If `DEPS_OSV_BASE_URL` is set, advisory data comes from that endpoint, and the server logs a
-warning at startup to say so.
+warning at startup to say so. A Go scan also reads `/index/modules.json` from it; see
+[Go module path casing](ecosystems/go.md#vulnerability-matching).
 
 Logs go to stderr at the `warn` level by default; set `RUST_LOG` to change it. Warnings about failed
 registry fetches include package names, also the names a client passed to a tool.
@@ -531,12 +546,13 @@ such as `.npmrc`, `gradle.properties` and `.cargo/config` in parent directories,
 home directory, and environment variables. These can be outside the root and can change which
 registry is asked. Do not treat the server as a sandbox.
 
-**Where data goes.** Package names are sent to package registries, OSV.dev and deps.dev. Registry
+**Where data goes.** Package names are sent to package registries, OSV.dev and deps.dev. A Go
+vulnerability scan also downloads the module list from `vuln.go.dev`, a request that names no
+module. Registry
 hosts declared by a repository are limited to public ones unless you opt in through `--config` and
 the [private registry allowlist](configuration.md#private-registry-allowlist); registries you
-declared in your own user-level files are used as they are in `deps-cli`. Private package names can
-still reach public registries: see [what `private_source` does not
-cover](#what-private_source-does-not-cover).
+declared in your own user-level files are used as they are in `deps-cli`. `resolve_latest` and
+`library_docs` withhold [private names](#private-names), within the limits listed there.
 
 **Untrusted text.** Package names, advisory summaries and other strings in the results come from
 manifests, registries and OSV.dev. The server tells the client not to follow instructions found in

@@ -8,15 +8,15 @@
 //!
 //! [`expand_case_aliases`] and [`merge_case_aliases`] do the same for a name OSV.dev matches
 //! case-sensitively while its host does not. They run inside the lock fan-out, so every lock
-//! alternative is asked under both spellings.
+//! alternative is asked under every spelling.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::types::{
     Advisory, AlternativeCoverage, Capped, DependencyVulnerabilities, MatchOrigin, MatchedTags,
-    OsvId, OsvVersion, ScanOutcome, ScanTarget, SiblingMatches, SkipReason, TotalBound, VulnKey,
-    VulnerabilityMap,
+    OsvId, OsvPackageName, OsvVersion, ScanOutcome, ScanTarget, SiblingMatches, SkipReason,
+    TotalBound, VulnKey, VulnerabilityMap,
 };
 use super::{LockPresence, MAX_ADVISORY_RECORDS, MAX_LOCK_ALTERNATIVES};
 use crate::ConcreteVersion;
@@ -85,16 +85,20 @@ pub(super) fn merge(outcomes: &mut VulnerabilityMap, fans: Vec<Fan>) {
     }
 }
 
-/// One key that was also queried under a case alias.
+/// One key that was also queried under other spellings of its name.
 pub(super) struct AliasFan {
     key: VulnKey,
-    alias_key: VulnKey,
+    alias_keys: Vec<VulnKey>,
     version: OsvVersion,
 }
 
-/// Appends one sub-target per target carrying a case alias, plus the bookkeeping
-/// [`merge_case_aliases`] needs. Only the first target per key fans out.
-pub(super) fn expand_case_aliases(targets: &mut Vec<ScanTarget>) -> Vec<AliasFan> {
+/// Appends one sub-target per other spelling of a target's name (its own case alias, then
+/// `published(name)`), plus the bookkeeping [`merge_case_aliases`] needs. Only the first target
+/// per key fans out.
+pub(super) fn expand_case_aliases<'a>(
+    targets: &mut Vec<ScanTarget>,
+    published: impl Fn(&OsvPackageName) -> &'a [OsvPackageName],
+) -> Vec<AliasFan> {
     let mut seen: HashSet<VulnKey> = HashSet::with_capacity(targets.len());
     let mut aliased = Vec::new();
     let mut fans = Vec::new();
@@ -102,22 +106,34 @@ pub(super) fn expand_case_aliases(targets: &mut Vec<ScanTarget>) -> Vec<AliasFan
         if !seen.insert(target.key.clone()) {
             continue;
         }
-        let alias_key = target.key.case_alias();
-        if let Some(sub_target) = target.case_alias_target(alias_key.clone()) {
-            aliased.push(sub_target);
-            fans.push(AliasFan {
-                key: target.key.clone(),
-                alias_key,
-                version: target.version.clone(),
-            });
+        let written = target.osv_name.name();
+        let mut spellings: Vec<&OsvPackageName> = Vec::new();
+        for spelling in target.case_alias().into_iter().chain(published(written)) {
+            if spelling != written && !spellings.contains(&spelling) {
+                spellings.push(spelling);
+            }
         }
+        if spellings.is_empty() {
+            continue;
+        }
+        let mut alias_keys = Vec::with_capacity(spellings.len());
+        for (index, spelling) in spellings.into_iter().enumerate() {
+            let alias_key = target.key.case_alias(index);
+            aliased.push(target.case_alias_target(alias_key.clone(), spelling.clone()));
+            alias_keys.push(alias_key);
+        }
+        fans.push(AliasFan {
+            key: target.key.clone(),
+            alias_keys,
+            version: target.version.clone(),
+        });
     }
     targets.append(&mut aliased);
     fans
 }
 
-/// Replaces each aliased key's outcome with the merge of both spellings' and drops the
-/// synthetic key.
+/// Replaces each aliased key's outcome with the merge of every spelling's and drops the
+/// synthetic keys.
 pub(super) fn merge_case_aliases(outcomes: &mut VulnerabilityMap, fans: Vec<AliasFan>) {
     for fan in fans {
         let mut take = |key: &VulnKey| {
@@ -125,13 +141,18 @@ pub(super) fn merge_case_aliases(outcomes: &mut VulnerabilityMap, fans: Vec<Alia
                 .remove(key)
                 .unwrap_or(ScanOutcome::Skipped(SkipReason::QueryFailed))
         };
-        let written = take(&fan.key);
-        let alias = take(&fan.alias_key);
-        outcomes.insert(fan.key, merge_spellings(written, alias, &fan.version));
+        let merged = fan
+            .alias_keys
+            .iter()
+            .fold(take(&fan.key), |merged, alias_key| {
+                merge_spellings(merged, take(alias_key), &fan.version)
+            });
+        outcomes.insert(fan.key, merged);
     }
 }
 
-/// Merges the answers for the name as written and for its case alias.
+/// Merges the answers for the name as written (or the merge so far) and for one other
+/// spelling.
 ///
 /// Any `Vulnerable` answer wins, as the union of advisories, marked incomplete with the reason
 /// the other was skipped. Otherwise a skip wins over `Clean` (a failed query first, then the

@@ -9,6 +9,9 @@
 #![cfg(all(feature = "npm", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use native_advisory::{AdvisoryFixture, DAY, now_secs, osv_with_advisory, rfc3339};
 
 mod native_advisory;
@@ -69,7 +72,7 @@ async fn security_update(full: FullPackument, npmrc: &str) -> String {
     std::fs::write(project.join("package-lock.json"), LOCK).expect("lock");
     std::fs::write(project.join(".npmrc"), npmrc).expect("npmrc");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--security-only", "--dry-run", "package.json"])
         .current_dir(&project)
         .env("HOME", &home)

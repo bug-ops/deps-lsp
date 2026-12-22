@@ -32,6 +32,41 @@ impl Tree {
     }
 }
 
+/// Whether variable `name` can route a package name or point at a configuration file.
+fn routes_packages(name: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "npm_config_",
+        "pnpm_",
+        "yarn_",
+        "bun_",
+        "pip_",
+        "uv_",
+        "bundle_",
+        "maven_",
+    ];
+    const NAMES: [&str; 17] = [
+        "appdata",
+        "cargo_home",
+        "composer_home",
+        "gradle_home",
+        "gradle_user_home",
+        "jsr_url",
+        "m2_home",
+        "pdm_pypi_url",
+        "pipenv_pypi_mirror",
+        "prefix",
+        "pub_hosted_url",
+        "virtual_env",
+        "xdg_config_dirs",
+        "xdg_config_home",
+        "goenv",
+        "goproxy",
+        "goprivate",
+    ];
+    let name = name.to_ascii_lowercase();
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name.as_str())
+}
+
 /// Removes ambient settings that would change what a child process reads or where it connects.
 pub(crate) fn isolate(command: &mut Command, home: &Path) {
     for name in [
@@ -46,6 +81,11 @@ pub(crate) fn isolate(command: &mut Command, home: &Path) {
         "all_proxy",
     ] {
         command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(routes_packages) {
+            command.env_remove(name);
+        }
     }
     command
         .env("HOME", home)
@@ -123,6 +163,7 @@ pub(crate) struct Setup<'a> {
     root: &'a Path,
     config: Option<&'a str>,
     envs: Vec<(&'static str, String)>,
+    stderr: Option<std::fs::File>,
 }
 
 impl<'a> Setup<'a> {
@@ -131,6 +172,7 @@ impl<'a> Setup<'a> {
             root,
             config: None,
             envs: Vec::new(),
+            stderr: None,
         }
     }
 
@@ -145,6 +187,12 @@ impl<'a> Setup<'a> {
         self
     }
 
+    /// Sends the server's log to `file` instead of the test output.
+    pub(crate) fn stderr(mut self, file: std::fs::File) -> Self {
+        self.stderr = Some(file);
+        self
+    }
+
     pub(crate) fn start(self) -> Server {
         let state = Tree::new();
         let mut command = Command::new(env!("CARGO_BIN_EXE_deps-mcp"));
@@ -156,7 +204,8 @@ impl<'a> Setup<'a> {
                 .arg(state.write("explicit.toml", toml));
         }
         command.envs(self.envs);
-        Server::spawn(command.current_dir(self.root), state)
+        let stderr = self.stderr.map_or_else(Stdio::inherit, Stdio::from);
+        Server::spawn_with(command.current_dir(self.root), state, stderr)
     }
 }
 
@@ -172,10 +221,14 @@ pub(crate) struct Server {
 impl Server {
     /// Spawns `command` and completes the MCP handshake; `state` keeps its files alive.
     pub(crate) fn spawn(command: &mut Command, state: Tree) -> Self {
+        Self::spawn_with(command, state, Stdio::inherit())
+    }
+
+    fn spawn_with(command: &mut Command, state: Tree, stderr: Stdio) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .expect("spawn deps-mcp");
         let stdout = child.stdout.take().expect("stdout");

@@ -15,6 +15,9 @@
 ))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use serde_json::Value;
 
 fn collect_messages(value: &Value, out: &mut Vec<String>) {
@@ -38,7 +41,7 @@ fn unchecked_messages(file: &str, content: &str) -> Vec<String> {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
     std::fs::write(path, content).expect("manifest");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--format", "json", file])
         .current_dir(&root)
         .args(["--cache-persistence", "memory"])

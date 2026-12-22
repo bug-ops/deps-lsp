@@ -6,6 +6,9 @@
 
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::assert_matches;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -73,7 +76,7 @@ fn seed_entry(home: &Path) {
 
 fn check(root: &Path, args: &[&str]) -> Output {
     let home = root.join("home");
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--format", "json"])
         .args(args)
         .arg("Cargo.toml")
@@ -206,7 +209,7 @@ fn check_and_update_flush_the_disk_cache_before_exit() {
     let home = root.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     for command in [&["check"][..], &["update", "--dry-run"]] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+        let output = isolate::deps_cli::<std::process::Command>()
             .args(command)
             .args(["--offline", "--cache-persistence", "disk", "Cargo.toml"])
             .current_dir(root.path())

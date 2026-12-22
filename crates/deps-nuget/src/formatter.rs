@@ -474,7 +474,13 @@ mod tests {
         use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
         use deps_core::{ConcreteVersion, PackageVersions, VersionReq};
 
-        let available = ["14.0.1-beta2", "13.0.5-beta1", "13.0.4", "12.0.1"];
+        let available = [
+            "14.0.1-beta2",
+            "13.0.5-beta1",
+            "13.0.5-beta.1",
+            "13.0.4",
+            "12.0.1",
+        ];
         let versions = PackageVersions::new(
             ConcreteVersion::new("13.0.4"),
             available.iter().map(|v| ConcreteVersion::new(*v)).collect(),
@@ -489,7 +495,7 @@ mod tests {
         for (requirement, expected) in [
             ("*-*", "14.0.1-beta2"),
             ("13.0.*-*", "13.0.5-beta1"),
-            ("13.0.5-beta.*", "13.0.5-beta1"),
+            ("13.0.5-beta.*", "13.0.5-beta.1"),
             ("14.0.1-beta*", "14.0.1-beta2"),
             ("13.0.5-*", "13.0.5-beta1"),
             ("*", "13.0.4"),

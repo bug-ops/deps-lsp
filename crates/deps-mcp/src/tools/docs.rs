@@ -18,10 +18,12 @@ use deps_core::{
 };
 use deps_core::{ResolvedCandidatesMap, ResolvedVersionsMap};
 use deps_engine::classify::resolved::load_resolved_versions_with_gaps;
-use deps_engine::library_docs::{Confirmation, DocsError, reroutes_default_registry};
+use deps_engine::library_docs::{Confirmation, DocsError};
+use deps_engine::routing::{PublicName, Routing};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::private::route;
 use super::{
     EcosystemParam, Listing, bounded, identity_name, invalid_package_name, list_versions,
     manifest_name, unknown_ecosystem,
@@ -165,6 +167,10 @@ pub(crate) struct Output {
     retrieved_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     yanked: Option<bool>,
+    /// Set when the publisher withdrew the release from search; absent when the ecosystem has
+    /// no such state or it was not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlisted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<Note>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,7 +211,7 @@ impl Selected {
 enum Declared {
     Private,
     Public {
-        name: PackageName,
+        name: PublicName,
         source: DependencySource,
         occurrences: Vec<Occurrence>,
         locked_by_file: bool,
@@ -324,7 +330,9 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
             if *lookup.source() != DependencySource::Registry {
                 return Ok(private(id, package));
             }
-            let name = lookup.name().clone();
+            let Routing::Public(name) = route(state, &ecosystem, lookup.name(), None).await? else {
+                return Ok(private(id, package));
+            };
             let selected = match explicit {
                 Some(version) => explicit_only(version),
                 None => {
@@ -339,7 +347,7 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
 
     let mut docs = state
         .docs
-        .release(id, &name, selected.version.as_str(), selected.confirmation)
+        .release(&name, selected.version.as_str(), selected.confirmation)
         .await
         .map_err(failure)?;
     if docs.deprecation.is_none() {
@@ -457,16 +465,16 @@ async fn declared(
     if scan.private {
         return Ok(Declared::Private);
     }
-    if scan.public.is_some() && reroutes(state, manifest).await? {
-        return Ok(Declared::Private);
-    }
     match scan.public {
-        Some((name, source)) => Ok(Declared::Public {
-            name,
-            source,
-            occurrences: scan.occurrences,
-            locked_by_file,
-        }),
+        Some((name, source)) => match route(state, ecosystem, &name, Some(manifest)).await? {
+            Routing::Public(name) => Ok(Declared::Public {
+                name,
+                source,
+                occurrences: scan.occurrences,
+                locked_by_file,
+            }),
+            Routing::Private => Ok(Declared::Private),
+        },
         // Where an unresolved inherited dependency comes from is unknown, so a `version` does not
         // make its name safe to send.
         None if scan.inherited && !has_version => Err(Failure::new(
@@ -477,20 +485,7 @@ async fn declared(
     }
 }
 
-/// Whether the project's own configuration routes default-registry names elsewhere.
-async fn reroutes(state: &State, manifest: &LoadedManifest) -> Result<bool, Failure> {
-    let id = manifest.ecosystem.ecosystem_id();
-    let path = manifest.uri_path.clone();
-    let content = manifest.content.clone();
-    let home = state.cargo_home.clone();
-    tokio::task::spawn_blocking(move || {
-        reroutes_default_registry(id, &path, &content, home.as_deref())
-    })
-    .await
-    .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))
-}
-
-async fn parse(
+pub(super) async fn parse(
     ecosystem: &Arc<dyn Ecosystem>,
     manifest: &LoadedManifest,
     uri: &url::Url,
@@ -529,16 +524,16 @@ type Locked<'a> = (&'a ResolvedVersionsMap, &'a ResolvedCandidatesMap);
 
 /// The declarations of one package found in a manifest.
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
     found: bool,
     inherited: bool,
-    private: bool,
+    pub(super) private: bool,
     public: Option<(PackageName, DependencySource)>,
     occurrences: Vec<Occurrence>,
 }
 
 impl Scan {
-    fn read(
+    pub(super) fn read(
         &mut self,
         parsed: &dyn ParsedManifest,
         ecosystem: &Arc<dyn Ecosystem>,
@@ -605,7 +600,7 @@ fn candidates(versions: &BTreeSet<&str>) -> String {
 async fn select(
     state: &State,
     ecosystem: &Arc<dyn Ecosystem>,
-    (name, source): (&PackageName, &DependencySource),
+    (name, source): (&PublicName, &DependencySource),
     occurrences: &[Occurrence],
     locked_by_file: bool,
     explicit: Option<ConcreteVersion>,
@@ -694,12 +689,12 @@ fn ambiguous(versions: &BTreeSet<&str>) -> Failure {
 async fn listing(
     state: &State,
     ecosystem: &Arc<dyn Ecosystem>,
-    name: &PackageName,
+    name: &PublicName,
     source: &DependencySource,
 ) -> Result<(Listing, Confirmation), Failure> {
-    match state.docs.listing(ecosystem.ecosystem_id(), name).await {
+    match state.docs.listing(name).await {
         None => {
-            let key = PackageKey::new(name, ecosystem.formatter());
+            let key = PackageKey::new(name.name(), ecosystem.formatter());
             let listing = list_versions(state, ecosystem.as_ref(), key, source)
                 .await
                 .map_err(|failed| {
@@ -764,6 +759,7 @@ fn private(id: EcosystemId, package: String) -> Output {
         source_url: None,
         retrieved_at: None,
         yanked: None,
+        unlisted: None,
         note: None,
         removed_content: None,
         truncated_fields: Vec::new(),
@@ -884,6 +880,7 @@ async fn answer(
         source_url: docs.source_url,
         retrieved_at: docs.retrieved_at.and_then(rfc3339),
         yanked: docs.yanked,
+        unlisted: docs.unlisted,
         note,
         removed_content: removed(rendered.removed),
         truncated_fields: names(&rendered.truncated_fields),

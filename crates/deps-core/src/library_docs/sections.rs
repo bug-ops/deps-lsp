@@ -63,6 +63,8 @@ pub enum MetadataField {
     Homepage,
     /// The changelog link.
     Changelog,
+    /// Whether the registry hides the release from its version lists.
+    Unlisted,
 }
 
 impl MetadataField {
@@ -76,6 +78,7 @@ impl MetadataField {
             Self::Repository => "repository",
             Self::Homepage => "homepage",
             Self::Changelog => "changelog",
+            Self::Unlisted => "unlisted",
         }
     }
 }
@@ -284,15 +287,19 @@ fn metadata(docs: &ReleaseDocs, rendered: &mut Rendered) {
             MetadataField::Homepage => &mut links.homepage,
             MetadataField::Documentation => &mut links.documentation,
             MetadataField::Repository => &mut links.repository,
-            MetadataField::Description | MetadataField::Deprecation => continue,
+            MetadataField::Description | MetadataField::Deprecation | MetadataField::Unlisted => {
+                continue;
+            }
         };
         if slot.take().is_some() {
             rendered.omitted_fields.push(field);
             total = fixed + described + link_bytes(&links);
         }
     }
-    for &field in &docs.inherited {
-        if !rendered.omitted_fields.contains(&field) {
+    for &field in &docs.not_read {
+        // A listing may have supplied what the release's own files left unread.
+        let supplied = field == MetadataField::Deprecation && docs.deprecation.is_some();
+        if !supplied && !rendered.omitted_fields.contains(&field) {
             rendered.omitted_fields.push(field);
         }
     }
@@ -379,6 +386,8 @@ fn chunks(text: &str, format: DocFormat) -> Vec<Chunk> {
     let mut body = String::new();
     let mut size = 0;
     let mut open_fence: Option<(char, usize)> = None;
+    // Inside a `<pre>` block, whose neutralised tags stay in the text, `#` starts no heading.
+    let mut preformatted = false;
     let mut flush = |title: &str, body: &mut String| {
         if !body.is_empty() {
             chunks.push(Chunk {
@@ -391,11 +400,14 @@ fn chunks(text: &str, format: DocFormat) -> Vec<Chunk> {
     while let Some(line) = lines.next() {
         let next = lines.peek().copied().unwrap_or_default();
         let marker = fence(line).filter(|_| format != DocFormat::Rst);
+        preformatted |= format == DocFormat::Markdown
+            && open_fence.is_none()
+            && line.trim_start().starts_with("< pre>");
         match (open_fence, marker) {
             (Some((c, len)), Some((other, n))) if c == other && n >= len => open_fence = None,
             (None, Some(_)) => open_fence = marker,
             (None, None) => {
-                if let Some(found) = heading(line, next, format) {
+                if let Some(found) = heading(line, next, format).filter(|_| !preformatted) {
                     flush(&title, &mut body);
                     size = 0;
                     title = found.to_string();
@@ -403,6 +415,7 @@ fn chunks(text: &str, format: DocFormat) -> Vec<Chunk> {
             }
             (Some(_), _) => {}
         }
+        preformatted &= !line.contains("< /pre>");
         let mut rest = line;
         while !rest.is_empty() {
             // Only a budget's worth is scanned, however long the line is.
@@ -464,6 +477,29 @@ mod tests {
             assert!(all.contains(&format!("end-{i};")), "{i}");
         }
         assert_eq!(render(&docs, SectionId::new(9999)), Err(UnknownSection));
+    }
+
+    #[test]
+    fn headings_inside_preformatted_blocks_do_not_split() {
+        let docs = docs("## A\n\n<pre>\n# x\n</pre>\n\n`<pre>` shown\n\n## B\n".to_string());
+        let titles: Vec<_> = render(&docs, None)
+            .unwrap()
+            .sections
+            .into_iter()
+            .map(|section| section.title)
+            .collect();
+        assert_eq!(titles, ["A", "B"]);
+    }
+
+    #[test]
+    fn a_deprecation_that_was_supplied_is_not_omitted() {
+        let mut docs = docs("text".to_string());
+        docs.not_read = vec![MetadataField::Deprecation, MetadataField::Unlisted];
+        docs.deprecation = Some("use y".to_string());
+        assert_eq!(
+            render(&docs, None).unwrap().omitted_fields,
+            [MetadataField::Unlisted]
+        );
     }
 
     #[test]

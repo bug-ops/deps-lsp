@@ -90,7 +90,7 @@ pub(crate) fn sanitize(raw: &str, format: DocFormat) -> Sanitized {
         DocFormat::Plain => clean_chars(raw, &mut removed).into_owned(),
     };
     // A client may render any format as Markdown, so none may keep what would load on its own.
-    let text = html::filter_markdown(&text, &mut removed);
+    let text = html::filter_markdown(&text, raw, &mut removed);
     let text = markdown::strip_images(&text, &mut removed);
     let text = markdown::filter_links(&text, &mut removed);
     let text = strip_active_uris(&text, &mut removed);
@@ -270,6 +270,363 @@ mod tests {
         assert!(text.contains("more"), "{text}");
     }
 
+    /// #2605: an element HTML lets end without an end tag does not swallow what follows it.
+    #[test]
+    fn a_hidden_element_ends_where_a_browser_ends_it() {
+        for (raw, format) in [
+            (
+                "intro\n\n<p hidden>S1\n\n## Usage\n\nimportant",
+                DocFormat::Markdown,
+            ),
+            (
+                "intro <p style=\"opacity: 0\">S1\n\n## Usage\n\nimportant</p>",
+                DocFormat::Markdown,
+            ),
+            (
+                "<p>intro</p><p hidden>S1<h2>Usage</h2>important",
+                DocFormat::Html,
+            ),
+            (
+                "intro<ul><li hidden>S1<ul><li>S2</ul><li>Usage</ul>important",
+                DocFormat::Html,
+            ),
+            (
+                "intro<div><p hidden>S1</div>Usage important",
+                DocFormat::Html,
+            ),
+            (
+                "intro<table><tr><td hidden>S1<td>Usage</table>important",
+                DocFormat::Html,
+            ),
+        ] {
+            let text = clean(raw, format);
+            for gone in ["S1", "S2"] {
+                assert!(!text.contains(gone), "{raw:?}: {text:?}");
+            }
+            for kept in ["intro", "Usage", "important"] {
+                assert!(text.contains(kept), "{raw:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_element_without_an_implied_end_hides_the_rest() {
+        for (raw, format) in [
+            ("a\n\n<div hidden>S1\n\nS2", DocFormat::Markdown),
+            // The blank line is followed by raw HTML, which stays inside the paragraph.
+            (
+                "a\n\n<p hidden>\n\n<span>\nS1\n</span>",
+                DocFormat::Markdown,
+            ),
+            // A link definition is shown as nothing, so it starts no new block.
+            (
+                "a\n\n<p hidden>\n\n[x]: /y\n\n<span>\nS1\n</span>",
+                DocFormat::Markdown,
+            ),
+            // What may be shown as text is not trusted to end anything, and may be a tag.
+            ("<p hidden>x `<div>` S1</p>\n\nS2", DocFormat::Markdown),
+            ("<p hidden>x \\<div> S1</p>\n\nS2", DocFormat::Markdown),
+            (
+                "<p hidden>x [a](/u \"<div>\") S1</p>\n\nS2",
+                DocFormat::Markdown,
+            ),
+            // Three spaces are not code, so this tag is one.
+            ("<p hidden>x\n   <button>\n<div>S1</p>", DocFormat::Markdown),
+            // With a second hidden element no end is implied, and its own is counted.
+            ("<p hidden>x<div>S1<span hidden>y</span>", DocFormat::Html),
+            (
+                "<p hidden>x\n\nS1\n\n<i style=\"display:none\">y</i>",
+                DocFormat::Markdown,
+            ),
+            (
+                "<dt hidden><dl></dt><dd hidden>x<li hidden></dl></dt>S1",
+                DocFormat::Html,
+            ),
+            // A browser ends `<!-->` at once, so the button is open.
+            ("<p hidden><!--><button>--><div>S1", DocFormat::Html),
+            // Raw blocks to Markdown, comments to a browser.
+            (
+                "<![CDATA[>\n<p hidden>x\n\nS1</p>\n]]>",
+                DocFormat::Markdown,
+            ),
+            ("<?x>\n<p hidden>x\n\nS1</p>\n?>", DocFormat::Markdown),
+            // Outside a table these tags are ignored, and so is a form inside a form.
+            ("<td hidden><th hidden></th>S1", DocFormat::Html),
+            ("<p>a<form><p hidden>x<form>S1", DocFormat::Html),
+            // `</p>` does not reach through a list item.
+            (
+                "<dd hidden><p hidden><li hidden></p><dt hidden></dt>S1",
+                DocFormat::Html,
+            ),
+            // To a browser this is one tag, `y`, that has `hidden`.
+            ("<y\n<p hidden>\n<li>\nS1", DocFormat::Html),
+            ("<y\n<p hidden>\n\nS1", DocFormat::Markdown),
+            // An end tag inside what a browser reads as one tag ends nothing.
+            ("<li hidden><y \n</li>\nS1", DocFormat::Html),
+            // A `<td>` outside a table is ignored, and a hidden element inside stays hidden.
+            (
+                "<p hidden></li><td hidden><dd hidden></td><pre>S1",
+                DocFormat::Html,
+            ),
+            ("<p hidden><b hidden><div>S1", DocFormat::Html),
+            // An end tag nothing opened closes nothing.
+            ("a<p hidden>S1</div>S2", DocFormat::Html),
+            ("a<li hidden>S1</ul>S2", DocFormat::Html),
+        ] {
+            let text = clean(raw, format);
+            assert!(!text.contains('S'), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2605: where the end a browser implies is not certain, the element stays hidden.
+    #[test]
+    fn an_uncertain_implied_end_keeps_hiding() {
+        use DocFormat::{Html, Markdown};
+        for (raw, format) in [
+            // Lines that only look blank once decoded and cleaned.
+            ("<p hidden>x\n&nbsp;\nSECRET</p>\n\nshown", Markdown),
+            ("<p hidden>x\n\u{a0}\nSECRET</p>\n\nshown", Markdown),
+            ("<p hidden>x\n\u{200b}\nSECRET</p>\n\nshown", Markdown),
+            ("<p hidden>x\n&#32;\nSECRET</p>\n\nshown", Markdown),
+            ("<p hidden>x&#10;&#10;SECRET</p>\n\nshown", Markdown),
+            // Elements HTML does not look past for an open element.
+            (
+                "<p hidden>x<button><div>SECRET</div></button></p><p>shown",
+                Html,
+            ),
+            ("<p hidden>x<object></p>SECRET</object></p><p>shown", Html),
+            (
+                "<p hidden>x<button>\n\nSECRET</button></p>\n\nshown",
+                Markdown,
+            ),
+            (
+                "<ul><li hidden>x<blockquote><li>SECRET</blockquote></ul><p>shown",
+                Html,
+            ),
+            (
+                "<dl><dd hidden>x<section><dd>SECRET</section></dl><p>shown",
+                Html,
+            ),
+            // Containers that are not open around it, or not directly.
+            ("<ul><li>a</ul><p hidden>x</li>SECRET</p><p>shown", Html),
+            (
+                "<div><object><p hidden>x</div>SECRET</p></object></div>shown",
+                Html,
+            ),
+            ("<p>a</p><td><p hidden>x</td>SECRET</p><p>shown", Html),
+            ("<p hidden>x</body>SECRET</p><p>shown", Html),
+            // A raw block goes on through blank lines.
+            (
+                "<pre>\n<p hidden>x\n\nSECRET</p>\n</pre>\n\nshown",
+                Markdown,
+            ),
+            // Written like a tag, but shown as text.
+            ("<p hidden>x `</p>` SECRET</p>\n\nshown", Markdown),
+        ] {
+            let text = clean(raw, format);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+            assert!(text.contains("shown"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2605: a tag shown as text, or an end tag a browser ignores, is no ground to imply an end.
+    #[test]
+    fn what_is_not_surely_open_implies_no_end() {
+        use DocFormat::{Html, Markdown};
+        for (raw, format) in [
+            ("<table><ul></table><li hidden>x</ul>SECRET", Html),
+            ("<table><ul></table>\n<li hidden>x\n</ul>\nSECRET", Markdown),
+            ("\\<dl><dd hidden>x\n\n</dl>SECRET", Markdown),
+            ("\\<dl>\n\n<dd hidden>x\n</dl>\nSECRET", Markdown),
+            ("\\<ul>\n\n<li hidden>x\n</ul>\nSECRET", Markdown),
+            ("`<ul>`\n\n<li hidden>x\n</ul>\nSECRET", Markdown),
+            ("```\n<ul>\n```\n<li hidden>x\n</ul>\nSECRET", Markdown),
+            ("\\<div>\n\n<p hidden>x\n</div>\nSECRET", Markdown),
+            // To a browser `<y <ul>` is one tag.
+            ("<y <ul>\n<li hidden>x</ul>SECRET", Html),
+        ] {
+            let text = clean(raw, format);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2605: HTML ignores the `/` of `<div/>`, so the element is open.
+    #[test]
+    fn a_self_closing_tag_hides_as_a_start_tag_does() {
+        for format in [DocFormat::Html, DocFormat::Markdown] {
+            for raw in [
+                "<div hidden/>SECRET</div><p>shown</p>",
+                "<div hidden />SECRET</div><p>shown</p>",
+                "<div hidden>a<div/>b</div>SECRET</div><p>shown</p>",
+                "<span style=\"display:none\"/>SECRET</span> shown",
+            ] {
+                let text = clean(raw, format);
+                assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+                assert!(text.contains("shown"), "{raw:?}: {text:?}");
+            }
+            // Its end tag is not trusted past another element that hides.
+            for raw in [
+                "<th hidden/></li><dd hidden></th>SECRET",
+                "<dd hidden/>x<dt hidden></dd>SECRET",
+                "<iframe/><div hidden></iframe>SECRET",
+            ] {
+                let text = clean(raw, format);
+                assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+            }
+            // Foreign elements do close themselves.
+            for raw in ["<svg hidden/>shown", "<math hidden />shown"] {
+                let text = clean(raw, format);
+                assert!(text.contains("shown"), "{raw:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_certain_implied_end_past_inline_elements_is_taken() {
+        for (raw, format) in [
+            ("<p hidden><b>S1</p>shown", DocFormat::Html),
+            ("<p hidden><span>S1<div>shown</div>", DocFormat::Html),
+            ("<ul><li hidden><p>S1</li><li>shown</ul>", DocFormat::Html),
+            ("<ul>\n<li hidden>S1\n<li>shown\n</ul>", DocFormat::Markdown),
+            // To a browser `<y <div>` is one tag, so `</p>` still ends the paragraph.
+            ("<p hidden>x<y\n<div>\nS1</p>\n\nshown", DocFormat::Markdown),
+            ("<p hidden>x</y <div>\nS1</p>\n\nshown", DocFormat::Markdown),
+        ] {
+            let text = clean(raw, format);
+            assert!(!text.contains("S1"), "{raw:?}: {text:?}");
+            assert!(text.contains("shown"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2605: what a browser does not show by default is hidden too.
+    #[test]
+    fn content_hidden_by_default_is_removed() {
+        for raw in [
+            "a <dialog>S1</dialog> b",
+            "a <datalist><option>S1</option></datalist> b",
+            "a <div popover>S1</div> b",
+            "a <span style=\"font-size: 0px\">S1</span> b",
+            "a <span style=\"color:red;opacity:0.0 !important\">S1</span> b",
+            "a <span style=\"opacity:-1\">S1</span> b",
+            "a <span style=\"opacity:/**/0\">S1</span> b",
+            "a <span style=\"font:0/0 a\">S1</span> b",
+            "a <span style=\"font: italic 100 0px / 2 serif\">S1</span> b",
+            "a <span style=\"font-family:'/*';display:none\">S1</span> b",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("S1") && text.contains('b'), "{raw}: {text}");
+        }
+        for raw in [
+            "<dialog open>shown</dialog>",
+            "<span style=\"font-size:0.8em\">shown</span>",
+            "<span style=\"opacity:0.5\">shown</span>",
+            "<span style=\"font:12px/0 serif\">shown</span>",
+            "<span style=\"font:bold 1em/1.5 serif\">shown</span>",
+            "<span style=\"/* opacity:0 */color:red\">shown</span>",
+            "mentions <dialog> in prose, shown",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(text.contains("shown"), "{raw}: {text}");
+        }
+        assert_eq!(
+            clean("<dialog open>shown</dialog>", DocFormat::Markdown),
+            "shown"
+        );
+    }
+
+    /// #2605: a known tag left without attributes carries nothing.
+    #[test]
+    fn bare_known_tags_leave_no_noise() {
+        let raw = "<a name=\"top\"></a>\n<p align=\"center\">one<br>two <b>bold</b></p>";
+        assert_eq!(clean(raw, DocFormat::Markdown), "one two bold", "{raw}");
+        // Written like a type parameter, so it may be text.
+        assert_eq!(
+            clean("Vec<S> and <s>old</s>", DocFormat::Markdown),
+            "Vec< S> and old"
+        );
+    }
+
+    /// #2605: `aria-hidden` hides nothing from the eye, so `<i aria-hidden="true"/>`, written as
+    /// an empty icon, takes no text with it.
+    #[test]
+    fn a_self_closing_tag_hidden_only_from_screen_readers_takes_nothing_with_it() {
+        for format in [DocFormat::Html, DocFormat::Markdown] {
+            for raw in [
+                "<i class=\"fa\" aria-hidden=\"true\"/> shown",
+                "<div aria-hidden=\"TRUE\" /><p>shown</p>",
+                "<i aria-hidden=\"true\"/>\n<ul>\n<li hidden>SECRET\n<li>shown\n</ul>",
+                "<a hidden/><i aria-hidden=\"true\"/>SECRET</a> shown",
+                "<i aria-hidden=\"true\">SECRET</i> shown",
+            ] {
+                let text = clean(raw, format);
+                assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+                assert!(text.contains("shown"), "{raw:?}: {text:?}");
+            }
+            for raw in [
+                "<i aria-hidden=\"true\" hidden/>SECRET",
+                "<i aria-hidden=\"true\" style=\"display:none\"/>SECRET",
+                "<div aria-hidden=\"true\" popover />SECRET",
+            ] {
+                let text = clean(raw, format);
+                assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+            }
+        }
+    }
+
+    /// #2605: a tag that changes what the text means stays.
+    #[test]
+    fn tags_that_carry_meaning_are_kept() {
+        for (raw, expected) in [
+            (
+                "2<sup>32</sup> H<sub>2</sub>O",
+                "2< sup>32< /sup> H< sub>2< /sub>O",
+            ),
+            (
+                "<del>old</del> <code class=\"x\">new</code>",
+                "< del>old< /del> < code>new< /code>",
+            ),
+            ("<pre lang=\"sh\">\n# x\n</pre>", "< pre>\n# x\n< /pre>"),
+        ] {
+            assert_eq!(clean(raw, DocFormat::Markdown), expected, "{raw}");
+        }
+    }
+
+    /// #2605: a renderer that links plain URLs makes no link with credentials.
+    #[test]
+    fn a_bare_url_with_credentials_is_split() {
+        for (raw, expected) in [
+            (
+                "see https://github.com@evil.example/p",
+                "see https://github.com @evil.example/p",
+            ),
+            (
+                "git+HTTPS://u:p@evil.example",
+                "git+HTTPS://u:p @evil.example",
+            ),
+            (
+                "www.github.com@evil.example/p",
+                "www.github.com @evil.example/p",
+            ),
+            (
+                "http://https://u@evil.example",
+                "http://https://u @evil.example",
+            ),
+        ] {
+            assert_eq!(clean(raw, DocFormat::Plain), expected, "{raw}");
+        }
+        assert_eq!(
+            clean("https://github.com&#64;evil.example", DocFormat::Plain),
+            "https://github.com &#64;evil.example"
+        );
+        for untouched in [
+            "https://ok.example/a@b?c=d&e",
+            "mail me@ok.example",
+            "git@github.com:a/b.git",
+        ] {
+            assert_eq!(clean(untouched, DocFormat::Markdown), untouched);
+        }
+    }
+
     #[test]
     fn link_syntax_inside_code_is_left_alone() {
         let raw = "`a[0](x.y)`\n```js\nh[n](e.v)\n```\n";
@@ -321,6 +678,28 @@ mod tests {
             "<div hidden>".repeat(50_000),
             "<!--".repeat(100_000),
             "data:".repeat(800_000),
+        ] {
+            let _ = sanitize(&raw, DocFormat::Markdown);
+            let _ = sanitize(&raw, DocFormat::Html);
+        }
+    }
+
+    /// The scan's lookups of open elements and unread stretches stay linear.
+    #[test]
+    fn hostile_end_tags_and_unreadable_tags_finish() {
+        for raw in [
+            format!(
+                "<x><div hidden>{}{}",
+                "<a>".repeat(50_000),
+                "</x>".repeat(50_000)
+            ),
+            format!(
+                "<p hidden><div>{}{}",
+                "<a>".repeat(50_000),
+                "</p></li>".repeat(50_000)
+            ),
+            "<li hidden>\n</ul>".repeat(20_000),
+            "<a,".repeat(100_000),
         ] {
             let _ = sanitize(&raw, DocFormat::Markdown);
             let _ = sanitize(&raw, DocFormat::Html);
@@ -411,6 +790,19 @@ mod tests {
                 !next.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')),
                 "< from {raw:?}: {text:?}"
             );
+        }
+        // No URL a renderer links by itself carries credentials.
+        for scheme in ["http://", "https://"] {
+            for url in lower.split(scheme).skip(1) {
+                let authority = url
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#' | '<'))
+                    .next()
+                    .unwrap_or_default();
+                assert!(
+                    !authority.contains('@'),
+                    "credentials from {raw:?}: {text:?}"
+                );
+            }
         }
     }
 
@@ -556,7 +948,8 @@ mod tests {
                 "<!--", "-->", "![", "](", "https://ok.example/a", "\u{200b}", "\u{1b}",
                 "dialog", "body", "x-foo", "\n> ", "> ", "- ", "style=", "\n\n",
                 "> <dialog\n> style=background:url(https://evil.example/p)\n\ntext",
-                "\n    ", "u:p@evil.example",
+                "\n    ", "u:p@evil.example", "://", "www.", "@", "opacity:0", "popover", "p",
+                "li", "td", "table", "button", "pre", "</", "&#10;", "<!-->", "/*", "font:0",
             ]),
             0..40,
         )) {

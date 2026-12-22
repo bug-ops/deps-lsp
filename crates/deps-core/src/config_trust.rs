@@ -29,6 +29,33 @@ use zeroize::Zeroizing;
 
 use crate::net_policy::EnvSource;
 
+/// Whether something may be at `path`: `false` only when the filesystem says nothing is there.
+///
+/// A config reader that gets nothing from a path uses this to tell an absent file, which declares
+/// nothing, from one it could not read, which may declare anything.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::config_trust::may_exist;
+/// use std::path::Path;
+///
+/// assert!(!may_exist(Path::new("/nonexistent/.npmrc")));
+/// ```
+#[must_use]
+pub fn may_exist(path: &Path) -> bool {
+    // Does not follow links, so a dangling one still counts.
+    path.symlink_metadata().map_or_else(
+        |error| {
+            !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        },
+        |_| true,
+    )
+}
+
 /// The environment variables that may locate an operator-owned config file.
 ///
 /// A closed set, not a free variable name: a caller cannot mint an operator path from

@@ -140,14 +140,18 @@ pub struct ReleaseDocs {
     pub deprecation: Option<String>,
     /// Whether the release is yanked or retracted; `None` when the source does not say.
     pub yanked: Option<bool>,
+    /// Whether the registry hides the release from its version lists while it stays
+    /// installable; `None` when the source does not say.
+    pub unlisted: Option<bool>,
     /// The README or why there is none.
     pub readme: Readme,
     /// The URL the README, or else the metadata, was read from.
     pub source_url: Option<String>,
     /// Oldest retrieval time among the inputs; `None` when nothing was read.
     pub retrieved_at: Option<SystemTime>,
-    /// Fields the release takes from elsewhere, which was not read.
-    pub inherited: Vec<MetadataField>,
+    /// Fields whose source was not read: a parent document, or a request over the limit or
+    /// that failed. An absent value says nothing about them.
+    pub not_read: Vec<MetadataField>,
 }
 
 impl ReleaseDocs {
@@ -159,10 +163,11 @@ impl ReleaseDocs {
             links: RawLinks::default(),
             deprecation: None,
             yanked: None,
+            unlisted: None,
             readme,
             source_url: None,
             retrieved_at: None,
-            inherited: Vec::new(),
+            not_read: Vec::new(),
         }
     }
 }

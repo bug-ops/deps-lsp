@@ -9,6 +9,7 @@
 //! by inheriting from the previous complete entry.
 
 use crate::types::{ComposerPackage, ComposerVersion};
+use deps_core::packagist::{Abandonment, ExpandedRelease, MinifiedEntry};
 use deps_core::{
     Deprecation, HttpCache, Result, SafePathSegment, SegmentedPathName, StabilityFloor,
 };
@@ -385,96 +386,19 @@ deps_core::impl_get_versions_with_passthrough!(PackagistRegistry, ComposerVersio
 /// Packagist v2 API response (outer wrapper).
 #[derive(Deserialize)]
 struct PackagistResponse {
-    packages: std::collections::HashMap<String, Vec<MinifiedVersion>>,
+    packages: std::collections::HashMap<String, Vec<MinifiedEntry>>,
 }
 
-/// Packagist's `abandoned` value: a flag, or the name of a replacement package.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum Abandoned {
-    Flag(bool),
-    Replacement(String),
-    /// Any other shape is ignored rather than failing the whole response.
-    Unknown(serde::de::IgnoredAny),
-}
-
-/// Minified version entry from Packagist v2 API.
-///
-/// The v2 API returns only the first version as complete. Subsequent entries
-/// contain only fields that changed from the previous entry.
-///
-/// `time` is deliberately excluded from this inheritance scheme (see
-/// [`expand_minified_versions`]): every entry carries its own `time` (87/87
-/// live-verified on `monolog/monolog`), and inheriting it across entries
-/// would attribute one release's publish date to another.
-#[derive(Deserialize, Clone, Default)]
-struct MinifiedVersion {
-    version: Option<String>,
-    version_normalized: Option<String>,
-    abandoned: Option<Abandoned>,
-    /// Publish timestamp (RFC 3339, e.g. `"2026-01-02T08:56:05+00:00"`).
-    #[serde(default)]
-    time: Option<String>,
-    /// SPDX license identifier(s) (issue #204). `None` means "not present on this
-    /// minified entry" (inherit from the previous one), distinct from `Some(vec![])`
-    /// ("this release explicitly declares no license") — this is the specific reason
-    /// Composer needs the richer `Option<Vec<String>>` shape rather than collapsing
-    /// straight to `Vec<String>` like `deps-nuget` does: `expand_minified_versions`
-    /// treats `Some(_)` as an explicit override into its inheritance chain, so an
-    /// absent-vs-empty distinction here is load-bearing.
-    ///
-    /// `composer.json`'s own `license` field is documented as either a single string
-    /// or an array of strings —
-    /// [`deps_core::json_helpers::deserialize_string_or_string_array`] accepts both
-    /// shapes (see that function's doc for the full input-shape contract), mirroring
-    /// [`Self::abandoned`]'s [`Abandoned::Unknown`] defense-in-depth: an
-    /// unexpected shape here (a bare string, or malformed data of any other JSON
-    /// type) must degrade to `None` rather than fail `serde_json::from_slice` for the
-    /// *entire* `PackagistResponse` — which would otherwise drop every version of the
-    /// package, not just its license (security review S3-2).
-    #[serde(
-        default,
-        deserialize_with = "deps_core::json_helpers::deserialize_string_or_string_array"
-    )]
-    license: Option<Vec<String>>,
-}
-
-/// Expands minified Packagist v2 versions using field inheritance.
-///
-/// The v2 API compresses responses: only the first entry is complete.
-/// Each subsequent entry inherits fields from the previous one and overrides
-/// only the fields that changed. `time` is the one exception: it is read
-/// only from the entry itself, never inherited, since a missing `time` means
-/// the release genuinely has no known publish date, not that it shares the
-/// previous release's date.
-///
-/// Dev versions (`dev-*` or `*-dev`) are filtered out.
-fn expand_minified_versions(entries: Vec<MinifiedVersion>) -> Vec<ComposerVersion> {
+/// Expands a minified version list ([`deps_core::packagist`]), without dev versions
+/// (`dev-*` or `*-dev`).
+fn expand_minified_versions(entries: Vec<MinifiedEntry>) -> Vec<ComposerVersion> {
     let mut result = Vec::new();
-    let mut current = MinifiedVersion::default();
+    let mut release = ExpandedRelease::default();
 
     for entry in entries {
-        // `time` is not part of the inherited state; read it before `entry`
-        // is partially consumed below.
-        let published_at = entry
-            .time
-            .as_deref()
-            .and_then(deps_core::PublishTime::parse_rfc3339);
+        release.apply(entry);
 
-        if entry.version.is_some() {
-            current.version = entry.version;
-        }
-        if entry.version_normalized.is_some() {
-            current.version_normalized = entry.version_normalized;
-        }
-        if entry.abandoned.is_some() {
-            current.abandoned = entry.abandoned;
-        }
-        if entry.license.is_some() {
-            current.license = entry.license;
-        }
-
-        let Some(ref version) = current.version else {
+        let Some(version) = &release.version else {
             continue;
         };
 
@@ -482,17 +406,18 @@ fn expand_minified_versions(entries: Vec<MinifiedVersion>) -> Vec<ComposerVersio
             continue;
         }
 
-        let deprecation = deprecation_from_abandoned(current.abandoned.as_ref());
-
         result.push(ComposerVersion {
             version: version.clone().into(),
-            version_normalized: current
+            version_normalized: release
                 .version_normalized
                 .clone()
                 .unwrap_or_else(|| version.clone()),
-            deprecation,
-            published_at,
-            license: current.license.clone().unwrap_or_default(),
+            deprecation: deprecation_from_abandoned(release.abandoned.as_ref()),
+            published_at: release
+                .time
+                .as_deref()
+                .and_then(deps_core::PublishTime::parse_rfc3339),
+            license: release.license.clone(),
         });
     }
 
@@ -513,11 +438,10 @@ fn expand_minified_versions(entries: Vec<MinifiedVersion>) -> Vec<ComposerVersio
 /// `deps_npm::deprecation_from_message`'s empty-payload guard — though for Composer this
 /// is defense-in-depth rather than an observed real-world case, since a real
 /// `abandoned: true` already takes the same path.
-fn deprecation_from_abandoned(abandoned: Option<&Abandoned>) -> Option<Deprecation> {
+fn deprecation_from_abandoned(abandoned: Option<&Abandonment>) -> Option<Deprecation> {
     let replacement = match abandoned? {
-        Abandoned::Flag(true) => None,
-        Abandoned::Replacement(name) => deps_core::ReplacementName::parse(name),
-        Abandoned::Flag(false) | Abandoned::Unknown(_) => return None,
+        Abandonment::WithoutSuccessor => None,
+        Abandonment::Replaced(name) => deps_core::ReplacementName::parse(name),
     };
     Some(Deprecation {
         reason: None,
@@ -527,11 +451,11 @@ fn deprecation_from_abandoned(abandoned: Option<&Abandoned>) -> Option<Deprecati
 
 /// Parses Packagist v2 API response JSON.
 fn parse_package_metadata(name: &str, data: &[u8]) -> Result<Vec<ComposerVersion>> {
-    let response: PackagistResponse = deps_core::parse_json_checked(data)?;
+    let mut response: PackagistResponse = deps_core::parse_json_checked(data)?;
 
     // Packagist uses lowercase package names as keys
     let key = name.to_lowercase();
-    let entries = response.packages.get(&key).cloned().unwrap_or_default();
+    let entries = response.packages.remove(&key).unwrap_or_default();
 
     Ok(expand_minified_versions(entries))
 }
@@ -749,24 +673,31 @@ mod tests {
         assert_matches!(err, DepsError::PackageNotFound { .. });
     }
 
+    fn entries(json: &str) -> Vec<MinifiedEntry> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// #2608: `"__unset"` removes a key.
+    #[test]
+    fn test_parse_package_metadata_unset_marker_removes_inherited_keys() {
+        let json = br#"{"packages":{"a/b":[
+            {"version":"2.0.0","version_normalized":"2.0.0.0","license":["MIT"],"abandoned":"c/d"},
+            {"version":"1.0.0","version_normalized":"1.0.0.0","license":"__unset","abandoned":"__unset"}]}}"#;
+
+        let versions = parse_package_metadata("a/b", json).unwrap();
+
+        assert!(versions[1].license.is_empty(), "{:?}", versions[1].license);
+        assert_eq!(versions[1].deprecation, None);
+    }
+
     #[test]
     fn test_expand_minified_versions_basic() {
-        let entries = vec![
-            MinifiedVersion {
-                version: Some("3.0.0".into()),
-                version_normalized: Some("3.0.0.0".into()),
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-            MinifiedVersion {
-                version: Some("2.0.0".into()),
-                version_normalized: Some("2.0.0.0".into()),
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-        ];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0"},
+                {"version":"2.0.0","version_normalized":"2.0.0.0"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 2);
@@ -778,22 +709,12 @@ mod tests {
     #[test]
     fn test_expand_minified_versions_field_inheritance() {
         // Second entry inherits version_normalized from first, only version changes
-        let entries = vec![
-            MinifiedVersion {
-                version: Some("3.0.0".into()),
-                version_normalized: Some("3.0.0.0".into()),
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-            MinifiedVersion {
-                version: Some("2.9.0".into()),
-                version_normalized: None, // inherited
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-        ];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0"},
+                {"version":"2.9.0"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 2);
@@ -806,22 +727,12 @@ mod tests {
     /// first's, mirroring `version_normalized`/`abandoned`.
     #[test]
     fn test_expand_minified_versions_license_inherits_like_version_normalized() {
-        let entries = vec![
-            MinifiedVersion {
-                version: Some("3.0.0".into()),
-                version_normalized: Some("3.0.0.0".into()),
-                abandoned: None,
-                time: None,
-                license: Some(vec!["MIT".to_string()]),
-            },
-            MinifiedVersion {
-                version: Some("2.9.0".into()),
-                version_normalized: None,
-                abandoned: None,
-                time: None,
-                license: None, // inherited
-            },
-        ];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","license":["MIT"]},
+                {"version":"2.9.0"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 2);
@@ -833,22 +744,12 @@ mod tests {
     /// no `license` ever set (neither its own nor inherited) defaults to empty.
     #[test]
     fn test_expand_minified_versions_license_override_and_default_empty() {
-        let entries = vec![
-            MinifiedVersion {
-                version: Some("3.0.0".into()),
-                version_normalized: Some("3.0.0.0".into()),
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-            MinifiedVersion {
-                version: Some("2.0.0".into()),
-                version_normalized: None,
-                abandoned: None,
-                time: None,
-                license: Some(vec!["Apache-2.0".to_string()]),
-            },
-        ];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0"},
+                {"version":"2.0.0","license":["Apache-2.0"]}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 2);
@@ -861,29 +762,13 @@ mod tests {
 
     #[test]
     fn test_expand_minified_versions_filters_dev() {
-        let entries = vec![
-            MinifiedVersion {
-                version: Some("3.0.0".into()),
-                version_normalized: Some("3.0.0.0".into()),
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-            MinifiedVersion {
-                version: Some("dev-main".into()),
-                version_normalized: None,
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-            MinifiedVersion {
-                version: Some("2.0.0-dev".into()),
-                version_normalized: None,
-                abandoned: None,
-                time: None,
-                license: None,
-            },
-        ];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0"},
+                {"version":"dev-main"},
+                {"version":"2.0.0-dev"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 1);
@@ -892,13 +777,11 @@ mod tests {
 
     #[test]
     fn test_expand_minified_versions_abandoned() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(Abandoned::Replacement(" other/package ".into())),
-            time: None,
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","abandoned":" other/package "}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 1);
@@ -942,13 +825,11 @@ mod tests {
     /// (no known successor) — distinct from `Some` with an empty payload.
     #[test]
     fn test_expand_minified_versions_abandoned_true_has_no_replacement() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(Abandoned::Flag(true)),
-            time: None,
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","abandoned":true}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(
@@ -964,13 +845,11 @@ mod tests {
     /// dangling `replacement` — the package is still abandoned (mirrors bare `true`).
     #[test]
     fn test_expand_minified_versions_abandoned_whitespace_replacement_is_none() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: Some(Abandoned::Replacement("   ".into())),
-            time: None,
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","abandoned":"   "}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(
@@ -985,13 +864,11 @@ mod tests {
     /// Not abandoned at all: no `Deprecation` payload.
     #[test]
     fn test_expand_minified_versions_not_abandoned_has_no_deprecation() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: None,
-            time: None,
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions[0].deprecation, None);
@@ -999,13 +876,11 @@ mod tests {
 
     #[test]
     fn test_expand_minified_versions_with_time() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: None,
-            time: Some("2026-01-02T08:56:05+00:00".into()),
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","time":"2026-01-02T08:56:05+00:00"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 1);
@@ -1017,13 +892,11 @@ mod tests {
 
     #[test]
     fn test_expand_minified_versions_without_time() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: None,
-            time: None,
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 1);
@@ -1032,13 +905,11 @@ mod tests {
 
     #[test]
     fn test_expand_minified_versions_with_malformed_time() {
-        let entries = vec![MinifiedVersion {
-            version: Some("3.0.0".into()),
-            version_normalized: Some("3.0.0.0".into()),
-            abandoned: None,
-            time: Some("not-a-timestamp".into()),
-            license: None,
-        }];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","time":"not-a-timestamp"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 1);
@@ -1053,22 +924,12 @@ mod tests {
         // Correctness requirement: an entry with no `time` must yield `None`
         // for that entry, never the previous entry's `time` — unlike
         // `version_normalized`/`abandoned`, which do inherit.
-        let entries = vec![
-            MinifiedVersion {
-                version: Some("3.0.0".into()),
-                version_normalized: Some("3.0.0.0".into()),
-                abandoned: None,
-                time: Some("2026-01-02T08:56:05+00:00".into()),
-                license: None,
-            },
-            MinifiedVersion {
-                version: Some("2.9.0".into()),
-                version_normalized: None, // inherited
-                abandoned: None,
-                time: None, // must NOT inherit the previous entry's time
-                license: None,
-            },
-        ];
+        let entries = entries(
+            r#"[
+                {"version":"3.0.0","version_normalized":"3.0.0.0","time":"2026-01-02T08:56:05+00:00"},
+                {"version":"2.9.0"}
+            ]"#,
+        );
 
         let versions = expand_minified_versions(entries);
         assert_eq!(versions.len(), 2);

@@ -23,6 +23,9 @@
     feature = "pre-commit"
 ))]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use ecosystems::{MANIFESTS, responses};
 
 #[path = "fixtures/ecosystems.rs"]
@@ -51,7 +54,7 @@ async fn every_ecosystem_reports_its_outdated_dependency() {
         std::fs::write(path, content).expect("manifest");
     }
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<tokio::process::Command>()
         .args([
             "check",
             "--format",

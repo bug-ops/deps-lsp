@@ -2,6 +2,9 @@
 
 #![cfg(feature = "github-actions")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 #[test]
 fn reusable_workflow_mutable_ref_finding_names_the_dependency() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -16,7 +19,7 @@ fn reusable_workflow_mutable_ref_finding_names_the_dependency() {
     let home = root.join("home");
     std::fs::create_dir_all(&home).expect("home");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--offline", "--format", "json"])
         .args(["--cache-persistence", "memory"])
         .arg(".github/workflows/ci.yml")

@@ -72,6 +72,7 @@ pub(super) fn item(name: &str, current: &str, outcome: Outcome) -> PlannedUpdate
         release_age_note: None,
         dependency_kind: None,
         lockfile_fix: LockfileFix::default(),
+        declared_path: None,
     }
 }
 

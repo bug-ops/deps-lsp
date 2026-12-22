@@ -578,6 +578,13 @@ explicit choice.
 
   It does not change the exit code.
 
+  A declaration that could not be read at all, or whose imported file could not be checked, or that
+  a workspace file replaces, gets no fix either. A further `notice:` line counts them:
+
+  ```text
+  deps-cli: notice: vulnerability data not checked for 1 declaration that could not be read in <path>, so no fix was planned for them
+  ```
+
   A fix is never written over a version spelled as a property or variable reference, or with XML
   character references (Maven, Gradle, NuGet). Edit the definition by hand. Such a fix is usually
   listed as `skipped`, and the run exits `1`, with two exceptions for a NuGet property reference:
@@ -593,6 +600,10 @@ explicit choice.
   is instead listed as `skipped` (`the called file or path does not exist at the target tag`), with
   that version as target, and exits `1`. Only the latest release is
   [checked](cross-ecosystem/ci-pinning.md).
+
+  A Go fix whose version declares
+  [another module path](ecosystems/go.md#versions-that-declare-another-module-path) is not written,
+  in this mode or in the default mode.
 
   A `go.mod`
   [`exclude` or replaced version](ecosystems/go.md#versions-that-are-never-rewritten) is not a
@@ -1238,6 +1249,11 @@ host) without userinfo, query or fragment, or an `http` URL to a loopback IP lit
 `http://127.0.0.1:8080`. Plain `http` is allowed for that exact origin only, and redirects away from
 the configured origin are not followed. A valid value prints one notice on stderr; an invalid value
 prints the error and exits `2` in every subcommand, even with `--offline`.
+
+A Go scan also needs the module list at `<base>/index/modules.json` (without the variable it comes
+from `https://vuln.go.dev/index/modules.json`). Serve it on your mirror. Without it, `deps-cli`
+prints a warning and leaves results as they are, so an advisory filed under another letter case can
+be missed; see [Go module path casing](ecosystems/go.md#vulnerability-matching).
 
 ## Pre-commit hook
 

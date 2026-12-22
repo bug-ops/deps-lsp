@@ -6,6 +6,9 @@
 
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::Path;
 use std::process::Output;
 
@@ -13,7 +16,7 @@ const CARGO_MANIFEST: &str =
     "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n";
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .arg("update")
         .args(args)
         .current_dir(dir)

@@ -8,6 +8,9 @@
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use deps_core::net_policy::PRIVATE_REGISTRY_HOSTS_ENV;
 
 const MANIFEST: &str =
@@ -67,7 +70,7 @@ async fn updated_manifest(yanked: bool) -> String {
     .expect("deps config");
     let host = index.host_with_port();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--cache-persistence", "memory"])
         .args(["--config", "explicit.toml", "Cargo.toml"])
         .current_dir(&root)

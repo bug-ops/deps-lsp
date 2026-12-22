@@ -10,6 +10,9 @@
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -347,7 +350,7 @@ fn manifest_tree() -> tempfile::TempDir {
 }
 
 fn run_binary(args: &[&str], dir: &Path) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .arg("check")
         .args(args)
         .arg(dir)
@@ -361,7 +364,7 @@ fn code(output: &std::process::Output) -> Option<i32> {
 
 #[test]
 fn cli_help_documents_the_advisory_exemptions_flag() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["check", "--help"])
         .output()
         .expect("run help");

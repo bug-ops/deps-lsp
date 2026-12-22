@@ -8,6 +8,9 @@
 #![cfg(feature = "pypi")]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::sync::Arc;
 
 use deps_cli::exit::{EXIT_CLEAN, EXIT_POLICY_VIOLATION, ExecutionOutcome, exit_code};
@@ -228,7 +231,7 @@ async fn quarantined_with_versions_is_orthogonal_to_outdated_and_unknown_status_
 fn cli_accepts_fail_on_quarantined_flag() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("requirements.txt"), "").expect("write requirements.txt");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args([
             "check",
             "--offline",

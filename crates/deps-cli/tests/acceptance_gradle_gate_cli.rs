@@ -6,6 +6,9 @@
 #![cfg(all(feature = "gradle", feature = "bundler", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 use native_advisory::{AdvisoryFixture, osv_with_advisory};
@@ -22,7 +25,7 @@ fn check(files: &[(&str, &str)], osv_url: &str, args: &[&str]) -> Output {
     for (name, content) in files {
         std::fs::write(project.join(name), content).expect("write fixture");
     }
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .args(["check", "--cache-persistence", "memory"])
         .args(args)
         .current_dir(&project)

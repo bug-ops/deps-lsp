@@ -1,12 +1,16 @@
 //! #2579 / #2588 acceptance: what `deps-cli check` asks OSV.dev about a `go.mod` requirement.
 //!
 //! A commit-hash requirement is not a version and is never queried. A `github.com` module is
-//! queried under its written casing and its lowercase spelling, in one batch, and the answers
-//! are merged.
+//! queried under its written casing and its lowercase spelling, and any module under the
+//! published spellings the Go modules index lists (#2594), in one batch, and the answers are
+//! merged.
 
 #![cfg(all(feature = "go", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 #![expect(clippy::indexing_slicing, reason = "test code indexes JSON values")]
+
+#[path = "common/isolate.rs"]
+mod isolate;
 
 use std::sync::{Arc, Mutex};
 
@@ -28,8 +32,16 @@ struct Record {
     ids: &'static [&'static str],
 }
 
+/// Whether the OSV endpoint serves the Go modules index.
+#[derive(Clone, Copy)]
+enum Index {
+    Served,
+    Missing,
+}
+
 struct Run {
     exit: Option<i32>,
+    stderr: String,
     report: Value,
     /// Every `querybatch` call, sorted: the scan of the in-use versions and the concurrent
     /// latest-version check each send their own.
@@ -51,6 +63,10 @@ impl Run {
 
 /// Runs `check --fail-on vulnerable,unchecked` on a `go.mod` with the `require` lines.
 async fn check(require: &[&str], records: &'static [Record]) -> Run {
+    check_with(require, records, Index::Served).await
+}
+
+async fn check_with(require: &[&str], records: &'static [Record], index: Index) -> Run {
     let mut proxy = mockito::Server::new_async().await;
     let _list = proxy
         .mock("GET", mockito::Matcher::Regex(r"/@v/list$".into()))
@@ -131,6 +147,17 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
         );
     }
 
+    let _index = osv
+        .mock("GET", "/index/modules.json")
+        .with_status(match index {
+            Index::Served => 200,
+            Index::Missing => 404,
+        })
+        .with_body(json!([{ "path": AZURE, "vulns": [] }]).to_string())
+        .expect_at_least(0)
+        .create_async()
+        .await;
+
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().canonicalize().expect("canonical");
     let lines = require.join("\n\t");
@@ -145,7 +172,7 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
     )
     .expect("config");
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<tokio::process::Command>()
         .args(["check", "--format", "json", "--cache-persistence", "memory"])
         .args(["--fail-on", "vulnerable,unchecked"])
         .args(["--config", "explicit.toml", "go.mod"])
@@ -170,6 +197,7 @@ async fn check(require: &[&str], records: &'static [Record]) -> Run {
     drop(details);
     Run {
         exit: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         report,
         batches,
     }
@@ -248,6 +276,45 @@ async fn check_go_wrong_case_module_is_vulnerable_and_canonical_uppercase_stays_
         run.batches,
         baseline.batches
     );
+}
+
+/// #2594: an advisory recorded under the published casing is found for a module written in
+/// lowercase.
+#[tokio::test]
+async fn check_go_lowercase_module_is_vulnerable_under_its_published_spelling() {
+    const RECORDS: &[Record] = &[Record {
+        package: AZURE,
+        ids: &[ON_UPPER],
+    }];
+    let written = AZURE.to_ascii_lowercase();
+
+    let run = check(&[&format!("{written} v14.2.0+incompatible")], RECORDS).await;
+
+    let vulnerable = run.vulnerable();
+    assert_eq!(vulnerable.len(), 1, "{}", run.report);
+    assert_eq!(vulnerable[0]["dependency_name"], written, "{}", run.report);
+    assert!(run.report.to_string().contains(ON_UPPER), "{}", run.report);
+    assert_eq!(run.exit, Some(1));
+}
+
+/// #2594: an operator endpoint without the modules index changes no result, and says once what
+/// was not looked up.
+#[tokio::test]
+async fn check_go_incompatible_module_stays_clean_behind_a_mirror_without_the_index() {
+    const NOTICE: &str = "could not be loaded from the DEPS_OSV_BASE_URL endpoint";
+    let require = ["github.com/docker/docker v14.3.0+incompatible"];
+
+    let mirror = check_with(&require, &[], Index::Missing).await;
+    let served = check(&require, &[]).await;
+
+    assert_eq!(mirror.exit, Some(0), "{} {}", mirror.report, mirror.stderr);
+    assert_eq!(
+        mirror.stderr.matches(NOTICE).count(),
+        1,
+        "{}",
+        mirror.stderr
+    );
+    assert!(!served.stderr.contains(NOTICE), "{}", served.stderr);
 }
 
 /// #2588: a module vulnerable under both spellings reports the union of the advisories.

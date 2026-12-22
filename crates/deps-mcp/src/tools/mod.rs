@@ -3,6 +3,7 @@
 pub(crate) mod advisory;
 pub(crate) mod check;
 pub(crate) mod docs;
+mod private;
 pub(crate) mod resolve;
 pub(crate) mod suggest;
 #[cfg(all(test, feature = "test-util", feature = "cargo"))]

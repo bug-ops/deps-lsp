@@ -2,6 +2,9 @@
 //! instead of reporting "No findings" for a catalog whose entry was silently dropped.
 #![cfg(feature = "gradle")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 #[test]
 fn check_reports_an_unreadable_catalog_entry_as_a_finding() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -13,7 +16,7 @@ fn check_reports_an_unreadable_catalog_entry_as_a_finding() {
     )
     .expect("catalog");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args([
             "check",
             "--offline",

@@ -5,6 +5,9 @@
 #![cfg(all(feature = "test-util", feature = "github-actions"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 const WORKFLOW: &str = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4.1.0\n";
@@ -29,7 +32,7 @@ fn run_update(
     offline: bool,
     rust_log: Option<&str>,
 ) -> Output {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"));
+    let mut cmd = isolate::deps_cli::<std::process::Command>();
     cmd.args([
         "update",
         "--dry-run",

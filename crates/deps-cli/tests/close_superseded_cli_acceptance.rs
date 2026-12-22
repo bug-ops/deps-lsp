@@ -7,6 +7,9 @@
 
 #![expect(clippy::expect_used, reason = "test code")]
 
+#[path = "common/isolate.rs"]
+mod isolate;
+
 use std::process::Output;
 
 const CARGO_MANIFEST: &str =
@@ -15,7 +18,7 @@ const CARGO_MANIFEST: &str =
 fn run(args: &[&str]) -> Output {
     let dir = tempfile::tempdir().expect("dir");
     std::fs::write(dir.path().join("Cargo.toml"), CARGO_MANIFEST).expect("manifest");
-    std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    isolate::deps_cli::<std::process::Command>()
         .arg("update")
         .args(args)
         .current_dir(dir.path())
@@ -41,7 +44,7 @@ fn close_superseded_without_open_pr_exits_2_for_the_flags_own_reason() {
 
 #[test]
 fn close_superseded_is_listed_in_update_help() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_deps-cli"))
+    let output = isolate::deps_cli::<std::process::Command>()
         .args(["update", "--help"])
         .output()
         .expect("help");
