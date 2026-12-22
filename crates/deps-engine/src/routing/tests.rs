@@ -55,6 +55,7 @@ impl Fixture {
     }
 
     /// Writes the user-level `NuGet.Config` where this platform looks for it.
+    #[cfg(feature = "nuget")]
     fn user_nuget_config(self, content: &str) -> Self {
         if cfg!(windows) {
             self.var_in_home("APPDATA", "AppData")
