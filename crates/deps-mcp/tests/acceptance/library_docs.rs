@@ -1043,7 +1043,7 @@ pub(crate) fn publish_nuget(mirror: &Mirror, declares_readme: bool) {
 }
 
 #[test]
-fn library_docs_nuget_explicit_is_three_requests_then_cached() {
+fn library_docs_nuget_explicit_is_four_requests_then_cached() {
     let mirror = Mirror::new();
     publish_nuget(&mirror, true);
     let root = Tree::new();
@@ -1055,7 +1055,7 @@ fn library_docs_nuget_explicit_is_three_requests_then_cached() {
     docs(&mut server, named("nuget", "Widget", "1.0.0")).ok();
 
     assert_release_readme(&body, "nuget readme");
-    assert_eq!(cold.len(), 3, "{cold:?}");
+    assert_eq!(cold.len(), 4, "{cold:?}");
     // Listing state can change after publication, so it alone is asked again.
     assert_eq!(
         mirror.requests(),
@@ -1076,7 +1076,7 @@ fn library_docs_nuget_accepts_a_four_part_version() {
     assert_release_readme(&body, "nuget readme");
 }
 
-/// #2603: a withdrawn and deprecated release says so, and says when it was not checked.
+/// #2603 / #2622: a withdrawn and deprecated release says so, also when it has a README.
 #[test]
 fn library_docs_nuget_reports_unlisted_and_deprecated_releases() {
     let withdrawn = r#"{"items":[{"lower":"1.0.0","upper":"1.0.0","items":[{"catalogEntry":{"version":"1.0.0","listed":false,"deprecation":{"reasons":["Legacy"]}}}]}]}"#;
@@ -1094,19 +1094,18 @@ fn library_docs_nuget_reports_unlisted_and_deprecated_releases() {
     assert_eq!(find(&body, "unlisted"), Some(&json!(true)), "{body:#}");
     assert!(untrusted(&body).contains("legacy package"), "{body:#}");
 
-    let cold = Mirror::new();
-    publish_nuget(&cold, true);
-    let mut server = cold.start(&root);
+    let with_readme = Mirror::new();
+    publish_nuget(&with_readme, true);
+    with_readme.ok(
+        "/api.nuget.org/v3/registration/widget/index.json",
+        withdrawn,
+    );
+    let mut server = with_readme.start(&root);
     let body = docs(&mut server, named("nuget", "Widget", "1.0.0")).ok();
 
-    let omitted = find(&body, "omitted_fields").and_then(Value::as_array);
-    for field in ["deprecation", "unlisted"] {
-        assert!(
-            omitted.is_some_and(|fields| fields.contains(&json!(field))),
-            "{field}: {body:#}"
-        );
-    }
-    assert!(find(&body, "unlisted").is_none(), "{body:#}");
+    assert_release_readme(&body, "nuget readme");
+    assert_eq!(find(&body, "unlisted"), Some(&json!(true)), "{body:#}");
+    assert!(untrusted(&body).contains("legacy package"), "{body:#}");
 }
 
 /// #2604: a source that refuses to answer is unavailable, not missing the version.
