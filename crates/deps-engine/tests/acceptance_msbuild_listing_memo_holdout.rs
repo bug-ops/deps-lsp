@@ -1,6 +1,6 @@
 //! Holdout acceptance tests (tester-owned) for #2635.
 
-#![cfg(all(feature = "nuget", feature = "test-util"))]
+#![cfg(all(unix, feature = "nuget", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
 use std::path::Path;
@@ -44,7 +44,6 @@ fn public(root: &Path) -> bool {
 
 /// A link on the way whose written and normalized directories are the same (macOS `/var`, a
 /// linked checkout) does not make projects private.
-#[cfg(unix)]
 #[test]
 fn test_route_workspace_reached_through_a_link_stays_public() {
     let root = tempfile::tempdir().expect("temp dir");

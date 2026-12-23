@@ -1685,6 +1685,17 @@ fn a_sole_replacement_of_the_default_index_is_named() {
     }
 }
 
+/// Asserts that `fixture` neither names an index nor leaves the public one in use.
+fn assert_index_unused(fixture: &Fixture) {
+    assert_eq!(pypi_index(fixture), None, "{:?}", fixture.env);
+    assert_ne!(
+        operator_verdict(fixture, EcosystemId::Pypi, true),
+        OperatorRoute::Default,
+        "{:?}",
+        fixture.env
+    );
+}
+
 /// #2631: anything beside one agreed replacement leaves the packages unresolved.
 #[test]
 fn any_other_setting_keeps_the_index_unused() {
@@ -1722,20 +1733,23 @@ fn any_other_setting_keeps_the_index_unused() {
         Fixture::new()
             .home_file(USER_PIP_CONF, &conf)
             .var_in_home("PIP_CONFIG_FILE", USER_PIP_CONF),
-        Fixture::new()
-            .home_file(USER_PIP_CONF, &conf)
-            .var_in_home("XDG_CONFIG_DIRS", ".config"),
         Fixture::new().var("PIP_PYPI_URL", MIRROR),
     ];
     for fixture in cases {
-        assert_eq!(pypi_index(&fixture), None, "{:?}", fixture.env);
-        assert_ne!(
-            operator_verdict(&fixture, EcosystemId::Pypi, true),
-            OperatorRoute::Default,
-            "{:?}",
-            fixture.env
-        );
+        assert_index_unused(&fixture);
     }
+}
+
+/// #2631: the user's own file, also reached as a machine one, is not used. Unix only: pip reads
+/// `XDG_CONFIG_DIRS` there, and it is split on `:`.
+#[cfg(unix)]
+#[test]
+fn a_user_config_also_listed_as_a_machine_one_keeps_the_index_unused() {
+    let fixture = Fixture::new()
+        .home_file(USER_PIP_CONF, &user_index(MIRROR))
+        .var_in_home("XDG_CONFIG_DIRS", ".config");
+
+    assert_index_unused(&fixture);
 }
 
 /// #2631: only a plain https URL on a host that can be a registry is used.

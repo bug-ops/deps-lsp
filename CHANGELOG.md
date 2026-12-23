@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: the four render methods that take the declared requirement text now take `RecognisedRequirement`, and `UnplannableReason` and `VulnFixSkip` gain `UnrecognisedRequirement` (#2506, #2647)
 - **deps-cli**: `UnsupportedReason` and `UnsupportedToken` gain `OperatorIndex` (JSON `operator-index`) (#2631, #2647)
 - **all ecosystems**: a requirement whose syntax is not positively recognised is no longer rewritten by `update` or code actions (#2506, #2647)
+- **deps-cli**: `runtime::build_runtime_handles` takes the operator routes as a new parameter (#2632, #2647)
+- **deps-core**: `OperatorRoute` gains `Index`, and `OperatorRoutes::apply_reaching_public` is removed (#2631, #2647)
+- **deps-core**: `RequirementGate` gains the method `recognise_requirement` (#2506, #2647)
 
 ### Added
 - **deps-cli, deps-lsp**: PyPI packages are checked against the single index the operator configured (`PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, user `pip.conf`) (#2631, #2647)
